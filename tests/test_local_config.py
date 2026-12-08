@@ -31,6 +31,19 @@ data_dir = "data"
 kind = "standupless"
 """
 
+MANIFEST = """\
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["**"]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+"""
+
 SENTINEL = "sk-ant-oat01-SENTINEL-must-never-leak"
 TRACKER_ENV = {"STANDUPLESS_API_TOKEN": "tracker-value"}
 NULL_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
@@ -69,13 +82,13 @@ def _write(tmp_path: Path, text: str = VALID, *, manifest: bool = True) -> Path:
     Args:
         tmp_path: The directory to write into.
         text: The config file content.
-        manifest: Whether to write a non-empty `manifest.yaml`.
+        manifest: Whether to write a valid `manifest.yaml`.
 
     Returns:
         The config file path.
     """
     if manifest:
-        (tmp_path / "manifest.yaml").write_text("version: 1\n")
+        (tmp_path / "manifest.yaml").write_text(MANIFEST)
     path = tmp_path / "config.toml"
     path.write_text(text)
     return path
@@ -226,7 +239,31 @@ def test_check_rejects_empty_manifest(tmp_path: Path) -> None:
     (tmp_path / "manifest.yaml").write_text("  \n")
     config = load_config(path, {})
     problems = check(config, TRACKER_ENV, resolve_credentials(config, TRACKER_ENV, STORED))
-    assert problems == [f"manifest: {tmp_path / 'manifest.yaml'} is empty"]
+    assert problems == [f"manifest: {tmp_path / 'manifest.yaml'}: manifest: the document is empty"]
+
+
+def test_check_reports_every_manifest_problem(tmp_path: Path) -> None:
+    """An invalid manifest is fully validated and every problem is reported."""
+    path = _write(tmp_path, manifest=False)
+    text = MANIFEST.replace("claude-opus-5-5", "gpt-5").replace("propose", "yolo")
+    (tmp_path / "manifest.yaml").write_text(text.replace("version: 1", "version: 2"))
+    config = load_config(path, {})
+    problems = check(config, TRACKER_ENV, resolve_credentials(config, TRACKER_ENV, STORED))
+    assert len(problems) == 3
+    assert all(problem.startswith("manifest: ") for problem in problems)
+    assert any("scopes[0].model" in problem for problem in problems)
+    assert any("scopes[0].autonomy" in problem for problem in problems)
+    assert any(": version: " in problem for problem in problems)
+
+
+def test_cli_config_check_lists_manifest_problems(tmp_path: Path) -> None:
+    """`omnissiah config check` prints every manifest problem and exits non-zero."""
+    path = _write(tmp_path, manifest=False)
+    (tmp_path / "manifest.yaml").write_text(MANIFEST.replace("claude-opus-5-5", "gpt-5"))
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 1
+    assert "scopes[0].model" in result.output
 
 
 @pytest.mark.parametrize(

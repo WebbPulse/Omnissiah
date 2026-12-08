@@ -38,6 +38,8 @@ from typing import TYPE_CHECKING, Protocol
 import keyring
 from keyring.errors import KeyringError
 
+from omnissiah.core.manifest import ManifestError, load_manifest
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -572,25 +574,19 @@ def credential_problems(
 
 
 def manifest_problems(config: LocalConfig) -> list[str]:
-    """Check that the scope manifest is a readable, non-empty file.
+    """Load the scope manifest and validate it fully.
 
     Args:
         config: The loaded configuration.
 
     Returns:
-        One line per problem. Empty if the manifest is usable.
+        One line per problem, covering every schema and rule violation at once. Empty if
+        the manifest is valid.
     """
-    manifest = config.manifest
-    if not manifest.exists():
-        return [f"manifest: {manifest} does not exist"]
-    if not manifest.is_file():
-        return [f"manifest: {manifest} is not a file"]
     try:
-        content = manifest.read_bytes()
-    except OSError as error:
-        return [f"manifest: cannot read {manifest}: {error.strerror}"]
-    if not content.strip():
-        return [f"manifest: {manifest} is empty"]
+        load_manifest(config.manifest)
+    except ManifestError as error:
+        return [f"manifest: {problem}" for problem in error.problems]
     return []
 
 

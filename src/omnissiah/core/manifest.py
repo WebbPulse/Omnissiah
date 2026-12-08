@@ -1,0 +1,541 @@
+"""The scope manifest: a CODEOWNERS-style declaration of which SME scope owns which code.
+
+The manifest is a YAML file validated against `manifest.schema.json`, which ships in this
+package and can be exported with `omnissiah manifest schema`.
+
+Example:
+    ```yaml
+    version: 1
+    scopes:
+      - id: omnissiah
+        tracker: {kind: project, id: OMNI}
+        repos:
+          - repo: WebbPulse/omnissiah
+            paths: ["**"]
+        checks: [ruff, pyright, pytest]
+        autonomy: propose
+        model: claude-opus-5-5
+      - id: shared-ui
+        description: A shared package, owned through the platform initiative.
+        tracker: {kind: initiative, id: PLATFORM}
+        repos:
+          - repo: WebbPulse/web
+            paths: ["packages/ui/**"]
+        checks: [test]
+        autonomy: observe
+        model: claude-fable-5-2
+    ```
+
+Every scope maps to exactly one tracker project or initiative, so code that belongs to no
+project, such as a shared package, is still owned through a tracker scope. Several scopes
+may share one tracker scope.
+
+Ownership of a path is decided by the matching glob with the highest `specificity`, across
+every scope that lists the repository. If several scopes hold matching globs of equal
+specificity, the path is co-owned and every one of those scopes is an owner. Resolution
+depends only on the manifest's content, never on the order of scopes, repositories, globs
+or paths.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+from functools import cache
+from importlib import resources
+from typing import TYPE_CHECKING, Any, cast
+
+import yaml
+from jsonschema import Draft202012Validator
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from pathlib import Path
+
+    from jsonschema.exceptions import ValidationError
+
+MANIFEST_VERSION = 1
+SCHEMA_RESOURCE = "manifest.schema.json"
+WILDCARDS = frozenset("*?")
+RECURSIVE = "**"
+
+
+class Autonomy(StrEnum):
+    """How far a scope's SME may act without a human.
+
+    Attributes:
+        OBSERVE: Read code and the tracker, and comment. No pushes.
+        PROPOSE: Also push branches and open pull requests, but never merge.
+        ACT: Also merge its own pull requests once every required check passes.
+    """
+
+    OBSERVE = "observe"
+    PROPOSE = "propose"
+    ACT = "act"
+
+
+class Model(StrEnum):
+    """The Claude models a scope's SME may run on."""
+
+    OPUS = "claude-opus-5-5"
+    FABLE = "claude-fable-5-2"
+
+
+class TrackerScopeKind(StrEnum):
+    """The kinds of tracker scope a manifest scope can report to."""
+
+    PROJECT = "project"
+    INITIATIVE = "initiative"
+
+
+class ManifestError(Exception):
+    """The manifest could not be loaded or is invalid.
+
+    Attributes:
+        problems: Every problem found, one human-readable line each.
+    """
+
+    def __init__(self, problems: Sequence[str]) -> None:
+        """Create the error from the problems found.
+
+        Args:
+            problems: Every problem found, one human-readable line each.
+        """
+        super().__init__("; ".join(problems))
+        self.problems = tuple(problems)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerScope:
+    """A tracker project or initiative.
+
+    Attributes:
+        kind: Whether it is a project or an initiative.
+        id: The tracker's identifier for it.
+    """
+
+    kind: TrackerScopeKind
+    id: str
+
+
+@dataclass(frozen=True, slots=True)
+class RepoRule:
+    """The paths a scope owns in one repository.
+
+    Attributes:
+        repo: The repository as `owner/name`.
+        paths: The path globs, as written in the manifest.
+    """
+
+    repo: str
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Scope:
+    """One SME scope.
+
+    Attributes:
+        id: The unique scope id.
+        tracker: The tracker project or initiative the scope reports to.
+        repos: The repositories and paths the scope owns.
+        checks: The verification checks required before the scope's changes land.
+        autonomy: How far the scope's SME may act alone.
+        model: The model the scope's SME runs on.
+        description: A human-readable summary, or an empty string.
+    """
+
+    id: str
+    tracker: TrackerScope
+    repos: tuple[RepoRule, ...]
+    checks: tuple[str, ...]
+    autonomy: Autonomy
+    model: Model
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Manifest:
+    """A validated scope manifest.
+
+    Attributes:
+        version: The format version.
+        scopes: The scopes, in manifest order.
+    """
+
+    version: int
+    scopes: tuple[Scope, ...]
+
+    def scope(self, scope_id: str) -> Scope:
+        """Look up a scope by id.
+
+        Args:
+            scope_id: The scope id.
+
+        Returns:
+            The scope.
+
+        Raises:
+            KeyError: If no scope has that id.
+        """
+        for scope in self.scopes:
+            if scope.id == scope_id:
+                return scope
+        raise KeyError(scope_id)
+
+    def owners_of(self, repo: str, path: str) -> frozenset[Scope]:
+        """Find the scopes that own one path.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
+            path: The repository-relative path. It is normalized by `normalize_path`.
+
+        Returns:
+            The scopes whose matching glob has the highest specificity. Several when they
+            tie, and none when no glob matches.
+        """
+        target = repo.casefold()
+        normalized = normalize_path(path)
+        best: tuple[int, int, int, int] | None = None
+        winners: set[Scope] = set()
+        for scope in self.scopes:
+            for rule in scope.repos:
+                if rule.repo.casefold() != target:
+                    continue
+                for pattern in rule.paths:
+                    if not matches(pattern, normalized):
+                        continue
+                    rank = specificity(pattern)
+                    if best is None or rank > best:
+                        best, winners = rank, {scope}
+                    elif rank == best:
+                        winners.add(scope)
+        return frozenset(winners)
+
+    def owners(self, repo: str, paths: Iterable[str]) -> set[Scope]:
+        """Find every scope that owns at least one of the paths.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
+            paths: Repository-relative paths, such as the files a pull request changes.
+
+        Returns:
+            The union of `owners_of` over the paths. Unowned paths contribute nothing.
+        """
+        found: set[Scope] = set()
+        for path in paths:
+            found |= self.owners_of(repo, path)
+        return found
+
+
+def normalize_path(path: str) -> str:
+    """Normalize a repository-relative path for matching.
+
+    Args:
+        path: The path, with `/` separators.
+
+    Returns:
+        The path without leading `/` or `./`, empty segments or `.` segments.
+    """
+    return "/".join(segment for segment in path.split("/") if segment not in {"", "."})
+
+
+def specificity(pattern: str) -> tuple[int, int, int, int]:
+    """Rank a glob so that the most specific matching glob wins.
+
+    Tuples compare in order, so a higher value in an earlier field decides:
+
+    1. A glob with no wildcard (an exact path) beats any glob with one.
+    2. More segments without a wildcard.
+    3. More literal characters, not counting `/`, `*` or `?`.
+    4. Fewer `**` segments.
+
+    Args:
+        pattern: The glob.
+
+    Returns:
+        The rank. Higher is more specific, and equal ranks tie.
+    """
+    segments = pattern.split("/")
+    exact = 0 if WILDCARDS.intersection(pattern) else 1
+    literal_segments = sum(1 for segment in segments if not WILDCARDS.intersection(segment))
+    literal_characters = sum(1 for char in pattern if char not in WILDCARDS and char != "/")
+    return (exact, literal_segments, literal_characters, -segments.count(RECURSIVE))
+
+
+@cache
+def _compile(pattern: str) -> re.Pattern[str]:
+    """Translate a manifest glob into a regular expression.
+
+    Args:
+        pattern: The glob. `[` is escaped so that brackets are literal.
+
+    Returns:
+        The compiled expression, which must match the whole path.
+    """
+    escaped = pattern.replace("[", "[[]")
+    return re.compile(glob.translate(escaped, recursive=True, include_hidden=True, seps="/"))
+
+
+def matches(pattern: str, path: str) -> bool:
+    """Tell whether a glob matches a normalized path.
+
+    `*` and `?` match within one segment, including leading dots. A `**` segment matches
+    zero or more whole segments, so `**/*.md` matches `README.md` and `src/**` matches
+    everything under `src` but not `src` itself.
+
+    Args:
+        pattern: The glob.
+        path: The normalized, repository-relative path.
+
+    Returns:
+        True if the glob matches the whole path.
+    """
+    return _compile(pattern).fullmatch(path) is not None
+
+
+@cache
+def schema_text() -> str:
+    """Read the published JSON Schema for the manifest format.
+
+    Returns:
+        The schema document as JSON text.
+    """
+    return resources.files(__package__).joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8")
+
+
+def manifest_schema() -> dict[str, Any]:
+    """Parse the published JSON Schema for the manifest format.
+
+    Returns:
+        A fresh copy of the schema document.
+    """
+    return json.loads(schema_text())
+
+
+@cache
+def _validator() -> Draft202012Validator:
+    """Build the schema validator once.
+
+    Returns:
+        A validator for the published schema.
+    """
+    return Draft202012Validator(manifest_schema())
+
+
+def _location(error: ValidationError) -> str:
+    """Render where in the document a schema error is.
+
+    Args:
+        error: The schema error.
+
+    Returns:
+        A path such as `scopes[0].repos[1].paths[2]`, or `manifest` for the root.
+    """
+    rendered = ""
+    for part in error.absolute_path:
+        rendered += f"[{part}]" if isinstance(part, int) else f".{part}"
+    return rendered.removeprefix(".") or "manifest"
+
+
+def _message(error: ValidationError) -> str:
+    """Render a schema error as one line.
+
+    A failed `pattern` names the kind of value from the schema's `title` instead of
+    repeating the regular expression.
+
+    Args:
+        error: The schema error.
+
+    Returns:
+        The location and the problem.
+    """
+    if error.validator == "pattern" and isinstance(error.schema, dict):
+        title = error.schema.get("title", "value")
+        return f"{_location(error)}: {error.instance!r} is not a valid {title}"
+    return f"{_location(error)}: {error.message}"
+
+
+def _mapping(value: object) -> dict[str, object] | None:
+    """View a parsed YAML value as a mapping, if it is one.
+
+    Args:
+        value: The value.
+
+    Returns:
+        The value as a mapping, or None if it is not a mapping.
+    """
+    return cast("dict[str, object]", value) if isinstance(value, dict) else None
+
+
+def _items(value: object) -> list[object]:
+    """View a parsed YAML value as a list, if it is one.
+
+    Args:
+        value: The value.
+
+    Returns:
+        The value as a list, or an empty list if it is not a list.
+    """
+    return cast("list[object]", value) if isinstance(value, list) else []
+
+
+def _duplicate_problems(document: object) -> list[str]:
+    """Find duplicates the schema cannot express: scope ids, and repos within a scope.
+
+    Args:
+        document: The parsed document, of any shape.
+
+    Returns:
+        One line per duplicate.
+    """
+    root = _mapping(document)
+    if root is None:
+        return []
+    problems: list[str] = []
+    seen_ids: dict[str, int] = {}
+    for index, item in enumerate(_items(root.get("scopes"))):
+        scope = _mapping(item)
+        if scope is None:
+            continue
+        scope_id = scope.get("id")
+        if isinstance(scope_id, str):
+            if scope_id in seen_ids:
+                problems.append(
+                    f"scopes[{index}].id: {scope_id!r} is already used by "
+                    f"scopes[{seen_ids[scope_id]}]"
+                )
+            else:
+                seen_ids[scope_id] = index
+        seen_repos: dict[str, int] = {}
+        for repo_index, entry in enumerate(_items(scope.get("repos"))):
+            rule = _mapping(entry)
+            repo = rule.get("repo") if rule is not None else None
+            if not isinstance(repo, str):
+                continue
+            key = repo.casefold()
+            if key in seen_repos:
+                problems.append(
+                    f"scopes[{index}].repos[{repo_index}].repo: {repo!r} is already listed "
+                    f"at scopes[{index}].repos[{seen_repos[key]}]; merge their paths"
+                )
+            else:
+                seen_repos[key] = repo_index
+    return problems
+
+
+def _sort_key(error: ValidationError) -> tuple[tuple[str, ...], str]:
+    """Order schema errors by where they are in the document, then by message.
+
+    Args:
+        error: The schema error.
+
+    Returns:
+        A key in which list indexes sort numerically.
+    """
+    parts = tuple(
+        f"{part:09d}" if isinstance(part, int) else str(part) for part in error.absolute_path
+    )
+    return (parts, error.message)
+
+
+def validate(document: Any) -> list[str]:  # noqa: ANN401
+    """Check a parsed manifest document against the schema and the rules it cannot express.
+
+    Args:
+        document: The parsed YAML document, of any shape.
+
+    Returns:
+        Every problem found, one line each, in document order. Empty if valid.
+    """
+    if document is None:
+        return ["manifest: the document is empty"]
+    errors: list[ValidationError] = list(_validator().iter_errors(document))  # pyright: ignore[reportUnknownMemberType]
+    return [
+        *(_message(error) for error in sorted(errors, key=_sort_key)),
+        *_duplicate_problems(document),
+    ]
+
+
+def _build(document: dict[str, Any]) -> Manifest:
+    """Build a manifest from a document that has passed `validate`.
+
+    Args:
+        document: The validated document.
+
+    Returns:
+        The manifest.
+    """
+    return Manifest(
+        version=document["version"],
+        scopes=tuple(
+            Scope(
+                id=scope["id"],
+                tracker=TrackerScope(
+                    kind=TrackerScopeKind(scope["tracker"]["kind"]), id=scope["tracker"]["id"]
+                ),
+                repos=tuple(
+                    RepoRule(repo=rule["repo"], paths=tuple(rule["paths"]))
+                    for rule in scope["repos"]
+                ),
+                checks=tuple(scope["checks"]),
+                autonomy=Autonomy(scope["autonomy"]),
+                model=Model(scope["model"]),
+                description=scope.get("description", ""),
+            )
+            for scope in document["scopes"]
+        ),
+    )
+
+
+def parse_manifest(text: str, source: str = "manifest") -> Manifest:
+    """Parse and validate manifest YAML.
+
+    Args:
+        text: The YAML text.
+        source: Where the text came from, to prefix each problem with.
+
+    Returns:
+        The validated manifest.
+
+    Raises:
+        ManifestError: If the text is not YAML or the manifest is invalid, with every
+            problem found.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise ManifestError([f"{source}: not valid YAML: {error}"]) from None
+    problems = validate(document)
+    if problems:
+        raise ManifestError([f"{source}: {problem}" for problem in problems])
+    return _build(document)
+
+
+def load_manifest(path: Path) -> Manifest:
+    """Read, parse and validate a manifest file.
+
+    Args:
+        path: The manifest file.
+
+    Returns:
+        The validated manifest.
+
+    Raises:
+        ManifestError: If the file cannot be read or the manifest is invalid, with every
+            problem found.
+    """
+    if not path.exists():
+        raise ManifestError([f"{path} does not exist"])
+    if not path.is_file():
+        raise ManifestError([f"{path} is not a file"])
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ManifestError([f"{path} is not UTF-8 text"]) from None
+    except OSError as error:
+        raise ManifestError([f"cannot read {path}: {error.strerror}"]) from None
+    return parse_manifest(text, str(path))

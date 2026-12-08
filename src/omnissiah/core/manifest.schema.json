@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:omnissiah:schema:manifest:1",
+  "title": "Omnissiah scope manifest",
+  "description": "Declares which SME scope owns which code, CODEOWNERS-style. Each scope maps to one tracker project or initiative and owns path globs in one or more repositories.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "scopes"],
+  "properties": {
+    "version": {
+      "description": "The manifest format version.",
+      "const": 1
+    },
+    "scopes": {
+      "description": "The SME scopes. Scope ids must be unique.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/scope" }
+    }
+  },
+  "$defs": {
+    "scope": {
+      "title": "scope",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "tracker", "repos", "checks", "autonomy", "model"],
+      "properties": {
+        "id": { "$ref": "#/$defs/scopeId" },
+        "description": {
+          "description": "A human-readable summary of what the scope covers.",
+          "type": "string"
+        },
+        "tracker": { "$ref": "#/$defs/tracker" },
+        "repos": {
+          "description": "The repositories and paths the scope owns. Each repository may appear once per scope.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/repo" }
+        },
+        "checks": {
+          "description": "The verification checks that must pass before the scope's changes land.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/check" }
+        },
+        "autonomy": { "$ref": "#/$defs/autonomy" },
+        "model": { "$ref": "#/$defs/model" }
+      }
+    },
+    "scopeId": {
+      "title": "scope id",
+      "description": "A unique lower-case slug naming the scope.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "tracker": {
+      "title": "tracker scope",
+      "description": "The tracker project or initiative the scope reports to. Non-project code such as a shared package names the project or initiative that owns it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "enum": ["project", "initiative"] },
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "repo": {
+      "title": "repository rule",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "paths"],
+      "properties": {
+        "repo": { "$ref": "#/$defs/repoName" },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/glob" }
+        }
+      }
+    },
+    "repoName": {
+      "title": "repository name",
+      "description": "A repository as owner/name. Matched case-insensitively.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "glob": {
+      "title": "path glob",
+      "description": "A repository-relative POSIX path glob. '*' and '?' match within one segment, and a '**' segment matches zero or more whole segments. Brackets are literal. No leading or trailing slash, no empty, '.' or '..' segments, and '**' only as a whole segment.",
+      "type": "string",
+      "pattern": "^(?!\\.\\.?(?:/|$))(?:\\*\\*|(?:[^/\\\\*]|\\*(?!\\*))+)(?:/(?!\\.\\.?(?:/|$))(?:\\*\\*|(?:[^/\\\\*]|\\*(?!\\*))+))*$"
+    },
+    "check": {
+      "title": "check name",
+      "description": "The name of a required verification check, such as a CI job.",
+      "type": "string",
+      "minLength": 1
+    },
+    "autonomy": {
+      "title": "autonomy level",
+      "description": "observe: read and comment only. propose: may push branches and open pull requests, never merge. act: may merge its own pull requests once every required check passes.",
+      "enum": ["observe", "propose", "act"]
+    },
+    "model": {
+      "title": "model",
+      "description": "The Claude model the scope's SME runs on.",
+      "enum": ["claude-opus-5-5", "claude-fable-5-2"]
+    }
+  }
+}

@@ -5,9 +5,11 @@ from __future__ import annotations
 import typer
 
 from omnissiah.cli.config import config_app
+from omnissiah.cli.manifest import manifest_app
 
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
+app.add_typer(manifest_app, help="Work with the scope manifest format.")
 
 NOT_IMPLEMENTED_HELP = "Not implemented yet."
 

@@ -14,7 +14,9 @@ classifiers = [
 ]
 dependencies = [
     "claude-agent-sdk>=0.1.64",
+    "jsonschema>=4.23",
     "keyring>=25",
+    "pyyaml>=6.0.2",
     "typer>=0.15",
 ]
 
@@ -35,6 +37,8 @@ lint = [
     "bandit>=1.8",
     "pyright>=1.1.390",
     "ruff>=0.8",
+    "types-jsonschema>=4.23",
+    "types-pyyaml>=6.0.12",
 ]
 
 [build-system]
