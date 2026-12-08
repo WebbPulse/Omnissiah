@@ -13,7 +13,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "claude-agent-sdk>=0.1",
+    "claude-agent-sdk>=0.1.64",
     "keyring>=25",
     "typer>=0.15",
 ]
