@@ -1,10 +1,13 @@
-"""The omnissiah Typer application and its commands, all currently stubs."""
+"""The omnissiah Typer application and its commands."""
 
 from __future__ import annotations
 
 import typer
 
+from omnissiah.cli.config import config_app
+
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
+app.add_typer(config_app, help="Inspect and validate the local configuration.")
 
 NOT_IMPLEMENTED_HELP = "Not implemented yet."
 
