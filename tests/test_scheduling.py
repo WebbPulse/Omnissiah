@@ -1,0 +1,77 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from omnissiah.core import AgentId, DailyLedger, Event, WakeReason, coalesce
+
+EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+
+events_strategy = st.lists(
+    st.builds(
+        Event,
+        event_id=st.text(alphabet="abcdef0123", min_size=1, max_size=4),
+        agent_id=st.sampled_from([AgentId("a"), AgentId("b"), AgentId("c")]),
+        reason=st.sampled_from(WakeReason),
+        occurred_at=st.integers(min_value=0, max_value=10_000).map(
+            lambda s: EPOCH + timedelta(seconds=s)
+        ),
+    ),
+    max_size=40,
+)
+
+
+@given(events_strategy)
+def test_coalesce_yields_one_wake_per_agent(events: list[Event]) -> None:
+    wakes = coalesce(events)
+    agents = [wake.agent_id for wake in wakes]
+    assert len(agents) == len(set(agents))
+    assert set(agents) == {event.agent_id for event in events}
+
+
+@given(events_strategy)
+def test_coalesce_keeps_first_event_per_id(events: list[Event]) -> None:
+    expected: dict[tuple[str, str], Event] = {}
+    for event in events:
+        expected.setdefault((event.agent_id, event.event_id), event)
+    kept = {(e.agent_id, e.event_id): e for wake in coalesce(events) for e in wake.events}
+    assert kept == expected
+
+
+@given(events_strategy)
+def test_coalesce_is_idempotent_and_ordered(events: list[Event]) -> None:
+    wakes = coalesce(events)
+    again = coalesce(e for wake in wakes for e in wake.events)
+    assert again == wakes
+    assert [w.earliest for w in wakes] == sorted(w.earliest for w in wakes)
+    for wake in wakes:
+        times = [e.occurred_at for e in wake.events]
+        assert times == sorted(times)
+
+
+@given(
+    cap=st.integers(min_value=0, max_value=10_000_000),
+    requests=st.lists(st.integers(min_value=0, max_value=5_000_000), max_size=30),
+)
+def test_ledger_never_commits_past_cap(cap: int, requests: list[int]) -> None:
+    ledger = DailyLedger(cap_micro_usd=cap)
+    granted = [amount for amount in requests if ledger.try_reserve(amount)]
+    assert sum(granted) == ledger.committed_micro_usd
+    assert ledger.committed_micro_usd <= cap
+    assert ledger.remaining_micro_usd == cap - ledger.committed_micro_usd
+
+
+def test_ledger_settle_refunds_unspent() -> None:
+    ledger = DailyLedger(cap_micro_usd=100)
+    assert ledger.try_reserve(60)
+    ledger.settle(reserved_micro_usd=60, spent_micro_usd=25)
+    assert ledger.committed_micro_usd == 25
+    assert ledger.try_reserve(75)
+    assert not ledger.try_reserve(1)
+
+
+def test_ledger_rejects_negative_amounts() -> None:
+    ledger = DailyLedger(cap_micro_usd=10)
+    with pytest.raises(ValueError, match="non-negative"):
+        ledger.try_reserve(-1)
