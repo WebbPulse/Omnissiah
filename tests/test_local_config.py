@@ -1,0 +1,305 @@
+"""Tests for local-mode config loading, credentials, checks and `omnissiah config check`."""
+
+from pathlib import Path
+
+import keyring
+import pytest
+from typer.testing import CliRunner
+
+from omnissiah.cli import app
+from omnissiah.local.config import (
+    OAUTH_VAR,
+    AuthMode,
+    ConfigError,
+    Credentials,
+    Secret,
+    TokenSource,
+    TrackerKind,
+    check,
+    default_config_path,
+    load_config,
+    override_variable,
+    resolve_credentials,
+    runtime_env,
+)
+
+VALID = """\
+manifest = "manifest.yaml"
+data_dir = "data"
+
+[tracker]
+kind = "standupless"
+"""
+
+SENTINEL = "sk-ant-oat01-SENTINEL-must-never-leak"
+TRACKER_ENV = {"STANDUPLESS_API_TOKEN": "tracker-value"}
+NULL_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
+
+
+class FakeKeychain:
+    """An in-memory keychain."""
+
+    def __init__(self, entries: dict[tuple[str, str], str] | None = None) -> None:
+        """Create the keychain.
+
+        Args:
+            entries: Stored values keyed by service and account.
+        """
+        self.entries = entries or {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        """Look up a stored value.
+
+        Args:
+            service: The service name.
+            username: The account name.
+
+        Returns:
+            The stored value, or None.
+        """
+        return self.entries.get((service, username))
+
+
+STORED = FakeKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
+
+
+def _write(tmp_path: Path, text: str = VALID, *, manifest: bool = True) -> Path:
+    """Write a config file, and optionally a manifest beside it.
+
+    Args:
+        tmp_path: The directory to write into.
+        text: The config file content.
+        manifest: Whether to write a non-empty `manifest.yaml`.
+
+    Returns:
+        The config file path.
+    """
+    if manifest:
+        (tmp_path / "manifest.yaml").write_text("version: 1\n")
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    return path
+
+
+def _problems(path: Path, environ: dict[str, str] | None = None) -> tuple[str, ...]:
+    """Load a config that is expected to fail and return its problems.
+
+    Args:
+        path: The config file.
+        environ: The environment to load with.
+
+    Returns:
+        The problems the loader reported.
+    """
+    with pytest.raises(ConfigError) as raised:
+        load_config(path, environ or {})
+    return raised.value.problems
+
+
+def _mode(mode: str) -> dict[str, str]:
+    """Build an environment that overrides the auth mode.
+
+    Args:
+        mode: The auth mode.
+
+    Returns:
+        The override environment.
+    """
+    return {override_variable("auth.mode"): mode}
+
+
+def test_loads_valid_config_relative_to_file(tmp_path: Path) -> None:
+    """A valid file loads, relative paths anchor at its directory, and auth defaults to OAuth."""
+    config = load_config(_write(tmp_path), {})
+    assert config.tracker.kind is TrackerKind.STANDUPLESS
+    assert config.tracker.credential_env == "STANDUPLESS_API_TOKEN"
+    assert config.auth.mode is AuthMode.OAUTH
+    assert config.manifest == tmp_path / "manifest.yaml"
+    assert config.data_dir == tmp_path / "data"
+
+
+def test_environment_overrides_file(tmp_path: Path) -> None:
+    """`OMNISSIAH_*` variables override values from the file."""
+    environ = {
+        **_mode("bedrock"),
+        override_variable("tracker.kind"): "linear",
+        override_variable("data_dir"): str(tmp_path / "elsewhere"),
+    }
+    config = load_config(_write(tmp_path), environ)
+    assert config.auth.mode is AuthMode.BEDROCK
+    assert config.tracker.kind is TrackerKind.LINEAR
+    assert config.tracker.credential_env == "LINEAR_API_KEY"
+    assert config.data_dir == tmp_path / "elsewhere"
+
+
+def test_default_path_honours_environment(tmp_path: Path) -> None:
+    """The default config path comes from `OMNISSIAH_CONFIG`, then `XDG_CONFIG_HOME`."""
+    assert default_config_path({"OMNISSIAH_CONFIG": str(tmp_path / "c.toml")}) == (
+        tmp_path / "c.toml"
+    )
+    assert default_config_path({"XDG_CONFIG_HOME": str(tmp_path)}) == (
+        tmp_path / "omnissiah" / "config.toml"
+    )
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["api_key", "claude_oauth_token", "password", "aws_secret_access_key", "auth.token"],
+)
+def test_rejects_secrets_in_file_without_echoing_them(tmp_path: Path, key: str) -> None:
+    """A secret-looking key is rejected, and the error never repeats its value."""
+    if key.startswith("auth."):
+        text = f'{VALID}\n[auth]\n{key.removeprefix("auth.")} = "{SENTINEL}"\n'
+    else:
+        text = f'{key} = "{SENTINEL}"\n{VALID}'
+    with pytest.raises(ConfigError) as raised:
+        load_config(_write(tmp_path, text), {})
+    assert any("must not be in the config file" in problem for problem in raised.value.problems)
+    assert SENTINEL not in str(raised.value)
+
+
+def test_reports_every_problem(tmp_path: Path) -> None:
+    """Unknown keys, bad values and missing required keys are all reported at once."""
+    text = 'colour = "red"\n[tracker]\nkind = "github"\n[auth]\nmode = 3\n'
+    problems = _problems(_write(tmp_path, text))
+    assert any(problem.startswith("colour:") for problem in problems)
+    assert any(problem.startswith("tracker.kind:") for problem in problems)
+    assert any(problem.startswith("auth.mode:") for problem in problems)
+    assert any(problem.startswith("manifest:") for problem in problems)
+
+
+def test_rejects_bad_credential_env_name(tmp_path: Path) -> None:
+    """`tracker.credential_env` must be a variable name, not a token value."""
+    text = VALID + f'credential_env = "{SENTINEL}"\n'
+    problems = _problems(_write(tmp_path, text))
+    assert any(problem.startswith("tracker.credential_env:") for problem in problems)
+    assert all(SENTINEL not in problem for problem in problems)
+
+
+def test_missing_and_malformed_files(tmp_path: Path) -> None:
+    """A missing file and invalid TOML are both reported as config errors."""
+    assert "not found" in _problems(tmp_path / "absent.toml")[0]
+    assert "not valid TOML" in _problems(_write(tmp_path, "manifest = ["))[0]
+
+
+def test_oauth_token_prefers_keychain(tmp_path: Path) -> None:
+    """The OAuth token comes from the keychain before the environment."""
+    config = load_config(_write(tmp_path), {})
+    credentials = resolve_credentials(config, {OAUTH_VAR: "from-env"}, STORED)
+    assert credentials.claude_oauth_source is TokenSource.KEYCHAIN
+    assert credentials.claude_oauth_token is not None
+    assert credentials.claude_oauth_token.reveal() == SENTINEL
+
+
+def test_oauth_token_falls_back_to_environment(tmp_path: Path) -> None:
+    """Without a keychain entry the OAuth token comes from the environment."""
+    config = load_config(_write(tmp_path), {})
+    credentials = resolve_credentials(config, {OAUTH_VAR: SENTINEL}, FakeKeychain())
+    assert credentials.claude_oauth_source is TokenSource.ENVIRONMENT
+    assert credentials.claude_oauth_token is not None
+    assert credentials.claude_oauth_token.reveal() == SENTINEL
+
+
+def test_secrets_are_redacted(tmp_path: Path) -> None:
+    """Neither the secret nor the credentials holding it show the value in repr or str."""
+    config = load_config(_write(tmp_path), {})
+    credentials = resolve_credentials(config, TRACKER_ENV, STORED)
+    secret = Secret(SENTINEL)
+    renderings = [repr(secret), str(secret), f"{secret}", f"{secret!r}"]
+    renderings += [repr(credentials), str(credentials), repr(config), str(config)]
+    assert all(SENTINEL not in rendering for rendering in renderings)
+    assert all("tracker-value" not in rendering for rendering in renderings)
+
+
+def test_check_reports_missing_manifest_and_credentials(tmp_path: Path) -> None:
+    """The checks flag a missing manifest and each missing credential."""
+    config = load_config(_write(tmp_path, manifest=False), {})
+    problems = check(config, {}, resolve_credentials(config, {}, FakeKeychain()))
+    assert any("does not exist" in problem for problem in problems)
+    assert any("STANDUPLESS_API_TOKEN" in problem for problem in problems)
+    assert any("claude setup-token" in problem for problem in problems)
+
+
+def test_check_rejects_empty_manifest(tmp_path: Path) -> None:
+    """An empty manifest file fails the check."""
+    path = _write(tmp_path, manifest=False)
+    (tmp_path / "manifest.yaml").write_text("  \n")
+    config = load_config(path, {})
+    problems = check(config, TRACKER_ENV, resolve_credentials(config, TRACKER_ENV, STORED))
+    assert problems == [f"manifest: {tmp_path / 'manifest.yaml'} is empty"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "missing"),
+    [("api_key", "ANTHROPIC_API_KEY"), ("bedrock", "AWS_REGION")],
+)
+def test_check_names_credential_per_mode(tmp_path: Path, mode: str, missing: str) -> None:
+    """The alternative auth modes each ask for their own credential."""
+    config = load_config(_write(tmp_path), _mode(mode))
+    problems = check(config, TRACKER_ENV, resolve_credentials(config, TRACKER_ENV, STORED))
+    assert len(problems) == 1
+    assert missing in problems[0]
+
+
+def test_runtime_env_carries_oauth_token_and_blanks_the_rest(tmp_path: Path) -> None:
+    """In OAuth mode the runtime gets the token, and a stray API key is blanked."""
+    config = load_config(_write(tmp_path), {})
+    environ = {"ANTHROPIC_API_KEY": "stray"}
+    env = runtime_env(config, environ, resolve_credentials(config, environ, STORED))
+    assert env[OAUTH_VAR] == SENTINEL
+    assert env["ANTHROPIC_API_KEY"] == ""
+    assert env["CLAUDE_CODE_USE_BEDROCK"] == ""
+
+
+def test_runtime_env_for_bedrock(tmp_path: Path) -> None:
+    """Bedrock mode turns Bedrock on, takes the region from the config and blanks the token."""
+    text = VALID + '[auth]\nmode = "bedrock"\naws_region = "us-west-2"\n'
+    config = load_config(_write(tmp_path, text), {})
+    environ = {OAUTH_VAR: SENTINEL}
+    env = runtime_env(config, environ, resolve_credentials(config, environ, STORED))
+    assert env["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert env["AWS_REGION"] == "us-west-2"
+    assert env[OAUTH_VAR] == ""
+
+
+def test_cli_config_check_reports_token_without_printing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`omnissiah config check` passes, says where the token was found and never prints it."""
+    monkeypatch.setattr(keyring, "get_password", STORED.get_password)
+    path = _write(tmp_path)
+    result = CliRunner().invoke(
+        app, ["config", "check", "--config", str(path)], env={**TRACKER_ENV, OAUTH_VAR: ""}
+    )
+    assert result.exit_code == 0, result.output
+    assert "config ok" in result.output
+    assert "token found in keychain" in result.output
+    assert SENTINEL not in result.output
+    assert "tracker-value" not in result.output
+
+
+def test_cli_config_check_uses_environment_token(tmp_path: Path) -> None:
+    """With no keychain the CLI finds the token in the environment and does not print it."""
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "token found in environment" in result.output
+    assert SENTINEL not in result.output
+
+
+def test_cli_config_check_fails(tmp_path: Path) -> None:
+    """`omnissiah config check` exits non-zero and lists problems."""
+    path = _write(tmp_path, manifest=False)
+    env = {**NULL_KEYRING, "STANDUPLESS_API_TOKEN": "", OAUTH_VAR: ""}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 1
+    assert "does not exist" in result.output
+    assert "claude setup-token" in result.output
+
+
+def test_credentials_type_has_no_plain_fields() -> None:
+    """Every credential field on `Credentials` holds a `Secret`, not a plain string."""
+    credentials = Credentials(Secret(SENTINEL), TokenSource.ENVIRONMENT, Secret(SENTINEL))
+    assert isinstance(credentials.claude_oauth_token, Secret)
+    assert isinstance(credentials.tracker_token, Secret)
