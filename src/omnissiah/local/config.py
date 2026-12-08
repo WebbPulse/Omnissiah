@@ -76,15 +76,15 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class TrackerKind(StrEnum):
-    """The issue trackers local mode can be pointed at."""
+    """The issue trackers local mode can be pointed at: Linear, or Standupless for dogfooding."""
 
+    LINEAR = "linear"
     STANDUPLESS = "standupless"
-    GITHUB = "github"
 
 
 DEFAULT_TRACKER_CREDENTIAL_ENV = {
+    TrackerKind.LINEAR: "LINEAR_API_KEY",
     TrackerKind.STANDUPLESS: "STANDUPLESS_API_TOKEN",
-    TrackerKind.GITHUB: "GITHUB_TOKEN",
 }
 
 

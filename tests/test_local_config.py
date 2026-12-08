@@ -122,13 +122,13 @@ def test_environment_overrides_file(tmp_path: Path) -> None:
     """`OMNISSIAH_*` variables override values from the file."""
     environ = {
         **_mode("bedrock"),
-        override_variable("tracker.kind"): "github",
+        override_variable("tracker.kind"): "linear",
         override_variable("data_dir"): str(tmp_path / "elsewhere"),
     }
     config = load_config(_write(tmp_path), environ)
     assert config.auth.mode is AuthMode.BEDROCK
-    assert config.tracker.kind is TrackerKind.GITHUB
-    assert config.tracker.credential_env == "GITHUB_TOKEN"
+    assert config.tracker.kind is TrackerKind.LINEAR
+    assert config.tracker.credential_env == "LINEAR_API_KEY"
     assert config.data_dir == tmp_path / "elsewhere"
 
 
@@ -160,7 +160,7 @@ def test_rejects_secrets_in_file_without_echoing_them(tmp_path: Path, key: str) 
 
 def test_reports_every_problem(tmp_path: Path) -> None:
     """Unknown keys, bad values and missing required keys are all reported at once."""
-    text = 'colour = "red"\n[tracker]\nkind = "jira"\n[auth]\nmode = 3\n'
+    text = 'colour = "red"\n[tracker]\nkind = "github"\n[auth]\nmode = 3\n'
     problems = _problems(_write(tmp_path, text))
     assert any(problem.startswith("colour:") for problem in problems)
     assert any(problem.startswith("tracker.kind:") for problem in problems)
