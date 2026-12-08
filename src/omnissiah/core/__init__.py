@@ -1,3 +1,5 @@
+"""Core interfaces, domain models and scheduling logic shared by both deployment modes."""
+
 from omnissiah.core.interfaces import (
     Budget,
     EventSource,
