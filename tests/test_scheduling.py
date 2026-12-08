@@ -6,7 +6,17 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from omnissiah.core import AgentId, DailyLedger, Event, WakeReason, coalesce
+from omnissiah.core import (
+    Actor,
+    AgentId,
+    DailyLedger,
+    Event,
+    Wake,
+    WakeReason,
+    coalesce,
+    drop_own_events,
+    merge_wakes,
+)
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -83,3 +93,31 @@ def test_ledger_rejects_negative_amounts() -> None:
     ledger = DailyLedger(cap_micro_usd=10)
     with pytest.raises(ValueError, match="non-negative"):
         ledger.try_reserve(-1)
+
+
+@given(events_strategy, events_strategy)
+def test_merge_wakes_matches_coalescing_everything(first: list[Event], second: list[Event]) -> None:
+    """Merging two wakes for an agent equals coalescing all their events at once."""
+    agent = AgentId("a")
+    left = Wake(agent, tuple(e for e in first if e.agent_id == agent))
+    right = Wake(agent, tuple(e for e in second if e.agent_id == agent))
+    if not left.events and not right.events:
+        return
+    assert merge_wakes(left, right) == coalesce((*left.events, *right.events))[0]
+
+
+def test_merge_wakes_rejects_different_agents() -> None:
+    """Wakes for different agents cannot merge."""
+    event = Event("1", AgentId("a"), WakeReason.TIMER, EPOCH)
+    with pytest.raises(ValueError, match="different agents"):
+        merge_wakes(Wake(AgentId("a"), (event,)), Wake(AgentId("b"), ()))
+
+
+def test_drop_own_events_keeps_humans_and_anonymous_events() -> None:
+    """Events caused by Omnissiah's own actors are dropped and the rest kept in order."""
+    me = Actor("app-1", "omnissiah")
+    human = Actor("u-1", "tyler")
+    mine = Event("1", AgentId("a"), WakeReason.COMMENT, EPOCH, actor=me)
+    theirs = Event("2", AgentId("a"), WakeReason.COMMENT, EPOCH, actor=human)
+    anonymous = Event("3", AgentId("a"), WakeReason.TIMER, EPOCH)
+    assert drop_own_events([mine, theirs, anonymous], {"app-1"}) == [theirs, anonymous]

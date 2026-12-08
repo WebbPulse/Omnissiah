@@ -1,0 +1,163 @@
+"""Tests for the logic carried by the domain models."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from omnissiah.core import (
+    ActivityKind,
+    Actor,
+    AgentActivity,
+    AgentId,
+    CheckConclusion,
+    CheckRun,
+    ChecksState,
+    CheckStatus,
+    Issue,
+    IssueKey,
+    Lease,
+    PullRequest,
+    RateLimit,
+    RateLimitStatus,
+    Scope,
+    Status,
+    StatusCategory,
+    Wake,
+    combine_checks,
+)
+
+NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
+TODO = Status("Todo", StatusCategory.UNSTARTED)
+
+
+def _issue(key: str, project_id: str | None = None, labels: tuple[str, ...] = ()) -> Issue:
+    """Build an issue for scope tests.
+
+    Args:
+        key: The issue key.
+        project_id: The issue's project.
+        labels: The issue's labels.
+
+    Returns:
+        The issue.
+    """
+    return Issue(IssueKey(key), "title", TODO, project_id=project_id, labels=labels)
+
+
+def _pull_request(head_repo_id: int | None, base_repo_id: int = 7) -> PullRequest:
+    """Build a pull request for fork tests.
+
+    Args:
+        head_repo_id: The head repository.
+        base_repo_id: The base repository.
+
+    Returns:
+        The pull request.
+    """
+    return PullRequest(
+        number=1,
+        title="t",
+        url="u",
+        head_ref="feature",
+        base_ref="staging",
+        head_sha="a" * 40,
+        head_repo_id=head_repo_id,
+        base_repo_id=base_repo_id,
+        author=Actor("1", "someone"),
+    )
+
+
+def test_issue_team_key_is_the_key_prefix() -> None:
+    """An issue's team key is everything before the last hyphen."""
+    assert _issue("OMNI-12").team_key == "OMNI"
+    assert _issue("MY-TEAM-3").team_key == "MY-TEAM"
+
+
+def test_scope_requires_a_constraint() -> None:
+    """An unconstrained scope is rejected."""
+    with pytest.raises(ValueError, match="at least one"):
+        Scope()
+
+
+def test_scope_ands_constraints_and_ors_labels() -> None:
+    """A scope requires every set constraint and any one of its labels."""
+    scope = Scope(team_keys=frozenset({"OMNI"}), labels=frozenset({"core", "infra"}))
+    assert scope.contains(_issue("OMNI-1", labels=("infra", "bug")))
+    assert not scope.contains(_issue("OMNI-1", labels=("bug",)))
+    assert not scope.contains(_issue("STUP-1", labels=("core",)))
+    by_project = Scope(project_ids=frozenset({"p1"}))
+    assert by_project.contains(_issue("ANY-1", project_id="p1"))
+    assert not by_project.contains(_issue("ANY-1"))
+
+
+@pytest.mark.parametrize(
+    ("head", "base", "is_fork"),
+    [(7, 7, False), (8, 7, True), (None, 7, True)],
+)
+def test_pull_request_fork_detection(head: int | None, base: int, *, is_fork: bool) -> None:
+    """A different or deleted head repository marks a pull request as a fork."""
+    assert _pull_request(head, base).is_fork is is_fork
+
+
+def test_combine_checks() -> None:
+    """Failures win over pending runs, and passing conclusions include skipped."""
+    done = CheckStatus.COMPLETED
+    ok = CheckRun("lint", done, CheckConclusion.SUCCESS)
+    skipped = CheckRun("evals", done, CheckConclusion.SKIPPED)
+    running = CheckRun("test", CheckStatus.IN_PROGRESS)
+    failed = CheckRun("types", done, CheckConclusion.TIMED_OUT)
+    assert combine_checks([]) is ChecksState.NONE
+    assert combine_checks([ok, skipped]) is ChecksState.SUCCESS
+    assert combine_checks([ok, running]) is ChecksState.PENDING
+    assert combine_checks([running, failed]) is ChecksState.FAILURE
+    assert combine_checks([CheckRun("odd", done)]) is ChecksState.FAILURE
+
+
+def test_lease_expires_at_its_deadline() -> None:
+    """A lease is expired from its deadline onward."""
+    lease = Lease(AgentId("a"), Wake(AgentId("a"), ()), "t", "w", NOW)
+    assert not lease.is_expired(NOW - timedelta(seconds=1))
+    assert lease.is_expired(NOW)
+
+
+@pytest.mark.parametrize(
+    ("kind", "final"),
+    [
+        (ActivityKind.THOUGHT, False),
+        (ActivityKind.ACTION, False),
+        (ActivityKind.ELICITATION, True),
+        (ActivityKind.RESPONSE, True),
+        (ActivityKind.ERROR, True),
+    ],
+)
+def test_activity_finality(kind: ActivityKind, *, final: bool) -> None:
+    """Elicitations, responses and errors end the agent's turn."""
+    assert AgentActivity(kind, "body").is_final is final
+
+
+def test_rate_limit_parking() -> None:
+    """Only a rejection parks, until the reset plus jitter or a fallback."""
+    jitter = timedelta(seconds=30)
+    resets = NOW + timedelta(hours=2)
+    rejected = RateLimit(RateLimitStatus.REJECTED, "seven_day", resets)
+    assert rejected.park_until(NOW, jitter) == resets + jitter
+    assert not rejected.accepts_new_work
+    unknown = RateLimit(RateLimitStatus.REJECTED)
+    assert unknown.park_until(NOW, jitter, timedelta(minutes=1)) == NOW + timedelta(
+        minutes=1, seconds=30
+    )
+    stale = RateLimit(RateLimitStatus.REJECTED, resets_at=NOW - timedelta(hours=1))
+    assert stale.park_until(NOW, jitter, timedelta(minutes=1)) == NOW + timedelta(
+        minutes=1, seconds=30
+    )
+    warning = RateLimit(RateLimitStatus.ALLOWED_WARNING, resets_at=resets)
+    assert warning.park_until(NOW, jitter) is None
+    assert not warning.accepts_new_work
+    assert RateLimit(RateLimitStatus.ALLOWED).accepts_new_work
+
+
+def test_rate_limit_from_epoch_is_aware_utc() -> None:
+    """The SDK's Unix reset time becomes an aware UTC datetime."""
+    limit = RateLimit.from_epoch(RateLimitStatus.REJECTED, int(NOW.timestamp()), "five_hour")
+    assert limit.resets_at == NOW
+    assert RateLimit.from_epoch(RateLimitStatus.ALLOWED, None).resets_at is None

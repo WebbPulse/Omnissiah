@@ -396,6 +396,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "anyio" },
     { name = "bandit" },
     { name = "hypothesis" },
     { name = "pyright" },
@@ -408,6 +409,7 @@ lint = [
     { name = "ruff" },
 ]
 test = [
+    { name = "anyio" },
     { name = "hypothesis" },
     { name = "pytest" },
 ]
@@ -420,6 +422,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "anyio", specifier = ">=4.6" },
     { name = "bandit", specifier = ">=1.8" },
     { name = "hypothesis", specifier = ">=6.120" },
     { name = "pyright", specifier = ">=1.1.390" },
@@ -432,6 +435,7 @@ lint = [
     { name = "ruff", specifier = ">=0.8" },
 ]
 test = [
+    { name = "anyio", specifier = ">=4.6" },
     { name = "hypothesis", specifier = ">=6.120" },
     { name = "pytest", specifier = ">=8.3" },
 ]
