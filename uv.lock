@@ -485,7 +485,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "claude-agent-sdk", specifier = ">=0.1" },
+    { name = "claude-agent-sdk", specifier = ">=0.1.64" },
     { name = "keyring", specifier = ">=25" },
     { name = "typer", specifier = ">=0.15" },
 ]
