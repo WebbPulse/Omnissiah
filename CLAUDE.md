@@ -11,7 +11,8 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Work is tracked in
 
 ## Rules
 
-- **No code comments or docstrings.** Code should explain itself through its names. Only load-bearing comments are allowed: `# noqa`, `# type: ignore`, and the version comment after a pinned action SHA, which Dependabot reads.
+- **No code comments.** Code should explain itself through its names. Only load-bearing comments are allowed: `# noqa`, `# type: ignore`, and the version comment after a pinned action SHA, which Dependabot reads.
+- **Google-style docstrings on every function, method, class and module**, including Protocols, dataclasses, CLI commands and tests: a summary line, then `Args:`, `Returns:` and `Raises:` as they apply. Test functions need only the summary line. The docstring is where intent and contracts live now that comments are banned, and ruff's `D` rules (`convention = "google"`) enforce it. Typer reads a command's docstring as its help text, so give each command an explicit `help=`.
 - **No WebbPulse packages or modules, and no private indexes.** The project will be productionized somewhere else, so it depends only on public PyPI packages. `uv.lock` must resolve from `pypi.org` alone.
 - **The license is proprietary.** The repo is public, but only for viewing. Keep `license = "LicenseRef-Proprietary"` and the `License :: Other/Proprietary License` classifier. Never add an OSI license, an SPDX open-source identifier or a third-party license header.
 - **No Claude attribution in commits.** No `Co-Authored-By` lines and no "Generated with" footer.

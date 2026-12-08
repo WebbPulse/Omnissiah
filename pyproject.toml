@@ -53,11 +53,14 @@ extend-exclude = [".claude"]
 
 [tool.ruff.lint]
 select = [
-    "A", "ANN", "ARG", "ASYNC", "B", "BLE", "C4", "DTZ", "E", "EM", "ERA", "F", "FBT",
+    "A", "ANN", "ARG", "ASYNC", "B", "BLE", "C4", "D", "DTZ", "E", "EM", "ERA", "F", "FBT",
     "FURB", "I", "ISC", "LOG", "N", "PERF", "PIE", "PL", "PT", "PTH", "PYI", "RET",
     "RSE", "RUF", "S", "SIM", "SLF", "T20", "TC", "TRY", "UP", "W",
 ]
 ignore = ["ISC001"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004"]

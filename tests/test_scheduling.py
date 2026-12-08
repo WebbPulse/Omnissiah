@@ -1,3 +1,5 @@
+"""Property and example tests for coalescing and the daily ledger."""
+
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -24,6 +26,7 @@ events_strategy = st.lists(
 
 @given(events_strategy)
 def test_coalesce_yields_one_wake_per_agent(events: list[Event]) -> None:
+    """Coalescing yields exactly one wake for each agent with events."""
     wakes = coalesce(events)
     agents = [wake.agent_id for wake in wakes]
     assert len(agents) == len(set(agents))
@@ -32,6 +35,7 @@ def test_coalesce_yields_one_wake_per_agent(events: list[Event]) -> None:
 
 @given(events_strategy)
 def test_coalesce_keeps_first_event_per_id(events: list[Event]) -> None:
+    """Coalescing keeps only the first event seen for each agent and event ID."""
     expected: dict[tuple[str, str], Event] = {}
     for event in events:
         expected.setdefault((event.agent_id, event.event_id), event)
@@ -41,6 +45,7 @@ def test_coalesce_keeps_first_event_per_id(events: list[Event]) -> None:
 
 @given(events_strategy)
 def test_coalesce_is_idempotent_and_ordered(events: list[Event]) -> None:
+    """Coalescing is idempotent and orders wakes and their events by time."""
     wakes = coalesce(events)
     again = coalesce(e for wake in wakes for e in wake.events)
     assert again == wakes
@@ -55,6 +60,7 @@ def test_coalesce_is_idempotent_and_ordered(events: list[Event]) -> None:
     requests=st.lists(st.integers(min_value=0, max_value=5_000_000), max_size=30),
 )
 def test_ledger_never_commits_past_cap(cap: int, requests: list[int]) -> None:
+    """Reservations never commit more than the cap, and the totals stay consistent."""
     ledger = DailyLedger(cap_micro_usd=cap)
     granted = [amount for amount in requests if ledger.try_reserve(amount)]
     assert sum(granted) == ledger.committed_micro_usd
@@ -63,6 +69,7 @@ def test_ledger_never_commits_past_cap(cap: int, requests: list[int]) -> None:
 
 
 def test_ledger_settle_refunds_unspent() -> None:
+    """Settling returns the unspent part of a reservation to the ledger."""
     ledger = DailyLedger(cap_micro_usd=100)
     assert ledger.try_reserve(60)
     ledger.settle(reserved_micro_usd=60, spent_micro_usd=25)
@@ -72,6 +79,7 @@ def test_ledger_settle_refunds_unspent() -> None:
 
 
 def test_ledger_rejects_negative_amounts() -> None:
+    """Reserving a negative amount raises ValueError."""
     ledger = DailyLedger(cap_micro_usd=10)
     with pytest.raises(ValueError, match="non-negative"):
         ledger.try_reserve(-1)
