@@ -1,0 +1,402 @@
+"""Tests for the scope manifest: loading, validation, the schema and owner resolution."""
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from hypothesis import given
+from hypothesis import strategies as st
+from jsonschema import Draft202012Validator
+from typer.testing import CliRunner
+
+from omnissiah.cli import app
+from omnissiah.core.manifest import (
+    Autonomy,
+    Manifest,
+    ManifestError,
+    Model,
+    RepoRule,
+    Scope,
+    TrackerScope,
+    TrackerScopeKind,
+    load_manifest,
+    manifest_schema,
+    matches,
+    normalize_path,
+    parse_manifest,
+    specificity,
+    validate,
+)
+
+REPO = "WebbPulse/web"
+
+EXAMPLE = """\
+version: 1
+scopes:
+  - id: web
+    tracker: {kind: project, id: WEB}
+    repos:
+      - repo: WebbPulse/web
+        paths: ["**"]
+    checks: [lint, test]
+    autonomy: act
+    model: claude-opus-5-5
+  - id: shared-ui
+    description: The shared UI package, owned through the platform initiative.
+    tracker: {kind: initiative, id: PLATFORM}
+    repos:
+      - repo: WebbPulse/web
+        paths: ["packages/ui/**"]
+      - repo: WebbPulse/design
+        paths: ["tokens/*.json"]
+    checks: []
+    autonomy: observe
+    model: claude-fable-5-2
+  - id: docs
+    tracker: {kind: project, id: DOCS}
+    repos:
+      - repo: WebbPulse/web
+        paths: ["**/*.md", "packages/ui/README.md"]
+    checks: [vale]
+    autonomy: propose
+    model: claude-opus-5-5
+"""
+
+
+def _scope(scope_id: str, rules: dict[str, list[str]]) -> Scope:
+    """Build a scope with fixed settings and the given repository rules.
+
+    Args:
+        scope_id: The scope id.
+        rules: Globs keyed by repository.
+
+    Returns:
+        The scope.
+    """
+    return Scope(
+        id=scope_id,
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, scope_id.upper()),
+        repos=tuple(RepoRule(repo, tuple(paths)) for repo, paths in rules.items()),
+        checks=(),
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+    )
+
+
+def _ids(scopes: set[Scope] | frozenset[Scope]) -> set[str]:
+    """Reduce scopes to their ids.
+
+    Args:
+        scopes: The scopes.
+
+    Returns:
+        Their ids.
+    """
+    return {scope.id for scope in scopes}
+
+
+def _problems(text: str) -> tuple[str, ...]:
+    """Parse manifest text that must be invalid and return its problems.
+
+    Args:
+        text: The YAML text.
+
+    Returns:
+        The problems reported.
+    """
+    with pytest.raises(ManifestError) as raised:
+        parse_manifest(text, "m.yaml")
+    return raised.value.problems
+
+
+def test_parses_example() -> None:
+    """The example manifest parses into typed scopes in manifest order."""
+    manifest = parse_manifest(EXAMPLE)
+    assert manifest.version == 1
+    assert [scope.id for scope in manifest.scopes] == ["web", "shared-ui", "docs"]
+    shared = manifest.scope("shared-ui")
+    assert shared.tracker == TrackerScope(TrackerScopeKind.INITIATIVE, "PLATFORM")
+    assert shared.autonomy is Autonomy.OBSERVE
+    assert shared.model is Model.FABLE
+    assert shared.repos[1] == RepoRule("WebbPulse/design", ("tokens/*.json",))
+    assert manifest.scope("web").checks == ("lint", "test")
+    assert manifest.scope("web").description == ""
+
+
+def test_scope_lookup_raises_for_unknown_id() -> None:
+    """Looking up an unknown scope id raises KeyError."""
+    with pytest.raises(KeyError):
+        parse_manifest(EXAMPLE).scope("nope")
+
+
+def test_most_specific_glob_wins() -> None:
+    """A deeper, more literal glob beats a catch-all, and an exact path beats both."""
+    manifest = parse_manifest(EXAMPLE)
+    assert _ids(manifest.owners_of(REPO, "apps/site/index.ts")) == {"web"}
+    assert _ids(manifest.owners_of(REPO, "packages/ui/button.tsx")) == {"shared-ui"}
+    assert _ids(manifest.owners_of(REPO, "packages/ui/guide.md")) == {"shared-ui"}
+    assert _ids(manifest.owners_of(REPO, "packages/ui/README.md")) == {"docs"}
+    assert _ids(manifest.owners_of(REPO, "README.md")) == {"docs"}
+
+
+def test_owners_unions_paths_and_ignores_unowned() -> None:
+    """`owners` unions per-path owners, and other repositories own nothing here."""
+    manifest = parse_manifest(EXAMPLE)
+    paths = ["apps/a.ts", "packages/ui/b.tsx", "README.md"]
+    assert _ids(manifest.owners(REPO, paths)) == {"web", "shared-ui", "docs"}
+    assert manifest.owners("WebbPulse/other", paths) == set()
+    assert manifest.owners(REPO, []) == set()
+    assert _ids(manifest.owners("WebbPulse/design", ["tokens/a.json", "x.json"])) == {"shared-ui"}
+
+
+def test_repo_matching_is_case_insensitive_and_paths_are_normalized() -> None:
+    """Repositories match regardless of case, and `./`, `/` and `//` are normalized."""
+    manifest = parse_manifest(EXAMPLE)
+    assert _ids(manifest.owners_of("webbpulse/WEB", "./packages//ui/x.ts")) == {"shared-ui"}
+    assert _ids(manifest.owners_of(REPO, "/packages/ui/x.ts")) == {"shared-ui"}
+
+
+def test_equal_specificity_is_co_owned() -> None:
+    """Scopes whose best matching globs tie are all owners of the path."""
+    manifest = Manifest(
+        1,
+        (
+            _scope("a", {REPO: ["src/*.py"]}),
+            _scope("b", {REPO: ["src/?.py", "src/*.py"]}),
+            _scope("c", {REPO: ["src/**"]}),
+        ),
+    )
+    assert specificity("src/*.py") == specificity("src/*.py")
+    assert _ids(manifest.owners_of(REPO, "src/x.py")) == {"a", "b"}
+    assert _ids(manifest.owners_of(REPO, "src/pkg/x.py")) == {"c"}
+
+
+@pytest.mark.parametrize(
+    ("winner", "loser"),
+    [
+        ("src/main.py", "src/*.py"),
+        ("src/*/manifest.py", "src/core/*.py"),
+        ("a/b/*", "abcdefgh/*"),
+        ("src/core/**", "src/**"),
+        ("src/*/x.py", "src/**/x.py"),
+        ("docs/guide.md", "**/*.md"),
+        ("src/a?c.py", "src/a*.py"),
+    ],
+)
+def test_specificity_order(winner: str, loser: str) -> None:
+    """Each documented precedence rule ranks the first glob above the second."""
+    assert specificity(winner) > specificity(loser)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "expected"),
+    [
+        ("src/**", "src/a/b.py", True),
+        ("src/**", "src", False),
+        ("**/*.md", "README.md", True),
+        ("**/*.md", "a/b/c.md", True),
+        ("*.py", "a/b.py", False),
+        ("a/**/b", "a/b", True),
+        ("*", ".github", True),
+        ("app/[id].tsx", "app/[id].tsx", True),
+        ("app/[id].tsx", "app/i.tsx", False),
+        ("src/?.py", "src/ab.py", False),
+    ],
+)
+def test_glob_semantics(pattern: str, path: str, *, expected: bool) -> None:
+    """Globs follow the documented segment, recursion, dotfile and bracket rules."""
+    assert matches(pattern, path) is expected
+
+
+def test_reports_every_problem_at_once() -> None:
+    """Schema and duplicate problems are all reported, each with its location."""
+    text = (
+        EXAMPLE.replace("claude-fable-5-2", "claude-sonnet")
+        .replace("autonomy: act", "autonomy: yolo")
+        .replace("id: docs", "id: web")
+        .replace("tokens/*.json", "/abs/**x")
+        .replace("kind: initiative", "kind: team")
+        .replace("WebbPulse/design", "webbpulse/WEB")
+    )
+    problems = _problems(text)
+    assert all(problem.startswith("m.yaml: ") for problem in problems)
+    joined = "\n".join(problems)
+    assert "scopes[0].autonomy: 'yolo' is not one of" in joined
+    assert "scopes[1].model: 'claude-sonnet' is not one of" in joined
+    assert "scopes[1].tracker.kind" in joined
+    assert "scopes[1].repos[1].paths[0]: '/abs/**x' is not a valid path glob" in joined
+    assert "scopes[1].repos[1].repo: 'webbpulse/WEB' is already listed" in joined
+    assert "scopes[2].id: 'web' is already used by scopes[0]" in joined
+    assert len(problems) == 6
+
+
+@pytest.mark.parametrize(
+    "glob",
+    ["/src", "src/", "a//b", "./a", "a/../b", "a/**b", "**x", "", "a/.", "a\\b"],
+)
+def test_rejects_malformed_globs(glob: str) -> None:
+    """Globs with leading or trailing slashes, empty or dot segments, or partial `**` fail."""
+    problems = _problems(EXAMPLE.replace('"packages/ui/**"', json.dumps(glob)))
+    assert any("paths[0]" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", "the document is empty"),
+        ("version: [", "not valid YAML"),
+        ("- 1\n", "is not of type 'object'"),
+        ("version: 1\nscopes: []\n", "should be non-empty"),
+        ("version: 2\nscopes: []\n", "version: 1 was expected"),
+        ("version: 1\n", "'scopes' is a required property"),
+        (EXAMPLE + "extra: true\n", "Additional properties are not allowed"),
+    ],
+)
+def test_rejects_bad_documents(text: str, expected: str) -> None:
+    """Empty, non-YAML, wrongly shaped and wrongly versioned documents are rejected."""
+    assert any(expected in problem for problem in _problems(text))
+
+
+def test_validate_accepts_example_document() -> None:
+    """A valid document has no problems."""
+    assert validate(yaml.safe_load(EXAMPLE)) == []
+
+
+def test_load_manifest_reads_files(tmp_path: Path) -> None:
+    """Files load, and missing, directory and non-UTF-8 paths are reported."""
+    path = tmp_path / "manifest.yaml"
+    path.write_text(EXAMPLE)
+    assert len(load_manifest(path).scopes) == 3
+    with pytest.raises(ManifestError, match="does not exist"):
+        load_manifest(tmp_path / "absent.yaml")
+    with pytest.raises(ManifestError, match="is not a file"):
+        load_manifest(tmp_path)
+    path.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(ManifestError, match="not UTF-8"):
+        load_manifest(path)
+
+
+def test_schema_is_valid_and_matches_enums() -> None:
+    """The shipped schema is valid 2020-12 JSON Schema and agrees with the Python enums."""
+    schema = manifest_schema()
+    Draft202012Validator.check_schema(schema)
+    definitions = schema["$defs"]
+    assert definitions["model"]["enum"] == [model.value for model in Model]
+    assert definitions["autonomy"]["enum"] == [level.value for level in Autonomy]
+    assert definitions["tracker"]["properties"]["kind"]["enum"] == [
+        kind.value for kind in TrackerScopeKind
+    ]
+    assert schema["properties"]["version"]["const"] == 1
+
+
+def test_cli_exports_schema(tmp_path: Path) -> None:
+    """`omnissiah manifest schema` prints the schema and can write it to a file."""
+    printed = CliRunner().invoke(app, ["manifest", "schema"])
+    assert printed.exit_code == 0, printed.output
+    assert json.loads(printed.output) == manifest_schema()
+    target = tmp_path / "schema.json"
+    written = CliRunner().invoke(app, ["manifest", "schema", "--output", str(target)])
+    assert written.exit_code == 0, written.output
+    assert json.loads(target.read_text()) == manifest_schema()
+
+
+SEGMENTS = st.sampled_from(["src", "pkg", "a", "b.py", "c.md", "*", "*.py", "?.md", "**"])
+PATH_SEGMENTS = st.sampled_from(["src", "pkg", "a", "b.py", "c.md", "x.py", "y.md"])
+GLOBS = st.lists(SEGMENTS, min_size=1, max_size=4).map("/".join)
+PATHS = st.lists(PATH_SEGMENTS, min_size=1, max_size=4).map("/".join)
+REPOS = st.sampled_from([REPO, "WebbPulse/other"])
+
+
+@st.composite
+def manifests(draw: st.DrawFn) -> Manifest:
+    """Generate manifests with overlapping globs across a few scopes and repositories.
+
+    Args:
+        draw: Hypothesis's draw function.
+
+    Returns:
+        A manifest.
+    """
+    count = draw(st.integers(min_value=1, max_value=5))
+    scopes = [
+        _scope(
+            f"s{index}",
+            draw(st.dictionaries(REPOS, st.lists(GLOBS, min_size=1, max_size=4, unique=True))),
+        )
+        for index in range(count)
+    ]
+    return Manifest(1, tuple(scopes))
+
+
+def _reordered(manifest: Manifest, data: st.DataObject) -> Manifest:
+    """Shuffle the scopes, repository rules and globs of a manifest.
+
+    Args:
+        manifest: The manifest.
+        data: Hypothesis's interactive data source.
+
+    Returns:
+        An equivalent manifest in a different order.
+    """
+    scopes = [
+        Scope(
+            id=scope.id,
+            tracker=scope.tracker,
+            repos=tuple(
+                RepoRule(rule.repo, tuple(data.draw(st.permutations(rule.paths))))
+                for rule in data.draw(st.permutations(scope.repos))
+            ),
+            checks=scope.checks,
+            autonomy=scope.autonomy,
+            model=scope.model,
+        )
+        for scope in data.draw(st.permutations(manifest.scopes))
+    ]
+    return Manifest(manifest.version, tuple(scopes))
+
+
+@given(manifests(), st.lists(PATHS, max_size=6), st.data())
+def test_resolution_ignores_order(
+    manifest: Manifest, paths: list[str], data: st.DataObject
+) -> None:
+    """Owners do not depend on the order of scopes, rules, globs or paths."""
+    shuffled = _reordered(manifest, data)
+    shuffled_paths = data.draw(st.permutations(paths))
+    assert _ids(manifest.owners(REPO, paths)) == _ids(shuffled.owners(REPO, shuffled_paths))
+
+
+@given(manifests(), st.lists(PATHS, max_size=6))
+def test_owners_is_union_of_owners_of(manifest: Manifest, paths: list[str]) -> None:
+    """`owners` equals the union of `owners_of` over each path, and is repeatable."""
+    expected: set[Scope] = set()
+    for path in paths:
+        expected |= manifest.owners_of(REPO, path)
+    assert manifest.owners(REPO, paths) == expected
+    assert manifest.owners(REPO, paths) == manifest.owners(REPO, paths)
+
+
+@given(manifests(), PATHS)
+def test_owners_hold_a_maximal_matching_glob(manifest: Manifest, path: str) -> None:
+    """Every owner holds a matching glob of the top specificity, and no other scope does."""
+    ranked = [
+        (specificity(pattern), scope.id)
+        for scope in manifest.scopes
+        for rule in scope.repos
+        if rule.repo == REPO
+        for pattern in rule.paths
+        if matches(pattern, normalize_path(path))
+    ]
+    owners = _ids(manifest.owners_of(REPO, path))
+    if not ranked:
+        assert owners == set()
+        return
+    best = max(rank for rank, _ in ranked)
+    assert owners == {scope_id for rank, scope_id in ranked if rank == best}
+
+
+@given(manifests(), PATHS)
+def test_owners_are_scopes_of_the_manifest(manifest: Manifest, path: str) -> None:
+    """Resolution only ever returns scopes that list the repository."""
+    listing = {scope for scope in manifest.scopes if any(r.repo == REPO for r in scope.repos)}
+    assert manifest.owners_of(REPO, path) <= listing
