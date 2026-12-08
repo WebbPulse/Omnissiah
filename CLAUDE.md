@@ -4,14 +4,16 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Work is tracked in
 
 ## Architecture
 
-- `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `Lock`, `Queue`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so that both deployment modes share it. `tests/test_smoke.py` enforces this.
+- `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `LockQueue`, `CredentialProvider`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling and session logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so that both deployment modes share it. Ruff enforces this through the banned-api rules in `src/omnissiah/core/ruff.toml`, and `tests/test_smoke.py` checks it again.
+- `tests/fakes.py`: in-memory implementations of every core Protocol, type-checked against them by pyright. Use them in tests instead of mocks.
 - `adapters/`: concrete trackers and forges.
 - `local/` and `cloud/`: the two deployment modes, which wire adapters to core.
 - `cli/`: the `omnissiah` entry point.
 
 ## Rules
 
-- **No code comments or docstrings.** Code should explain itself through its names. Only load-bearing comments are allowed: `# noqa`, `# type: ignore`, and the version comment after a pinned action SHA, which Dependabot reads.
+- **No code comments.** Code should explain itself through its names. Only load-bearing comments are allowed: `# noqa`, `# type: ignore`, and the version comment after a pinned action SHA, which Dependabot reads.
+- **Google-style docstrings on every function, method, class and module**, including Protocols, dataclasses, CLI commands and tests: a summary line, then `Args:`, `Returns:` and `Raises:` as they apply. Test functions need only the summary line. The docstring is where intent and contracts live now that comments are banned, and ruff's `D` rules (`convention = "google"`) enforce it. Typer reads a command's docstring as its help text, so give each command an explicit `help=`.
 - **No WebbPulse packages or modules, and no private indexes.** The project will be productionized somewhere else, so it depends only on public PyPI packages. `uv.lock` must resolve from `pypi.org` alone.
 - **The license is proprietary.** The repo is public, but only for viewing. Keep `license = "LicenseRef-Proprietary"` and the `License :: Other/Proprietary License` classifier. Never add an OSI license, an SPDX open-source identifier or a third-party license header.
 - **No Claude attribution in commits.** No `Co-Authored-By` lines and no "Generated with" footer.

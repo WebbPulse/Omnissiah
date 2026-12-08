@@ -1,0 +1,14 @@
+extend = "../../../pyproject.toml"
+
+[lint]
+extend-select = ["TID251", "TID252"]
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"omnissiah.adapters".msg = "core must not import adapters; depend on a core Protocol instead"
+"omnissiah.local".msg = "core must not import a deployment mode"
+"omnissiah.cloud".msg = "core must not import a deployment mode"
+"omnissiah.cli".msg = "core must not import the CLI"
+"claude_agent_sdk".msg = "core must not import the Agent SDK; mirror the shape in core.models"

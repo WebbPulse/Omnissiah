@@ -1,3 +1,5 @@
+"""Protocols for the services that core depends on, implemented per deployment mode."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
@@ -7,58 +9,552 @@ if TYPE_CHECKING:
     from datetime import datetime, timedelta
 
     from omnissiah.core.models import (
+        Actor,
+        AgentActivity,
         AgentId,
-        Event,
+        AgentSessionRef,
+        AuthMode,
+        CheckRun,
+        Comment,
+        Document,
+        EventPage,
         Issue,
         IssueKey,
+        Lease,
+        MergeMethod,
         PullRequest,
+        PullRequestDraft,
+        Reservation,
+        Review,
+        RuntimeStatus,
+        Scope,
+        Secret,
+        SessionKey,
+        SessionListSubkeysKey,
         SessionRef,
+        SessionStoreEntry,
+        SessionStoreListEntry,
+        StatusCategory,
+        TrackerCapability,
         TurnResult,
         Wake,
     )
 
 
 class EventSource(Protocol):
-    async def poll(self, since: datetime | None) -> Sequence[Event]: ...
+    """A cursor-paged source of events that can wake agents.
+
+    Local mode polls trackers and forges; cloud mode drains what webhook ingress
+    normalized. Either way an event arrives already routed to one agent.
+    """
+
+    async def poll(self, cursor: str | None) -> EventPage:
+        """Read the events after a cursor.
+
+        Delivery is at least once. Callers deduplicate on `(agent_id, event_id)`, which
+        `coalesce` does, and persist the returned cursor only after the events are
+        enqueued.
+
+        Args:
+            cursor: The cursor from the previous page, or None to start from the
+                beginning of what the source retains.
+
+        Returns:
+            The next page of events and the cursor after it.
+        """
+        ...
 
 
 class Tracker(Protocol):
-    async def get_issue(self, key: IssueKey) -> Issue: ...
+    """An issue tracker that agents read from and report into, such as Linear or Standupless.
 
-    async def list_scope(self, agent_id: AgentId) -> Sequence[Issue]: ...
+    Linear has native agent sessions and delegation, and acts as an app actor. A tracker
+    without them advertises fewer capabilities, and its adapter emulates sessions with
+    comments.
+    """
 
-    async def comment(self, key: IssueKey, body: str) -> None: ...
+    @property
+    def capabilities(self) -> frozenset[TrackerCapability]:
+        """The optional features this tracker supports natively."""
+        ...
+
+    async def whoami(self) -> Actor:
+        """Return the actor Omnissiah acts as on this tracker.
+
+        Returns:
+            The app or user actor, so that its own events can be dropped.
+        """
+        ...
+
+    async def get_issue(self, key: IssueKey) -> Issue:
+        """Fetch a single issue.
+
+        Args:
+            key: The key of the issue to fetch.
+
+        Returns:
+            The issue.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def list_scope(self, scope: Scope) -> Sequence[Issue]:
+        """List the open issues inside an agent's scope.
+
+        Args:
+            scope: The scope to list.
+
+        Returns:
+            Every issue the scope contains that is not completed or cancelled.
+        """
+        ...
+
+    async def list_comments(self, key: IssueKey) -> Sequence[Comment]:
+        """List an issue's comments.
+
+        Args:
+            key: The issue whose comments to list.
+
+        Returns:
+            The comments, oldest first.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
+        """Post a comment on an issue.
+
+        Args:
+            key: The key of the issue to comment on.
+            body: The text of the comment, as Markdown.
+            parent_id: The comment to reply to, or None for a top-level comment.
+
+        Returns:
+            The posted comment.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
+        """Move an issue to its team's default status in a category.
+
+        Args:
+            key: The issue to move.
+            category: The workflow stage to move it to.
+
+        Returns:
+            The issue after the move.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
+        """Attach a link, such as a pull request, to an issue.
+
+        Adapters skip links the tracker already holds, so repeating a call is safe.
+
+        Args:
+            key: The issue to attach the link to.
+            url: The link's target.
+            title: The link's display text.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def list_documents(self, project_id: str) -> Sequence[Document]:
+        """List the documents of a project or initiative.
+
+        Args:
+            project_id: The project or initiative whose documents to list.
+
+        Returns:
+            The documents, with their content.
+
+        Raises:
+            KeyError: If the tracker has no such project or initiative.
+        """
+        ...
+
+    async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
+        """Open, or reuse, the agent session on an issue.
+
+        Args:
+            key: The issue the session is for.
+
+        Returns:
+            The session, synthetic when the tracker lacks native agent sessions.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def post_activity(self, session: AgentSessionRef, activity: AgentActivity) -> None:
+        """Report progress into an agent session.
+
+        Without native agent sessions, final activities become comments on the session's
+        issue and the rest may be dropped.
+
+        Args:
+            session: The session to report into.
+            activity: The progress to report.
+
+        Raises:
+            KeyError: If the tracker has no such session.
+        """
+        ...
 
 
 class Forge(Protocol):
-    async def get_pull_request(self, number: int) -> PullRequest: ...
+    """A code forge that hosts one repository's pull requests and checks.
 
-    async def comment_on_pull_request(self, number: int, body: str) -> None: ...
+    Adapters act only on pull requests whose `is_fork` is False, and never run pull
+    request code while holding a write credential.
+    """
+
+    async def get_pull_request(self, number: int) -> PullRequest:
+        """Fetch a single pull request.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
+        """Open a pull request.
+
+        Args:
+            draft: What to open.
+
+        Returns:
+            The opened pull request.
+        """
+        ...
+
+    async def comment_on_pull_request(self, number: int, body: str) -> None:
+        """Post a comment on a pull request.
+
+        Args:
+            number: The pull request number.
+            body: The text of the comment, as Markdown.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def list_reviews(self, number: int) -> Sequence[Review]:
+        """List a pull request's reviews.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The reviews, oldest first.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def list_checks(self, sha: str) -> Sequence[CheckRun]:
+        """List the check runs on a commit.
+
+        Args:
+            sha: The commit to list checks for.
+
+        Returns:
+            The latest run of each check. Combine them with `combine_checks`.
+        """
+        ...
+
+    async def request_review(self, number: int, reviewers: Sequence[str]) -> None:
+        """Ask people to review a pull request, such as owners whose sign-off it needs.
+
+        Args:
+            number: The pull request number.
+            reviewers: The logins to request.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def merge(self, number: int, *, method: MergeMethod, expected_head_sha: str) -> None:
+        """Merge a pull request, but only at the commit that was reviewed.
+
+        The forge's branch protection still decides whether the merge is allowed.
+
+        Args:
+            number: The pull request number.
+            method: How to merge.
+            expected_head_sha: The head commit the merge must match.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open, or its head is no longer
+                `expected_head_sha`.
+        """
+        ...
 
 
 class SessionStore(Protocol):
-    async def load(self, agent_id: AgentId) -> SessionRef | None: ...
+    """Durable storage for Agent SDK session transcripts.
 
-    async def save(self, ref: SessionRef) -> None: ...
+    This mirrors the SDK's own `SessionStore` protocol method for method, so an
+    implementation can be passed straight to the SDK. Unlike the SDK, which treats
+    everything but `append` and `load` as optional, every method here is required:
+    `list_subkeys` restores subagent transcripts on resume, and a write-once backend
+    implements `delete` as a no-op.
+
+    Only the lease holder for an agent writes to its sessions.
+    """
+
+    async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        """Store a batch of transcript entries after any already stored for the key.
+
+        Entries with a `uuid` that the key already holds are skipped, so a retried batch
+        is harmless; `unseen_entries` implements this. Entries without one are always
+        stored. An empty batch is a no-op.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+        """
+        ...
+
+    async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+        """Load a whole transcript.
+
+        Args:
+            key: The transcript to load.
+
+        Returns:
+            The stored entries in append order, deep-equal to what was appended, or None
+            if nothing was ever stored for the key.
+        """
+        ...
+
+    async def list_sessions(self, project_key: str) -> list[SessionStoreListEntry]:
+        """List the main sessions under a project key.
+
+        Args:
+            project_key: The project key to list.
+
+        Returns:
+            Each session's ID and last write time in Unix epoch milliseconds, in any
+            order, excluding subagent transcripts.
+        """
+        ...
+
+    async def delete(self, key: SessionKey) -> None:
+        """Delete a transcript.
+
+        Deleting a main transcript also deletes its subagent transcripts. Deleting a key
+        with a `subpath` deletes only that one.
+
+        Args:
+            key: The transcript to delete.
+        """
+        ...
+
+    async def list_subkeys(self, key: SessionListSubkeysKey) -> list[str]:
+        """List the subagent transcripts under a session.
+
+        Args:
+            key: The main session.
+
+        Returns:
+            The `subpath` of each subagent transcript, excluding the main transcript.
+        """
+        ...
 
 
-class Lock(Protocol):
-    async def acquire(self, agent_id: AgentId, ttl: timedelta) -> bool: ...
+class LockQueue(Protocol):
+    """A queue of pending wakes with one exclusive lease per agent.
 
-    async def release(self, agent_id: AgentId) -> None: ...
+    Each agent has at most one pending wake. A wake enqueued while one is pending is
+    merged into it with `merge_wakes`. An agent with a live lease is never claimed again
+    until the lease ends or expires, which keeps at most one instance of each agent
+    running and makes the holder its session's only writer.
+    """
+
+    async def enqueue(self, wake: Wake, *, not_before: datetime | None = None) -> None:
+        """Add a wake, merging it into the agent's pending wake if there is one.
+
+        Args:
+            wake: The wake to add.
+            not_before: The earliest time the wake may be claimed, or None for now. When
+                merging, the later of the two times wins.
+        """
+        ...
+
+    async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
+        """Lease the oldest claimable wake whose agent is not already leased.
+
+        Args:
+            holder: Who is claiming, such as a worker or task identifier.
+            ttl: How long the lease lasts unless it is renewed.
+
+        Returns:
+            The lease, or None if nothing is claimable.
+        """
+        ...
+
+    async def renew(self, lease: Lease, ttl: timedelta) -> Lease:
+        """Extend a live lease.
+
+        Args:
+            lease: The lease to extend.
+            ttl: How long the lease lasts from now.
+
+        Returns:
+            The extended lease.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        ...
+
+    async def complete(self, lease: Lease) -> None:
+        """End a lease whose wake was handled.
+
+        Any wake enqueued during the lease stays pending.
+
+        Args:
+            lease: The lease to end.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        ...
+
+    async def release(self, lease: Lease, *, retry_at: datetime | None = None) -> None:
+        """End a lease without handling its wake, which goes back on the queue.
+
+        This is how a worker parks on a usage limit: it releases with `retry_at` set to
+        the time `RateLimit.park_until` returned.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the wake may be claimed again, or None for now.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        ...
 
 
-class Queue(Protocol):
-    async def enqueue(self, wake: Wake) -> None: ...
+class CredentialProvider(Protocol):
+    """Resolves the runtime's credential, from a keychain, the environment or elsewhere."""
 
-    async def dequeue(self) -> Wake | None: ...
+    @property
+    def auth_mode(self) -> AuthMode:
+        """How the credential authenticates the Agent SDK."""
+        ...
+
+    async def resolve(self) -> Secret | None:
+        """Resolve the current credential.
+
+        The runtime calls this before every turn, so a rotated credential is picked up
+        without a restart.
+
+        Returns:
+            The OAuth token or API key, or None for Bedrock, which uses the AWS
+            credential chain.
+        """
+        ...
 
 
 class Runtime(Protocol):
-    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult: ...
+    """The runtime that executes agent turns on the Agent SDK.
+
+    An implementation takes a `RuntimeConfig` and a `CredentialProvider`, and passes
+    `RuntimeConfig.sdk_env` to the SDK on every query, including resumes and forks, so
+    that the auth and the autocompact window are always set explicitly.
+    """
+
+    async def preflight(self) -> RuntimeStatus:
+        """Check auth and read the settings the SDK actually applies.
+
+        Run this before taking work, and refuse work if the reported autocompact
+        threshold is not the one configured.
+
+        Returns:
+            The runtime's auth mode, autocompact threshold and usage-limit state.
+        """
+        ...
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Run one agent turn in response to a wake.
+
+        Usage limits and auth failures are reported in the result, not raised: a
+        `RATE_LIMITED` result carries the `RateLimit` to park on, and an `AUTH_FAILED`
+        result is fatal and needs a human.
+
+        Args:
+            wake: The wake that triggered the turn.
+            session: The session to resume, or None to start a new one.
+
+        Returns:
+            The outcome of the turn.
+        """
+        ...
 
 
 class Budget(Protocol):
-    async def reserve(self, micro_usd: int) -> bool: ...
+    """A global daily spending budget that agent turns reserve against before they run."""
 
-    async def settle(self, reserved_micro_usd: int, spent_micro_usd: int) -> None: ...
+    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
+        """Try to hold an amount against the budget.
+
+        Args:
+            agent_id: The agent the turn is for.
+            micro_usd: The amount to hold, in millionths of a US dollar.
+
+        Returns:
+            The reservation, or None if the amount would exceed what remains.
+
+        Raises:
+            ValueError: If the amount is negative.
+        """
+        ...
+
+    async def settle(self, reservation: Reservation, spent_micro_usd: int) -> None:
+        """Replace a reservation with the amount actually spent.
+
+        Settling the same reservation twice has no further effect.
+
+        Args:
+            reservation: The reservation to settle.
+            spent_micro_usd: The amount actually spent, in millionths of a US dollar.
+
+        Raises:
+            ValueError: If the spent amount is negative.
+        """
+        ...
+
+    async def remaining_micro_usd(self) -> int:
+        """Return what remains of today's budget.
+
+        Returns:
+            The amount still available, in millionths of a US dollar, never below zero.
+        """
+        ...
