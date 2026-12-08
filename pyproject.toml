@@ -1,0 +1,76 @@
+[project]
+name = "omnissiah"
+version = "0.0.0"
+description = "Event-driven SME orchestrator agents on the Claude Agent SDK"
+readme = "README.md"
+license = "LicenseRef-Proprietary"
+license-files = ["LICENSE"]
+authors = [{ name = "Tyler Webb" }]
+requires-python = ">=3.13,<3.14"
+classifiers = [
+    "License :: Other/Proprietary License",
+    "Private :: Do Not Upload",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "claude-agent-sdk>=0.1",
+    "typer>=0.15",
+]
+
+[project.scripts]
+omnissiah = "omnissiah.cli:main"
+
+[dependency-groups]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+]
+test = [
+    "hypothesis>=6.120",
+    "pytest>=8.3",
+]
+lint = [
+    "bandit>=1.8",
+    "pyright>=1.1.390",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omnissiah"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests"]
+extend-exclude = [".claude"]
+
+[tool.ruff.lint]
+select = [
+    "A", "ANN", "ARG", "ASYNC", "B", "BLE", "C4", "DTZ", "E", "EM", "ERA", "F", "FBT",
+    "FURB", "I", "ISC", "LOG", "N", "PERF", "PIE", "PL", "PT", "PTH", "PYI", "RET",
+    "RSE", "RUF", "S", "SIM", "SLF", "T20", "TC", "TRY", "UP", "W",
+]
+ignore = ["ISC001"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004"]
+
+[tool.pyright]
+include = ["src", "tests"]
+exclude = [".claude", ".venv"]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+xfail_strict = true
