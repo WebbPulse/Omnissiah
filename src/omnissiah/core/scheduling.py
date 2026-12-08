@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from omnissiah.core.models import AgentId, Event, Wake
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
 
 
 def coalesce(events: Iterable[Event]) -> list[Wake]:
@@ -36,6 +36,46 @@ def coalesce(events: Iterable[Event]) -> list[Wake]:
         for agent_id, by_id in grouped.items()
     ]
     return sorted(wakes, key=lambda wake: (wake.earliest, wake.agent_id))
+
+
+def merge_wakes(first: Wake, second: Wake) -> Wake:
+    """Combine two wakes for the same agent into one.
+
+    Args:
+        first: A pending wake.
+        second: A wake for the same agent that arrived later.
+
+    Returns:
+        One wake holding both wakes' events, deduplicated and ordered as `coalesce` does.
+
+    Raises:
+        ValueError: If the wakes are for different agents.
+    """
+    if first.agent_id != second.agent_id:
+        msg = "cannot merge wakes for different agents"
+        raise ValueError(msg)
+    return coalesce((*first.events, *second.events))[0]
+
+
+def drop_own_events(events: Iterable[Event], own_actor_ids: Collection[str]) -> list[Event]:
+    """Drop events that an agent's own app actors caused, so agents never wake themselves.
+
+    Args:
+        events: The events to filter.
+        own_actor_ids: The actor IDs that Omnissiah acts as on each tracker and forge.
+
+    Returns:
+        The events with no actor, or with an actor outside `own_actor_ids`, in order.
+    """
+    return [
+        event
+        for event in events
+        if event.actor is None or event.actor.actor_id not in own_actor_ids
+    ]
+
+
+class LeaseLostError(Exception):
+    """Raised when a lease has expired or been reclaimed by another holder."""
 
 
 class BudgetExceededError(Exception):

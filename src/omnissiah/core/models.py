@@ -1,12 +1,39 @@
 """Immutable domain models passed between core and its adapters."""
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import NewType
+from typing import NewType, NoReturn, NotRequired, Required, Self, TypedDict
 
 AgentId = NewType("AgentId", str)
 IssueKey = NewType("IssueKey", str)
+
+MIN_AUTOCOMPACT_WINDOW_TOKENS = 100_000
+DEFAULT_AUTOCOMPACT_WINDOW_TOKENS = 218_000
+DEFAULT_RATE_LIMIT_BACKOFF = timedelta(minutes=5)
+
+
+class ActorKind(StrEnum):
+    """What kind of principal performed an action."""
+
+    HUMAN = "human"
+    APP = "app"
+
+
+@dataclass(frozen=True, slots=True)
+class Actor:
+    """A user or app on a tracker or forge.
+
+    Attributes:
+        actor_id: The actor's stable identifier on its platform.
+        name: The actor's display name or login.
+        kind: Whether the actor is a human or an app.
+    """
+
+    actor_id: str
+    name: str
+    kind: ActorKind = ActorKind.HUMAN
 
 
 class WakeReason(StrEnum):
@@ -15,6 +42,7 @@ class WakeReason(StrEnum):
     ISSUE_IN_SCOPE = "issue_in_scope"
     COMMENT = "comment"
     MENTION = "mention"
+    DELEGATION = "delegation"
     PR_FEEDBACK = "pr_feedback"
     CI_RESULT = "ci_result"
     SIGN_OFF_REQUEST = "sign_off_request"
@@ -31,6 +59,10 @@ class Event:
         reason: Why the event wakes the agent.
         occurred_at: When the event happened.
         subject: What the event is about, or an empty string.
+        actor: Who caused the event, if known.
+        issue: The tracker issue the event concerns, if any.
+        pull_request: The forge pull request number the event concerns, if any.
+        agent_session_id: The tracker agent session the event belongs to, if any.
     """
 
     event_id: str
@@ -38,6 +70,25 @@ class Event:
     reason: WakeReason
     occurred_at: datetime
     subject: str = ""
+    actor: Actor | None = None
+    issue: IssueKey | None = None
+    pull_request: int | None = None
+    agent_session_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EventPage:
+    """One page of events read from an event source.
+
+    Attributes:
+        events: The events on this page, oldest first.
+        cursor: The cursor to pass to the next poll, or None to restart from the beginning.
+        has_more: Whether another poll would return more events right away.
+    """
+
+    events: tuple[Event, ...]
+    cursor: str | None
+    has_more: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,20 +119,236 @@ class Wake:
 
 
 @dataclass(frozen=True, slots=True)
+class Lease:
+    """An exclusive, expiring claim on one agent's pending wake.
+
+    Holding a lease is what makes an agent the single writer of its session.
+
+    Attributes:
+        agent_id: The agent the lease locks.
+        wake: The wake the holder must handle.
+        token: An opaque value that identifies this lease, so that a stale holder cannot
+            complete or renew a lease that has since been reclaimed.
+        holder: Who holds the lease, such as a worker or task identifier.
+        expires_at: When the lease lapses unless it is renewed.
+    """
+
+    agent_id: AgentId
+    wake: Wake
+    token: str
+    holder: str
+    expires_at: datetime
+
+    def is_expired(self, now: datetime) -> bool:
+        """Report whether the lease has lapsed.
+
+        Args:
+            now: The current time.
+
+        Returns:
+            True if the lease expired at or before now.
+        """
+        return now >= self.expires_at
+
+
+class StatusCategory(StrEnum):
+    """The workflow stage of an issue, common to Linear and Standupless."""
+
+    TRIAGE = "triage"
+    BACKLOG = "backlog"
+    UNSTARTED = "unstarted"
+    STARTED = "started"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True, slots=True)
+class Status:
+    """A tracker workflow status.
+
+    Attributes:
+        name: The status's display name, such as "In Review".
+        category: The workflow stage the status belongs to.
+    """
+
+    name: str
+    category: StatusCategory
+
+
+@dataclass(frozen=True, slots=True)
 class Issue:
     """An issue in a tracker.
 
     Attributes:
-        key: The issue's tracker key.
+        key: The issue's tracker key, such as "OMNI-12".
         title: The issue's title.
         status: The issue's workflow status.
         body: The issue's description, or an empty string.
+        url: The issue's web URL, or an empty string.
+        assignee: The person the issue is assigned to, if any.
+        delegate: The agent app the issue is delegated to, if any.
+        labels: The names of the issue's labels.
+        project_id: The project the issue belongs to, if any.
+        parent: The issue's parent, if any.
     """
 
     key: IssueKey
     title: str
-    status: str
+    status: Status
     body: str = ""
+    url: str = ""
+    assignee: Actor | None = None
+    delegate: Actor | None = None
+    labels: tuple[str, ...] = ()
+    project_id: str | None = None
+    parent: IssueKey | None = None
+
+    @property
+    def team_key(self) -> str:
+        """The team prefix of the issue's key, such as "OMNI" for "OMNI-12"."""
+        return self.key.rpartition("-")[0]
+
+
+@dataclass(frozen=True, slots=True)
+class Scope:
+    """The slice of a tracker that one agent owns.
+
+    An issue is in scope when it satisfies every constraint that is set. At least one
+    constraint must be set, so that an agent never owns a whole tracker by accident.
+
+    Attributes:
+        team_keys: The teams whose issues are in scope, or empty for any team.
+        project_ids: The projects whose issues are in scope, or empty for any project.
+        labels: Issues carrying any of these labels are in scope, or empty for any labels.
+    """
+
+    team_keys: frozenset[str] = frozenset()
+    project_ids: frozenset[str] = frozenset()
+    labels: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        """Validate that the scope is constrained.
+
+        Raises:
+            ValueError: If no constraint is set.
+        """
+        if not (self.team_keys or self.project_ids or self.labels):
+            msg = "a scope needs at least one team, project or label"
+            raise ValueError(msg)
+
+    def contains(self, issue: Issue) -> bool:
+        """Report whether an issue falls inside the scope.
+
+        Args:
+            issue: The issue to test.
+
+        Returns:
+            True if the issue satisfies every constraint that is set.
+        """
+        if self.team_keys and issue.team_key not in self.team_keys:
+            return False
+        if self.project_ids and issue.project_id not in self.project_ids:
+            return False
+        return not self.labels or not self.labels.isdisjoint(issue.labels)
+
+
+@dataclass(frozen=True, slots=True)
+class Comment:
+    """A comment on a tracker issue.
+
+    Attributes:
+        comment_id: The comment's identifier.
+        issue: The issue the comment is on.
+        author: Who wrote the comment.
+        body: The comment's text.
+        created_at: When the comment was posted.
+        parent_id: The comment this one replies to, if any.
+    """
+
+    comment_id: str
+    issue: IssueKey
+    author: Actor
+    body: str
+    created_at: datetime
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Document:
+    """A document attached to a tracker project or initiative.
+
+    Attributes:
+        document_id: The document's identifier.
+        title: The document's title.
+        content: The document's text, as Markdown.
+    """
+
+    document_id: str
+    title: str
+    content: str
+
+
+class TrackerCapability(StrEnum):
+    """An optional tracker feature that adapters advertise."""
+
+    AGENT_SESSIONS = "agent_sessions"
+    DELEGATION = "delegation"
+
+
+class ActivityKind(StrEnum):
+    """The kind of progress an agent reports in a tracker agent session."""
+
+    THOUGHT = "thought"
+    ACTION = "action"
+    ELICITATION = "elicitation"
+    RESPONSE = "response"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSessionRef:
+    """A tracker-side agent session that an agent reports progress into.
+
+    Attributes:
+        session_id: The tracker's identifier for the session. Trackers without native
+            agent sessions return a synthetic one.
+        issue: The issue the session is attached to.
+    """
+
+    session_id: str
+    issue: IssueKey
+
+
+@dataclass(frozen=True, slots=True)
+class AgentActivity:
+    """One unit of progress an agent reports in a tracker agent session.
+
+    Attributes:
+        kind: What the activity represents.
+        body: The activity's text, as Markdown.
+        ephemeral: Whether a later activity may replace this one in the tracker's view.
+    """
+
+    kind: ActivityKind
+    body: str
+    ephemeral: bool = False
+
+    @property
+    def is_final(self) -> bool:
+        """Whether the activity ends the agent's turn in the session.
+
+        Trackers without native agent sessions post final activities as comments and may
+        drop the rest.
+        """
+        return self.kind in {ActivityKind.ELICITATION, ActivityKind.RESPONSE, ActivityKind.ERROR}
+
+
+class PullRequestState(StrEnum):
+    """The lifecycle state of a pull request."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+    MERGED = "merged"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,16 +358,532 @@ class PullRequest:
     Attributes:
         number: The pull request number.
         title: The pull request's title.
+        url: The pull request's web URL.
         head_ref: The branch the changes come from.
         base_ref: The branch the changes merge into.
-        is_fork: Whether the head branch lives in a fork.
+        head_sha: The commit at the tip of the head branch.
+        head_repo_id: The repository the head branch lives in, or None if it was deleted.
+        base_repo_id: The repository the pull request targets.
+        author: Who opened the pull request.
+        state: The pull request's lifecycle state.
+        draft: Whether the pull request is a draft.
     """
 
     number: int
     title: str
+    url: str
     head_ref: str
     base_ref: str
-    is_fork: bool
+    head_sha: str
+    head_repo_id: int | None
+    base_repo_id: int
+    author: Actor
+    state: PullRequestState = PullRequestState.OPEN
+    draft: bool = False
+
+    @property
+    def is_fork(self) -> bool:
+        """Whether the pull request must be treated as untrusted fork code.
+
+        A deleted head repository counts as a fork.
+        """
+        return self.head_repo_id is None or self.head_repo_id != self.base_repo_id
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequestDraft:
+    """What an agent asks a forge to open as a pull request.
+
+    Attributes:
+        title: The pull request's title.
+        body: The pull request's description, as Markdown.
+        head_ref: The branch the changes come from.
+        base_ref: The branch the changes merge into.
+        draft: Whether to open the pull request as a draft.
+    """
+
+    title: str
+    body: str
+    head_ref: str
+    base_ref: str
+    draft: bool = True
+
+
+class ReviewState(StrEnum):
+    """The verdict of a pull request review."""
+
+    APPROVED = "approved"
+    CHANGES_REQUESTED = "changes_requested"
+    COMMENTED = "commented"
+    DISMISSED = "dismissed"
+
+
+@dataclass(frozen=True, slots=True)
+class Review:
+    """A review submitted on a pull request.
+
+    Attributes:
+        review_id: The review's identifier.
+        author: Who submitted the review.
+        state: The review's verdict.
+        body: The review's summary text, or an empty string.
+        submitted_at: When the review was submitted.
+        commit_sha: The commit the review was made against.
+    """
+
+    review_id: str
+    author: Actor
+    state: ReviewState
+    body: str
+    submitted_at: datetime
+    commit_sha: str
+
+
+class CheckStatus(StrEnum):
+    """Whether a check run has finished."""
+
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+
+
+class CheckConclusion(StrEnum):
+    """How a finished check run ended."""
+
+    SUCCESS = "success"
+    NEUTRAL = "neutral"
+    SKIPPED = "skipped"
+    FAILURE = "failure"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    ACTION_REQUIRED = "action_required"
+    STALE = "stale"
+    STARTUP_FAILURE = "startup_failure"
+
+
+PASSING_CONCLUSIONS = frozenset(
+    {CheckConclusion.SUCCESS, CheckConclusion.NEUTRAL, CheckConclusion.SKIPPED}
+)
+
+
+class ChecksState(StrEnum):
+    """The combined state of every check on a commit."""
+
+    NONE = "none"
+    PENDING = "pending"
+    SUCCESS = "success"
+    FAILURE = "failure"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRun:
+    """A CI check run on a commit.
+
+    Attributes:
+        name: The check's name.
+        status: Whether the check has finished.
+        conclusion: How the check ended, or None until it has finished.
+    """
+
+    name: str
+    status: CheckStatus
+    conclusion: CheckConclusion | None = None
+
+
+def combine_checks(checks: Iterable[CheckRun]) -> ChecksState:
+    """Combine a commit's check runs into one state.
+
+    Any failed check fails the commit, even while others are still running.
+
+    Args:
+        checks: The commit's check runs.
+
+    Returns:
+        FAILURE if any finished check did not pass, PENDING if any check is unfinished,
+        SUCCESS if every check passed, and NONE if there are no checks.
+    """
+    runs = list(checks)
+    if not runs:
+        return ChecksState.NONE
+    finished = [run for run in runs if run.status is CheckStatus.COMPLETED]
+    if any(run.conclusion not in PASSING_CONCLUSIONS for run in finished):
+        return ChecksState.FAILURE
+    if len(finished) < len(runs):
+        return ChecksState.PENDING
+    return ChecksState.SUCCESS
+
+
+class MergeMethod(StrEnum):
+    """How a forge merges a pull request."""
+
+    MERGE = "merge"
+    SQUASH = "squash"
+    REBASE = "rebase"
+
+
+@dataclass(frozen=True, slots=True)
+class Reservation:
+    """An amount held against the budget for one agent turn.
+
+    Attributes:
+        reservation_id: The reservation's identifier, so that settling is idempotent.
+        agent_id: The agent the amount is held for.
+        micro_usd: The amount held, in millionths of a US dollar.
+    """
+
+    reservation_id: str
+    agent_id: AgentId
+    micro_usd: int
+
+
+class Secret:
+    """A credential that never prints its value.
+
+    Its repr, str and format output are redacted, and it refuses to be pickled or
+    copied, so it cannot leak through logs, tracebacks or a queue. Only `reveal`
+    returns the value.
+    """
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        """Wrap a credential.
+
+        Args:
+            value: The plaintext credential.
+
+        Raises:
+            ValueError: If the value is empty.
+        """
+        if not value:
+            msg = "a secret cannot be empty"
+            raise ValueError(msg)
+        self._value = value
+
+    def reveal(self) -> str:
+        """Return the plaintext credential.
+
+        Call this only where the value is handed to the SDK, and never log the result.
+
+        Returns:
+            The plaintext credential.
+        """
+        return self._value
+
+    def __repr__(self) -> str:
+        """Return a redacted representation.
+
+        Returns:
+            A placeholder that never contains the value.
+        """
+        return "Secret('**********')"
+
+    def __str__(self) -> str:
+        """Return a redacted string.
+
+        Returns:
+            A placeholder that never contains the value.
+        """
+        return "**********"
+
+    def __reduce__(self) -> NoReturn:
+        """Refuse to be pickled or copied.
+
+        Raises:
+            TypeError: Always.
+        """
+        msg = "secrets cannot be pickled or copied"
+        raise TypeError(msg)
+
+
+class AuthMode(StrEnum):
+    """How the runtime authenticates the Agent SDK.
+
+    Local mode uses an OAuth token from `claude setup-token`; cloud mode uses Bedrock.
+    """
+
+    SUBSCRIPTION = "subscription"
+    API_KEY = "api_key"
+    BEDROCK = "bedrock"
+
+
+AUTH_VARIABLES = frozenset(
+    {
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    }
+)
+
+_CREDENTIAL_VARIABLE = {
+    AuthMode.SUBSCRIPTION: "CLAUDE_CODE_OAUTH_TOKEN",
+    AuthMode.API_KEY: "ANTHROPIC_API_KEY",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SdkEnv:
+    """The environment the runtime passes to the Agent SDK on every query.
+
+    Attributes:
+        public: Variables that are safe to print.
+        unset: Inherited variables to remove, because they would outrank the chosen auth.
+        secret_name: The variable that carries the credential, if any.
+        secret: The credential, if any.
+    """
+
+    public: Mapping[str, str]
+    unset: frozenset[str]
+    secret_name: str | None = None
+    secret: Secret | None = None
+
+    def materialize(self, inherited: Mapping[str, str]) -> dict[str, str]:
+        """Build the plaintext environment for the SDK.
+
+        Call this only at the SDK boundary, and never log the result.
+
+        Args:
+            inherited: The process environment to start from.
+
+        Returns:
+            The inherited variables without the conflicting auth variables, plus the public
+            variables and the credential.
+        """
+        env = {name: value for name, value in inherited.items() if name not in self.unset}
+        env.update(self.public)
+        if self.secret_name is not None and self.secret is not None:
+            env[self.secret_name] = self.secret.reveal()
+        return env
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeConfig:
+    """How the runtime runs every agent turn.
+
+    Attributes:
+        model: The model identifier, such as "claude-opus-5-5" or, on Bedrock,
+            "us.anthropic.claude-opus-5-5".
+        auth_mode: How the runtime authenticates.
+        autocompact_window_tokens: The SDK's autocompact window. The SDK compacts about
+            33K tokens below it, so the default of 218K compacts near 185K.
+        aws_region: The Bedrock region, required for Bedrock and unused otherwise.
+    """
+
+    model: str
+    auth_mode: AuthMode
+    autocompact_window_tokens: int = DEFAULT_AUTOCOMPACT_WINDOW_TOKENS
+    aws_region: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the configuration.
+
+        Raises:
+            ValueError: If the window is below the SDK minimum, or the region is missing for
+                Bedrock or set for another mode.
+        """
+        if self.autocompact_window_tokens < MIN_AUTOCOMPACT_WINDOW_TOKENS:
+            msg = f"autocompact window must be at least {MIN_AUTOCOMPACT_WINDOW_TOKENS} tokens"
+            raise ValueError(msg)
+        if (self.auth_mode is AuthMode.BEDROCK) != (self.aws_region is not None):
+            msg = "aws_region is required for Bedrock and must be unset otherwise"
+            raise ValueError(msg)
+
+    def sdk_env(self, credential: Secret | None) -> SdkEnv:
+        """Build the SDK environment for this configuration.
+
+        Every auth variable that the chosen mode does not set is unset, because the SDK
+        silently prefers Bedrock, then `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_API_KEY`
+        over an OAuth token.
+
+        Args:
+            credential: The OAuth token or API key, or None for Bedrock, which uses the
+                AWS credential chain.
+
+        Returns:
+            The environment to pass on every query, including resumes and forks.
+
+        Raises:
+            ValueError: If a credential is missing for a token mode or given for Bedrock.
+        """
+        public = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(self.autocompact_window_tokens)}
+        if self.auth_mode is AuthMode.BEDROCK:
+            if credential is not None:
+                msg = "Bedrock takes its credentials from the AWS chain, not a secret"
+                raise ValueError(msg)
+            public |= {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": str(self.aws_region)}
+            return SdkEnv(public=public, unset=AUTH_VARIABLES - public.keys())
+        if credential is None:
+            msg = f"{self.auth_mode} requires a credential"
+            raise ValueError(msg)
+        name = _CREDENTIAL_VARIABLE[self.auth_mode]
+        return SdkEnv(
+            public=public, unset=AUTH_VARIABLES - {name}, secret_name=name, secret=credential
+        )
+
+
+class RateLimitStatus(StrEnum):
+    """Where the account stands against its usage limit."""
+
+    ALLOWED = "allowed"
+    ALLOWED_WARNING = "allowed_warning"
+    REJECTED = "rejected"
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimit:
+    """The latest usage-limit state the SDK reported.
+
+    Attributes:
+        status: Where the account stands against the limit.
+        window: Which limit applies, such as "five_hour" or "seven_day", if known.
+        resets_at: When the limit window resets, if known.
+        utilization: The fraction of the limit consumed, if known.
+    """
+
+    status: RateLimitStatus
+    window: str | None = None
+    resets_at: datetime | None = None
+    utilization: float | None = None
+
+    @property
+    def accepts_new_work(self) -> bool:
+        """Whether a worker should start new turns.
+
+        Workers stop taking new turns as soon as the limit warns, and finish the ones they
+        hold.
+        """
+        return self.status is RateLimitStatus.ALLOWED
+
+    def park_until(
+        self,
+        now: datetime,
+        jitter: timedelta,
+        fallback: timedelta = DEFAULT_RATE_LIMIT_BACKOFF,
+    ) -> datetime | None:
+        """Decide how long a rejected worker must park.
+
+        Args:
+            now: The current time.
+            jitter: Extra delay, so that parked workers do not all resume at once.
+            fallback: How long to park when the SDK gave no reset time.
+
+        Returns:
+            None if the limit is not rejected. Otherwise the reset time plus jitter, or now
+            plus the fallback and jitter if the reset time is unknown or already past.
+        """
+        if self.status is not RateLimitStatus.REJECTED:
+            return None
+        if self.resets_at is None or self.resets_at <= now:
+            return now + fallback + jitter
+        return self.resets_at + jitter
+
+    @classmethod
+    def from_epoch(
+        cls,
+        status: RateLimitStatus,
+        resets_at_epoch: int | None,
+        window: str | None = None,
+        utilization: float | None = None,
+    ) -> Self:
+        """Build a rate limit from the Unix timestamp the SDK reports.
+
+        Args:
+            status: Where the account stands against the limit.
+            resets_at_epoch: When the window resets, in Unix seconds, if known.
+            window: Which limit applies, if known.
+            utilization: The fraction of the limit consumed, if known.
+
+        Returns:
+            The rate limit, with the reset time as an aware UTC datetime.
+        """
+        resets_at = (
+            None if resets_at_epoch is None else datetime.fromtimestamp(resets_at_epoch, UTC)
+        )
+        return cls(status=status, window=window, resets_at=resets_at, utilization=utilization)
+
+
+class TurnOutcome(StrEnum):
+    """How an agent turn ended."""
+
+    COMPLETED = "completed"
+    RATE_LIMITED = "rate_limited"
+    AUTH_FAILED = "auth_failed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeStatus:
+    """What the runtime reports about itself before it takes work.
+
+    Attributes:
+        auth_mode: How the runtime authenticates.
+        autocompact_threshold_tokens: The compaction threshold the SDK actually applies,
+            read from its context-usage response.
+        rate_limit: The latest usage-limit state, if the SDK has reported one.
+    """
+
+    auth_mode: AuthMode
+    autocompact_threshold_tokens: int
+    rate_limit: RateLimit | None = None
+
+
+class SessionKey(TypedDict):
+    """Identifies a session transcript, mirroring the Agent SDK's `SessionKey`.
+
+    Attributes:
+        project_key: The scope sessions are grouped under, derived from the working
+            directory.
+        session_id: The session's identifier.
+        subpath: The subagent transcript, such as "subagents/agent-1". Omitted for the main
+            transcript, and never empty.
+    """
+
+    project_key: str
+    session_id: str
+    subpath: NotRequired[str]
+
+
+class SessionListSubkeysKey(TypedDict):
+    """Identifies a main session whose subkeys to list, mirroring the Agent SDK.
+
+    Attributes:
+        project_key: The scope the session is grouped under.
+        session_id: The session's identifier.
+    """
+
+    project_key: str
+    session_id: str
+
+
+class SessionStoreEntry(TypedDict, total=False):
+    """One transcript line, mirroring the Agent SDK's `SessionStoreEntry`.
+
+    Stores treat entries as opaque JSON and must return them deep-equal to what was
+    appended, including fields not declared here.
+
+    Attributes:
+        type: The entry's kind.
+        uuid: The entry's idempotency key, if it has one.
+        timestamp: When the entry was written, as ISO 8601, if known.
+    """
+
+    type: Required[str]
+    uuid: str
+    timestamp: str
+
+
+class SessionStoreListEntry(TypedDict):
+    """One session in a store listing, mirroring the Agent SDK.
+
+    Attributes:
+        session_id: The session's identifier.
+        mtime: When the session was last written, in Unix epoch milliseconds.
+    """
+
+    session_id: str
+    mtime: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,13 +892,13 @@ class SessionRef:
 
     Attributes:
         agent_id: The agent that owns the session.
+        project_key: The store scope the session lives under.
         session_id: The session's identifier.
-        updated_at: When the session was last updated.
     """
 
     agent_id: AgentId
+    project_key: str
     session_id: str
-    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,12 +907,16 @@ class TurnResult:
 
     Attributes:
         agent_id: The agent that ran the turn.
-        session_id: The session the turn ran in.
+        outcome: How the turn ended.
+        session: The session to resume next time, or None if the turn never started one.
         cost_micro_usd: What the turn cost, in millionths of a US dollar.
+        rate_limit: The latest usage-limit state seen during the turn, if any.
         notes: Free-form notes from the turn.
     """
 
     agent_id: AgentId
-    session_id: str
+    outcome: TurnOutcome
+    session: SessionRef | None
     cost_micro_usd: int
+    rate_limit: RateLimit | None = None
     notes: tuple[str, ...] = field(default=())

@@ -4,7 +4,8 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Work is tracked in
 
 ## Architecture
 
-- `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `Lock`, `Queue`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so that both deployment modes share it. `tests/test_smoke.py` enforces this.
+- `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `LockQueue`, `CredentialProvider`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling and session logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so that both deployment modes share it. Ruff enforces this through the banned-api rules in `src/omnissiah/core/ruff.toml`, and `tests/test_smoke.py` checks it again.
+- `tests/fakes.py`: in-memory implementations of every core Protocol, type-checked against them by pyright. Use them in tests instead of mocks.
 - `adapters/`: concrete trackers and forges.
 - `local/` and `cloud/`: the two deployment modes, which wire adapters to core.
 - `cli/`: the `omnissiah` entry point.

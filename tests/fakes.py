@@ -1,0 +1,835 @@
+"""In-memory implementations of every core Protocol, for tests."""
+
+from __future__ import annotations
+
+import copy
+import itertools
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from omnissiah.core import (
+    AgentSessionRef,
+    AuthMode,
+    Comment,
+    DailyLedger,
+    EventPage,
+    Lease,
+    LeaseLostError,
+    PullRequest,
+    PullRequestState,
+    Reservation,
+    RuntimeStatus,
+    Status,
+    StatusCategory,
+    TrackerCapability,
+    TurnOutcome,
+    TurnResult,
+    merge_wakes,
+    unseen_entries,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from omnissiah.core import (
+        Actor,
+        AgentActivity,
+        AgentId,
+        CheckRun,
+        CredentialProvider,
+        Document,
+        Event,
+        Issue,
+        IssueKey,
+        MergeMethod,
+        PullRequestDraft,
+        Review,
+        RuntimeConfig,
+        Scope,
+        SdkEnv,
+        Secret,
+        SessionKey,
+        SessionListSubkeysKey,
+        SessionRef,
+        SessionStoreEntry,
+        SessionStoreListEntry,
+        Wake,
+    )
+
+EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
+
+
+@dataclass(slots=True)
+class ManualClock:
+    """A clock that moves only when told to.
+
+    Attributes:
+        now: The current time.
+    """
+
+    now: datetime = EPOCH
+
+    def __call__(self) -> datetime:
+        """Return the current time.
+
+        Returns:
+            The current time.
+        """
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        """Move the clock forward.
+
+        Args:
+            delta: How far to move it.
+        """
+        self.now += delta
+
+
+class InMemoryEventSource:
+    """An event source over a list of published events, paged by index."""
+
+    def __init__(self, page_size: int = 100) -> None:
+        """Create an empty source.
+
+        Args:
+            page_size: The most events returned by one poll.
+        """
+        self.page_size = page_size
+        self.events: list[Event] = []
+
+    def publish(self, *events: Event) -> None:
+        """Make events available to later polls.
+
+        Args:
+            *events: The events to publish, oldest first.
+        """
+        self.events.extend(events)
+
+    async def poll(self, cursor: str | None) -> EventPage:
+        """Read the events after a cursor.
+
+        Args:
+            cursor: The index to read from, as a string, or None for the beginning.
+
+        Returns:
+            The next page of events and the cursor after it.
+        """
+        start = int(cursor) if cursor is not None else 0
+        end = min(start + self.page_size, len(self.events))
+        return EventPage(
+            events=tuple(self.events[start:end]),
+            cursor=str(end),
+            has_more=end < len(self.events),
+        )
+
+
+class InMemoryTracker:
+    """A tracker held in dictionaries, with or without native agent sessions."""
+
+    def __init__(
+        self,
+        me: Actor,
+        *,
+        capabilities: frozenset[TrackerCapability] = frozenset(TrackerCapability),
+        clock: ManualClock | None = None,
+    ) -> None:
+        """Create an empty tracker.
+
+        Args:
+            me: The actor Omnissiah acts as.
+            capabilities: The features to advertise. Without `AGENT_SESSIONS`, final
+                activities become comments.
+            clock: The clock that stamps comments.
+        """
+        self.me = me
+        self.capabilities = capabilities
+        self.clock = clock or ManualClock()
+        self.issues: dict[IssueKey, Issue] = {}
+        self.comments: dict[IssueKey, list[Comment]] = {}
+        self.links: dict[IssueKey, dict[str, str]] = {}
+        self.documents: dict[str, list[Document]] = {}
+        self.sessions: dict[IssueKey, AgentSessionRef] = {}
+        self.activities: dict[str, list[AgentActivity]] = {}
+        self._ids = itertools.count(1)
+
+    def add_issue(self, issue: Issue) -> None:
+        """Store or replace an issue.
+
+        Args:
+            issue: The issue to store.
+        """
+        self.issues[issue.key] = issue
+        self.comments.setdefault(issue.key, [])
+
+    def _issue(self, key: IssueKey) -> Issue:
+        """Look up an issue.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue.
+
+        Raises:
+            KeyError: If there is no such issue.
+        """
+        return self.issues[key]
+
+    async def whoami(self) -> Actor:
+        """Return the actor Omnissiah acts as.
+
+        Returns:
+            The configured actor.
+        """
+        return self.me
+
+    async def get_issue(self, key: IssueKey) -> Issue:
+        """Fetch a single issue.
+
+        Args:
+            key: The key of the issue to fetch.
+
+        Returns:
+            The issue.
+        """
+        return self._issue(key)
+
+    async def list_scope(self, scope: Scope) -> Sequence[Issue]:
+        """List the open issues inside a scope.
+
+        Args:
+            scope: The scope to list.
+
+        Returns:
+            The matching open issues, by key.
+        """
+        return sorted(
+            (
+                issue
+                for issue in self.issues.values()
+                if scope.contains(issue) and issue.status.category not in CLOSED
+            ),
+            key=lambda issue: issue.key,
+        )
+
+    async def list_comments(self, key: IssueKey) -> Sequence[Comment]:
+        """List an issue's comments.
+
+        Args:
+            key: The issue whose comments to list.
+
+        Returns:
+            The comments, oldest first.
+        """
+        self._issue(key)
+        return tuple(self.comments[key])
+
+    async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
+        """Post a comment as Omnissiah.
+
+        Args:
+            key: The issue to comment on.
+            body: The comment's text.
+            parent_id: The comment to reply to, if any.
+
+        Returns:
+            The posted comment.
+        """
+        self._issue(key)
+        posted = Comment(
+            comment_id=f"c{next(self._ids)}",
+            issue=key,
+            author=self.me,
+            body=body,
+            created_at=self.clock(),
+            parent_id=parent_id,
+        )
+        self.comments[key].append(posted)
+        return posted
+
+    async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
+        """Move an issue to a category, using the category's name as the status name.
+
+        Args:
+            key: The issue to move.
+            category: The category to move it to.
+
+        Returns:
+            The moved issue.
+        """
+        moved = replace(self._issue(key), status=Status(category.value.title(), category))
+        self.issues[key] = moved
+        return moved
+
+    async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
+        """Attach a link once.
+
+        Args:
+            key: The issue to attach to.
+            url: The link's target.
+            title: The link's display text.
+        """
+        self._issue(key)
+        self.links.setdefault(key, {}).setdefault(url, title)
+
+    async def list_documents(self, project_id: str) -> Sequence[Document]:
+        """List a project's documents.
+
+        Args:
+            project_id: The project whose documents to list.
+
+        Returns:
+            The documents.
+        """
+        return tuple(self.documents[project_id])
+
+    async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
+        """Open, or reuse, the agent session on an issue.
+
+        Args:
+            key: The issue the session is for.
+
+        Returns:
+            The session.
+        """
+        self._issue(key)
+        if key not in self.sessions:
+            session = AgentSessionRef(session_id=f"s{next(self._ids)}", issue=key)
+            self.sessions[key] = session
+            self.activities[session.session_id] = []
+        return self.sessions[key]
+
+    async def post_activity(self, session: AgentSessionRef, activity: AgentActivity) -> None:
+        """Record an activity, or post it as a comment without native sessions.
+
+        Args:
+            session: The session to report into.
+            activity: The progress to report.
+        """
+        log = self.activities[session.session_id]
+        if TrackerCapability.AGENT_SESSIONS in self.capabilities:
+            log.append(activity)
+        elif activity.is_final:
+            log.append(activity)
+            await self.comment(session.issue, activity.body)
+
+
+class InMemoryForge:
+    """A single-repository forge held in dictionaries."""
+
+    def __init__(self, me: Actor, repo_id: int = 1) -> None:
+        """Create an empty forge.
+
+        Args:
+            me: The actor Omnissiah acts as.
+            repo_id: The repository's identifier.
+        """
+        self.me = me
+        self.repo_id = repo_id
+        self.heads: dict[str, str] = {}
+        self.pull_requests: dict[int, PullRequest] = {}
+        self.comments: dict[int, list[str]] = {}
+        self.reviews: dict[int, list[Review]] = {}
+        self.checks: dict[str, list[CheckRun]] = {}
+        self.requested: dict[int, list[str]] = {}
+        self.merges: list[tuple[int, MergeMethod]] = []
+        self._numbers = itertools.count(1)
+
+    def add_pull_request(self, pull_request: PullRequest) -> None:
+        """Store or replace a pull request, such as one opened by someone else.
+
+        Args:
+            pull_request: The pull request to store.
+        """
+        self.pull_requests[pull_request.number] = pull_request
+
+    def _pull_request(self, number: int) -> PullRequest:
+        """Look up a pull request.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request.
+
+        Raises:
+            KeyError: If there is no such pull request.
+        """
+        return self.pull_requests[number]
+
+    async def get_pull_request(self, number: int) -> PullRequest:
+        """Fetch a single pull request.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request.
+        """
+        return self._pull_request(number)
+
+    async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
+        """Open a pull request from a branch in this repository.
+
+        Args:
+            draft: What to open.
+
+        Returns:
+            The opened pull request.
+        """
+        number = next(self._numbers)
+        opened = PullRequest(
+            number=number,
+            title=draft.title,
+            url=f"https://forge.invalid/pull/{number}",
+            head_ref=draft.head_ref,
+            base_ref=draft.base_ref,
+            head_sha=self.heads.get(draft.head_ref, "0" * 40),
+            head_repo_id=self.repo_id,
+            base_repo_id=self.repo_id,
+            author=self.me,
+            draft=draft.draft,
+        )
+        self.pull_requests[number] = opened
+        return opened
+
+    async def comment_on_pull_request(self, number: int, body: str) -> None:
+        """Record a comment on a pull request.
+
+        Args:
+            number: The pull request number.
+            body: The comment's text.
+        """
+        self._pull_request(number)
+        self.comments.setdefault(number, []).append(body)
+
+    async def list_reviews(self, number: int) -> Sequence[Review]:
+        """List a pull request's reviews.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The reviews, oldest first.
+        """
+        self._pull_request(number)
+        return tuple(self.reviews.get(number, ()))
+
+    async def list_checks(self, sha: str) -> Sequence[CheckRun]:
+        """List the check runs on a commit.
+
+        Args:
+            sha: The commit.
+
+        Returns:
+            The check runs.
+        """
+        return tuple(self.checks.get(sha, ()))
+
+    async def request_review(self, number: int, reviewers: Sequence[str]) -> None:
+        """Record a review request.
+
+        Args:
+            number: The pull request number.
+            reviewers: The logins to request.
+        """
+        self._pull_request(number)
+        self.requested.setdefault(number, []).extend(reviewers)
+
+    async def merge(self, number: int, *, method: MergeMethod, expected_head_sha: str) -> None:
+        """Merge a pull request at the expected commit.
+
+        Args:
+            number: The pull request number.
+            method: How to merge.
+            expected_head_sha: The head commit the merge must match.
+
+        Raises:
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the head moved or the pull request is not open.
+        """
+        pull_request = self._pull_request(number)
+        if pull_request.is_fork:
+            msg = "refusing to merge a fork pull request"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = "pull request is not open"
+            raise ValueError(msg)
+        if pull_request.head_sha != expected_head_sha:
+            msg = "head moved since review"
+            raise ValueError(msg)
+        self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
+        self.merges.append((number, method))
+
+
+type _StoreKey = tuple[str, str, str | None]
+
+
+class InMemorySessionStore:
+    """A session store held in a dictionary, deduplicating on entry `uuid`."""
+
+    def __init__(self, clock: ManualClock | None = None) -> None:
+        """Create an empty store.
+
+        Args:
+            clock: The clock that stamps session write times. Defaults to the system clock.
+        """
+        self.clock = clock
+        self.entries: dict[_StoreKey, list[SessionStoreEntry]] = {}
+        self.uuids: dict[_StoreKey, set[str]] = {}
+        self.mtimes: dict[tuple[str, str], int] = {}
+
+    def _now_ms(self) -> int:
+        """Return the current time in Unix epoch milliseconds.
+
+        Returns:
+            The time from the clock, or from the system if there is none.
+        """
+        now = self.clock() if self.clock is not None else datetime.now(UTC)
+        return int(now.timestamp() * 1000)
+
+    async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        """Store the entries not already held for the key.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+        """
+        if not entries:
+            return
+        store_key = (key["project_key"], key["session_id"], key.get("subpath"))
+        seen = self.uuids.setdefault(store_key, set())
+        fresh = unseen_entries(seen, entries)
+        self.entries.setdefault(store_key, []).extend(copy.deepcopy(fresh))
+        seen.update(entry["uuid"] for entry in fresh if "uuid" in entry)
+        self.mtimes[key["project_key"], key["session_id"]] = self._now_ms()
+
+    async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+        """Load a whole transcript.
+
+        Args:
+            key: The transcript to load.
+
+        Returns:
+            A copy of the stored entries, or None if nothing was stored.
+        """
+        stored = self.entries.get((key["project_key"], key["session_id"], key.get("subpath")))
+        return copy.deepcopy(stored) if stored is not None else None
+
+    async def list_sessions(self, project_key: str) -> list[SessionStoreListEntry]:
+        """List the main sessions under a project key.
+
+        Args:
+            project_key: The project key to list.
+
+        Returns:
+            Each main session's ID and last write time.
+        """
+        return [
+            {"session_id": session_id, "mtime": self.mtimes[project, session_id]}
+            for project, session_id, subpath in self.entries
+            if project == project_key and subpath is None
+        ]
+
+    async def delete(self, key: SessionKey) -> None:
+        """Delete a transcript, cascading from a main transcript to its subagents.
+
+        Args:
+            key: The transcript to delete.
+        """
+        subpath = key.get("subpath")
+        doomed = [
+            store_key
+            for store_key in self.entries
+            if store_key[:2] == (key["project_key"], key["session_id"])
+            and (subpath is None or store_key[2] == subpath)
+        ]
+        for store_key in doomed:
+            del self.entries[store_key]
+            del self.uuids[store_key]
+        if subpath is None:
+            self.mtimes.pop((key["project_key"], key["session_id"]), None)
+
+    async def list_subkeys(self, key: SessionListSubkeysKey) -> list[str]:
+        """List the subagent transcripts under a session.
+
+        Args:
+            key: The main session.
+
+        Returns:
+            Each subagent transcript's subpath.
+        """
+        return [
+            subpath
+            for project, session_id, subpath in self.entries
+            if (project, session_id) == (key["project_key"], key["session_id"])
+            and subpath is not None
+        ]
+
+
+@dataclass(slots=True)
+class _Pending:
+    """A wake waiting to be claimed.
+
+    Attributes:
+        wake: The wake.
+        not_before: The earliest time it may be claimed.
+    """
+
+    wake: Wake
+    not_before: datetime
+
+
+class InMemoryLockQueue:
+    """A lock queue held in dictionaries, driven by a manual clock."""
+
+    def __init__(self, clock: ManualClock) -> None:
+        """Create an empty queue.
+
+        Args:
+            clock: The clock that decides claimability and lease expiry.
+        """
+        self.clock = clock
+        self.pending: dict[AgentId, _Pending] = {}
+        self.leases: dict[AgentId, Lease] = {}
+        self._tokens = itertools.count(1)
+
+    def _requeue(self, wake: Wake, not_before: datetime) -> None:
+        """Merge a wake into the agent's pending wake.
+
+        Args:
+            wake: The wake to add.
+            not_before: The earliest time it may be claimed.
+        """
+        current = self.pending.get(wake.agent_id)
+        if current is None:
+            self.pending[wake.agent_id] = _Pending(wake, not_before)
+        else:
+            current.wake = merge_wakes(current.wake, wake)
+            current.not_before = max(current.not_before, not_before)
+
+    def _reap_expired(self) -> None:
+        """Return the wakes of expired leases to the queue."""
+        now = self.clock()
+        for agent_id, lease in list(self.leases.items()):
+            if lease.is_expired(now):
+                del self.leases[agent_id]
+                self._requeue(lease.wake, now)
+
+    def _live(self, lease: Lease) -> None:
+        """Check that a lease is still the live one for its agent.
+
+        Args:
+            lease: The lease to check.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        self._reap_expired()
+        current = self.leases.get(lease.agent_id)
+        if current is None or current.token != lease.token:
+            msg = f"lease for {lease.agent_id} was lost"
+            raise LeaseLostError(msg)
+
+    async def enqueue(self, wake: Wake, *, not_before: datetime | None = None) -> None:
+        """Add a wake, merging it into the agent's pending wake.
+
+        Args:
+            wake: The wake to add.
+            not_before: The earliest time it may be claimed, or None for now.
+        """
+        self._requeue(wake, not_before or self.clock())
+
+    async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
+        """Lease the oldest claimable wake of an unleased agent.
+
+        Args:
+            holder: Who is claiming.
+            ttl: How long the lease lasts.
+
+        Returns:
+            The lease, or None if nothing is claimable.
+        """
+        self._reap_expired()
+        now = self.clock()
+        ready = [
+            pending
+            for agent_id, pending in self.pending.items()
+            if agent_id not in self.leases and pending.not_before <= now
+        ]
+        if not ready:
+            return None
+        chosen = min(ready, key=lambda p: (p.wake.earliest, p.wake.agent_id))
+        del self.pending[chosen.wake.agent_id]
+        lease = Lease(
+            agent_id=chosen.wake.agent_id,
+            wake=chosen.wake,
+            token=str(next(self._tokens)),
+            holder=holder,
+            expires_at=now + ttl,
+        )
+        self.leases[lease.agent_id] = lease
+        return lease
+
+    async def renew(self, lease: Lease, ttl: timedelta) -> Lease:
+        """Extend a live lease.
+
+        Args:
+            lease: The lease to extend.
+            ttl: How long the lease lasts from now.
+
+        Returns:
+            The extended lease.
+        """
+        self._live(lease)
+        renewed = replace(lease, expires_at=self.clock() + ttl)
+        self.leases[lease.agent_id] = renewed
+        return renewed
+
+    async def complete(self, lease: Lease) -> None:
+        """End a handled lease.
+
+        Args:
+            lease: The lease to end.
+        """
+        self._live(lease)
+        del self.leases[lease.agent_id]
+
+    async def release(self, lease: Lease, *, retry_at: datetime | None = None) -> None:
+        """End a lease and put its wake back.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the wake may be claimed again, or None for now.
+        """
+        self._live(lease)
+        del self.leases[lease.agent_id]
+        self._requeue(lease.wake, retry_at or self.clock())
+
+
+@dataclass(slots=True)
+class StaticCredentialProvider:
+    """A credential provider that always returns the same credential.
+
+    Attributes:
+        auth_mode: How the credential authenticates.
+        secret: The credential, or None for Bedrock.
+    """
+
+    auth_mode: AuthMode
+    secret: Secret | None = None
+
+    async def resolve(self) -> Secret | None:
+        """Return the credential.
+
+        Returns:
+            The configured credential.
+        """
+        return self.secret
+
+
+class ScriptedRuntime:
+    """A runtime that returns scripted results and records the SDK env of each turn."""
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        credentials: CredentialProvider,
+        results: Sequence[TurnResult] = (),
+        threshold_tokens: int = 185_000,
+    ) -> None:
+        """Create a runtime.
+
+        Args:
+            config: The runtime configuration.
+            credentials: Where the credential comes from.
+            results: The results to return, in order. Once they run out, turns complete.
+            threshold_tokens: The autocompact threshold to report from preflight.
+        """
+        self.config = config
+        self.credentials = credentials
+        self.results = list(results)
+        self.threshold_tokens = threshold_tokens
+        self.envs: list[SdkEnv] = []
+        self.turns: list[tuple[Wake, SessionRef | None]] = []
+
+    async def preflight(self) -> RuntimeStatus:
+        """Report the configured auth mode and threshold.
+
+        Returns:
+            The runtime status.
+        """
+        return RuntimeStatus(
+            auth_mode=self.config.auth_mode, autocompact_threshold_tokens=self.threshold_tokens
+        )
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Build the turn's SDK env and return the next scripted result.
+
+        Args:
+            wake: The wake that triggered the turn.
+            session: The session to resume, if any.
+
+        Returns:
+            The next scripted result, or a completed turn with no cost.
+        """
+        self.envs.append(self.config.sdk_env(await self.credentials.resolve()))
+        self.turns.append((wake, session))
+        if self.results:
+            return self.results.pop(0)
+        return TurnResult(
+            agent_id=wake.agent_id, outcome=TurnOutcome.COMPLETED, session=session, cost_micro_usd=0
+        )
+
+
+class InMemoryBudget:
+    """A budget over a `DailyLedger`, with idempotent settlement."""
+
+    def __init__(self, cap_micro_usd: int) -> None:
+        """Create a budget.
+
+        Args:
+            cap_micro_usd: The daily cap, in millionths of a US dollar.
+        """
+        self.ledger = DailyLedger(cap_micro_usd=cap_micro_usd)
+        self.settled: set[str] = set()
+        self._ids = itertools.count(1)
+
+    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
+        """Hold an amount if it fits.
+
+        Args:
+            agent_id: The agent the turn is for.
+            micro_usd: The amount to hold.
+
+        Returns:
+            The reservation, or None if it does not fit.
+        """
+        if not self.ledger.try_reserve(micro_usd):
+            return None
+        return Reservation(
+            reservation_id=f"r{next(self._ids)}", agent_id=agent_id, micro_usd=micro_usd
+        )
+
+    async def settle(self, reservation: Reservation, spent_micro_usd: int) -> None:
+        """Settle a reservation once.
+
+        Args:
+            reservation: The reservation to settle.
+            spent_micro_usd: The amount actually spent.
+        """
+        if reservation.reservation_id in self.settled:
+            return
+        self.ledger.settle(reservation.micro_usd, spent_micro_usd)
+        self.settled.add(reservation.reservation_id)
+
+    async def remaining_micro_usd(self) -> int:
+        """Return what remains of the cap.
+
+        Returns:
+            The remaining amount.
+        """
+        return self.ledger.remaining_micro_usd

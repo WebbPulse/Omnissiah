@@ -27,6 +27,7 @@ dev = [
     { include-group = "lint" },
 ]
 test = [
+    "anyio>=4.6",
     "hypothesis>=6.120",
     "pytest>=8.3",
 ]
