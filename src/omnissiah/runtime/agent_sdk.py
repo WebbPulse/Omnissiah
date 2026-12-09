@@ -557,6 +557,7 @@ class AgentSdkRuntime:
             mcp_servers={} if toolset is None else {SERVER_NAME: toolset.server()},
             allowed_tools=[] if toolset is None else toolset.allowed_tools,
             **guarded_options(guard, self._max_turns),
+            max_budget_usd=profile.limits.max_budget_usd,
         )
         state = _TurnState()
         client = self._client_factory(options)

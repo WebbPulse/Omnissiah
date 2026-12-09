@@ -10,13 +10,16 @@ The private key comes from any `PrivateKeySource`: `FilePrivateKey` reads a PEM 
 local mode, and any `CredentialProvider` (a keychain or Secrets Manager) satisfies the
 protocol too, so local and cloud modes share this code path and differ only in the
 source. The key and every token stay wrapped in `Secret`, which redacts itself from
-reprs, logs and tracebacks.
+reprs, logs and tracebacks. Given a `Redactor`, the App also registers the key, each of
+its lines and every token it mints, so none of them can surface in text it publishes.
+`FilePrivateKey` refuses a key file that its group or other users can access.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
+import stat
 from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -34,6 +37,7 @@ from omnissiah.adapters.github._payload import (
     get_str,
 )
 from omnissiah.core.models import Secret
+from omnissiah.observability.redaction import Redactor
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +47,7 @@ GITHUB_API_VERSION = "2022-11-28"
 JWT_LIFETIME = timedelta(minutes=9)
 JWT_BACKDATE = timedelta(seconds=60)
 REFRESH_MARGIN = timedelta(minutes=5)
+SHARED_MODE_BITS = 0o077
 
 type PermissionLevel = Literal["read", "write", "admin"]
 type Clock = Callable[[], datetime]
@@ -87,13 +92,21 @@ class FilePrivateKey:
             The PEM-encoded private key, or None if the file is empty.
 
         Raises:
-            GitHubAuthError: If the file cannot be read.
+            GitHubAuthError: If the file cannot be read, or its group or other users can
+                access it.
         """
         try:
+            mode = await asyncio.to_thread(lambda: self.path.stat().st_mode)
             text = await asyncio.to_thread(self.path.read_text, encoding="utf-8")
         except OSError as error:
             msg = f"cannot read the GitHub App private key file: {error.strerror}"
             raise GitHubAuthError(msg) from None
+        if mode & SHARED_MODE_BITS:
+            msg = (
+                f"the GitHub App private key file {self.path} is accessible by group or "
+                f"others (mode {stat.S_IMODE(mode):04o}); run `chmod 600 {self.path}`"
+            )
+            raise GitHubAuthError(msg)
         text = text.strip()
         return Secret(text) if text else None
 
@@ -177,7 +190,7 @@ def _utc_now() -> datetime:
 class GitHubAppAuth:
     """Mints and caches installation tokens for one GitHub App."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         app_id: str,
         private_key: PrivateKeySource,
@@ -185,6 +198,7 @@ class GitHubAppAuth:
         client: httpx.AsyncClient,
         api_url: str = GITHUB_API_URL,
         clock: Clock = _utc_now,
+        redactor: Redactor | None = None,
     ) -> None:
         """Configure the App.
 
@@ -194,12 +208,15 @@ class GitHubAppAuth:
             client: The HTTP client to call GitHub with.
             api_url: The GitHub REST API root, for GitHub Enterprise Server.
             clock: The current time, for tests.
+            redactor: Where to register the private key and every minted token, so
+                they are masked wherever text leaves the process.
         """
         self._app_id = app_id
         self._private_key = private_key
         self._client = client
         self._api_url = api_url.rstrip("/")
         self._clock = clock
+        self._redactor = Redactor() if redactor is None else redactor
         self._installations: dict[str, int] = {}
         self._tokens: dict[_CacheKey, InstallationToken] = {}
         self._lock = asyncio.Lock()
@@ -217,6 +234,9 @@ class GitHubAppAuth:
         if key is None:
             msg = "no GitHub App private key is configured"
             raise GitHubAuthError(msg)
+        pem = key.reveal()
+        self._redactor.add(pem)
+        self._redactor.extend(line.strip() for line in pem.splitlines() if "-----" not in line)
         now = self._clock()
         claims = {
             "iat": int((now - JWT_BACKDATE).timestamp()),
@@ -228,6 +248,7 @@ class GitHubAppAuth:
         except (ValueError, TypeError, jwt.PyJWTError):
             msg = "the GitHub App private key is not a valid RSA PEM key"
             raise GitHubAuthError(msg) from None
+        self._redactor.add(encoded)
         return Secret(encoded)
 
     async def installation_token(
@@ -308,8 +329,10 @@ class GitHubAppAuth:
             msg = f"GitHub refused an installation token for {repo.full_name}"
             raise GitHubAuthError(msg, status_code=response.status_code)
         payload = as_object(response.json(), "installation token")
+        token = get_str(payload, "token")
+        self._redactor.add(token)
         return InstallationToken(
-            token=Secret(get_str(payload, "token")),
+            token=Secret(token),
             expires_at=get_datetime(payload, "expires_at"),
             repo=repo,
         )

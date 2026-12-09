@@ -31,6 +31,41 @@ query Issues($filter: IssueFilter, $after: String) {{
 }}
 """
 
+UPDATED_ISSUES: Final = f"""
+query UpdatedIssues($since: DateTimeOrDuration!, $after: String) {{
+  issues(
+    first: {PAGE_SIZE}
+    after: $after
+    orderBy: updatedAt
+    filter: {{ updatedAt: {{ gte: $since }} }}
+  ) {{
+    nodes {{ {_ISSUE_FIELDS} updatedAt }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
+VIEWER_PROFILE: Final = f"query Viewer {{ viewer {{ {_USER_FIELDS} url }} }}"
+
+_SESSION_OWNER: Final = "agentSession { appUser { id } }"
+
+NEW_COMMENTS: Final = f"""
+query NewComments($since: DateTimeOrDuration!, $after: String) {{
+  comments(first: {PAGE_SIZE}, after: $after, filter: {{ createdAt: {{ gte: $since }} }}) {{
+    nodes {{
+      id body createdAt
+      parent {{ id {_SESSION_OWNER} }}
+      user {{ {_USER_FIELDS} }}
+      botActor {{ id name }}
+      externalUser {{ id displayName }}
+      {_SESSION_OWNER}
+      issue {{ {_ISSUE_FIELDS} }}
+    }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
 ISSUE_COMMENTS: Final = f"""
 query IssueComments($id: String!, $after: String) {{
   issue(id: $id) {{

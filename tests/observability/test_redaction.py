@@ -2,7 +2,14 @@
 
 import pytest
 
-from omnissiah.observability import REDACTED, Redactor, is_sensitive_name, redact, redact_text
+from omnissiah.observability import (
+    REDACTED,
+    Redactor,
+    is_sensitive_name,
+    redact,
+    redact_text,
+    redact_tokens,
+)
 
 SECRETS = [
     "ghp_" + "a" * 36,
@@ -13,6 +20,9 @@ SECRETS = [
     "xoxb-" + "1234567890-abcdef",
     "AKIA" + "ABCDEFGHIJKLMNOP",
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlLXZhbHVl",
+    "wpk_" + "Zm9vYmFy-_" * 4 + "abc",
+    "lin_api_" + "a1B2c3D4e5" * 4,
+    "lin_oauth_" + "F6g7H8i9J0" * 4,
 ]
 
 
@@ -156,3 +166,31 @@ def test_known_values_are_masked_inside_nested_structures() -> None:
     assert redact({"note": ["x shapeless-secret-value"]}, known=known) == {
         "note": [f"x {REDACTED}"]
     }
+
+
+@pytest.mark.parametrize("secret", SECRETS)
+def test_published_text_loses_every_token_shape(secret: str) -> None:
+    """Text bound for a tracker or forge loses each distinctive token shape."""
+    assert redact_tokens(f"see {secret} here") == f"see {REDACTED} here"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The token is refreshed before it expires.",
+        "Set api_key = os.environ['KEY'] in settings.py",
+        "Authorization: Bearer is sent on every call",
+        "lin_api_short wpk_short",
+        "commit 3f2a9c1e8b7d6f5a4c3b2a1908f7e6d5c4b3a291",
+    ],
+)
+def test_published_text_keeps_prose_and_code_that_mention_credentials(text: str) -> None:
+    """Words like token or api_key, short look-alikes and commit hashes are left intact."""
+    assert redact_tokens(text) == text
+
+
+def test_published_text_loses_known_values_of_any_shape() -> None:
+    """A registered value is masked in published text whatever it looks like."""
+    assert redact_tokens("value plain-secret-1", Redactor(["plain-secret-1"])) == (
+        f"value {REDACTED}"
+    )

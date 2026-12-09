@@ -25,12 +25,7 @@ from omnissiah.adapters.standupless import (
     StanduplessAPIError,
     StanduplessConfig,
 )
-from omnissiah.adapters.standupless.poller import (
-    ADVICE_MARKER,
-    SIGNOFF_MARKER,
-    StanduplessPoller,
-    standupless_poll_loop,
-)
+from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import (
     Actor,
     ActorKind,
@@ -42,7 +37,7 @@ from omnissiah.core import (
     Secret,
     WakeReason,
 )
-from omnissiah.core.events import event_key
+from omnissiah.core.events import ADVICE_MARKER, SIGNOFF_MARKER, event_key
 from tests.fakes import InMemoryLockQueue, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:

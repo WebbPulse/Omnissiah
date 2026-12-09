@@ -2,11 +2,15 @@
 
 Two passes run over every value: field names that name a credential have their whole
 value replaced, and free text has known secret shapes (bearer and basic credentials,
-GitHub, Anthropic, AWS and Slack tokens, JWTs, PEM private keys, `token=` style pairs)
-masked in place. A `Redactor` adds a third pass for exact values the process knows
-are secret, such as tokens it minted, whatever their shape. Redaction is deliberately
-over-eager: a false positive costs a log reader a little context, a false negative
-leaks a credential.
+GitHub, Anthropic, AWS, Slack, Standupless and Linear tokens, JWTs, PEM private keys,
+`token=` style pairs) masked in place. A `Redactor` adds a third pass for exact values
+the process knows are secret, such as tokens it minted, whatever their shape. Redaction
+of logs is deliberately over-eager: a false positive costs a log reader a little context,
+a false negative leaks a credential.
+
+Text published for people, such as a pull request body, goes through `redact_tokens`
+instead: the exact values and the distinctive token shapes only, so prose and code that
+merely mention a token or a password are left intact.
 """
 
 from __future__ import annotations
@@ -27,19 +31,22 @@ _SENSITIVE_NAME: Final = re.compile(
 
 _CAMEL_BOUNDARY: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
-_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+_TOKEN_SHAPES: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
         re.DOTALL,
     ),
-    re.compile(r"(?i)\b(?:bearer|basic|token)\s+[A-Za-z0-9\-._~+/]+=*"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bsk-[A-Za-z0-9\-_]{16,}"),
     re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\beyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"),
+    re.compile(r"\bwpk_[A-Za-z0-9\-_]{32,}"),
+    re.compile(r"\blin_(?:api|oauth)_[A-Za-z0-9]{32,}"),
 )
+
+_CREDENTIAL_WORD: Final = re.compile(r"(?i)\b(?:bearer|basic|token)\s+[A-Za-z0-9\-._~+/]+=*")
 
 _ASSIGNMENT: Final = re.compile(
     r"(?i)(?P<name>\b[\w\-]*(?:authorization|token|secret|password|passwd|api[_\-]?key|"
@@ -114,6 +121,24 @@ def is_sensitive_name(name: str) -> bool:
     return _SENSITIVE_NAME.search(_CAMEL_BOUNDARY.sub("_", name)) is not None
 
 
+def redact_tokens(text: str, known: Redactor | None = None) -> str:
+    """Mask the exact known secrets and the distinctive token shapes in text.
+
+    Args:
+        text: Text to publish, such as a comment or a pull request body.
+        known: Exact secret values to mask, before the shape patterns run.
+
+    Returns:
+        The text with each match replaced by `[REDACTED]`. Words such as `token` or
+        `password`, and the values written after them, are left alone.
+    """
+    if known is not None:
+        text = known.scrub(text)
+    for pattern in _TOKEN_SHAPES:
+        text = pattern.sub(REDACTED, text)
+    return text
+
+
 def redact_text(text: str, known: Redactor | None = None) -> str:
     """Mask every known secret shape inside free text.
 
@@ -125,10 +150,7 @@ def redact_text(text: str, known: Redactor | None = None) -> str:
         The text with each match replaced by `[REDACTED]`. A `name=value` or
         `name: value` pair whose name is a credential keeps the name and loses the value.
     """
-    if known is not None:
-        text = known.scrub(text)
-    for pattern in _PATTERNS:
-        text = pattern.sub(REDACTED, text)
+    text = _CREDENTIAL_WORD.sub(REDACTED, redact_tokens(text, known))
     return _ASSIGNMENT.sub(rf"\g<name>\g<sep>{REDACTED}", text)
 
 

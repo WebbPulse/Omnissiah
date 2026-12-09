@@ -8,15 +8,15 @@ from omnissiah.adapters.linear import queries
 from omnissiah.adapters.linear.client import LinearError, LinearNotFoundError
 from omnissiah.adapters.linear.nodes import (
     actor_from_node,
+    comment_from_node,
     issue_from_node,
-    optional_actor,
+    scope_filter,
     state_category,
 )
 from omnissiah.adapters.linear.parse import (
     connection_next_cursor,
     connection_nodes,
     field_bool,
-    field_datetime,
     field_float,
     field_object,
     field_optional_object,
@@ -26,7 +26,6 @@ from omnissiah.adapters.linear.parse import (
 from omnissiah.core.models import (
     ActivityKind,
     Actor,
-    ActorKind,
     AgentSessionRef,
     Comment,
     Document,
@@ -43,7 +42,6 @@ if TYPE_CHECKING:
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.core.models import AgentActivity, Scope
 
-CLOSED_STATE_TYPES: Final = ("completed", "canceled")
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
@@ -114,7 +112,7 @@ class LinearTracker:
             Every issue in the scope whose state is neither completed nor canceled.
         """
         nodes = await self._paginate(
-            "Issues", queries.ISSUES, {"filter": _scope_filter(scope)}, _root, "issues"
+            "Issues", queries.ISSUES, {"filter": scope_filter(scope)}, _root, "issues"
         )
         issues = [self._issue(node) for node in nodes]
         return [issue for issue in issues if scope.contains(issue)]
@@ -134,7 +132,7 @@ class LinearTracker:
         nodes = await self._paginate(
             "IssueComments", queries.ISSUE_COMMENTS, {"id": key}, _issue_of(key), "comments"
         )
-        comments = [_comment(key, node) for node in nodes]
+        comments = [comment_from_node(key, node) for node in nodes]
         return sorted(comments, key=lambda comment: comment.created_at)
 
     async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
@@ -158,7 +156,7 @@ class LinearTracker:
             "CommentCreate", queries.COMMENT_CREATE, {"input": comment_input}
         )
         payload = _succeeded("commentCreate", data)
-        return _comment(key, field_object(payload, "comment"))
+        return comment_from_node(key, field_object(payload, "comment"))
 
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first workflow state in a category.
@@ -525,68 +523,6 @@ def _issue_of(key: IssueKey) -> Locate:
         A function that returns the issue's object.
     """
     return _child("issue", key)
-
-
-def _scope_filter(scope: Scope) -> dict[str, object]:
-    """Build the Linear issue filter for a scope's open issues.
-
-    Args:
-        scope: The scope to filter by.
-
-    Returns:
-        An `IssueFilter` value.
-    """
-    issue_filter: dict[str, object] = {"state": {"type": {"nin": list(CLOSED_STATE_TYPES)}}}
-    if scope.team_keys:
-        issue_filter["team"] = {"key": {"in": sorted(scope.team_keys)}}
-    if scope.project_ids:
-        issue_filter["project"] = {"id": {"in": sorted(scope.project_ids)}}
-    if scope.labels:
-        issue_filter["labels"] = {"some": {"name": {"in": sorted(scope.labels)}}}
-    return issue_filter
-
-
-def _comment_author(node: Mapping[str, object]) -> Actor:
-    """Work out who wrote a comment.
-
-    Args:
-        node: The comment node.
-
-    Returns:
-        The user, else the integration bot, else the external user who wrote it.
-    """
-    user = optional_actor(node, "user")
-    if user is not None:
-        return user
-    bot = field_optional_object(node, "botActor")
-    if bot is not None:
-        name = field_optional_str(bot, "name") or "bot"
-        return Actor(actor_id=field_optional_str(bot, "id") or name, name=name, kind=ActorKind.APP)
-    external = field_optional_object(node, "externalUser")
-    if external is not None:
-        return Actor(actor_id=field_str(external, "id"), name=field_str(external, "displayName"))
-    return Actor(actor_id="unknown", name="unknown")
-
-
-def _comment(key: IssueKey, node: Mapping[str, object]) -> Comment:
-    """Convert a comment node.
-
-    Args:
-        key: The issue the comment is on.
-        node: The comment node.
-
-    Returns:
-        The comment.
-    """
-    parent = field_optional_object(node, "parent")
-    return Comment(
-        comment_id=field_str(node, "id"),
-        issue=key,
-        author=_comment_author(node),
-        body=field_str(node, "body"),
-        created_at=field_datetime(node, "createdAt"),
-        parent_id=None if parent is None else field_str(parent, "id"),
-    )
 
 
 def _scope_state(node: Mapping[str, object], *, closed: bool) -> TrackerScopeState:

@@ -8,10 +8,9 @@ identifiers alone, so a later webhook path produces the same keys:
 - `issue_entered_scope` when an open issue newly falls inside an agent's scope: it was
   created there, moved there by a team, project or label change, or reopened. Keyed by
   issue key, agent ID and the issue's `updated_at`.
-- `signoff_requested` or `advice_requested` for a comment carrying `SIGNOFF_MARKER` or
-  `ADVICE_MARKER`, `mention` for a comment that mentions Omnissiah's own actor, and
-  `comment` for any other comment. Each is keyed by comment ID. Omnissiah's own comments
-  are dropped, except requests, which one SME posts for another.
+- `signoff_requested`, `advice_requested`, `mention` or `comment` for a new comment, as
+  `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
+  own comments are dropped, except requests, which one SME posts for another.
 
 Every agent whose scope holds the issue gets its own copy of the event.
 
@@ -57,7 +56,7 @@ from omnissiah.adapters.standupless.tracker import (
     PAGE_LIMIT,
     StanduplessTracker,
 )
-from omnissiah.core.events import event_key
+from omnissiah.core.events import comment_reason, event_key
 from omnissiah.core.models import (
     Actor,
     AgentId,
@@ -77,8 +76,6 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import CredentialProvider, EventSource
     from omnissiah.core.models import Comment, Issue, Scope
 
-SIGNOFF_MARKER = "<!-- omnissiah:signoff-request -->"
-ADVICE_MARKER = "<!-- omnissiah:advice-request -->"
 SOURCE_PREFIX = "standupless:"
 CURSOR_VERSION = 1
 
@@ -391,7 +388,7 @@ def _comment_events(
         The change, or None for Omnissiah's own comment that is not a request.
     """
     comment, row = found
-    reason = _comment_reason(comment, strings(row, "mentions"), me)
+    reason = comment_reason(comment, strings(row, "mentions"), me)
     if reason is None:
         return None
     return _Pending(
@@ -404,28 +401,6 @@ def _comment_events(
         source=_source(entry.key),
         actor=comment.author,
     )
-
-
-def _comment_reason(comment: Comment, mentions: Sequence[str], me: Actor) -> WakeReason | None:
-    """Classify a comment.
-
-    Args:
-        comment: The comment.
-        mentions: The user IDs the comment mentions.
-        me: The actor Omnissiah acts as.
-
-    Returns:
-        Why the comment wakes agents, or None if it should not.
-    """
-    if SIGNOFF_MARKER in comment.body:
-        return WakeReason.SIGNOFF_REQUESTED
-    if ADVICE_MARKER in comment.body:
-        return WakeReason.ADVICE_REQUESTED
-    if comment.author.actor_id == me.actor_id:
-        return None
-    if me.actor_id in mentions:
-        return WakeReason.MENTION
-    return WakeReason.COMMENT
 
 
 def _new_comments(

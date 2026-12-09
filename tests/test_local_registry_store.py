@@ -6,18 +6,29 @@ import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
-from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import (
+    ChangeKind,
+    KillSwitchState,
+    PauseOrigin,
+    Sme,
+    SmeChange,
+    SmeStatus,
+)
 from omnissiah.local.registry_store import (
     DATABASE_NAME,
     SqliteRegistryStore,
     decode_sme,
     encode_sme,
 )
+
+if TYPE_CHECKING:
+    from omnissiah.core.interfaces import KillSwitch
 
 pytestmark = pytest.mark.anyio
 
@@ -99,4 +110,35 @@ async def test_store_opens_while_another_connection_creates_the_database(tmp_pat
         release.join()
         other.close()
     assert await store.list_smes() == []
+    store.close()
+
+
+async def test_kill_switch_survives_a_reopen_until_released(tmp_path: Path) -> None:
+    """An engaged kill switch is read back by a new connection, and released once."""
+    store: KillSwitch = SqliteRegistryStore(tmp_path)
+    assert await store.kill_switch() is None
+    engaged = await store.engage_kill_switch("runaway", NOW)
+    assert engaged == KillSwitchState(engaged_at=NOW, reason="runaway")
+    reopened = SqliteRegistryStore(tmp_path)
+    assert await reopened.kill_switch() == engaged
+    assert await reopened.release_kill_switch() == engaged
+    assert await reopened.release_kill_switch() is None
+    assert await store.kill_switch() is None
+    reopened.close()
+
+
+async def test_engaging_an_engaged_kill_switch_keeps_the_first(tmp_path: Path) -> None:
+    """A second engage keeps the first time and reason."""
+    store = SqliteRegistryStore(tmp_path)
+    first = await store.engage_kill_switch("first", NOW)
+    assert await store.engage_kill_switch("second", NOW.replace(hour=13)) == first
+    store.close()
+
+
+async def test_kill_switch_refuses_a_naive_time(tmp_path: Path) -> None:
+    """Engaging with a naive time raises and leaves the switch off."""
+    store = SqliteRegistryStore(tmp_path)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await store.engage_kill_switch("x", datetime(2026, 12, 8))  # noqa: DTZ001
+    assert await store.kill_switch() is None
     store.close()

@@ -8,16 +8,28 @@ from omnissiah.adapters.linear.parse import (
     LinearResponseError,
     connection_nodes,
     field_bool,
+    field_datetime,
     field_object,
     field_optional_object,
     field_optional_str,
     field_str,
 )
-from omnissiah.core.models import Actor, ActorKind, Issue, IssueKey, Status, StatusCategory
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    Comment,
+    Issue,
+    IssueKey,
+    Status,
+    StatusCategory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from omnissiah.core.models import Scope
+
+CLOSED_STATE_TYPES: Final = ("completed", "canceled")
 LINEAR_STATE_TYPES: Final[Mapping[str, StatusCategory]] = {
     "triage": StatusCategory.TRIAGE,
     "backlog": StatusCategory.BACKLOG,
@@ -102,4 +114,78 @@ def issue_from_node(node: Mapping[str, object]) -> Issue:
         labels=tuple(field_str(label, "name") for label in connection_nodes(node, "labels")),
         project_id=None if project is None else field_str(project, "id"),
         parent=None if parent is None else IssueKey(field_str(parent, "identifier")),
+    )
+
+
+def is_open(issue: Issue) -> bool:
+    """Report whether an issue is neither completed nor canceled.
+
+    Args:
+        issue: The issue.
+
+    Returns:
+        True if the issue is still open.
+    """
+    return issue.status.category not in {StatusCategory.COMPLETED, StatusCategory.CANCELLED}
+
+
+def scope_filter(scope: Scope) -> dict[str, object]:
+    """Build the Linear issue filter for a scope's open issues.
+
+    Args:
+        scope: The scope to filter by.
+
+    Returns:
+        An `IssueFilter` value.
+    """
+    issue_filter: dict[str, object] = {"state": {"type": {"nin": list(CLOSED_STATE_TYPES)}}}
+    if scope.team_keys:
+        issue_filter["team"] = {"key": {"in": sorted(scope.team_keys)}}
+    if scope.project_ids:
+        issue_filter["project"] = {"id": {"in": sorted(scope.project_ids)}}
+    if scope.labels:
+        issue_filter["labels"] = {"some": {"name": {"in": sorted(scope.labels)}}}
+    return issue_filter
+
+
+def comment_author(node: Mapping[str, object]) -> Actor:
+    """Work out who wrote a comment.
+
+    Args:
+        node: The comment node.
+
+    Returns:
+        The user, else the integration bot, else the external user who wrote it.
+    """
+    user = optional_actor(node, "user")
+    if user is not None:
+        return user
+    bot = field_optional_object(node, "botActor")
+    if bot is not None:
+        name = field_optional_str(bot, "name") or "bot"
+        return Actor(actor_id=field_optional_str(bot, "id") or name, name=name, kind=ActorKind.APP)
+    external = field_optional_object(node, "externalUser")
+    if external is not None:
+        return Actor(actor_id=field_str(external, "id"), name=field_str(external, "displayName"))
+    return Actor(actor_id="unknown", name="unknown")
+
+
+def comment_from_node(key: IssueKey, node: Mapping[str, object]) -> Comment:
+    """Convert a comment node.
+
+    Args:
+        key: The issue the comment is on.
+        node: The comment node.
+
+    Returns:
+        The comment.
+    """
+    parent = field_optional_object(node, "parent")
+    return Comment(
+        comment_id=field_str(node, "id"),
+        issue=key,
+        author=comment_author(node),
+        body=field_str(node, "body"),
+        created_at=field_datetime(node, "createdAt"),
+        parent_id=None if parent is None else field_str(parent, "id"),
     )

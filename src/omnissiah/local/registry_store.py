@@ -1,7 +1,8 @@
 """A `RegistryStore` kept in one SQLite database, shared by `omnissiah up` and the CLI.
 
 The database lives at `<data_dir>/registry.sqlite3` in WAL mode, with one row per SME
-holding the entry as a JSON object.
+holding the entry as a JSON object, and at most one row for the global kill switch while
+it is engaged.
 
 Every write runs in one `BEGIN IMMEDIATE` transaction, so `omnissiah pause` in one process
 and a turn finishing in another never clobber each other's fields.
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
 from omnissiah.core.registry import (
+    KillSwitchState,
     PauseOrigin,
     Sme,
     SmeStatus,
@@ -41,6 +43,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS smes (
     agent_id TEXT PRIMARY KEY,
     body TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS kill_switch (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    engaged_at TEXT NOT NULL,
+    reason TEXT NOT NULL
 ) STRICT;
 """
 
@@ -173,8 +180,25 @@ def _require(connection: sqlite3.Connection, agent_id: AgentId) -> Sme:
     return sme
 
 
+def _read_kill_switch(connection: sqlite3.Connection) -> KillSwitchState | None:
+    """Read the kill switch's row.
+
+    Args:
+        connection: The open connection.
+
+    Returns:
+        The switch's state if it is engaged, or None.
+    """
+    row = connection.execute("SELECT engaged_at, reason FROM kill_switch").fetchone()
+    if row is None:
+        return None
+    return KillSwitchState(
+        engaged_at=datetime.fromisoformat(cast("str", row[0])), reason=cast("str", row[1])
+    )
+
+
 class SqliteRegistryStore:
-    """The SME registry in a SQLite database in the local data directory.
+    """The SME registry and the global kill switch in a SQLite database.
 
     Safe for concurrent use from many tasks and threads, and from several processes that
     share the data directory.
@@ -340,5 +364,69 @@ class SqliteRegistryStore:
             woken = with_wake(_require(connection, agent_id), at, session)
             _write(connection, woken)
             return woken
+
+        return await self._run(operation)
+
+    async def kill_switch(self) -> KillSwitchState | None:
+        """Read the global kill switch.
+
+        Returns:
+            The switch's state if it is engaged, or None if it is not.
+        """
+        return await self._run(_read_kill_switch)
+
+    async def engage_kill_switch(self, reason: str, at: datetime) -> KillSwitchState:
+        """Engage the global kill switch, keeping the first time and reason if engaged.
+
+        Args:
+            reason: Why, as the operator gave it.
+            at: When. Must be timezone-aware.
+
+        Returns:
+            The switch's state after the call.
+
+        Raises:
+            ValueError: If `at` is naive.
+        """
+        if at.tzinfo is None:
+            msg = "the kill switch's time must be timezone-aware"
+            raise ValueError(msg)
+
+        def operation(connection: sqlite3.Connection) -> KillSwitchState:
+            """Store the switch unless it is already engaged.
+
+            Args:
+                connection: The open connection.
+
+            Returns:
+                The stored state.
+            """
+            engaged = _read_kill_switch(connection)
+            if engaged is not None:
+                return engaged
+            connection.execute("INSERT INTO kill_switch VALUES (1, ?, ?)", (at.isoformat(), reason))
+            return KillSwitchState(engaged_at=at, reason=reason)
+
+        return await self._run(operation)
+
+    async def release_kill_switch(self) -> KillSwitchState | None:
+        """Release the global kill switch.
+
+        Returns:
+            The state it was released from, or None if it was not engaged.
+        """
+
+        def operation(connection: sqlite3.Connection) -> KillSwitchState | None:
+            """Delete the switch's row.
+
+            Args:
+                connection: The open connection.
+
+            Returns:
+                The deleted state, or None.
+            """
+            released = _read_kill_switch(connection)
+            connection.execute("DELETE FROM kill_switch")
+            return released
 
         return await self._run(operation)

@@ -407,3 +407,26 @@ def test_tracker_keychain_account_is_configurable(tmp_path: Path) -> None:
     credentials = resolve_credentials(config, {}, keychain)
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "custom-value"
+
+
+def test_check_refuses_a_key_file_others_can_read(tmp_path: Path) -> None:
+    """A GitHub key file its group or other users can read fails the start-up check."""
+    text = (
+        VALID + '\n[github]\napp_id = "42"\napp_slug = "omni-bot"\nprivate_key_file = "app.pem"\n'
+    )
+    config = load_config(_write(tmp_path, text), {})
+    key_file = tmp_path / "app.pem"
+    key_file.write_text("key")
+    key_file.chmod(0o644)
+    credentials = resolve_credentials(config, TRACKER_ENV, STORED)
+    problems = check(config, TRACKER_ENV, credentials)
+    expected = (
+        f"github.private_key_file: {key_file} is accessible by group or others "
+        f"(mode 0644); run `chmod 600 {key_file}`"
+    )
+    assert expected in problems
+    key_file.chmod(0o600)
+    assert not any(
+        problem.startswith("github.private_key_file")
+        for problem in check(config, TRACKER_ENV, credentials)
+    )

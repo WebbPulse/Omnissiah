@@ -13,11 +13,11 @@ before the registry was updated is still resumed.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Manifest, RepoRule, Scope
-from omnissiah.core.models import SessionRef
+from omnissiah.core.models import SessionRef, TurnLimits, capped, strictest_limits
 from omnissiah.core.prompt import LATEST_PROMPT_VERSION, PromptVersion, build_prompt, sme_role
 from omnissiah.core.registry import SmeStatus
 from omnissiah.core.sessions import latest_session
@@ -45,10 +45,12 @@ class TurnProfile:
     Attributes:
         model: The model identifier to run on, as the SDK expects it.
         system_prompt: The SME's system prompt.
+        limits: The hard ceilings the runtime stops the turn at.
     """
 
     model: str
     system_prompt: str
+    limits: TurnLimits = field(default_factory=TurnLimits)
 
 
 type ProfileResolver = Callable[[AgentId], Awaitable[TurnProfile]]
@@ -186,13 +188,15 @@ def sme_profile(sme: Sme, manifest: Manifest, *, model_prefix: str = "") -> Turn
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
 
     Returns:
-        The SME's model and system prompt.
+        The SME's model, system prompt, and the strictest turn limits of its scopes.
 
     Raises:
         KeyError: If one of the SME's scope ids is not in the manifest.
     """
     return TurnProfile(
-        model=f"{model_prefix}{sme.model.value}", system_prompt=sme_system_prompt(sme, manifest)
+        model=f"{model_prefix}{sme.model.value}",
+        system_prompt=sme_system_prompt(sme, manifest),
+        limits=strictest_limits(manifest.scope(i).turn_limits for i in sme.scope_ids),
     )
 
 
@@ -284,7 +288,7 @@ async def run_sme_turn(  # noqa: PLR0913
         clock: Returns the current, timezone-aware time.
 
     Returns:
-        The runtime's result.
+        The runtime's result, with a turn that failed at its limits reported as CAPPED.
 
     Raises:
         SmeUnavailableError: If the SME is paused or retired. Nothing was run.
@@ -301,4 +305,4 @@ async def run_sme_turn(  # noqa: PLR0913
     finally:
         await _finish_running(registry, agent_id)
     await registry.record_wake(agent_id, clock(), result.session)
-    return result
+    return capped(result)

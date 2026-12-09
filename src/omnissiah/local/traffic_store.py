@@ -1,8 +1,9 @@
 """A `TrafficStore` kept in one SQLite database, so traffic shaping outlives the process.
 
 The database lives at `<data_dir>/traffic.sqlite3` in WAL mode, with one row per agent:
-when its current burst started, and when its wakes within the rolling hour started, each
-as microseconds since the Unix epoch.
+when its current burst started, when its wakes within the rolling hour started, and when
+a turn of it last stopped at its per-turn limit, each as microseconds since the Unix
+epoch. A database from before the last column existed gains it on open.
 """
 
 from __future__ import annotations
@@ -31,14 +32,18 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS traffic (
     agent_id TEXT PRIMARY KEY,
     burst_started_at INTEGER,
-    recent_wakes TEXT NOT NULL
+    recent_wakes TEXT NOT NULL,
+    last_capped_at INTEGER
 ) STRICT;
 """
+ADD_LAST_CAPPED = "ALTER TABLE traffic ADD COLUMN last_capped_at INTEGER"
 UPSERT = """
-INSERT INTO traffic VALUES (?, ?, ?)
+INSERT INTO traffic (agent_id, burst_started_at, recent_wakes, last_capped_at)
+VALUES (?, ?, ?, ?)
 ON CONFLICT (agent_id) DO UPDATE SET
     burst_started_at = excluded.burst_started_at,
-    recent_wakes = excluded.recent_wakes
+    recent_wakes = excluded.recent_wakes,
+    last_capped_at = excluded.last_capped_at
 """
 
 
@@ -80,6 +85,9 @@ class SqliteTrafficStore:
         self._lock = threading.Lock()
         self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
+        columns = {row[1] for row in self._connection.execute("PRAGMA table_info(traffic)")}
+        if "last_capped_at" not in columns:
+            self._connection.execute(ADD_LAST_CAPPED)
 
     def close(self) -> None:
         """Close the database connection."""
@@ -108,28 +116,31 @@ class SqliteTrafficStore:
             The stored state, or a fresh `TrafficState` if none was saved.
         """
 
-        def operation(connection: sqlite3.Connection) -> tuple[int | None, str] | None:
+        def operation(connection: sqlite3.Connection) -> tuple[int | None, str, int | None] | None:
             """Read the agent's row.
 
             Args:
                 connection: The connection.
 
             Returns:
-                The burst start and the encoded wake starts, or None if there is no row.
+                The burst start, the encoded wake starts and the last capped turn, or None
+                if there is no row.
             """
             row = connection.execute(
-                "SELECT burst_started_at, recent_wakes FROM traffic WHERE agent_id = ?",
+                "SELECT burst_started_at, recent_wakes, last_capped_at FROM traffic"
+                " WHERE agent_id = ?",
                 (agent_id,),
             ).fetchone()
-            return cast("tuple[int | None, str] | None", row)
+            return cast("tuple[int | None, str, int | None] | None", row)
 
         row = await asyncio.to_thread(self._call, operation)
         if row is None:
             return TrafficState()
-        burst, wakes = row
+        burst, wakes, capped = row
         return TrafficState(
             burst_started_at=None if burst is None else _from_micros(burst),
             recent_wakes=tuple(_from_micros(int(t)) for t in cast("list[int]", json.loads(wakes))),
+            last_capped_at=None if capped is None else _from_micros(capped),
         )
 
     async def save(self, agent_id: AgentId, state: TrafficState) -> None:
@@ -140,10 +151,12 @@ class SqliteTrafficStore:
             state: The state.
         """
         burst = state.burst_started_at
+        capped = state.last_capped_at
         values = (
             agent_id,
             None if burst is None else _micros(burst),
             json.dumps([_micros(t) for t in state.recent_wakes]),
+            None if capped is None else _micros(capped),
         )
 
         def operation(connection: sqlite3.Connection) -> None:

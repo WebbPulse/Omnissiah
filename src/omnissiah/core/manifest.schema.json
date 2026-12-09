@@ -46,7 +46,8 @@
         },
         "autonomy": { "$ref": "#/$defs/autonomy" },
         "model": { "$ref": "#/$defs/model" },
-        "traffic": { "$ref": "#/$defs/traffic" }
+        "traffic": { "$ref": "#/$defs/traffic" },
+        "turn_limits": { "$ref": "#/$defs/turnLimits" }
       }
     },
     "scopeId": {
@@ -174,6 +175,28 @@
           "minimum": 1,
           "maximum": 3600,
           "default": 12
+        },
+        "min_rewake_seconds": {
+          "description": "The soonest after it is scheduled that a re-wake may run. A shorter request waits until then.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800,
+          "default": 600
+        }
+      }
+    },
+    "turnLimits": {
+      "title": "turn limits",
+      "description": "Hard ceilings on each of the scope's SME turns; the runtime stops a turn that reaches one. An SME serving several scopes takes the lowest.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_budget_usd": {
+          "description": "The most one turn may spend, in US dollars.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000,
+          "default": 5
         }
       }
     }

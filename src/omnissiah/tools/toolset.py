@@ -9,9 +9,18 @@ Each call is checked against the SME's autonomy first:
 - observe: read issues, comments, documents, pull requests, reviews and checks; comment on
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
-- propose: also move issues, attach links, create and push branches, open pull requests
+- propose: also move issues, attach links, create and push branches, spawn, message and
+  stop subagents, open pull requests
   and request reviews.
 - act: also merge its own pull requests once every check, and every required one, passed.
+
+Pushing a branch, opening a pull request, signing one off and merging one are held to
+scope ownership, as `omnissiah.tools.ownership` describes. A push or pull request may
+change only paths the SME's own scopes own, unless the SME declares it cross-scope; a
+path no scope owns is always refused. A sign-off needs one of the SME's scopes to own a
+changed path, and is recorded in the review for that scope and the pull request's head. A
+merge needs a recorded sign-off at the head from every other scope that owns a changed
+path. No model-written forge text may contain a sign-off record.
 
 Pushing a branch, opening a pull request and merging one also pass a verification gate.
 The tool finds the scopes that own the changed paths, runs their declared checks in the
@@ -24,6 +33,17 @@ Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refuse
 failed call returns an error result whose text is redacted, and no result ever carries a
 credential: the tracker, forge and git workspace hold those.
 
+Every tracker tool is confined to the SME's own issues and documents, as
+`ToolContext.issue_scope` and `ToolContext.document_scope` define them. A call naming an
+issue or project outside them is refused before anything is read or written. Sign-off and
+advice requests post on the issue under discussion, which must be in scope, and reach the
+other SME only through its wake.
+
+Every string argument of a write loses the secret values in `ToolContext.redactor` and
+the distinctive token shapes before the call is made, so nothing the process holds is
+published to the tracker or forge; the audit trail records how many were masked, never
+what. Refusal and failure messages are cleaned the same way.
+
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
 collected during the turn on `rewakes` and `requests`, and the caller enqueues them after
 the turn.
@@ -33,9 +53,9 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
@@ -46,6 +66,7 @@ from omnissiah.core.models import (
     AuditOutcome,
     ChecksState,
     Event,
+    Issue,
     IssueKey,
     MergeMethod,
     PullRequestDraft,
@@ -55,6 +76,11 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.registry import sme_id
 from omnissiah.core.rewake import wake_me_in
+from omnissiah.core.subagents import (
+    SubagentFinishedError,
+    SubagentSpec,
+    UnknownSubagentError,
+)
 from omnissiah.core.verification import (
     GateDecision,
     VerificationRecord,
@@ -62,7 +88,7 @@ from omnissiah.core.verification import (
     plan_checks,
     render_evidence,
 )
-from omnissiah.observability.redaction import redact_text
+from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
 from omnissiah.tools.arguments import (
     Arguments,
     choice,
@@ -75,18 +101,27 @@ from omnissiah.tools.arguments import (
     text,
 )
 from omnissiah.tools.builtins import BuiltinGuard, sme_policy
+from omnissiah.tools.ownership import (
+    SIGNOFF_TAG,
+    Ownership,
+    SignoffRecord,
+    approvals,
+    caller_scopes,
+    ownership,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from pathlib import Path
 
     from claude_agent_sdk import McpSdkServerConfig
 
     from omnissiah.core.interfaces import AuditSink
-    from omnissiah.core.manifest import VerificationCheck
+    from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.models import PullRequest
     from omnissiah.core.rewake import Rewake
-    from omnissiah.tools.context import RepoAccess, ToolContext
+    from omnissiah.core.subagents import SubagentPool
+    from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
 type ToolResult = dict[str, Any]
@@ -211,6 +246,11 @@ def _enum(description: str, values: list[str]) -> dict[str, object]:
     return {"type": "string", "enum": values, "description": description}
 
 
+CROSS_SCOPE: dict[str, object] = {
+    "type": "boolean",
+    "description": "True if the change deliberately touches paths other scopes own; "
+    "each of those scopes must then sign it off before it merges",
+}
 REPO = _string("The repository, as owner/name")
 NUMBER: dict[str, object] = {
     "type": "integer",
@@ -218,6 +258,7 @@ NUMBER: dict[str, object] = {
     "description": "The pull request number",
 }
 ISSUE = _string("The issue key, such as OMNI-12")
+SUBAGENT = _string("The subagent's name, as you spawned it")
 BODY = _string("The text, as Markdown")
 
 
@@ -233,17 +274,85 @@ def _target(arguments: Arguments) -> str:
     return " ".join(str(arguments[key]) for key in TARGET_KEYS if key in arguments)
 
 
-def _shadow_detail(arguments: Arguments) -> str:
+def _shadow_detail(arguments: Arguments, known: Redactor) -> str:
     """Describe a shadowed call for the audit trail.
 
     Args:
         arguments: The call's arguments.
+        known: The secret values to mask.
 
     Returns:
         The arguments as sorted JSON, redacted and cut to `SHADOW_DETAIL_LIMIT` characters.
     """
-    rendered = redact_text(json.dumps(arguments, sort_keys=True, default=str))
+    rendered = redact_text(json.dumps(arguments, sort_keys=True, default=str), known)
     return rendered[:SHADOW_DETAIL_LIMIT]
+
+
+def _markers(value: object) -> int:
+    """Count the redaction markers in a value.
+
+    Args:
+        value: Any JSON-shaped value.
+
+    Returns:
+        How many times `[REDACTED]` appears in its JSON rendering.
+    """
+    return json.dumps(value, default=str).count(REDACTED)
+
+
+def _scrub_value(value: object, known: Redactor) -> object:
+    """Mask secrets in every string inside an argument value.
+
+    Args:
+        value: A JSON-shaped argument value.
+        known: The secret values to mask.
+
+    Returns:
+        A copy with each string passed through `redact_tokens`; lists and mappings are
+        walked, anything else is returned unchanged.
+    """
+    if isinstance(value, str):
+        return redact_tokens(value, known)
+    if isinstance(value, list):
+        return [_scrub_value(item, known) for item in cast("list[object]", value)]
+    if isinstance(value, dict):
+        items = cast("dict[object, object]", value)
+        return {key: _scrub_value(item, known) for key, item in items.items()}
+    return value
+
+
+def _scrub(arguments: Arguments, known: Redactor) -> tuple[Arguments, int]:
+    """Mask secrets in every string argument of a write.
+
+    Each string, at any depth, loses the registered secret values and then the
+    distinctive token shapes, so nothing the process holds reaches the tracker or forge.
+
+    Args:
+        arguments: The model's arguments.
+        known: The secret values to mask.
+
+    Returns:
+        The cleaned arguments and how many secrets were masked.
+    """
+    cleaned = {name: _scrub_value(value, known) for name, value in arguments.items()}
+    return cleaned, _markers(cleaned) - _markers(dict(arguments))
+
+
+def _duration(delay: timedelta) -> str:
+    """Write a delay the way `wake_me_in` durations are written.
+
+    Args:
+        delay: The delay.
+
+    Returns:
+        Whole hours as `2h`, whole minutes as `10m`, anything else in seconds as `90s`.
+    """
+    seconds = int(delay.total_seconds())
+    if seconds and seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds and seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
 
 
 def _result(output: str) -> ToolResult:
@@ -268,6 +377,39 @@ def _error(message: str) -> ToolResult:
         The MCP result, marked as an error.
     """
     return {"content": [{"type": "text", "text": message}], "is_error": True}
+
+
+def _forge_text(arguments: Arguments, name: str) -> str:
+    """Read model-written text bound for the forge.
+
+    Args:
+        arguments: The call's arguments.
+        name: The argument's name.
+
+    Returns:
+        The text.
+
+    Raises:
+        ToolDeniedError: If the text carries a sign-off record's tag, which only
+            `sign_off` may write.
+    """
+    value = text(arguments, name)
+    if SIGNOFF_TAG in value:
+        msg = f"{name} may not contain {SIGNOFF_TAG!r}; only sign_off writes sign-off records"
+        raise ToolDeniedError(msg)
+    return value
+
+
+def _ids(values: Iterable[str]) -> str:
+    """List names for a message.
+
+    Args:
+        values: The names.
+
+    Returns:
+        The names, sorted, each in backticks and comma-separated.
+    """
+    return ", ".join(f"`{value}`" for value in sorted(values))
 
 
 def worktree_path(root: Path, branch: str) -> Path:
@@ -466,8 +608,14 @@ class SmeToolset:
             )
             await self._record(spec, AuditOutcome.DENIED, arguments, detail)
             return _error(f"denied: {detail}")
+        known = self._context.redactor
+        redactions = 0
+        if spec.writes:
+            arguments, redactions = _scrub(arguments, known)
         if spec.writes and self._context.shadowed:
-            await self._record(spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments))
+            await self._record(
+                spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments, known)
+            )
             return _result(
                 f"shadow: {spec.name} was recorded, not performed. This SME runs in shadow "
                 "autonomy, so nothing reaches the tracker, forge or repository."
@@ -475,14 +623,15 @@ class SmeToolset:
         try:
             output = await spec.run(arguments)
         except ToolDeniedError as denial:
-            detail = redact_text(str(denial))
+            detail = redact_text(str(denial), known)
             await self._record(spec, AuditOutcome.DENIED, arguments, detail)
             return _error(f"denied: {detail}")
         except Exception as error:  # noqa: BLE001
-            detail = redact_text(f"{type(error).__name__}: {error}")
+            detail = redact_text(f"{type(error).__name__}: {error}", known)
             await self._record(spec, AuditOutcome.FAILED, arguments, detail)
             return _error(f"failed: {detail}")
-        await self._record(spec, AuditOutcome.DONE, arguments, "")
+        detail = f"redacted {redactions} secret(s) from the arguments" if redactions else ""
+        await self._record(spec, AuditOutcome.DONE, arguments, detail)
         return _result(output)
 
     def _define(self) -> tuple[_Tool, ...]:
@@ -652,6 +801,7 @@ class SmeToolset:
                             "description": "The open pull request this branch updates, if any",
                         },
                         "issue": _string("The issue the work is for, to post the evidence on"),
+                        "cross_scope": CROSS_SCOPE,
                     },
                     "repo",
                     "branch",
@@ -659,6 +809,54 @@ class SmeToolset:
                 ),
                 propose,
                 self._push_branch,
+            ),
+            _Tool(
+                "spawn_subagent",
+                "Start a subagent on one task in its own worktree and branch. It runs in "
+                "the background, at most a few at once; you are woken when it finishes. "
+                "When it reports done, its branch has passed your scope's checks: push it "
+                "with push_branch and open its pull request.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "name": _string("A short name, unique among your subagents, like omni-12"),
+                        "task": _string("The whole task: the issue, what to change, and why"),
+                        "base": _string("The branch to cut from, if not the default base"),
+                    },
+                    "repo",
+                    "name",
+                    "task",
+                ),
+                propose,
+                self._spawn_subagent,
+            ),
+            _Tool(
+                "message_subagent",
+                "Send a running subagent more instructions. It takes them in as it works.",
+                _schema(
+                    {"repo": REPO, "name": SUBAGENT, "message": _string("The instructions")},
+                    "repo",
+                    "name",
+                    "message",
+                ),
+                propose,
+                self._message_subagent,
+            ),
+            _Tool(
+                "list_subagents",
+                "Read the status, branch, last reply and gate result of each of your "
+                "subagents in a repository.",
+                _schema({"repo": REPO}, "repo"),
+                observe,
+                self._list_subagents,
+                writes=False,
+            ),
+            _Tool(
+                "stop_subagent",
+                "Stop a subagent. Its worktree is removed and its branch kept.",
+                _schema({"repo": REPO, "name": SUBAGENT}, "repo", "name"),
+                propose,
+                self._stop_subagent,
             ),
             _Tool(
                 "open_pull_request",
@@ -674,6 +872,7 @@ class SmeToolset:
                         "head": _string("The branch the changes come from"),
                         "base": _string("The branch to merge into"),
                         "draft": {"type": "boolean", "description": "Open as a draft"},
+                        "cross_scope": CROSS_SCOPE,
                     },
                     "repo",
                     "issue",
@@ -709,7 +908,8 @@ class SmeToolset:
             _Tool(
                 "merge_pull_request",
                 "Merge your own pull request at its current head, once every check has passed "
-                "on the forge and the required checks pass again in its branch's worktree.",
+                "on the forge, the required checks pass again in its branch's worktree, and "
+                "every other scope that owns a changed path has signed off that head.",
                 _schema(
                     {
                         "repo": REPO,
@@ -762,7 +962,9 @@ class SmeToolset:
             _Tool(
                 "wake_me_in",
                 "Ask to be woken again later, such as to check on CI. The duration is "
-                "like 30m, 2h, 1d or 1h30m, from 1 minute to 7 days.",
+                "like 30m, 2h, 1d or 1h30m, up to 7 days. A re-wake runs no sooner than "
+                f"{_duration(self._context.rewake_floor)} from now; a shorter request "
+                "waits until then, and the reply gives the time it will run.",
                 _schema(
                     {
                         "duration": _string("How long from now"),
@@ -777,6 +979,38 @@ class SmeToolset:
             ),
         )
 
+    async def _issue(self, key: IssueKey) -> Issue:
+        """Fetch an issue the SME may touch.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue.
+
+        Raises:
+            ToolDeniedError: If the issue is outside the SME's tracker scope.
+        """
+        issue = await self._context.tracker.get_issue(key)
+        scope = self._context.issue_scope
+        if scope is None or not scope.contains(issue):
+            msg = f"issue {key} is outside this SME's tracker scope"
+            raise ToolDeniedError(msg)
+        return issue
+
+    async def _issue_key(self, arguments: Arguments) -> IssueKey:
+        """Read the `issue` argument and check the SME may touch it.
+
+        Args:
+            arguments: The call's arguments, with `issue`.
+
+        Returns:
+            The issue's key.
+        """
+        key = IssueKey(text(arguments, "issue"))
+        await self._issue(key)
+        return key
+
     async def _get_issue(self, arguments: Arguments) -> str:
         """Read an issue.
 
@@ -786,7 +1020,7 @@ class SmeToolset:
         Returns:
             The issue.
         """
-        return render(await self._context.tracker.get_issue(IssueKey(text(arguments, "issue"))))
+        return render(await self._issue(IssueKey(text(arguments, "issue"))))
 
     async def _list_comments(self, arguments: Arguments) -> str:
         """Read an issue's comments.
@@ -797,7 +1031,7 @@ class SmeToolset:
         Returns:
             The comments, oldest first.
         """
-        key = IssueKey(text(arguments, "issue"))
+        key = await self._issue_key(arguments)
         return render(await self._context.tracker.list_comments(key))
 
     async def _comment_on_issue(self, arguments: Arguments) -> str:
@@ -810,7 +1044,7 @@ class SmeToolset:
             The posted comment.
         """
         comment = await self._context.tracker.comment(
-            IssueKey(text(arguments, "issue")),
+            await self._issue_key(arguments),
             text(arguments, "body"),
             parent_id=optional_text(arguments, "parent_id"),
         )
@@ -826,7 +1060,7 @@ class SmeToolset:
             The issue after the move.
         """
         issue = await self._context.tracker.set_status(
-            IssueKey(text(arguments, "issue")), choice(arguments, "category", StatusCategory)
+            await self._issue_key(arguments), choice(arguments, "category", StatusCategory)
         )
         return render(issue)
 
@@ -839,7 +1073,7 @@ class SmeToolset:
         Returns:
             A confirmation.
         """
-        key = IssueKey(text(arguments, "issue"))
+        key = await self._issue_key(arguments)
         await self._context.tracker.attach_link(
             key, text(arguments, "url"), text(arguments, "title")
         )
@@ -853,8 +1087,15 @@ class SmeToolset:
 
         Returns:
             The documents, with their content.
+
+        Raises:
+            ToolDeniedError: If the project is outside the SME's tracker scope.
         """
-        return render(await self._context.tracker.list_documents(text(arguments, "project_id")))
+        project_id = text(arguments, "project_id")
+        if project_id not in self._context.document_scope:
+            msg = f"project {project_id} is outside this SME's tracker scope"
+            raise ToolDeniedError(msg)
+        return render(await self._context.tracker.list_documents(project_id))
 
     def _repo(self, arguments: Arguments) -> RepoAccess:
         """Look up the repository a call names.
@@ -937,7 +1178,7 @@ class SmeToolset:
         """
         access = self._repo(arguments)
         number = integer(arguments, "number")
-        await access.forge.comment_on_pull_request(number, text(arguments, "body"))
+        await access.forge.comment_on_pull_request(number, _forge_text(arguments, "body"))
         return render({"commented": number})
 
     async def _review_pull_request(self, arguments: Arguments) -> str:
@@ -951,25 +1192,49 @@ class SmeToolset:
         """
         access = self._repo(arguments)
         review = await access.forge.submit_review(
-            integer(arguments, "number"), text(arguments, "body"), event="COMMENT"
+            integer(arguments, "number"), _forge_text(arguments, "body"), event="COMMENT"
         )
         return render(review)
 
     async def _sign_off(self, arguments: Arguments) -> str:
-        """Give or withhold sign-off as a review.
+        """Give or withhold sign-off as a review that carries a sign-off record.
+
+        The record names the SME's scopes that own a changed path and the pull request's
+        head. The forge refuses an approval or change request on a pull request its own
+        identity opened, so there the verdict is a comment review and lives only in the
+        record.
 
         Args:
             arguments: `repo`, `number`, `approve` and `body`.
 
         Returns:
             The review.
+
+        Raises:
+            ToolDeniedError: If none of the SME's scopes owns a path the pull request
+                changes.
         """
-        access = self._repo(arguments)
+        access, pull_request = await self._pull_request(arguments)
         approve = flag(arguments, "approve", default=False)
+        body = _forge_text(arguments, "body")
+        repo = text(arguments, "repo")
+        files = await access.forge.list_files(pull_request.number)
+        split = ownership(self._context.manifest, repo, files, self._scopes)
+        if not split.own:
+            msg = (
+                f"scopes {_ids(scope.id for scope in self._scopes)} own none of the paths "
+                f"pull request #{pull_request.number} changes in {repo}"
+            )
+            raise ToolDeniedError(msg)
+        record = SignoffRecord(
+            scopes=tuple(sorted(split.own)), sha=pull_request.head_sha, approve=approve
+        )
+        own_pull_request = pull_request.author.actor_id == access.identity.actor_id
+        event: ReviewVerdict = "APPROVE" if approve else "REQUEST_CHANGES"
         review = await access.forge.submit_review(
-            integer(arguments, "number"),
-            text(arguments, "body"),
-            event="APPROVE" if approve else "REQUEST_CHANGES",
+            pull_request.number,
+            f"{body.rstrip()}\n\n{record.render()}",
+            event="COMMENT" if own_pull_request else event,
         )
         return render(review)
 
@@ -1006,11 +1271,16 @@ class SmeToolset:
         access = self._repo(arguments)
         repo = text(arguments, "repo")
         branch = text(arguments, "branch")
-        path = worktree_path(access.worktrees, branch)
+        issue = optional_text(arguments, "issue")
+        if issue is not None:
+            await self._issue(IssueKey(issue))
+        path = self._worktree(access, branch)
         try:
             sha = await access.workspace.commit(path, text(arguments, "message"))
         except ValueError:
             sha = await access.workspace.head(path)
+        paths = await access.workspace.changed_paths(path, None)
+        split = self._claim(repo, paths, cross_scope=flag(arguments, "cross_scope", default=False))
         verified = await self._verify(
             "push_branch",
             _Change(
@@ -1021,16 +1291,23 @@ class SmeToolset:
                 worktree_sha=sha,
                 head_sha=sha,
             ),
+            paths,
         )
         await access.workspace.push(path, branch)
         evidence = verified.evidence
         if evidence is not None:
             if "number" in arguments:
                 await access.forge.comment_on_pull_request(integer(arguments, "number"), evidence)
-            issue = optional_text(arguments, "issue")
             if issue is not None:
                 await self._context.tracker.comment(IssueKey(issue), evidence)
-        return render({"branch": branch, "sha": sha, "evidence": evidence})
+        return render(
+            {
+                "branch": branch,
+                "sha": sha,
+                "evidence": evidence,
+                "signoffs_needed": sorted(split.others),
+            }
+        )
 
     async def _open_pull_request(self, arguments: Arguments) -> str:
         """Verify a branch's worktree, then open a pull request carrying the evidence.
@@ -1044,15 +1321,19 @@ class SmeToolset:
 
         Raises:
             ToolDeniedError: If the body with the evidence appended is too long for the
-                forge.
+                forge, or the branch changes paths the SME may not change.
         """
         access = self._repo(arguments)
         repo = text(arguments, "repo")
-        issue = IssueKey(text(arguments, "issue"))
+        issue = await self._issue_key(arguments)
         head = text(arguments, "head")
         base = text(arguments, "base")
-        path = worktree_path(access.worktrees, head)
+        title = _forge_text(arguments, "title")
+        body = _forge_text(arguments, "body")
+        path = self._worktree(access, head)
         sha = await access.workspace.head(path)
+        paths = await access.workspace.changed_paths(path, base)
+        split = self._claim(repo, paths, cross_scope=flag(arguments, "cross_scope", default=False))
         verified = await self._verify(
             "open_pull_request",
             _Change(
@@ -1063,8 +1344,8 @@ class SmeToolset:
                 worktree_sha=sha,
                 head_sha=sha,
             ),
+            paths,
         )
-        body = text(arguments, "body")
         evidence = verified.evidence
         if evidence is not None:
             body = f"{body.rstrip()}\n\n{evidence}"
@@ -1076,7 +1357,7 @@ class SmeToolset:
             raise ToolDeniedError(msg)
         opened = await access.forge.open_pull_request(
             PullRequestDraft(
-                title=text(arguments, "title"),
+                title=title,
                 body=body,
                 head_ref=head,
                 base_ref=base,
@@ -1085,7 +1366,7 @@ class SmeToolset:
         )
         if evidence is not None:
             await self._context.tracker.comment(issue, evidence)
-        return render(opened)
+        return render({"pull_request": opened, "signoffs_needed": sorted(split.others)})
 
     async def _request_review(self, arguments: Arguments) -> str:
         """Ask people to review a pull request.
@@ -1112,15 +1393,17 @@ class SmeToolset:
             The merged pull request's number and the commit merged.
 
         Raises:
-            ToolDeniedError: If the pull request is not the SME's own, a check has not
-                passed, a required check is missing, or the verification gate is closed
-                for the pull request's head.
+            ToolDeniedError: If the pull request is not the SME's own, it changes a path no
+                scope owns, another owning scope has not signed off its head, a check has
+                not passed, a required check is missing, or the verification gate is
+                closed for the pull request's head.
         """
         access, pull_request = await self._pull_request(arguments)
         method = choice(arguments, "method", MergeMethod)
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
             raise ToolDeniedError(msg)
+        await self._require_signoffs(text(arguments, "repo"), access, pull_request)
         checks = await access.forge.list_checks(pull_request.head_sha)
         state = combine_checks(checks)
         if state is not ChecksState.SUCCESS:
@@ -1130,7 +1413,7 @@ class SmeToolset:
         if missing:
             msg = f"required checks have not run: {', '.join(sorted(missing))}"
             raise ToolDeniedError(msg)
-        path = worktree_path(access.worktrees, pull_request.head_ref)
+        path = self._worktree(access, pull_request.head_ref)
         await self._verify(
             "merge_pull_request",
             _Change(
@@ -1141,13 +1424,76 @@ class SmeToolset:
                 worktree_sha=await access.workspace.head(path),
                 head_sha=pull_request.head_sha,
             ),
+            await access.workspace.changed_paths(path, pull_request.base_ref),
         )
         await access.forge.merge(
             pull_request.number, method=method, expected_head_sha=pull_request.head_sha
         )
         return render({"merged": pull_request.number, "sha": pull_request.head_sha})
 
-    async def _verify(self, action: str, change: _Change) -> _Verified:
+    @property
+    def _scopes(self) -> tuple[Scope, ...]:
+        """The manifest scopes this SME acts for."""
+        return caller_scopes(self._context.manifest, self._context.agent_id)
+
+    def _claim(self, repo: str, paths: Sequence[str], *, cross_scope: bool) -> Ownership:
+        """Check that the SME may change every path a change touches.
+
+        Args:
+            repo: The repository as `owner/name`.
+            paths: The changed paths.
+            cross_scope: Whether the SME declared the change cross-scope.
+
+        Returns:
+            How the paths divide among the scopes.
+
+        Raises:
+            ToolDeniedError: If a path has no owning scope, or, unless the change is
+                cross-scope, a path is owned only by other scopes.
+        """
+        split = ownership(self._context.manifest, repo, paths, self._scopes)
+        if split.unowned:
+            msg = f"no scope owns {_ids(split.unowned)} in {repo}; add it to the manifest first"
+            raise ToolDeniedError(msg)
+        if split.foreign and not cross_scope:
+            msg = (
+                f"{_ids(split.foreign)} in {repo} belong to scopes {_ids(split.others)}, not "
+                "this SME's; set cross_scope to change them and ask those scopes to sign off"
+            )
+            raise ToolDeniedError(msg)
+        return split
+
+    async def _require_signoffs(
+        self, repo: str, access: RepoAccess, pull_request: PullRequest
+    ) -> None:
+        """Check that every other owning scope signed off a pull request's head.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            pull_request: The pull request to merge.
+
+        Raises:
+            ToolDeniedError: If it changes a path no scope owns, or another scope that owns
+                a changed path has no standing sign-off at its head.
+        """
+        files = await access.forge.list_files(pull_request.number)
+        split = ownership(self._context.manifest, repo, files, self._scopes)
+        if split.unowned:
+            msg = f"no scope owns {_ids(split.unowned)} in {repo}"
+            raise ToolDeniedError(msg)
+        if not split.others:
+            return
+        reviews = await access.forge.list_reviews(pull_request.number)
+        missing = split.others - approvals(reviews, access.identity, pull_request.head_sha)
+        if missing:
+            msg = (
+                f"scopes {_ids(missing)} own paths pull request #{pull_request.number} "
+                f"changes and have not signed off {pull_request.head_sha}"
+            )
+            raise ToolDeniedError(msg)
+
+    async def _verify(self, action: str, change: _Change, paths: Sequence[str]) -> _Verified:
         """Run the checks a change requires and pass it through the verification gate.
 
         The checks run only when the worktree is at `head_sha`; otherwise the gate closes
@@ -1157,6 +1503,7 @@ class SmeToolset:
         Args:
             action: The tool that asked, for the audit trail.
             change: The change to verify.
+            paths: The paths the change touches.
 
         Returns:
             The evidence and the open gate's decision.
@@ -1165,7 +1512,6 @@ class SmeToolset:
             ToolDeniedError: If the gate is closed, listing its problems and the evidence.
         """
         repo, head_sha = change.repo, change.head_sha
-        paths = await change.access.workspace.changed_paths(change.worktree, change.base)
         manifest = self._context.manifest
         scopes = manifest.owners(repo, paths)
         plan = plan_checks(manifest, scopes, repo)
@@ -1190,7 +1536,7 @@ class SmeToolset:
                 outcome=AuditOutcome.DONE if decision.allowed else AuditOutcome.DENIED,
                 at=self._clock(),
                 target=f"{repo} {head_sha}",
-                detail=redact_text(detail),
+                detail=redact_text(detail, self._context.redactor),
                 shadow=self._context.shadowed,
             )
         )
@@ -1249,7 +1595,8 @@ class SmeToolset:
             The posted comment and the SME it wakes.
 
         Raises:
-            ToolDeniedError: If the scope is unknown or is the SME's own.
+            ToolDeniedError: If the scope is unknown or is the SME's own, or the issue is
+                outside the SME's tracker scope.
         """
         scope_id = text(arguments, "scope")
         try:
@@ -1261,7 +1608,7 @@ class SmeToolset:
         if target == self._context.agent_id:
             msg = f"scope {scope_id!r} belongs to this SME"
             raise ToolDeniedError(msg)
-        key = IssueKey(text(arguments, "issue"))
+        key = await self._issue_key(arguments)
         lines = [f"**{route.heading}** from `{self._context.agent_id}` to scope `{scope_id}`"]
         if pull_request is not None:
             lines.append(f"Pull request: {pull_request.url}")
@@ -1307,6 +1654,122 @@ class SmeToolset:
         """
         return await self._route(arguments, ADVICE, text(arguments, "question"), None)
 
+    def _worktree(self, access: RepoAccess, branch: str) -> Path:
+        """Find a branch's worktree: a subagent's, or the one create_branch made.
+
+        Args:
+            access: The repository's access.
+            branch: The branch.
+
+        Returns:
+            The worktree's directory.
+        """
+        pool = access.subagents
+        name = None if pool is None else pool.find_branch(branch)
+        if pool is not None and name is not None:
+            worktree = pool.report(name).worktree
+            if worktree is not None:
+                return worktree.path
+        return worktree_path(access.worktrees, branch)
+
+    def _pool(self, arguments: Arguments) -> tuple[str, SubagentPool]:
+        """Look up the subagent pool for the repository a call names.
+
+        Args:
+            arguments: The call's arguments, with `repo`.
+
+        Returns:
+            The repository as named, and its pool.
+
+        Raises:
+            ToolDeniedError: If the SME has no subagents in the repository.
+        """
+        pool = self._repo(arguments).subagents
+        repo = text(arguments, "repo")
+        if pool is None:
+            msg = f"no subagents are configured for {repo}"
+            raise ToolDeniedError(msg)
+        return repo, pool
+
+    async def _spawn_subagent(self, arguments: Arguments) -> str:
+        """Start a subagent, gated by the checks the SME's own scopes require.
+
+        Args:
+            arguments: `repo`, `name`, `task` and optionally `base`.
+
+        Returns:
+            The subagent's report.
+
+        Raises:
+            ToolDeniedError: If the name is taken or cannot name a worktree.
+        """
+        repo, pool = self._pool(arguments)
+        manifest = self._context.manifest
+        own = [
+            scope for scope in manifest.scopes if sme_id(scope.tracker) == self._context.agent_id
+        ]
+        spec = SubagentSpec(
+            name=text(arguments, "name"),
+            prompt=text(arguments, "task"),
+            base=optional_text(arguments, "base"),
+            checks=plan_checks(manifest, own, repo),
+        )
+        try:
+            report = pool.spawn(spec)
+        except ValueError as error:
+            raise ToolDeniedError(str(error)) from error
+        return render(report)
+
+    async def _message_subagent(self, arguments: Arguments) -> str:
+        """Send a subagent a message.
+
+        Args:
+            arguments: `repo`, `name` and `message`.
+
+        Returns:
+            The subagent's report.
+
+        Raises:
+            ToolDeniedError: If there is no such subagent, or it has finished.
+        """
+        _, pool = self._pool(arguments)
+        try:
+            report = await pool.message(text(arguments, "name"), text(arguments, "message"))
+        except (UnknownSubagentError, SubagentFinishedError) as error:
+            raise ToolDeniedError(str(error)) from error
+        return render(report)
+
+    async def _list_subagents(self, arguments: Arguments) -> str:
+        """List a repository's subagents.
+
+        Args:
+            arguments: `repo`.
+
+        Returns:
+            Every subagent's report.
+        """
+        _, pool = self._pool(arguments)
+        return render(pool.reports)
+
+    async def _stop_subagent(self, arguments: Arguments) -> str:
+        """Stop a subagent.
+
+        Args:
+            arguments: `repo` and `name`.
+
+        Returns:
+            The subagent's report.
+
+        Raises:
+            ToolDeniedError: If there is no such subagent.
+        """
+        _, pool = self._pool(arguments)
+        try:
+            report = await pool.stop(text(arguments, "name"))
+        except UnknownSubagentError as error:
+            raise ToolDeniedError(str(error)) from error
+        return render(report)
+
     async def _wake_me_in(self, arguments: Arguments) -> str:
         """Ask to be woken again later.
 
@@ -1314,13 +1777,17 @@ class SmeToolset:
             arguments: `duration` and `reason`.
 
         Returns:
-            When the SME will be woken.
+            When the SME will be woken, held to its re-wake floor.
         """
+        now = self._clock()
         rewake = wake_me_in(
             self._context.agent_id,
             parse_duration(text(arguments, "duration")),
             text(arguments, "reason"),
-            now=self._clock(),
+            now=now,
         )
+        floor = now + self._context.rewake_floor
+        if rewake.due_at < floor:
+            rewake = replace(rewake, due_at=floor)
         self._rewakes.append(rewake)
         return render({"due_at": rewake.due_at})

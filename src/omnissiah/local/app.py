@@ -969,15 +969,18 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         RegistrySyncPoller(tracker, store, manifest),
         *await build_pollers(poller_inputs, stack),
     ]
+    shaped = ShapedLockQueue(queue, shaper)
     return Supervisor(
-        queue=ShapedLockQueue(queue, shaper),
+        queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=FollowUpRuntime(inner, tools, queue),
+        runtime=FollowUpRuntime(inner, tools, shaped),
         project_key=local_project_key(workdir),
         pollers=pollers,
         config=inputs.supervisor_config,
         open_work=tracker_open_work(tracker, store),
+        on_capped=shaper.note_capped,
+        kill_switch=store,
     )
 
 

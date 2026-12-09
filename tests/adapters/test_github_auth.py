@@ -23,6 +23,7 @@ from omnissiah.adapters.github import (
     RepoRef,
 )
 from omnissiah.core.models import AuthMode, Secret
+from omnissiah.observability.redaction import Redactor
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -200,6 +201,21 @@ def _mint(
     )
 
 
+def _key_file(path: Path, text: str) -> Path:
+    """Write a key file readable only by its owner.
+
+    Args:
+        path: Where to write it.
+        text: The file's content.
+
+    Returns:
+        The path.
+    """
+    path.write_text(text)
+    path.chmod(0o600)
+    return path
+
+
 def _decode(token: str, key_pair: KeyPair) -> dict[str, object]:
     """Verify and decode an App JWT.
 
@@ -328,9 +344,9 @@ async def test_file_private_key_reads_the_current_file(key_pair: KeyPair, tmp_pa
     """`FilePrivateKey` reads the file on every resolve, so a rotated key is picked up."""
     path = tmp_path / "app.pem"
     source = FilePrivateKey(path)
-    path.write_text(key_pair.private_pem + "\n")
+    _key_file(path, key_pair.private_pem + "\n")
     first = await source.resolve()
-    path.write_text("rotated")
+    _key_file(path, "rotated")
     second = await source.resolve()
 
     assert first is not None
@@ -341,8 +357,7 @@ async def test_file_private_key_reads_the_current_file(key_pair: KeyPair, tmp_pa
 
 async def test_file_private_key_empty_or_missing(tmp_path: Path) -> None:
     """An empty key file resolves to None and a missing one raises `GitHubAuthError`."""
-    empty = tmp_path / "empty.pem"
-    empty.write_text("\n")
+    empty = _key_file(tmp_path / "empty.pem", "\n")
     assert await FilePrivateKey(empty).resolve() is None
     with pytest.raises(GitHubAuthError, match="cannot read"):
         await FilePrivateKey(tmp_path / "missing.pem").resolve()
@@ -352,10 +367,41 @@ async def test_app_signs_with_a_key_from_a_file(
     key_pair: KeyPair, tmp_path: Path, client: httpx.AsyncClient, clock: Clock
 ) -> None:
     """A file-backed key signs a JWT the public key verifies."""
-    path = tmp_path / "app.pem"
-    path.write_text(key_pair.private_pem)
+    path = _key_file(tmp_path / "app.pem", key_pair.private_pem)
     auth = GitHubAppAuth(APP_ID, FilePrivateKey(path), client=client, clock=clock)
     assert _decode((await auth.app_jwt()).reveal(), key_pair)["iss"] == APP_ID
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604])
+async def test_file_private_key_shared_with_others_is_refused(
+    key_pair: KeyPair, tmp_path: Path, mode: int
+) -> None:
+    """A key file its group or other users can read is refused without being read."""
+    path = _key_file(tmp_path / "app.pem", key_pair.private_pem)
+    path.chmod(mode)
+    with pytest.raises(GitHubAuthError, match="chmod 600") as raised:
+        await FilePrivateKey(path).resolve()
+    assert f"{mode:04o}" in str(raised.value)
+    assert key_pair.private_pem not in str(raised.value)
+
+
+async def test_the_key_and_every_minted_token_are_registered_for_redaction(
+    key_pair: KeyPair, router: respx.MockRouter, client: httpx.AsyncClient, clock: Clock
+) -> None:
+    """The PEM, each of its lines, the App JWT and each minted token are masked once used."""
+    redactor = Redactor()
+    provider: CredentialProvider = StaticKey(Secret(key_pair.private_pem))
+    auth = GitHubAppAuth(APP_ID, provider, client=client, clock=clock, redactor=redactor)
+    _install(router, REPO)
+    _mint(router, MINTED)
+    app_jwt = (await auth.app_jwt()).reveal()
+    await auth.installation_token(REPO)
+    body_line = key_pair.private_pem.splitlines()[3]
+
+    leaked = f"pem {key_pair.private_pem} line {body_line} jwt {app_jwt} token {MINTED}"
+    scrubbed = redactor.scrub(leaked)
+
+    assert scrubbed == "pem [REDACTED] line [REDACTED] jwt [REDACTED] token [REDACTED]"
 
 
 async def test_httpx_auth_sends_the_installation_token(

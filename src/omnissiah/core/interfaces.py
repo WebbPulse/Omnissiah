@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         Wake,
     )
     from omnissiah.core.registry import (
+        KillSwitchState,
         Sme,
         SmeChange,
         SmeStatus,
@@ -689,6 +690,46 @@ class RegistryStore(Protocol):
         Raises:
             KeyError: If the registry has no such SME.
             ValueError: If `at` is naive, or `session` belongs to another agent.
+        """
+        ...
+
+
+class KillSwitch(Protocol):
+    """Durable storage for the global kill switch, read before every claim.
+
+    Local mode keeps it in the registry's SQLite database, so `omnissiah kill-switch on`
+    in one process stops a supervisor in another. Cloud mode keeps it in a parameter or
+    table that every dequeue reads. Either way it survives a restart.
+    """
+
+    async def kill_switch(self) -> KillSwitchState | None:
+        """Read the switch.
+
+        Returns:
+            The switch's state if it is engaged, or None if it is not.
+        """
+        ...
+
+    async def engage_kill_switch(self, reason: str, at: datetime) -> KillSwitchState:
+        """Engage the switch, keeping the original time and reason if already engaged.
+
+        Args:
+            reason: Why, as the operator gave it.
+            at: When. Must be timezone-aware.
+
+        Returns:
+            The switch's state after the call.
+
+        Raises:
+            ValueError: If `at` is naive.
+        """
+        ...
+
+    async def release_kill_switch(self) -> KillSwitchState | None:
+        """Release the switch.
+
+        Returns:
+            The state it was released from, or None if it was not engaged.
         """
         ...
 

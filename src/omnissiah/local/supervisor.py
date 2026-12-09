@@ -16,6 +16,11 @@ A turn's outcome decides what happens to its lease:
 - Completed: the lease is completed. If the account's usage limit warned during the
   turn, no new turns start until the limit resets. If the supervisor was given an
   `OpenWork` check and the SME still has open work, a default re-wake is scheduled.
+- Capped: the turn stopped at its per-turn spend or turn limit. It is logged as a
+  warning, the `on_capped` hook records it for `omnissiah status`, and the lease is
+  completed rather than retried, since a retry would spend the same budget again. A
+  default re-wake is scheduled as for a completed turn, so open work resumes later
+  within the hourly wake cap.
 - Rate limited: the wake is released to retry once the limit resets, and no new turns
   start until then, because the limit belongs to the whole account.
 - Auth failed: the wake is released, and no new turns start for `auth_retry`.
@@ -26,6 +31,15 @@ A turn's outcome decides what happens to its lease:
   the account's usage. The count is per SME, kept in memory, and resets when one of
   its turns completes.
 - The SME is paused or retired: the wake is released to retry after `unavailable_retry`.
+
+The global kill switch, when the supervisor is given one, stops every SME at once. It is
+read before every claim, so nothing is claimed while it is engaged, and every
+`kill_switch_interval` while turns run, so a turn already running is cancelled within
+that interval of the switch being engaged and its wake released to run again once the
+switch is released. Pollers keep running, so wakes keep queueing. The switch is durable:
+a supervisor that starts with it engaged claims nothing. Engage and release it with
+`omnissiah kill-switch on` and `off`; the oncall runbooks are the Standupless document
+"Omnissiah oncall runbooks" (01M9CVEE2BTJJPTCMA7628WXTM) under the OMNI team.
 
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
 new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
@@ -75,7 +89,8 @@ if TYPE_CHECKING:
         SessionStore,
         TurnResult,
     )
-    from omnissiah.core.interfaces import RegistryStore
+    from omnissiah.core.interfaces import KillSwitch, RegistryStore
+    from omnissiah.core.registry import KillSwitchState
     from omnissiah.core.turn import ProjectKeyResolver
 
 logger = logging.getLogger(__name__)
@@ -84,6 +99,7 @@ SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 type Sleep = Callable[[timedelta], Awaitable[None]]
 type Clock = Callable[[], datetime]
+type CappedHook = Callable[[AgentId], Awaitable[None]]
 
 
 class Poller(Protocol):
@@ -153,6 +169,8 @@ class SupervisorConfig:
         unavailable_retry: How long a paused or retired SME's wake waits before retrying.
         auth_retry: How long claims pause after the runtime fails to authenticate.
         rate_limit_jitter: Added to every usage-limit reset time before claims resume.
+        kill_switch_interval: How often the kill switch is read while turns run, which
+            bounds how long a running turn outlives the switch being engaged.
         holder: The name this process claims leases under.
     """
 
@@ -167,6 +185,7 @@ class SupervisorConfig:
     unavailable_retry: timedelta = timedelta(minutes=15)
     auth_retry: timedelta = timedelta(minutes=15)
     rate_limit_jitter: timedelta = timedelta(seconds=30)
+    kill_switch_interval: timedelta = timedelta(seconds=2)
     holder: str = field(default_factory=default_holder)
 
     def __post_init__(self) -> None:
@@ -191,6 +210,7 @@ class SupervisorConfig:
             "failure_retry": self.failure_retry,
             "unavailable_retry": self.unavailable_retry,
             "auth_retry": self.auth_retry,
+            "kill_switch_interval": self.kill_switch_interval,
         }
         for name, duration in durations.items():
             if duration <= timedelta(0):
@@ -258,6 +278,8 @@ class Supervisor:
         pollers: Sequence[Poller] = (),
         config: SupervisorConfig | None = None,
         open_work: OpenWork | None = None,
+        on_capped: CappedHook | None = None,
+        kill_switch: KillSwitch | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -274,6 +296,10 @@ class Supervisor:
             open_work: Reports whether an SME still has open work after a completed
                 turn, which earns it a default re-wake. None schedules no default
                 re-wakes.
+            on_capped: Records that an SME's turn stopped at its per-turn limits, or
+                None to only log it.
+            kill_switch: The global kill switch, read before every claim and while
+                turns run, or None to run without one.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -286,6 +312,9 @@ class Supervisor:
         self._config = SupervisorConfig() if config is None else config
         self._retry = self._config.retry_policy
         self._open_work = open_work
+        self._on_capped = on_capped
+        self._kill_switch = kill_switch
+        self._killed: KillSwitchState | None = None
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -297,6 +326,11 @@ class Supervisor:
     def paused_until(self) -> datetime | None:
         """When claims resume after a usage limit or auth failure, or None if not paused."""
         return self._paused_until
+
+    @property
+    def killed(self) -> KillSwitchState | None:
+        """The kill switch as last read, if it was engaged, or None."""
+        return self._killed
 
     def stop(self) -> None:
         """Ask the supervisor to shut down gracefully. Safe to call more than once."""
@@ -339,6 +373,8 @@ class Supervisor:
             },
         )
         pollers = [asyncio.create_task(self._poll_forever(poller)) for poller in self._pollers]
+        if self._kill_switch is not None:
+            pollers.append(asyncio.create_task(self._watch_kill_switch()))
         try:
             await self._dispatch()
         finally:
@@ -378,6 +414,9 @@ class Supervisor:
                     continue
                 logger.info("claims resumed")
                 self._paused_until = None
+            if await self._read_kill_switch() is not None:
+                await self._pause(self._config.kill_switch_interval)
+                continue
             if len(self._turns) >= self._config.max_concurrent_turns:
                 running = asyncio.wait(set(self._turns), return_when=asyncio.FIRST_COMPLETED)
                 await _first(running, self._stopping.wait())
@@ -389,6 +428,41 @@ class Supervisor:
             task = asyncio.create_task(self._handle(lease), name=f"turn:{lease.agent_id}")
             self._turns.add(task)
             task.add_done_callback(self._turns.discard)
+
+    async def _watch_kill_switch(self) -> None:
+        """Read the kill switch on its interval until a stop is requested."""
+        while not self._stopping.is_set():
+            await self._read_kill_switch()
+            await self._pause(self._config.kill_switch_interval)
+
+    async def _read_kill_switch(self) -> KillSwitchState | None:
+        """Read the kill switch, and cancel every running turn while it is engaged.
+
+        A failed read is logged and the last state read is kept.
+
+        Returns:
+            The switch's state if it is engaged, or None.
+        """
+        if self._kill_switch is None:
+            return None
+        try:
+            state = await self._kill_switch.kill_switch()
+        except Exception:
+            logger.exception("reading the kill switch failed")
+            return self._killed
+        if state is not None and self._killed is None:
+            logger.warning(
+                "kill switch engaged; claiming nothing and cancelling running turns",
+                extra={"reason": state.reason, "engaged_at": state.engaged_at.isoformat()},
+            )
+        elif state is None and self._killed is not None:
+            logger.info("kill switch released; claims resumed")
+        self._killed = state
+        if state is not None:
+            for task in self._turns:
+                if not task.cancelling():
+                    task.cancel()
+        return state
 
     async def _claim(self) -> Lease | None:
         """Claim the next wake, treating a queue failure as nothing claimable.
@@ -428,8 +502,8 @@ class Supervisor:
             lease: The lease on the wake.
 
         Raises:
-            asyncio.CancelledError: If the supervisor cancelled the turn at shutdown. The
-                lease was released first.
+            asyncio.CancelledError: If the supervisor cancelled the turn at shutdown or
+                for the kill switch. The lease was released first.
         """
         held = _Held(lease)
         with log_context(sme_id=lease.agent_id):
@@ -450,7 +524,8 @@ class Supervisor:
                 if held.lost:
                     return
                 await asyncio.wait({turn})
-                logger.warning("turn cancelled at shutdown; releasing its wake")
+                cause = "the kill switch" if self._killed is not None else "shutdown"
+                logger.warning("turn cancelled; releasing its wake", extra={"cause": cause})
                 await self._release(held, None)
                 raise
             except SmeUnavailableError as error:
@@ -531,6 +606,13 @@ class Supervisor:
                 if rate_limit is not None and not rate_limit.accepts_new_work:
                     self._pause_claims(self._resume_time(rate_limit, now), "usage limit warned")
                 await self._schedule_default_rewake(held.lease.agent_id)
+            case TurnOutcome.CAPPED:
+                agent_id = held.lease.agent_id
+                logger.warning("turn capped", extra={"notes": list(result.notes)})
+                self._failures.pop(agent_id, None)
+                await self._complete(held)
+                await self._record_capped(agent_id)
+                await self._schedule_default_rewake(agent_id)
             case TurnOutcome.RATE_LIMITED:
                 resume = self._resume_time(rate_limit, now)
                 await self._release(held, resume)
@@ -565,6 +647,19 @@ class Supervisor:
             return
         self._failures[agent_id] = failures
         await self._release(held, self._clock() + delay)
+
+    async def _record_capped(self, agent_id: AgentId) -> None:
+        """Record a capped turn through the hook, logging rather than raising if it fails.
+
+        Args:
+            agent_id: The SME whose turn was capped.
+        """
+        if self._on_capped is None:
+            return
+        try:
+            await self._on_capped(agent_id)
+        except Exception:
+            logger.exception("recording a capped turn failed")
 
     async def _schedule_default_rewake(self, agent_id: AgentId) -> None:
         """Schedule a default re-wake for an SME whose completed turn left open work.

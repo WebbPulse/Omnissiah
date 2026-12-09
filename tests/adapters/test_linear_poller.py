@@ -22,9 +22,10 @@ from omnissiah.adapters.linear import (
     linear_poll_loop,
     normalize,
 )
+from omnissiah.adapters.linear.normalize import LinearIssueUpdated, issue_entered
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
 from omnissiah.adapters.polling import CursorFile, PollLoop, PollTiming
-from omnissiah.core.events import event_key
+from omnissiah.core.events import ADVICE_MARKER, SIGNOFF_MARKER, event_key
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -60,8 +61,12 @@ SCOPES: Mapping[AgentId, Scope] = {
     OPS: Scope(labels=frozenset({"ops"})),
 }
 HUMAN = {"id": "user-1", "displayName": "Ada", "app": False}
+APP_URL = "https://linear.app/acme/profiles/omnissiah"
 
 type Json = dict[str, object]
+
+APP_VIEWER: Json = {"id": APP_ID, "displayName": "Omnissiah", "app": True, "url": APP_URL}
+APP_USER: Json = {"id": APP_ID, "displayName": "Omnissiah", "app": True}
 
 
 def _iso(at: datetime) -> str:
@@ -69,7 +74,13 @@ def _iso(at: datetime) -> str:
     return at.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _issue_node(key: str, labels: Sequence[str] = (), project: str | None = None) -> Json:
+def _issue_node(
+    key: str,
+    labels: Sequence[str] = (),
+    project: str | None = None,
+    *,
+    state: str = "unstarted",
+) -> Json:
     """Build a Linear issue node."""
     return {
         "id": f"uuid-{key}",
@@ -77,7 +88,7 @@ def _issue_node(key: str, labels: Sequence[str] = (), project: str | None = None
         "title": f"Title of {key}",
         "description": None,
         "url": f"https://linear.app/acme/issue/{key}",
-        "state": {"name": "Todo", "type": "unstarted"},
+        "state": {"name": state.title(), "type": state},
         "assignee": None,
         "delegate": None,
         "labels": {"nodes": [{"name": label} for label in labels]},
@@ -108,6 +119,8 @@ class FakeLinear:
     sessions: list[Json] = field(default_factory=list[Json])
     activities: list[Json] = field(default_factory=list[Json])
     issues: list[Json] = field(default_factory=list[Json])
+    comments: list[Json] = field(default_factory=list[Json])
+    viewer: Json = field(default_factory=lambda: dict(APP_VIEWER))
     operations: list[str] = field(default_factory=list[str])
     variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
     queued: list[httpx.Response] = field(default_factory=list[httpx.Response])
@@ -149,9 +162,53 @@ class FakeLinear:
             }
         )
 
-    def add_issue(self, key: str, *, project: str | None = None) -> None:
+    def add_issue(
+        self,
+        key: str,
+        *,
+        project: str | None = None,
+        labels: Sequence[str] = (),
+        updated_at: datetime = NOW - timedelta(days=1),
+    ) -> Json:
         """Store an open issue."""
-        self.issues.append(_issue_node(key, project=project))
+        node = {**_issue_node(key, labels, project), "updatedAt": _iso(updated_at)}
+        self.issues.append(node)
+        return node
+
+    def add_comment(  # noqa: PLR0913
+        self,
+        comment_id: str,
+        issue: Json | None,
+        created_at: datetime,
+        body: str = "A thought",
+        *,
+        user: Json | None = None,
+        session_app: str | None = None,
+        parent_session_app: str | None = None,
+    ) -> None:
+        """Store a comment, on an issue or not, maybe in an agent session's thread."""
+        self.comments.append(
+            {
+                "id": comment_id,
+                "body": body,
+                "createdAt": _iso(created_at),
+                "parent": (
+                    None
+                    if parent_session_app is None
+                    else {"id": "root", "agentSession": {"appUser": {"id": parent_session_app}}}
+                ),
+                "user": HUMAN if user is None else user,
+                "botActor": None,
+                "externalUser": None,
+                "agentSession": (None if session_app is None else {"appUser": {"id": session_app}}),
+                "issue": issue,
+            }
+        )
+
+    def change(self, node: Json, updated_at: datetime, **fields: object) -> None:
+        """Change an issue's fields and stamp its update time."""
+        node.update(fields)
+        node["updatedAt"] = _iso(updated_at)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         """Answer one GraphQL request."""
@@ -163,8 +220,7 @@ class FakeLinear:
         self.operations.append(operation)
         self.variables.append(variables)
         if operation == "Viewer":
-            viewer = {"id": APP_ID, "displayName": "Omnissiah", "app": True}
-            return httpx.Response(200, json={"data": {"viewer": viewer}})
+            return httpx.Response(200, json={"data": {"viewer": self.viewer}})
         if operation == "UpdatedAgentSessions":
             ordered = sorted(self.sessions, key=lambda s: _time(s, "updatedAt"), reverse=True)
             page = _page(ordered, variables.get("after"))
@@ -172,11 +228,17 @@ class FakeLinear:
         if operation == "Issues":
             page = _page(self.issues, variables.get("after"))
             return httpx.Response(200, json={"data": {"issues": page}})
-        assert operation == "PromptActivities"
+        streams = {
+            "UpdatedIssues": ("issues", self.issues, "updatedAt"),
+            "NewComments": ("comments", self.comments, "createdAt"),
+            "PromptActivities": ("agentActivities", self.activities, "createdAt"),
+        }
+        assert operation in streams
+        name, nodes, stamp = streams[operation]
         since = datetime.fromisoformat(field_str(variables, "since"))
-        matching = [a for a in self.activities if _time(a, "createdAt") >= since]
+        matching = [node for node in nodes if _time(node, stamp) >= since]
         page = _page(matching, variables.get("after"))
-        return httpx.Response(200, json={"data": {"agentActivities": page}})
+        return httpx.Response(200, json={"data": {name: page}})
 
     def count(self, operation: str) -> int:
         """Count the requests made for an operation."""
@@ -355,8 +417,9 @@ async def test_first_poll_starts_one_lookback_ago(
 
     page = await source.poll(None)
 
+    prompts = linear.variables[linear.operations.index("PromptActivities")]
     assert page.events == ()
-    assert linear.variables[-1]["since"] == (NOW - timedelta(hours=1)).isoformat()
+    assert prompts["since"] == (NOW - timedelta(hours=1)).isoformat()
 
 
 async def test_repolling_with_the_cursor_returns_nothing_twice(
@@ -412,12 +475,18 @@ async def test_updated_session_created_before_the_cursor_is_not_replayed(
 
 
 async def test_viewer_is_fetched_once(linear: FakeLinear, source: LinearEventSource) -> None:
-    """A steady-state poll costs two requests: one per stream."""
+    """A steady-state poll costs four requests: one per stream."""
     first = await source.poll(None)
+    linear.operations.clear()
     await source.poll(first.cursor)
 
-    assert linear.count("Viewer") == 1
-    assert len(linear.operations) == 5
+    assert linear.count("Viewer") == 0
+    assert linear.operations == [
+        "UpdatedAgentSessions",
+        "PromptActivities",
+        "NewComments",
+        "UpdatedIssues",
+    ]
 
 
 async def test_webhook_and_poll_of_the_same_change_coalesce_to_one_event(
@@ -447,7 +516,11 @@ async def test_webhook_and_poll_of_the_same_change_coalesce_to_one_event(
     [
         "not json",
         "[]",
-        '{"v": 2}',
+        '{"v": 3}',
+        (
+            '{"v": 2, "sessions": {"at": "2026-01-01T00:00:00+00:00", "ids": []}, '
+            '"prompts": {"at": "2026-01-01T00:00:00+00:00", "ids": []}}'
+        ),
         '{"v": 1, "sessions": {"at": "x", "ids": []}, "prompts": {"at": "x", "ids": []}}',
         '{"v": 1, "sessions": {"at": "2026-01-01T00:00:00+00:00", "ids": [1]}}',
     ],
@@ -660,7 +733,9 @@ async def test_loop_catches_up_a_newly_routed_project_once(
     assert first.subject == "Title of PLAT-1"
     assert first.occurred_at == clock.now
     assert first.source == LINEAR_SOURCE
-    assert linear.count("Issues") == 2
+    scope_reads = len(SCOPES) + 1
+    pages_per_read = 2
+    assert linear.count("Issues") == scope_reads * pages_per_read
 
 
 async def test_grown_scope_catches_up_only_the_issues_it_gained(
@@ -682,14 +757,16 @@ async def test_first_poll_records_scopes_without_a_catch_up(
     linear: FakeLinear, source: LinearEventSource
 ) -> None:
     """A fresh install routes from now on and does not wake every agent on every issue."""
-    linear.add_issue("ENG-1")
+    linear.add_issue("ENG-1", updated_at=NOW - timedelta(minutes=1))
 
     page = await source.poll(None)
 
     assert page.events == ()
-    assert linear.count("Issues") == 0
+    assert linear.count("Issues") == len(SCOPES)
+    assert linear.count("UpdatedIssues") == 0
     assert page.cursor is not None
     assert '"scopes"' in page.cursor
+    assert '"uuid-ENG-1"' in page.cursor
 
 
 async def test_cursor_from_before_scopes_were_recorded_is_upgraded_without_a_catch_up(
@@ -706,4 +783,371 @@ async def test_cursor_from_before_scopes_were_recorded_is_upgraded_without_a_cat
 
     assert upgraded.events == ()
     assert again.events == ()
-    assert linear.count("Issues") == 0
+    assert linear.count("Issues") == len(routing.scopes)
+
+
+def _entered_key(key: str, agent_id: AgentId, at: datetime) -> str:
+    """Build the key an issue entering a scope carries."""
+    return event_key(WakeReason.ISSUE_ENTERED_SCOPE, LINEAR_SOURCE, key, agent_id, at.isoformat())
+
+
+async def _settled(source: LinearEventSource, clock: ManualClock) -> str:
+    """Run the first poll and move the clock on, giving the cursor to poll from."""
+    first = await source.poll(None)
+    assert first.cursor is not None
+    clock.advance(timedelta(minutes=1))
+    return first.cursor
+
+
+async def test_issue_created_in_scope_wakes_its_agent_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A new issue inside a scope sends one `issue_entered_scope`, keyed by its update time."""
+    cursor = await _settled(source, clock)
+    created = NOW + timedelta(seconds=30)
+    linear.add_issue("ENG-9", updated_at=created)
+
+    page = await source.poll(cursor)
+    again = await source.poll(page.cursor)
+
+    assert len(page.events) == 1
+    event = page.events[0]
+    assert event.reason is WakeReason.ISSUE_ENTERED_SCOPE
+    assert event.agent_id == ENG
+    assert event.issue == IssueKey("ENG-9")
+    assert event.event_id == _entered_key("ENG-9", ENG, created)
+    assert event.occurred_at == created
+    assert event.subject == "Title of ENG-9"
+    assert event.source == LINEAR_SOURCE
+    assert again.events == ()
+
+
+async def test_issue_created_outside_every_scope_wakes_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """An issue no scope holds is read but sends nothing."""
+    cursor = await _settled(source, clock)
+    linear.add_issue("WEB-1", updated_at=NOW + timedelta(seconds=30))
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+async def test_issue_moved_into_scope_by_team_wakes_once_and_moving_out_does_not(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A team move that keeps the issue's UUID wakes the new team's agent, not the old one."""
+    node = linear.add_issue("WEB-1")
+    cursor = await _settled(source, clock)
+    moved = NOW + timedelta(seconds=10)
+    linear.change(node, moved, identifier="ENG-7")
+
+    into = await source.poll(cursor)
+    linear.change(node, moved + timedelta(seconds=10), identifier="WEB-2")
+    out = await source.poll(into.cursor)
+
+    assert [(e.agent_id, e.issue, e.event_id) for e in into.events] == [
+        (ENG, IssueKey("ENG-7"), _entered_key("ENG-7", ENG, moved))
+    ]
+    assert out.events == ()
+
+
+async def test_label_added_wakes_only_the_agent_it_brings_the_issue_to(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """An agent already holding the issue is not woken when another agent gains it."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    labelled = NOW + timedelta(seconds=10)
+    linear.change(node, labelled, labels={"nodes": [{"name": "ops"}]})
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.event_id) for e in page.events] == [
+        (OPS, _entered_key("ENG-1", OPS, labelled))
+    ]
+
+
+async def test_issue_moved_into_a_project_scope_wakes_its_agent(
+    linear: FakeLinear, source: LinearEventSource, routing: Routing, clock: ManualClock
+) -> None:
+    """A project change into an agent's project scope wakes it."""
+    routing.scopes[PLATFORM] = PLATFORM_SCOPE
+    node = linear.add_issue("WEB-1", project="project-web")
+    cursor = await _settled(source, clock)
+    linear.change(node, NOW + timedelta(seconds=10), project={"id": "project-platform"})
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.issue) for e in page.events] == [(PLATFORM, IssueKey("WEB-1"))]
+
+
+async def test_reopened_issue_wakes_its_agent_once_and_closing_does_not(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Closing releases an issue, so reopening it counts as entering the scope."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    closed_at = NOW + timedelta(seconds=10)
+    linear.change(node, closed_at, state={"name": "Done", "type": "completed"})
+    closed = await source.poll(cursor)
+    reopened_at = closed_at + timedelta(seconds=10)
+    linear.change(node, reopened_at, state={"name": "Todo", "type": "unstarted"})
+
+    reopened = await source.poll(closed.cursor)
+    again = await source.poll(reopened.cursor)
+
+    assert closed.events == ()
+    assert [e.event_id for e in reopened.events] == [_entered_key("ENG-1", ENG, reopened_at)]
+    assert again.events == ()
+
+
+async def test_edit_to_an_issue_already_in_scope_wakes_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A change that leaves an issue in the same scopes is not an entry."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.change(node, NOW + timedelta(seconds=10), title="Renamed")
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+async def test_upgraded_cursor_wakes_on_issues_created_after_it(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A cursor from before issue tracking learns who holds what, then tracks changes."""
+    mark: Json = {"at": (NOW - timedelta(minutes=5)).isoformat(), "ids": []}
+    legacy = json.dumps({"v": 1, "sessions": mark, "prompts": mark})
+    linear.add_issue("ENG-1")
+    upgraded = await source.poll(legacy)
+    clock.advance(timedelta(minutes=1))
+    linear.add_issue("ENG-2", updated_at=NOW + timedelta(seconds=30))
+
+    page = await source.poll(upgraded.cursor)
+
+    assert upgraded.events == ()
+    assert [e.issue for e in page.events] == [IssueKey("ENG-2")]
+
+
+async def test_issue_update_webhook_and_poll_share_a_key(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Normalizing a webhook-shaped issue create yields the poller's key."""
+    cursor = await _settled(source, clock)
+    created = NOW + timedelta(seconds=30)
+    linear.add_issue("ENG-9", updated_at=created)
+    polled = (await source.poll(cursor)).events
+    hooked = issue_entered(LinearIssueUpdated("uuid-ENG-9", _issue("ENG-9"), created), (), SCOPES)
+
+    assert [e.event_id for e in hooked] == [e.event_id for e in polled]
+
+
+def _comment_key(comment_id: str, reason: WakeReason = WakeReason.COMMENT) -> str:
+    """Build the key the poller gives a comment event."""
+    return event_key(reason, LINEAR_SOURCE, comment_id)
+
+
+async def test_comment_in_scope_wakes_each_holder_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A new comment wakes every agent whose scope holds the issue, keyed by comment ID."""
+    issue = linear.add_issue("ENG-1", labels=["ops"])
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30))
+
+    page = await source.poll(cursor)
+    again = await source.poll(page.cursor)
+
+    assert sorted((e.agent_id, e.reason, e.event_id) for e in page.events) == [
+        (ENG, WakeReason.COMMENT, _comment_key("comment-1")),
+        (OPS, WakeReason.COMMENT, _comment_key("comment-1")),
+    ]
+    assert {e.actor for e in page.events} == {Actor("user-1", "Ada", ActorKind.HUMAN)}
+    assert {e.issue for e in page.events} == {IssueKey("ENG-1")}
+    assert again.events == ()
+
+
+async def test_first_poll_does_not_catch_up_on_old_comments(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """Comments written before the first poll are history, even inside the lookback."""
+    issue = linear.add_issue("ENG-1")
+    linear.add_comment("comment-1", issue, NOW - timedelta(minutes=5))
+
+    page = await source.poll(None)
+
+    assert page.events == ()
+
+
+async def test_comment_linking_the_app_profile_is_a_mention(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Linear renders an @mention as a link to the profile, which marks a `mention`."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment(
+        "comment-1", issue, NOW + timedelta(seconds=30), f"Ask [@Omnissiah]({APP_URL})"
+    )
+
+    page = await source.poll(cursor)
+
+    assert [(e.reason, e.event_id) for e in page.events] == [
+        (WakeReason.MENTION, _comment_key("comment-1", WakeReason.MENTION))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("marker", "reason"),
+    [(SIGNOFF_MARKER, WakeReason.SIGNOFF_REQUESTED), (ADVICE_MARKER, WakeReason.ADVICE_REQUESTED)],
+)
+async def test_request_posted_by_the_app_wakes_the_scope(
+    linear: FakeLinear,
+    source: LinearEventSource,
+    clock: ManualClock,
+    marker: str,
+    reason: WakeReason,
+) -> None:
+    """One SME's sign-off or advice request, posted as the app, wakes the issue's holders."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment(
+        "comment-1", issue, NOW + timedelta(seconds=30), f"{marker} Please look", user=APP_USER
+    )
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.reason, e.event_id) for e in page.events] == [
+        (ENG, reason, _comment_key("comment-1", reason))
+    ]
+
+
+async def test_own_plain_comment_wakes_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """The app's ordinary comments do not wake its own agents."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30), user=APP_USER)
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+async def test_comments_outside_any_open_scoped_issue_wake_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Comments on closed issues, unscoped issues, or no issue at all are ignored."""
+    closed = linear.add_issue("ENG-1")
+    closed["state"] = {"name": "Done", "type": "completed"}
+    unscoped = linear.add_issue("WEB-1")
+    cursor = await _settled(source, clock)
+    at = NOW + timedelta(seconds=30)
+    linear.add_comment("comment-1", closed, at)
+    linear.add_comment("comment-2", unscoped, at)
+    linear.add_comment("comment-3", None, at)
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+@pytest.mark.parametrize(
+    ("session_app", "parent_session_app"),
+    [(APP_ID, None), (None, APP_ID)],
+)
+async def test_comment_in_the_apps_own_session_is_left_to_the_session_stream(
+    linear: FakeLinear,
+    source: LinearEventSource,
+    clock: ManualClock,
+    session_app: str | None,
+    parent_session_app: str | None,
+) -> None:
+    """The mention that opens a session, and replies in its thread, wake once, not twice."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment(
+        "comment-1",
+        issue,
+        NOW + timedelta(seconds=30),
+        session_app=session_app,
+        parent_session_app=parent_session_app,
+    )
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+async def test_comment_in_another_apps_session_still_wakes(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Only the app's own sessions are covered elsewhere; other agents' threads are comments."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30), session_app=OTHER_APP_ID)
+
+    page = await source.poll(cursor)
+
+    assert [e.event_id for e in page.events] == [_comment_key("comment-1")]
+
+
+async def test_api_key_mode_wakes_on_comments_and_mentions(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """With a personal API key there are no sessions, yet comments and mentions still wake."""
+    me_url = "https://linear.app/acme/profiles/bot"
+    me: Json = {"id": "user-bot", "displayName": "Bot", "app": False}
+    linear.viewer = {**me, "url": me_url}
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    at = NOW + timedelta(seconds=30)
+    linear.add_comment("comment-1", issue, at, "Plain")
+    linear.add_comment("comment-2", issue, at + timedelta(seconds=1), f"Hey [@Bot]({me_url})")
+    linear.add_comment("comment-3", issue, at + timedelta(seconds=2), "Mine", user=me)
+
+    page = await source.poll(cursor)
+
+    assert [(e.reason, e.event_id) for e in page.events] == [
+        (WakeReason.COMMENT, _comment_key("comment-1")),
+        (WakeReason.MENTION, _comment_key("comment-2", WakeReason.MENTION)),
+    ]
+
+
+async def test_cursor_from_before_comments_starts_the_stream_without_a_catch_up(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A version 2 cursor is upgraded: earlier comments are skipped, later ones wake."""
+    issue = linear.add_issue("ENG-1")
+    settled = await _settled(source, clock)
+    fields = json.loads(settled)
+    del fields["comments"]
+    fields["v"] = 2
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30))
+    upgraded = await source.poll(json.dumps(fields))
+    clock.advance(timedelta(minutes=1))
+    linear.add_comment("comment-2", issue, clock.now + timedelta(seconds=1))
+
+    page = await source.poll(upgraded.cursor)
+
+    assert upgraded.events == ()
+    assert [e.event_id for e in page.events] == [_comment_key("comment-2")]
+
+
+async def test_comment_webhook_and_poll_share_a_key(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A comment seen twice coalesces to one wake."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30))
+    first = (await source.poll(cursor)).events
+    replayed = (await source.poll(cursor)).events
+
+    wakes = coalesce([*first, *replayed])
+
+    assert [len(w.events) for w in wakes] == [1]

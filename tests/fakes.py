@@ -33,7 +33,7 @@ from omnissiah.core import (
     merged_not_before,
     unseen_entries,
 )
-from omnissiah.core.registry import merge_change, with_status, with_wake
+from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.core.worktrees import WorktreeEntry
@@ -393,6 +393,7 @@ class InMemoryForge:
         self.checks: dict[str, list[CheckRun]] = {}
         self.requested: dict[int, list[str]] = {}
         self.merges: list[tuple[int, MergeMethod]] = []
+        self.files: dict[int, tuple[str, ...]] = {}
         self._numbers = itertools.count(1)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
@@ -475,6 +476,18 @@ class InMemoryForge:
         """
         self._pull_request(number)
         return tuple(self.reviews.get(number, ()))
+
+    async def list_files(self, number: int) -> Sequence[str]:
+        """List the files a pull request changes, as set on `files`.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The files, or none if `files` has no entry for it.
+        """
+        self._pull_request(number)
+        return self.files.get(number, ())
 
     async def list_checks(self, sha: str) -> Sequence[CheckRun]:
         """List the check runs on a commit.
@@ -1146,6 +1159,52 @@ class InMemoryRegistryStore:
         """
         self.smes[agent_id] = with_wake(self.smes[agent_id], at, session)
         return self.smes[agent_id]
+
+
+class InMemoryKillSwitch:
+    """A global kill switch held in memory.
+
+    Attributes:
+        state: The switch's state while it is engaged, or None.
+        reads: How many times the switch was read.
+    """
+
+    def __init__(self) -> None:
+        """Start released."""
+        self.state: KillSwitchState | None = None
+        self.reads = 0
+
+    async def kill_switch(self) -> KillSwitchState | None:
+        """Read the switch.
+
+        Returns:
+            The state if it is engaged, or None.
+        """
+        self.reads += 1
+        return self.state
+
+    async def engage_kill_switch(self, reason: str, at: datetime) -> KillSwitchState:
+        """Engage the switch unless it is already engaged.
+
+        Args:
+            reason: Why.
+            at: When.
+
+        Returns:
+            The state after the call.
+        """
+        if self.state is None:
+            self.state = KillSwitchState(engaged_at=at, reason=reason)
+        return self.state
+
+    async def release_kill_switch(self) -> KillSwitchState | None:
+        """Release the switch.
+
+        Returns:
+            The state it was released from, or None.
+        """
+        released, self.state = self.state, None
+        return released
 
 
 class InMemoryWorktreeBackend:

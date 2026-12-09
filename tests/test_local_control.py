@@ -16,13 +16,22 @@ from omnissiah.core.manifest import (
     parse_manifest,
 )
 from omnissiah.core.models import AgentId, SessionRef, Wake, WakeReason
-from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import (
+    ChangeKind,
+    KillSwitchState,
+    PauseOrigin,
+    Sme,
+    SmeChange,
+    SmeStatus,
+)
+from omnissiah.core.traffic import TrafficState
 from omnissiah.local import control
 from omnissiah.local.app import local_workdir
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.traffic_store import SqliteTrafficStore
 from tests.fakes import ManualClock
 
 pytestmark = pytest.mark.anyio
@@ -224,6 +233,25 @@ async def test_format_rows_marks_overrides(
     assert any(CORE in line and "act*" in line for line in table)
 
 
+async def test_status_shows_when_an_smes_turn_was_last_capped(
+    tmp_path: Path, store: SqliteRegistryStore, queue: SqliteLockQueue, manifest: Manifest
+) -> None:
+    """A capped turn recorded in the traffic store shows in its own status column."""
+    traffic = SqliteTrafficStore(tmp_path / "traffic")
+    await traffic.save(CORE, TrafficState(last_capped_at=NOW - timedelta(minutes=3)))
+    rows = {
+        row.agent_id: row for row in await control.status_rows(store, queue, manifest, {}, traffic)
+    }
+    assert rows[CORE].last_capped == NOW - timedelta(minutes=3)
+    assert rows[WEB].last_capped is None
+    table = control.format_rows(list(rows.values()), NOW)
+    assert "LAST CAPPED" in table[0]
+    assert any(CORE in line and "3m ago" in line for line in table)
+    without = await control.status_rows(store, queue, manifest, {})
+    assert all(row.last_capped is None for row in without)
+    traffic.close()
+
+
 async def test_snapshot_reports_pending_and_held(
     store: SqliteRegistryStore, queue: SqliteLockQueue, clock: ManualClock
 ) -> None:
@@ -270,3 +298,12 @@ async def test_format_rows_names_why_an_sme_is_paused(
     resumed = control.format_rows(await control.status_rows(registry, queue, manifest, {}), NOW)
     assert any(WEB in line and "dormant" in line for line in resumed)
     registry.close()
+
+
+def test_kill_switch_line_names_when_and_why() -> None:
+    """An engaged switch shows how long ago and why; a released one shows off."""
+    state = KillSwitchState(engaged_at=NOW - timedelta(minutes=3), reason="runaway")
+    line = control.kill_switch_line(state, NOW)
+    assert line.startswith("KILL SWITCH ON since 3m ago: runaway.")
+    assert "no reason given" in control.kill_switch_line(KillSwitchState(NOW, ""), NOW)
+    assert control.kill_switch_line(None, NOW) == "kill switch: off"

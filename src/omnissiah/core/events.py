@@ -30,6 +30,12 @@ poller and by a notifications feed, so mentions share the comment key family and
 per number, so `ci_failed` and `ci_passed`, and `pr_merged` and `pr_closed`, stay separate
 families: the reason is part of the key.
 
+Every tracker poller classifies a new comment the same way, through `comment_reason`: a
+comment carrying `SIGNOFF_MARKER` or `ADVICE_MARKER` is a `signoff_requested` or
+`advice_requested`, even when Omnissiah posted it, since one SME posts it for another;
+any other comment by Omnissiah's own actor is dropped; a comment mentioning that actor is
+a `mention`; and anything else is a `comment`.
+
 Events and wakes cross process boundaries through SQLite rows and SQS messages as a JSON
 envelope, `{"version": 1, "type": "event" | "wake", "body": {...}}`. Decoding is strict:
 an unknown version, type or field is an `EnvelopeError`, so a change to the body shape
@@ -46,8 +52,12 @@ from typing import TYPE_CHECKING, cast
 from omnissiah.core.models import Actor, ActorKind, AgentId, Event, IssueKey, Wake, WakeReason
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
+    from omnissiah.core.models import Comment
+
+SIGNOFF_MARKER = "<!-- omnissiah:signoff-request -->"
+ADVICE_MARKER = "<!-- omnissiah:advice-request -->"
 KEY_VERSION = 1
 ENVELOPE_VERSION = 1
 
@@ -477,3 +487,26 @@ def _time(body: Mapping[str, object], name: str, where: str) -> datetime:
         msg = f"{where}.{name} must carry a UTC offset"
         raise EnvelopeError(msg)
     return parsed.astimezone(UTC)
+
+
+def comment_reason(comment: Comment, mentions: Collection[str], me: Actor) -> WakeReason | None:
+    """Classify a new comment on an issue inside an agent's scope.
+
+    Args:
+        comment: The comment.
+        mentions: The actor IDs the comment mentions.
+        me: The actor Omnissiah acts as on the comment's tracker.
+
+    Returns:
+        Why the comment wakes agents, or None for Omnissiah's own comment that is not a
+        request.
+    """
+    if SIGNOFF_MARKER in comment.body:
+        return WakeReason.SIGNOFF_REQUESTED
+    if ADVICE_MARKER in comment.body:
+        return WakeReason.ADVICE_REQUESTED
+    if comment.author.actor_id == me.actor_id:
+        return None
+    if me.actor_id in mentions:
+        return WakeReason.MENTION
+    return WakeReason.COMMENT
