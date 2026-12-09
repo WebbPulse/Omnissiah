@@ -32,6 +32,12 @@ Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refuse
 failed call returns an error result whose text is redacted, and no result ever carries a
 credential: the tracker, forge and git workspace hold those.
 
+Every tracker tool is confined to the SME's own issues and documents, as
+`ToolContext.issue_scope` and `ToolContext.document_scope` define them. A call naming an
+issue or project outside them is refused before anything is read or written. Sign-off and
+advice requests post on the issue under discussion, which must be in scope, and reach the
+other SME only through its wake.
+
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
 collected during the turn on `rewakes` and `requests`, and the caller enqueues them after
 the turn.
@@ -54,6 +60,7 @@ from omnissiah.core.models import (
     AuditOutcome,
     ChecksState,
     Event,
+    Issue,
     IssueKey,
     MergeMethod,
     PullRequestDraft,
@@ -834,6 +841,38 @@ class SmeToolset:
             ),
         )
 
+    async def _issue(self, key: IssueKey) -> Issue:
+        """Fetch an issue the SME may touch.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue.
+
+        Raises:
+            ToolDeniedError: If the issue is outside the SME's tracker scope.
+        """
+        issue = await self._context.tracker.get_issue(key)
+        scope = self._context.issue_scope
+        if scope is None or not scope.contains(issue):
+            msg = f"issue {key} is outside this SME's tracker scope"
+            raise ToolDeniedError(msg)
+        return issue
+
+    async def _issue_key(self, arguments: Arguments) -> IssueKey:
+        """Read the `issue` argument and check the SME may touch it.
+
+        Args:
+            arguments: The call's arguments, with `issue`.
+
+        Returns:
+            The issue's key.
+        """
+        key = IssueKey(text(arguments, "issue"))
+        await self._issue(key)
+        return key
+
     async def _get_issue(self, arguments: Arguments) -> str:
         """Read an issue.
 
@@ -843,7 +882,7 @@ class SmeToolset:
         Returns:
             The issue.
         """
-        return render(await self._context.tracker.get_issue(IssueKey(text(arguments, "issue"))))
+        return render(await self._issue(IssueKey(text(arguments, "issue"))))
 
     async def _list_comments(self, arguments: Arguments) -> str:
         """Read an issue's comments.
@@ -854,7 +893,7 @@ class SmeToolset:
         Returns:
             The comments, oldest first.
         """
-        key = IssueKey(text(arguments, "issue"))
+        key = await self._issue_key(arguments)
         return render(await self._context.tracker.list_comments(key))
 
     async def _comment_on_issue(self, arguments: Arguments) -> str:
@@ -867,7 +906,7 @@ class SmeToolset:
             The posted comment.
         """
         comment = await self._context.tracker.comment(
-            IssueKey(text(arguments, "issue")),
+            await self._issue_key(arguments),
             text(arguments, "body"),
             parent_id=optional_text(arguments, "parent_id"),
         )
@@ -883,7 +922,7 @@ class SmeToolset:
             The issue after the move.
         """
         issue = await self._context.tracker.set_status(
-            IssueKey(text(arguments, "issue")), choice(arguments, "category", StatusCategory)
+            await self._issue_key(arguments), choice(arguments, "category", StatusCategory)
         )
         return render(issue)
 
@@ -896,7 +935,7 @@ class SmeToolset:
         Returns:
             A confirmation.
         """
-        key = IssueKey(text(arguments, "issue"))
+        key = await self._issue_key(arguments)
         await self._context.tracker.attach_link(
             key, text(arguments, "url"), text(arguments, "title")
         )
@@ -910,8 +949,15 @@ class SmeToolset:
 
         Returns:
             The documents, with their content.
+
+        Raises:
+            ToolDeniedError: If the project is outside the SME's tracker scope.
         """
-        return render(await self._context.tracker.list_documents(text(arguments, "project_id")))
+        project_id = text(arguments, "project_id")
+        if project_id not in self._context.document_scope:
+            msg = f"project {project_id} is outside this SME's tracker scope"
+            raise ToolDeniedError(msg)
+        return render(await self._context.tracker.list_documents(project_id))
 
     def _repo(self, arguments: Arguments) -> RepoAccess:
         """Look up the repository a call names.
@@ -1087,6 +1133,9 @@ class SmeToolset:
         access = self._repo(arguments)
         repo = text(arguments, "repo")
         branch = text(arguments, "branch")
+        issue = optional_text(arguments, "issue")
+        if issue is not None:
+            await self._issue(IssueKey(issue))
         path = worktree_path(access.worktrees, branch)
         try:
             sha = await access.workspace.commit(path, text(arguments, "message"))
@@ -1111,7 +1160,6 @@ class SmeToolset:
         if evidence is not None:
             if "number" in arguments:
                 await access.forge.comment_on_pull_request(integer(arguments, "number"), evidence)
-            issue = optional_text(arguments, "issue")
             if issue is not None:
                 await self._context.tracker.comment(IssueKey(issue), evidence)
         return render(
@@ -1139,7 +1187,7 @@ class SmeToolset:
         """
         access = self._repo(arguments)
         repo = text(arguments, "repo")
-        issue = IssueKey(text(arguments, "issue"))
+        issue = await self._issue_key(arguments)
         head = text(arguments, "head")
         base = text(arguments, "base")
         title = _forge_text(arguments, "title")
@@ -1409,7 +1457,8 @@ class SmeToolset:
             The posted comment and the SME it wakes.
 
         Raises:
-            ToolDeniedError: If the scope is unknown or is the SME's own.
+            ToolDeniedError: If the scope is unknown or is the SME's own, or the issue is
+                outside the SME's tracker scope.
         """
         scope_id = text(arguments, "scope")
         try:
@@ -1421,7 +1470,7 @@ class SmeToolset:
         if target == self._context.agent_id:
             msg = f"scope {scope_id!r} belongs to this SME"
             raise ToolDeniedError(msg)
-        key = IssueKey(text(arguments, "issue"))
+        key = await self._issue_key(arguments)
         lines = [f"**{route.heading}** from `{self._context.agent_id}` to scope `{scope_id}`"]
         if pull_request is not None:
             lines.append(f"Pull request: {pull_request.url}")

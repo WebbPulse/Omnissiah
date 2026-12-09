@@ -26,6 +26,7 @@ from omnissiah.core import (
     PullRequest,
     PullRequestState,
     ReviewState,
+    Scope,
     Status,
     StatusCategory,
     Wake,
@@ -132,6 +133,7 @@ class World:
         autonomy: The SME's autonomy.
         manifest: The scope manifest.
         agent_id: The SME.
+        tracker_scope: The SME's explicit tracker scope, or None to derive it.
         clock: The clock shared by the tracker and the toolset.
         tracker: The tracker.
         forge: The forge.
@@ -145,6 +147,7 @@ class World:
     autonomy: Autonomy
     manifest: Manifest = MANIFEST
     agent_id: AgentId = SME
+    tracker_scope: Scope | None = None
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
     tracker: InMemoryTracker = field(init=False)
@@ -157,8 +160,10 @@ class World:
     def __post_init__(self) -> None:
         """Build the fakes and the toolset."""
         self.tracker = InMemoryTracker(BOT, clock=self.clock)
-        self.tracker.add_issue(Issue(ISSUE, "Build it", Status("Todo", StatusCategory.UNSTARTED)))
-        self.tracker.documents["p-1"] = [Document("d-1", "Design", "the plan")]
+        self.tracker.add_issue(
+            Issue(ISSUE, "Build it", Status("Todo", StatusCategory.UNSTARTED), project_id="OMNI")
+        )
+        self.tracker.documents["OMNI"] = [Document("d-1", "Design", "the plan")]
         self.forge = InMemoryForge(BOT, repo_id=7)
         self.workspace = InMemoryWorkspace(self.forge)
         self.audit = InMemoryAuditSink()
@@ -176,6 +181,7 @@ class World:
             manifest=self.manifest,
             repos={REPO: access},
             verifier=self.verifier,
+            tracker_scope=self.tracker_scope,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -302,7 +308,7 @@ async def test_tracker_reads_render_domain_models() -> None:
     assert '"category": "unstarted"' in issue
     comments, _ = await world.call("list_comments", issue=ISSUE)
     assert comments == "[]"
-    documents, _ = await world.call("list_documents", project_id="p-1")
+    documents, _ = await world.call("list_documents", project_id="OMNI")
     assert '"content": "the plan"' in documents
     assert world.outcomes == [
         ("get_issue", AuditOutcome.DONE),
@@ -1173,3 +1179,98 @@ async def test_a_merge_touching_an_unowned_path_is_refused() -> None:
     text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
     assert error
     assert "no scope owns `README.md`" in text
+
+
+OUTSIDE = IssueKey("WEB-9")
+
+
+def _outside(world: World) -> None:
+    """Store an issue in another SME's project, with a document there too.
+
+    Args:
+        world: The world.
+    """
+    world.tracker.add_issue(
+        Issue(OUTSIDE, "Theirs", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    world.tracker.documents["WEB"] = [Document("d-9", "Secret", "their plan")]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("get_issue", {}),
+        ("list_comments", {}),
+        ("comment_on_issue", {"body": "hi"}),
+        ("set_issue_status", {"category": "started"}),
+        ("attach_link", {"url": "https://x.invalid", "title": "x"}),
+        ("request_signoff", {"scope": "web", "summary": "s"}),
+        ("request_advice", {"scope": "web", "question": "q"}),
+    ],
+)
+async def test_tracker_tools_refuse_issues_outside_the_smes_scope(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    """An out-of-scope issue key is refused and audited, and nothing is written."""
+    world = World(Autonomy.PROPOSE)
+    _outside(world)
+    text, error = await world.call(tool, issue=OUTSIDE, **arguments)
+    assert error
+    assert text == "denied: issue WEB-9 is outside this SME's tracker scope"
+    assert world.outcomes == [(tool, AuditOutcome.DENIED)]
+    assert world.tracker.comments.get(OUTSIDE, []) == []
+    assert world.toolset.requests == ()
+    assert world.tracker.issues[OUTSIDE].status.category is StatusCategory.UNSTARTED
+
+
+async def test_list_documents_outside_the_smes_scope_is_denied() -> None:
+    """Another project's documents cannot be read."""
+    world = World(Autonomy.OBSERVE)
+    _outside(world)
+    text, error = await world.call("list_documents", project_id="WEB")
+    assert error
+    assert "their plan" not in text
+    assert world.outcomes == [("list_documents", AuditOutcome.DENIED)]
+
+
+async def test_a_push_naming_an_outside_issue_pushes_nothing() -> None:
+    """Evidence may only go to an in-scope ticket, checked before anything is pushed."""
+    world = World(Autonomy.PROPOSE)
+    _outside(world)
+    path = world.check_out("tw/x", HEAD)
+    world.workspace.edit(path)
+    _, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m", issue=OUTSIDE)
+    assert error
+    assert world.forge.heads == {}
+
+
+async def test_an_explicit_tracker_scope_replaces_the_derived_one() -> None:
+    """The scope the SME is routed by, when given, decides what it may touch."""
+    world = World(Autonomy.OBSERVE, tracker_scope=Scope(project_ids=frozenset({"WEB"})))
+    _outside(world)
+    _, error = await world.call("get_issue", issue=OUTSIDE)
+    assert not error
+    _, error = await world.call("get_issue", issue=ISSUE)
+    assert error
+
+
+async def test_an_initiative_sme_without_a_tracker_scope_reaches_only_its_documents() -> None:
+    """Without its child projects, an initiative SME reads no issue but its own documents."""
+    manifest = parse_manifest(
+        """
+version: 1
+scopes:
+  - id: roadmap
+    tracker: {kind: initiative, id: INIT}
+    repos: [{repo: WebbPulse/roadmap, paths: ["**"]}]
+    checks: []
+    model: claude-opus-5-5
+"""
+    )
+    world = World(Autonomy.OBSERVE, manifest=manifest, agent_id=AgentId("initiative-INIT"))
+    world.tracker.documents["INIT"] = [Document("d-2", "Roadmap", "the roadmap")]
+    _, error = await world.call("get_issue", issue=ISSUE)
+    assert error
+    documents, error = await world.call("list_documents", project_id="INIT")
+    assert not error
+    assert "the roadmap" in documents
