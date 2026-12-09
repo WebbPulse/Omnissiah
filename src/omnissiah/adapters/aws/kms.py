@@ -9,15 +9,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from omnissiah.core.qa_accounts import ProvisioningError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-KMS_SIGNING_ALGORITHM: Final = "RSASSA_PKCS1_V1_5_SHA_256"
-DIGEST_MESSAGE_TYPE: Final = "DIGEST"
+type SigningAlgorithm = Literal["RSASSA_PKCS1_V1_5_SHA_256"]
+type MessageType = Literal["DIGEST"]
+
+KMS_SIGNING_ALGORITHM: Final[SigningAlgorithm] = "RSASSA_PKCS1_V1_5_SHA_256"
+DIGEST_MESSAGE_TYPE: Final[MessageType] = "DIGEST"
 
 
 class KmsClient(Protocol):
@@ -28,8 +31,8 @@ class KmsClient(Protocol):
         *,
         KeyId: str,  # noqa: N803
         Message: bytes,  # noqa: N803
-        MessageType: str,  # noqa: N803
-        SigningAlgorithm: str,  # noqa: N803
+        MessageType: MessageType,  # noqa: N803
+        SigningAlgorithm: SigningAlgorithm,  # noqa: N803
     ) -> Mapping[str, object]:
         """Sign a message or digest.
 

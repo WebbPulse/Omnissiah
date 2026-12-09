@@ -13,6 +13,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
+    "boto3>=1.35",
     "claude-agent-sdk>=0.1.64",
     "httpx>=0.28",
     "jsonschema>=4.23",
@@ -43,6 +44,7 @@ lint = [
     "bandit>=1.8",
     "pyright>=1.1.390",
     "ruff>=0.8",
+    "types-boto3-lite[kms,secretsmanager]>=1.35",
     "types-jsonschema>=4.23",
     "types-pyyaml>=6.0.12",
     "zizmor>=1.33.1",
