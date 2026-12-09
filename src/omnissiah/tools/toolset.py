@@ -979,7 +979,8 @@ class SmeToolset:
             ),
             _Tool(
                 "merge_pull_request",
-                "Merge your own ready pull request at its current head, once every check has "
+                "Merge your own ready pull request, one that changes a path your scopes own, "
+                "at its current head, once every check has "
                 "passed on the forge, the required checks pass again in its branch's "
                 "worktree, every other scope that owns a changed path has signed off that "
                 "head, and the forge reports it mergeable. The evidence is attached to the "
@@ -1559,10 +1560,11 @@ class SmeToolset:
 
         Raises:
             ToolDeniedError: If the pull request is not the SME's own or is a draft, the
-                issue is outside the SME's tracker scope, it changes a path no scope owns,
-                another owning scope has not signed off its head, a check has not passed,
-                a required check is missing, the verification gate is closed for its
-                head, or the forge does not report it as mergeable.
+                issue is outside the SME's tracker scope, it changes a path no scope owns
+                or no path the SME's scopes own, another owning scope has not signed off
+                its head, a check has not passed, a required check is missing, the
+                verification gate is closed for its head, or the forge does not report it
+                as mergeable.
         """
         access, pull_request = await self._pull_request(arguments)
         repo = text(arguments, "repo")
@@ -1653,7 +1655,7 @@ class SmeToolset:
     async def _require_signoffs(
         self, repo: str, access: RepoAccess, pull_request: PullRequest
     ) -> None:
-        """Check that every other owning scope signed off a pull request's head.
+        """Check that the SME owns a pull request and every other owning scope signed off.
 
         Args:
             repo: The repository as `owner/name`.
@@ -1661,13 +1663,20 @@ class SmeToolset:
             pull_request: The pull request to merge.
 
         Raises:
-            ToolDeniedError: If it changes a path no scope owns, or another scope that owns
-                a changed path has no standing sign-off at its head.
+            ToolDeniedError: If it changes a path no scope owns, no path the SME's scopes
+                own, or another scope that owns a changed path has no standing sign-off at
+                its head.
         """
         files = await access.forge.list_files(pull_request.number)
         split = ownership(self._context.manifest, repo, files, self._scopes)
         if split.unowned:
             msg = f"no scope owns {_ids(split.unowned)} in {repo}"
+            raise ToolDeniedError(msg)
+        if not split.own:
+            msg = (
+                f"pull request #{pull_request.number} changes no path this SME's scopes "
+                "own, so it is another SME's to merge"
+            )
             raise ToolDeniedError(msg)
         if not split.others:
             return

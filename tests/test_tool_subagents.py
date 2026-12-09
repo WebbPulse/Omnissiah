@@ -17,6 +17,7 @@ from omnissiah.core.worktrees import WorktreeManager
 from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
 from tests.fakes import (
     InMemoryAuditSink,
+    InMemoryForge,
     InMemoryTracker,
     InMemoryWorkspace,
     InMemoryWorktreeBackend,
@@ -25,7 +26,6 @@ from tests.fakes import (
     ScriptedVerifier,
     StaticSnapshots,
 )
-from tests.ready_forge import ReadyForge
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -86,7 +86,7 @@ class World:
     def __post_init__(self) -> None:
         """Build the pool, the fakes and the toolset."""
         clock = ManualClock()
-        forge = ReadyForge(BOT, repo_id=7)
+        forge = InMemoryForge(BOT, repo_id=7)
         self.workspace = InMemoryWorkspace(forge)
         self.launcher = ScriptedSubagentLauncher(hold=self.hold)
         manager = WorktreeManager(

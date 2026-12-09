@@ -68,12 +68,12 @@ from tests.fakes import (
     BASE_SHA,
     EPOCH,
     InMemoryAuditSink,
+    InMemoryForge,
     InMemoryTracker,
     InMemoryWorkspace,
     ManualClock,
     ScriptedVerifier,
 )
-from tests.ready_forge import ReadyForge
 
 if TYPE_CHECKING:
     from omnissiah.adapters.github import GitHubForge
@@ -160,7 +160,7 @@ class World:
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
     tracker: InMemoryTracker = field(init=False)
-    forge: ReadyForge = field(init=False)
+    forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
     audit: InMemoryAuditSink = field(init=False)
     context: ToolContext = field(init=False)
@@ -173,7 +173,7 @@ class World:
             Issue(ISSUE, "Build it", Status("Todo", StatusCategory.UNSTARTED), project_id="OMNI")
         )
         self.tracker.documents["OMNI"] = [Document("d-1", "Design", "the plan")]
-        self.forge = ReadyForge(BOT, repo_id=7)
+        self.forge = InMemoryForge(BOT, repo_id=7)
         self.workspace = InMemoryWorkspace(self.forge)
         self.audit = InMemoryAuditSink()
         access = RepoAccess(
@@ -196,7 +196,7 @@ class World:
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
     def add_pull_request(self, number: int = 1, *, author: Actor = BOT) -> PullRequest:
-        """Store a pull request in the forge.
+        """Store a pull request in the forge, changing `src/a.py` unless told otherwise.
 
         Args:
             number: Its number.
@@ -217,6 +217,7 @@ class World:
             author=author,
         )
         self.forge.add_pull_request(pull_request)
+        self.forge.files.setdefault(number, ("src/a.py",))
         return pull_request
 
     async def call(self, name: str, **arguments: object) -> tuple[str, bool]:
@@ -291,7 +292,7 @@ def test_fakes_and_adapters_satisfy_the_tool_protocols() -> None:
         """
         return forge, workspace
 
-    forge = ReadyForge(BOT)
+    forge = InMemoryForge(BOT)
     pair: tuple[ReviewingForge, BranchWorkspace] = (forge, InMemoryWorkspace(forge))
     assert callable(conform)
     assert len(pair) == 2
@@ -1433,6 +1434,47 @@ async def test_a_merge_touching_an_unowned_path_is_refused() -> None:
     text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert "no scope owns `README.md`" in text
+
+
+def _docs_issue(world: World) -> IssueKey:
+    """Store an issue in the docs SME's own project.
+
+    Args:
+        world: The world.
+
+    Returns:
+        The issue's key.
+    """
+    key = IssueKey("DOCS-1")
+    status = Status("Todo", StatusCategory.UNSTARTED)
+    world.tracker.add_issue(Issue(key, "Ours", status, project_id="DOCS"))
+    return key
+
+
+async def test_another_smes_green_signed_off_pull_request_is_not_merged() -> None:
+    """An SME may not merge a passing pull request that changes none of its paths."""
+    world = World(Autonomy.ACT, manifest=SPLIT, agent_id=DOCS)
+    issue = _docs_issue(world)
+    world.add_pull_request()
+    world.forge.files[1] = ("src/a.py",)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    await _call_as(world, SME, "sign_off", repo=REPO, number=1, approve=True, body="ok")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=issue)
+    assert error
+    assert "pull request #1 changes no path this SME's scopes own" in text
+    assert world.forge.merges == []
+
+
+async def test_a_pull_request_touching_one_of_its_paths_merges_for_the_sme() -> None:
+    """An SME owning one changed path merges once the other owner has signed off."""
+    world = World(Autonomy.ACT, manifest=SPLIT, agent_id=DOCS)
+    issue = _docs_issue(world)
+    _mergeable(world)
+    await _call_as(world, SME, "sign_off", repo=REPO, number=1, approve=True, body="ok")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=issue)
+    assert not error
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
 
 
 async def test_opening_a_cross_scope_pull_request_asks_the_other_owner_to_sign_off() -> None:
