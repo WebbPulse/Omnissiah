@@ -12,6 +12,8 @@ so every agent gets an explicit list of them and a permission check over each ca
 - No agent gets Bash, the web tools, notebook edits or the CLI's own subagents.
 - No file tool may reach a `.git` directory or file, or name one in a pattern, so an
   agent can neither read a repository's credentials and config nor rewrite its hooks.
+  Every Grep also carries an exclusion of `.git`, so a recursive search that names no
+  path stays out of it whatever the CLI's search tool skips by default.
 
 Every refused call is audited as denied.
 """
@@ -43,6 +45,7 @@ EDIT_AUTONOMY = Autonomy.PROPOSE
 GLOB_CHARACTERS = frozenset("*?[{")
 GIT_DIRECTORY = ".git"
 PATTERN_ARGUMENTS = {"Glob": "pattern", "Grep": "glob"}
+GIT_EXCLUSION = "!.[gG][iI][tT]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +97,27 @@ class BuiltinPolicy:
         if isinstance(pattern, str) and _names_git(pattern):
             return f"{tool} may not match .git paths with {pattern}"
         return None
+
+    def scoped_input(self, tool: str, arguments: Mapping[str, object]) -> dict[str, object] | None:
+        """Rewrite an allowed call so a recursive search cannot descend into `.git`.
+
+        The CLI splits Grep's `glob` on whitespace and commas into ripgrep `--glob`
+        arguments, where a later glob takes precedence, so appending a negated `.git`
+        glob keeps the agent's own filter and excludes every `.git` directory or file
+        at any depth, in any case.
+
+        Args:
+            tool: The tool's name as the CLI reports it.
+            arguments: The call's input.
+
+        Returns:
+            The input to run instead, or None to run the call as asked.
+        """
+        if tool != "Grep":
+            return None
+        glob = arguments.get("glob")
+        filters = glob if isinstance(glob, str) else ""
+        return {**arguments, "glob": f"{filters} {GIT_EXCLUSION}".strip()}
 
     def targets(self, tool: str, arguments: Mapping[str, object]) -> tuple[Path, ...]:
         """Find every path a file tool's call reaches.

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+import subprocess
+from pathlib import Path
 
+import claude_agent_sdk
 import pytest
 
 from omnissiah.core import Actor, ActorKind, AgentId, AuditOutcome
@@ -27,14 +30,13 @@ from tests.fakes import (
     InMemoryWorkspace,
 )
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 pytestmark = pytest.mark.anyio
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 SME = AgentId("project-OMNI")
 DANGEROUS = ("Bash", "WebFetch", "WebSearch", "NotebookEdit", "Task", "Agent")
+BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+TOP_LEVEL_COMMA = re.compile(r"\\.|\[[!^]?\]?[^\]]*\]|[{},]")
 
 
 def _context(autonomy: Autonomy, worktrees: Path) -> ToolContext:
@@ -217,6 +219,101 @@ def test_search_tools_refuse_git_paths(
     """Glob and Grep may not search a `.git` path or name one in their pattern."""
     policy = subagent_policy(tmp_path)
     assert (policy.refusal(tool, arguments) is None) is allowed
+
+
+def _cli_globs(glob: str) -> list[str]:
+    """Split a Grep `glob` argument into ripgrep globs the way the bundled CLI does.
+
+    Args:
+        glob: The argument.
+
+    Returns:
+        One glob per whitespace or comma separated part, keeping commas inside braces.
+    """
+    globs: list[str] = []
+    for token in glob.split():
+        if "{" not in token or "}" not in token:
+            globs.extend(part for part in token.split(",") if part)
+            continue
+        depth, start = 0, 0
+        for match in TOP_LEVEL_COMMA.finditer(token):
+            if match.group() == "{":
+                depth += 1
+            elif match.group() == "}":
+                depth = max(0, depth - 1)
+            elif match.group() == "," and depth == 0:
+                globs.append(token[start : match.start()])
+                start = match.end()
+        globs.append(token[start:])
+    return [part for part in globs if part]
+
+
+def _cli_grep(root: Path, arguments: dict[str, object]) -> set[str]:
+    """Run a Grep call through the bundled CLI's ripgrep, without its own VCS skips.
+
+    Args:
+        root: The directory searched.
+        arguments: The Grep call's input.
+
+    Returns:
+        The files that matched, relative to `root`.
+    """
+    glob = arguments.get("glob")
+    globs = _cli_globs(glob) if isinstance(glob, str) else []
+    pattern = arguments["pattern"]
+    assert isinstance(pattern, str)
+    command = ["--hidden", "--no-follow", "-l", *(f"--glob={g}" for g in globs), pattern, "."]
+    result = subprocess.run(  # noqa: S603
+        ["rg", *command],  # noqa: S607
+        executable=BUNDLED_CLI,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode in {0, 1}, result.stderr
+    return {Path(line).as_posix().removeprefix("./") for line in result.stdout.splitlines()}
+
+
+@pytest.mark.parametrize("glob", [None, "*", "**/*", "config", "*.py config", "{config,*.py}"])
+def test_recursive_grep_cannot_reach_git(glob: str | None, tmp_path: Path) -> None:
+    """A Grep with no path is scoped so ripgrep never descends into a `.git` path.
+
+    The search runs through the bundled CLI's own ripgrep without the CLI's default
+    VCS exclusions, so it holds even if the CLI stops skipping `.git`.
+    """
+    for name in (".git/config", "sub/.GIT/config", "nested/.git", "src/config", "src/a.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("token = secret\n")
+    arguments: dict[str, object] = {"pattern": "secret"}
+    if glob is not None:
+        arguments["glob"] = glob
+    policy = subagent_policy(tmp_path)
+    assert policy.refusal("Grep", arguments) is None
+    assert ".git/config" in _cli_grep(tmp_path, arguments)
+    scoped = policy.scoped_input("Grep", arguments)
+    assert scoped is not None
+    found = _cli_grep(tmp_path, scoped)
+    assert found
+    assert found <= {"src/config", "src/a.py"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [("Read", {"file_path": "a.py"}), ("Glob", {"pattern": "**/*.py"}), ("Edit", {})],
+)
+def test_only_grep_input_is_rewritten(
+    tool: str, arguments: dict[str, object], tmp_path: Path
+) -> None:
+    """Calls other than Grep run with the input the agent gave."""
+    assert subagent_policy(tmp_path).scoped_input(tool, arguments) is None
+
+
+def test_scoped_grep_keeps_the_agents_arguments(tmp_path: Path) -> None:
+    """Scoping a Grep only appends the exclusion to its glob."""
+    arguments: dict[str, object] = {"pattern": "x", "glob": "*.py", "output_mode": "content"}
+    scoped = subagent_policy(tmp_path).scoped_input("Grep", arguments)
+    assert scoped == {"pattern": "x", "glob": "*.py !.[gG][iI][tT]", "output_mode": "content"}
 
 
 async def test_guard_audits_a_git_refusal(tmp_path: Path) -> None:
