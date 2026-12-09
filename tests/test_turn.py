@@ -6,14 +6,6 @@ from datetime import timedelta
 
 import pytest
 
-from fakes import (
-    EPOCH,
-    InMemoryRegistryStore,
-    InMemorySessionStore,
-    ManualClock,
-    ScriptedRuntime,
-    StaticCredentialProvider,
-)
 from omnissiah.core.manifest import Manifest, Model, TrackerScope, TrackerScopeKind, parse_manifest
 from omnissiah.core.models import (
     Actor,
@@ -44,6 +36,14 @@ from omnissiah.core.turn import (
     sme_profile,
     sme_scope,
     sme_system_prompt,
+)
+from tests.fakes import (
+    EPOCH,
+    InMemoryRegistryStore,
+    InMemorySessionStore,
+    ManualClock,
+    ScriptedRuntime,
+    StaticCredentialProvider,
 )
 
 pytestmark = pytest.mark.anyio

@@ -6,7 +6,6 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from fakes import EPOCH, InMemoryLockQueue, ManualClock
 from omnissiah.core import (
     RATE_WINDOW,
     Actor,
@@ -23,6 +22,7 @@ from omnissiah.core import (
     note_wake,
     rate_limited_until,
 )
+from tests.fakes import EPOCH, InMemoryLockQueue, ManualClock
 
 pytestmark = pytest.mark.anyio
 

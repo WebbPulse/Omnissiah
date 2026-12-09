@@ -21,7 +21,6 @@ from claude_agent_sdk import (
     project_key_for_directory,
 )
 
-from fakes import EPOCH, InMemorySessionStore, StaticCredentialProvider
 from omnissiah.core.models import (
     AgentId,
     AuthMode,
@@ -42,6 +41,7 @@ from omnissiah.runtime.agent_sdk import (
     mirrored_store,
     sdk_environment,
 )
+from tests.fakes import EPOCH, InMemorySessionStore, StaticCredentialProvider
 
 pytestmark = pytest.mark.anyio
 
