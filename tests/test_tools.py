@@ -1,0 +1,608 @@
+"""Tests for the SME toolset, through its SDK tools, against in-memory fakes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from datetime import UTC, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from omnissiah.core import (
+    Actor,
+    ActorKind,
+    AgentId,
+    AuditOutcome,
+    CheckConclusion,
+    CheckRun,
+    CheckStatus,
+    Document,
+    Issue,
+    IssueKey,
+    MergeMethod,
+    PullRequest,
+    PullRequestState,
+    ReviewState,
+    Status,
+    StatusCategory,
+    WakeReason,
+    event_key,
+)
+from omnissiah.core.manifest import Autonomy, parse_manifest
+from omnissiah.tools import (
+    ADVICE_SOURCE,
+    SERVER_NAME,
+    SIGNOFF_SOURCE,
+    RepoAccess,
+    SmeToolset,
+    ToolContext,
+    parse_duration,
+    tool_name,
+    worktree_path,
+)
+from omnissiah.tools.arguments import (
+    choice,
+    flag,
+    integer,
+    optional_text,
+    render,
+    strings,
+    text,
+)
+from omnissiah.tools.toolset import utc_now
+from tests.fakes import (
+    EPOCH,
+    InMemoryAuditSink,
+    InMemoryForge,
+    InMemoryTracker,
+    InMemoryWorkspace,
+    ManualClock,
+)
+
+if TYPE_CHECKING:
+    from omnissiah.adapters.github import GitHubForge
+    from omnissiah.adapters.github.git import GitWorkspace
+    from omnissiah.tools import BranchWorkspace, ReviewingForge
+
+pytestmark = pytest.mark.anyio
+
+BOT = Actor("app-1", "omnissiah", ActorKind.APP)
+HUMAN = Actor("u-1", "tyler")
+SME = AgentId("project-OMNI")
+REPO = "WebbPulse/omnissiah"
+ISSUE = IssueKey("OMNI-1")
+ROOT = Path("/work/omni/worktrees")
+HEAD = "a" * 40
+MANIFEST = parse_manifest(
+    """
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["**"]}]
+    checks: [pytest]
+    autonomy: act
+    model: claude-opus-5-5
+  - id: web
+    tracker: {kind: project, id: WEB}
+    repos: [{repo: WebbPulse/web, paths: ["**"]}]
+    checks: [test]
+    autonomy: observe
+    model: claude-opus-5-5
+"""
+)
+
+
+@dataclass(slots=True)
+class World:
+    """An SME's toolset wired to fakes it can be checked against.
+
+    Attributes:
+        autonomy: The SME's autonomy.
+        clock: The clock shared by the tracker and the toolset.
+        tracker: The tracker.
+        forge: The forge.
+        workspace: The git workspace.
+        audit: The audit sink.
+        toolset: The toolset under test.
+    """
+
+    autonomy: Autonomy
+    clock: ManualClock = field(default_factory=ManualClock)
+    tracker: InMemoryTracker = field(init=False)
+    forge: InMemoryForge = field(init=False)
+    workspace: InMemoryWorkspace = field(init=False)
+    audit: InMemoryAuditSink = field(init=False)
+    toolset: SmeToolset = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Build the fakes and the toolset."""
+        self.tracker = InMemoryTracker(BOT, clock=self.clock)
+        self.tracker.add_issue(Issue(ISSUE, "Build it", Status("Todo", StatusCategory.UNSTARTED)))
+        self.tracker.documents["p-1"] = [Document("d-1", "Design", "the plan")]
+        self.forge = InMemoryForge(BOT, repo_id=7)
+        self.workspace = InMemoryWorkspace(self.forge)
+        self.audit = InMemoryAuditSink()
+        access = RepoAccess(
+            forge=self.forge,
+            identity=BOT,
+            workspace=self.workspace,
+            worktrees=ROOT,
+            required_checks=frozenset({"pytest"}),
+        )
+        context = ToolContext(
+            agent_id=SME,
+            autonomy=self.autonomy,
+            tracker=self.tracker,
+            manifest=MANIFEST,
+            repos={REPO: access},
+        )
+        self.toolset = SmeToolset(context, self.audit, clock=self.clock)
+
+    def add_pull_request(self, number: int = 1, *, author: Actor = BOT) -> PullRequest:
+        """Store a pull request in the forge.
+
+        Args:
+            number: Its number.
+            author: Who opened it.
+
+        Returns:
+            The pull request.
+        """
+        pull_request = PullRequest(
+            number=number,
+            title="t",
+            url=f"https://forge.invalid/pull/{number}",
+            head_ref="tw/x",
+            base_ref="staging",
+            head_sha=HEAD,
+            head_repo_id=7,
+            base_repo_id=7,
+            author=author,
+        )
+        self.forge.add_pull_request(pull_request)
+        return pull_request
+
+    async def call(self, name: str, **arguments: object) -> tuple[str, bool]:
+        """Call a tool the way the SDK does.
+
+        Args:
+            name: The tool's name.
+            **arguments: The model's arguments.
+
+        Returns:
+            The result's text, and whether it is an error.
+        """
+        (tool,) = [tool for tool in self.toolset.tools if tool.name == name]
+        result: dict[str, Any] = await tool.handler(dict(arguments))
+        (content,) = result["content"]
+        return content["text"], bool(result.get("is_error", False))
+
+    @property
+    def outcomes(self) -> list[tuple[str, AuditOutcome]]:
+        """Each audited call's tool and outcome, in order."""
+        return [(event.tool, event.outcome) for event in self.audit.events]
+
+
+def _passing(name: str) -> CheckRun:
+    """Build a passing check.
+
+    Args:
+        name: The check's name.
+
+    Returns:
+        The check run.
+    """
+    return CheckRun(name, CheckStatus.COMPLETED, CheckConclusion.SUCCESS)
+
+
+def test_fakes_and_adapters_satisfy_the_tool_protocols() -> None:
+    """Pyright checks the GitHub adapters and the fakes against the tool protocols."""
+
+    def conform(
+        forge: GitHubForge, workspace: GitWorkspace
+    ) -> tuple[ReviewingForge, BranchWorkspace]:
+        """Accept the adapters as the tool protocols.
+
+        Args:
+            forge: The GitHub forge.
+            workspace: The GitHub git workspace.
+
+        Returns:
+            Both, typed as the protocols.
+        """
+        return forge, workspace
+
+    forge = InMemoryForge(BOT)
+    pair: tuple[ReviewingForge, BranchWorkspace] = (forge, InMemoryWorkspace(forge))
+    assert callable(conform)
+    assert len(pair) == 2
+
+
+def test_server_and_allowed_tools_cover_every_tool() -> None:
+    """The server is in process and every tool is pre-approved under its MCP name."""
+    world = World(Autonomy.OBSERVE)
+    server = world.toolset.server()
+    assert server["type"] == "sdk"
+    assert server["name"] == SERVER_NAME
+    names = [tool.name for tool in world.toolset.tools]
+    assert world.toolset.allowed_tools == [tool_name(name) for name in names]
+    assert tool_name("merge_pull_request") == "mcp__omnissiah__merge_pull_request"
+    assert {"get_issue", "sign_off", "request_advice", "wake_me_in"} <= set(names)
+
+
+async def test_tracker_reads_render_domain_models() -> None:
+    """Issue, comment and document reads return JSON and are audited as done."""
+    world = World(Autonomy.OBSERVE)
+    issue, error = await world.call("get_issue", issue=ISSUE)
+    assert not error
+    assert '"key": "OMNI-1"' in issue
+    assert '"category": "unstarted"' in issue
+    comments, _ = await world.call("list_comments", issue=ISSUE)
+    assert comments == "[]"
+    documents, _ = await world.call("list_documents", project_id="p-1")
+    assert '"content": "the plan"' in documents
+    assert world.outcomes == [
+        ("get_issue", AuditOutcome.DONE),
+        ("list_comments", AuditOutcome.DONE),
+        ("list_documents", AuditOutcome.DONE),
+    ]
+    assert world.audit.events[0].target == ISSUE
+    assert world.audit.events[0].agent_id == SME
+    assert world.audit.events[0].at == EPOCH
+
+
+async def test_observe_comments_but_cannot_move_or_link_issues() -> None:
+    """An observing SME may comment, and is refused status changes and links."""
+    world = World(Autonomy.OBSERVE)
+    _, error = await world.call("comment_on_issue", issue=ISSUE, body="hi", parent_id="")
+    assert not error
+    text, error = await world.call("set_issue_status", issue=ISSUE, category="started")
+    assert error
+    assert text == "denied: set_issue_status needs propose autonomy; this SME has observe"
+    _, error = await world.call("attach_link", issue=ISSUE, url="https://x.invalid", title="x")
+    assert error
+    assert world.tracker.comments[ISSUE][0].body == "hi"
+    assert world.tracker.issues[ISSUE].status.category is StatusCategory.UNSTARTED
+    assert ISSUE not in world.tracker.links
+    assert world.outcomes[1:] == [
+        ("set_issue_status", AuditOutcome.DENIED),
+        ("attach_link", AuditOutcome.DENIED),
+    ]
+    assert "needs propose autonomy" in world.audit.events[1].detail
+
+
+async def test_propose_moves_and_links_issues() -> None:
+    """A proposing SME moves issues and attaches links."""
+    world = World(Autonomy.PROPOSE)
+    moved, error = await world.call("set_issue_status", issue=ISSUE, category="started")
+    assert not error
+    assert '"category": "started"' in moved
+    _, error = await world.call("attach_link", issue=ISSUE, url="https://x.invalid", title="PR")
+    assert not error
+    assert world.tracker.links[ISSUE] == {"https://x.invalid": "PR"}
+
+
+async def test_bad_arguments_fail_and_are_audited() -> None:
+    """A call with invalid arguments fails without acting, and the failure is audited."""
+    world = World(Autonomy.PROPOSE)
+    text, error = await world.call("set_issue_status", issue=ISSUE, category="doing")
+    assert error
+    assert text.startswith("failed: ValueError: category must be one of: triage, backlog")
+    assert world.outcomes == [("set_issue_status", AuditOutcome.FAILED)]
+
+
+async def test_failures_are_redacted_before_the_model_or_audit_sees_them() -> None:
+    """A failure that echoes a credential is redacted in the result and the audit."""
+    world = World(Autonomy.OBSERVE)
+    token = "ghp_" + "x" * 36
+    text, error = await world.call("get_issue", issue=token)
+    assert error
+    assert token not in text
+    assert "[REDACTED]" in text
+    assert token not in world.audit.events[0].detail
+    assert world.outcomes == [("get_issue", AuditOutcome.FAILED)]
+
+
+async def test_pull_request_reads_and_comments() -> None:
+    """An observing SME reads pull requests, reviews and checks, and comments."""
+    world = World(Autonomy.OBSERVE)
+    world.add_pull_request()
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    pull_request, _ = await world.call("get_pull_request", repo=REPO, number=1)
+    assert '"number": 1' in pull_request
+    reviews, _ = await world.call("list_reviews", repo=REPO, number=1)
+    assert reviews == "[]"
+    checks, _ = await world.call("list_checks", repo=REPO.upper(), number=1)
+    assert '"state": "success"' in checks
+    _, error = await world.call("comment_on_pull_request", repo=REPO, number=1, body="lgtm")
+    assert not error
+    assert world.forge.comments[1] == ["lgtm"]
+    assert world.audit.events[0].target == f"{REPO} 1"
+
+
+async def test_unknown_repository_is_denied() -> None:
+    """A repository the SME has no access to is refused."""
+    world = World(Autonomy.ACT)
+    text, error = await world.call("get_pull_request", repo="someone/else", number=1)
+    assert error
+    assert text == "denied: this SME has no access to someone/else"
+    assert world.outcomes == [("get_pull_request", AuditOutcome.DENIED)]
+
+
+async def test_reviews_and_sign_off_submit_reviews() -> None:
+    """Reviews comment, and sign-off approves or requests changes, at observe level."""
+    world = World(Autonomy.OBSERVE)
+    world.add_pull_request()
+    await world.call("review_pull_request", repo=REPO, number=1, body="note")
+    await world.call("sign_off", repo=REPO, number=1, approve=True, body="ok")
+    await world.call("sign_off", repo=REPO, number=1, approve=False, body="no")
+    assert [review.state for review in world.forge.reviews[1]] == [
+        ReviewState.COMMENTED,
+        ReviewState.APPROVED,
+        ReviewState.CHANGES_REQUESTED,
+    ]
+    assert world.forge.reviews[1][1].commit_sha == HEAD
+
+
+async def test_observe_cannot_branch_open_or_request_reviews() -> None:
+    """Branches, pull requests and review requests need propose autonomy."""
+    world = World(Autonomy.OBSERVE)
+    world.add_pull_request()
+    for name, arguments in (
+        ("create_branch", {"repo": REPO, "branch": "tw/x"}),
+        ("push_branch", {"repo": REPO, "branch": "tw/x", "message": "m"}),
+        (
+            "open_pull_request",
+            {"repo": REPO, "title": "t", "body": "b", "head": "tw/x", "base": "staging"},
+        ),
+        ("request_review", {"repo": REPO, "number": 1, "reviewers": ["tyler"]}),
+    ):
+        _, error = await world.call(name, **arguments)
+        assert error
+    assert {outcome for _, outcome in world.outcomes} == {AuditOutcome.DENIED}
+    assert world.workspace.worktrees == {}
+    assert len(world.forge.pull_requests) == 1
+
+
+async def test_propose_branches_pushes_and_opens_a_pull_request() -> None:
+    """A proposing SME branches into a worktree, pushes, opens a PR and asks for review."""
+    world = World(Autonomy.PROPOSE)
+    created, error = await world.call("create_branch", repo=REPO, branch="tw/omni-1-fix")
+    assert not error
+    path = ROOT / "tw-omni-1-fix"
+    assert created == f'{{"branch": "tw/omni-1-fix", "worktree": "{path}"}}'
+    world.workspace.edit(path)
+    pushed, error = await world.call(
+        "push_branch", repo=REPO, branch="tw/omni-1-fix", message="OMNI-1: Fix it"
+    )
+    assert not error
+    sha = world.forge.heads["tw/omni-1-fix"]
+    assert sha in pushed
+    opened, _ = await world.call(
+        "open_pull_request",
+        repo=REPO,
+        title="OMNI-1: Fix it",
+        body="Fixes OMNI-1",
+        head="tw/omni-1-fix",
+        base="staging",
+    )
+    assert '"draft": true' in opened
+    (pull_request,) = world.forge.pull_requests.values()
+    assert pull_request.head_sha == sha
+    await world.call("request_review", repo=REPO, number=pull_request.number, reviewers=["a"])
+    assert world.forge.requested[pull_request.number] == ["a"]
+    assert {outcome for _, outcome in world.outcomes} == {AuditOutcome.DONE}
+
+
+async def test_push_with_nothing_to_commit_fails() -> None:
+    """Pushing a branch with no changes fails and pushes nothing."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("create_branch", repo=REPO, branch="tw/x", base="main")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    assert error
+    assert "nothing to commit" in text
+    assert world.forge.heads == {}
+
+
+async def test_propose_cannot_merge() -> None:
+    """Merging needs act autonomy."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    assert error
+    assert "needs act autonomy" in text
+    assert world.forge.merges == []
+
+
+async def test_act_merges_its_own_passing_pull_request_at_the_checked_head() -> None:
+    """An acting SME merges its own PR once every check, and every required one, passed."""
+    world = World(Autonomy.ACT)
+    world.add_pull_request()
+    world.forge.checks[HEAD] = [_passing("pytest"), _passing("ruff")]
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    assert not error
+    assert merged == f'{{"merged": 1, "sha": "{HEAD}"}}'
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+    assert world.forge.pull_requests[1].state is PullRequestState.MERGED
+
+
+@pytest.mark.parametrize(
+    ("author", "checks", "reason"),
+    [
+        (HUMAN, [_passing("pytest")], "only pull requests opened by omnissiah"),
+        (BOT, [], "checks on"),
+        (
+            BOT,
+            [CheckRun("pytest", CheckStatus.COMPLETED, CheckConclusion.FAILURE)],
+            "are failure, not success",
+        ),
+        (BOT, [CheckRun("pytest", CheckStatus.IN_PROGRESS)], "are pending"),
+        (BOT, [_passing("ruff")], "required checks have not run: pytest"),
+    ],
+)
+async def test_merge_gates_refuse(author: Actor, checks: list[CheckRun], reason: str) -> None:
+    """A merge is refused for another author's PR, unfinished or failed or missing checks."""
+    world = World(Autonomy.ACT)
+    world.add_pull_request(author=author)
+    world.forge.checks[HEAD] = checks
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="merge")
+    assert error
+    assert text.startswith("denied: ")
+    assert reason in text
+    assert world.forge.merges == []
+    assert world.outcomes == [("merge_pull_request", AuditOutcome.DENIED)]
+
+
+async def test_merge_of_a_fork_fails_in_the_forge() -> None:
+    """The forge's own fork refusal surfaces as a failure."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(), head_repo_id=8))
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="rebase")
+    assert error
+    assert text.startswith("failed: PermissionError")
+
+
+async def test_request_signoff_posts_on_the_issue_and_queues_the_owner_wake() -> None:
+    """A sign-off request comments on the issue and yields an event for the owning SME."""
+    world = World(Autonomy.OBSERVE)
+    world.add_pull_request()
+    text, error = await world.call(
+        "request_signoff",
+        scope="web",
+        issue=ISSUE,
+        summary="Touches packages/ui",
+        repo=REPO,
+        number=1,
+    )
+    assert not error
+    assert '"wakes": "project-WEB"' in text
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body.startswith("**Sign-off requested** from `project-OMNI` to scope `web`")
+    assert "https://forge.invalid/pull/1" in comment.body
+    (event,) = world.toolset.requests
+    assert event.agent_id == AgentId("project-WEB")
+    assert event.reason is WakeReason.SIGNOFF_REQUESTED
+    assert event.event_id == event_key(
+        WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, comment.comment_id
+    )
+    assert event.issue == ISSUE
+    assert event.pull_request == 1
+    assert event.subject == "Touches packages/ui"
+    assert event.occurred_at == EPOCH
+
+
+async def test_request_advice_queues_an_advice_event() -> None:
+    """An advice request comments on the issue and yields an advice event."""
+    world = World(Autonomy.OBSERVE)
+    _, error = await world.call("request_advice", scope="web", issue=ISSUE, question="Why?")
+    assert not error
+    (event,) = world.toolset.requests
+    assert event.reason is WakeReason.ADVICE_REQUESTED
+    assert event.source == ADVICE_SOURCE
+    assert event.pull_request is None
+    assert "Advice requested" in world.tracker.comments[ISSUE][0].body
+
+
+@pytest.mark.parametrize(
+    ("scope", "reason"),
+    [("nope", "the manifest has no scope 'nope'"), ("omnissiah", "belongs to this SME")],
+)
+async def test_requests_to_unknown_or_own_scopes_are_denied(scope: str, reason: str) -> None:
+    """Sign-off may only be asked of another scope the manifest knows."""
+    world = World(Autonomy.OBSERVE)
+    text, error = await world.call("request_signoff", scope=scope, issue=ISSUE, summary="s")
+    assert error
+    assert reason in text
+    assert world.toolset.requests == ()
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_wake_me_in_collects_a_rewake() -> None:
+    """`wake_me_in` collects a re-wake due after the duration, for the caller to schedule."""
+    world = World(Autonomy.OBSERVE)
+    text, error = await world.call("wake_me_in", duration="1h30m", reason="check CI")
+    assert not error
+    (rewake,) = world.toolset.rewakes
+    assert rewake.agent_id == SME
+    assert rewake.due_at == EPOCH + timedelta(minutes=90)
+    assert rewake.note == "check CI"
+    assert str(rewake.due_at) in text
+
+
+@pytest.mark.parametrize("duration", ["soon", "0m", "8d", "m"])
+async def test_wake_me_in_rejects_bad_durations(duration: str) -> None:
+    """An unparseable or out-of-range duration fails and collects nothing."""
+    world = World(Autonomy.OBSERVE)
+    _, error = await world.call("wake_me_in", duration=duration, reason="r")
+    assert error
+    assert world.toolset.rewakes == ()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("30m", timedelta(minutes=30)),
+        ("2h", timedelta(hours=2)),
+        ("1d", timedelta(days=1)),
+        (" 1D2H3M ", timedelta(days=1, hours=2, minutes=3)),
+    ],
+)
+def test_parse_duration(text: str, expected: timedelta) -> None:
+    """Durations are days, hours and minutes in that order."""
+    assert parse_duration(text) == expected
+
+
+def test_parse_duration_rejects_other_text() -> None:
+    """Anything else is refused."""
+    with pytest.raises(ValueError, match="is not a duration"):
+        parse_duration("1m2h")
+
+
+def test_argument_readers_reject_wrong_types() -> None:
+    """Argument readers refuse values of the wrong type or shape."""
+    with pytest.raises(TypeError):
+        optional_text({"x": 1}, "x")
+    with pytest.raises(TypeError):
+        flag({"x": "yes"}, "x", default=False)
+    for value in (True, 0, "1"):
+        with pytest.raises(ValueError, match="positive integer"):
+            integer({"x": value}, "x")
+    for value in ([], "a", ["a", ""]):
+        with pytest.raises(ValueError, match="non-empty list"):
+            strings({"x": value}, "x")
+    assert strings({"x": ["a", "b"]}, "x") == ("a", "b")
+    assert choice({"x": "merge"}, "x", MergeMethod) is MergeMethod.MERGE
+    assert optional_text({}, "x") is None
+    for value in (None, "", 3):
+        with pytest.raises(ValueError, match="non-empty string"):
+            text({"x": value}, "x")
+
+
+def test_render_handles_mappings_sequences_and_datetimes() -> None:
+    """Rendering turns models, mappings and tuples into JSON with string datetimes."""
+    assert render({"at": EPOCH, "items": ("a", 1)}) == (
+        '{"at": "2026-01-01 00:00:00+00:00", "items": ["a", 1]}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("branch", "name"), [("tw/a.b", "tw-a-b"), ("../../etc", "etc"), ("tw//x", "tw-x")]
+)
+def test_worktree_path_stays_under_the_root(branch: str, name: str) -> None:
+    """A branch's worktree is always a direct child of the root."""
+    assert worktree_path(ROOT, branch) == ROOT / name
+
+
+def test_worktree_path_rejects_names_without_usable_characters() -> None:
+    """A branch name made only of separators is refused."""
+    with pytest.raises(ValueError, match="not a usable branch name"):
+        worktree_path(ROOT, "../..")
+
+
+def test_utc_now_is_timezone_aware() -> None:
+    """The default clock reads aware UTC time."""
+    assert utc_now().tzinfo is UTC

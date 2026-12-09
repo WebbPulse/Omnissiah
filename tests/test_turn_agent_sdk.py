@@ -21,7 +21,10 @@ from claude_agent_sdk import (
     project_key_for_directory,
 )
 
+from omnissiah.core.manifest import Autonomy, Manifest
 from omnissiah.core.models import (
+    Actor,
+    ActorKind,
     AgentId,
     AuthMode,
     Event,
@@ -37,11 +40,19 @@ from omnissiah.core.models import (
 from omnissiah.core.turn import TurnProfile, render_wake
 from omnissiah.runtime.agent_sdk import (
     AgentSdkRuntime,
+    ToolsetFactory,
     default_client,
     mirrored_store,
     sdk_environment,
 )
-from tests.fakes import EPOCH, InMemorySessionStore, StaticCredentialProvider
+from omnissiah.tools import SERVER_NAME, SmeToolset, ToolContext
+from tests.fakes import (
+    EPOCH,
+    InMemoryAuditSink,
+    InMemorySessionStore,
+    InMemoryTracker,
+    StaticCredentialProvider,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -146,7 +157,7 @@ class FakeClient:
 class Harness:
     """A runtime wired to stand-in clients, recording every client it creates."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         messages: Sequence[Message] = (),
         *,
@@ -154,6 +165,7 @@ class Harness:
         environ: dict[str, str] | None = None,
         failure: Exception | None = None,
         fail_on: str = "",
+        tools: ToolsetFactory | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -163,6 +175,7 @@ class Harness:
             environ: The inherited environment.
             failure: An SDK error the client raises.
             fail_on: The client method that raises it.
+            tools: Builds each turn's toolset, if any.
         """
         self.messages = messages
         self.failure = failure
@@ -178,6 +191,7 @@ class Harness:
             workdir=lambda _: WORKDIR,
             client_factory=self.client,
             environ={} if environ is None else environ,
+            tools=tools,
         )
 
     async def profile(self, agent_id: AgentId) -> TurnProfile:
@@ -289,6 +303,51 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert result.cost_micro_usd == 12_300
     assert result.rate_limit is None
     assert result.notes == ()
+
+
+async def test_turn_without_a_toolset_factory_serves_no_tools() -> None:
+    """Without a toolset factory, a turn gets no MCP servers and no pre-approved tools."""
+    harness = Harness([_result()])
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    assert options.mcp_servers == {}
+    assert options.allowed_tools == []
+
+
+async def test_turn_serves_a_fresh_toolset_for_its_sme() -> None:
+    """Each turn builds its SME's toolset and serves it in process, pre-approved."""
+    built: list[SmeToolset] = []
+
+    async def toolset(agent_id: AgentId) -> SmeToolset:
+        """Build an observe-level toolset and remember it.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The toolset.
+        """
+        context = ToolContext(
+            agent_id=agent_id,
+            autonomy=Autonomy.OBSERVE,
+            tracker=InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP)),
+            manifest=Manifest(version=1, scopes=()),
+        )
+        built.append(SmeToolset(context, InMemoryAuditSink()))
+        return built[-1]
+
+    harness = Harness([_result()], tools=toolset)
+    await harness.runtime.run_turn(WAKE, None)
+    await harness.runtime.run_turn(WAKE, None)
+    first, second = built
+    assert first is not second
+    options = harness.clients[0].options
+    assert isinstance(options.mcp_servers, dict)
+    server = options.mcp_servers[SERVER_NAME]
+    assert server.get("type") == "sdk"
+    assert server.get("name") == SERVER_NAME
+    assert options.allowed_tools == first.allowed_tools
+    assert "mcp__omnissiah__wake_me_in" in options.allowed_tools
 
 
 async def test_resume_passes_the_session_id() -> None:

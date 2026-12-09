@@ -9,6 +9,10 @@ The model runs with its full 1M-token context, which Opus 5.5 and Fable 5.2 have
 default, so no beta is set. Autocompaction follows `RuntimeConfig.autocompact_window_tokens`
 through the environment passed on every query, resumes included, and `preflight` reads
 back the threshold the SDK actually applies.
+
+When the runtime is given a toolset factory, each turn gets a fresh `SmeToolset` for its
+SME, served in process under `mcp_servers` and pre-approved through `allowed_tools`. The
+factory's caller keeps the toolset to collect the re-wakes and requests made in the turn.
 """
 
 from __future__ import annotations
@@ -38,9 +42,10 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.sessions import agent_workdir
 from omnissiah.core.turn import render_wake
+from omnissiah.tools import SERVER_NAME
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import PurePath
 
     from claude_agent_sdk import (
@@ -55,6 +60,7 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import CredentialProvider, SessionStore
     from omnissiah.core.models import AgentId, RuntimeConfig, SdkEnv, Wake
     from omnissiah.core.turn import ProfileResolver
+    from omnissiah.tools import SmeToolset
 
 MICRO_USD_PER_USD = 1_000_000
 AUTH_ERRORS = frozenset({"authentication_failed", "billing_error"})
@@ -101,6 +107,7 @@ class SdkClient(Protocol):
 
 type ClientFactory = Callable[[ClaudeAgentOptions], SdkClient]
 type WorkdirResolver = Callable[[AgentId], PurePath]
+type ToolsetFactory = Callable[[AgentId], Awaitable[SmeToolset]]
 
 
 def default_client(options: ClaudeAgentOptions) -> SdkClient:
@@ -320,6 +327,7 @@ class AgentSdkRuntime:
         workdir: WorkdirResolver = agent_workdir,
         client_factory: ClientFactory = default_client,
         environ: Mapping[str, str] | None = None,
+        tools: ToolsetFactory | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -331,6 +339,8 @@ class AgentSdkRuntime:
             workdir: Maps an agent to the directory its turns run in.
             client_factory: Creates SDK clients. Tests pass a stand-in.
             environ: The environment the SDK inherits. Defaults to `os.environ`.
+            tools: Builds the toolset for each turn of an SME, or None to run turns
+                without Omnissiah's tools.
         """
         self._config = config
         self._credentials = credentials
@@ -339,6 +349,7 @@ class AgentSdkRuntime:
         self._workdir = workdir
         self._client_factory = client_factory
         self._environ = os.environ if environ is None else environ
+        self._tools = tools
 
     def project_key(self, agent_id: AgentId) -> str:
         """Name the store scope an agent's sessions live under.
@@ -404,6 +415,7 @@ class AgentSdkRuntime:
         agent_id = wake.agent_id
         profile = await self._profiles(agent_id)
         workdir = str(self._workdir(agent_id))
+        toolset = None if self._tools is None else await self._tools(agent_id)
         options = ClaudeAgentOptions(
             model=profile.model,
             system_prompt=profile.system_prompt,
@@ -413,6 +425,8 @@ class AgentSdkRuntime:
             session_store=mirrored_store(self._sessions),
             session_store_flush="eager",
             setting_sources=[],
+            mcp_servers={} if toolset is None else {SERVER_NAME: toolset.server()},
+            allowed_tools=[] if toolset is None else toolset.allowed_tools,
         )
         state = _TurnState()
         client = self._client_factory(options)
