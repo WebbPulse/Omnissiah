@@ -1,5 +1,17 @@
 """Core interfaces, domain models and scheduling logic shared by both deployment modes."""
 
+from omnissiah.core.events import (
+    ENVELOPE_VERSION,
+    KEY_VERSION,
+    EnvelopeError,
+    decode_event,
+    decode_wake,
+    encode_event,
+    encode_wake,
+    event_key,
+    key_family,
+    prefer,
+)
 from omnissiah.core.interfaces import (
     Budget,
     CredentialProvider,
@@ -68,6 +80,7 @@ from omnissiah.core.scheduling import (
     LeaseLostError,
     coalesce,
     drop_own_events,
+    event_order,
     merge_wakes,
 )
 from omnissiah.core.sessions import (
@@ -81,6 +94,8 @@ __all__ = [
     "AUTH_VARIABLES",
     "DEFAULT_AUTOCOMPACT_WINDOW_TOKENS",
     "DEFAULT_RATE_LIMIT_BACKOFF",
+    "ENVELOPE_VERSION",
+    "KEY_VERSION",
     "MIN_AUTOCOMPACT_WINDOW_TOKENS",
     "PASSING_CONCLUSIONS",
     "WORK_ROOT",
@@ -101,6 +116,7 @@ __all__ = [
     "CredentialProvider",
     "DailyLedger",
     "Document",
+    "EnvelopeError",
     "Event",
     "EventPage",
     "EventSource",
@@ -142,8 +158,16 @@ __all__ = [
     "agent_workdir",
     "coalesce",
     "combine_checks",
+    "decode_event",
+    "decode_wake",
     "drop_own_events",
+    "encode_event",
+    "encode_wake",
+    "event_key",
+    "event_order",
+    "key_family",
     "latest_session",
     "merge_wakes",
+    "prefer",
     "unseen_entries",
 ]

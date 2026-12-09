@@ -16,6 +16,7 @@ from omnissiah.core import (
     coalesce,
     drop_own_events,
     merge_wakes,
+    prefer,
 )
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
@@ -29,6 +30,7 @@ events_strategy = st.lists(
         occurred_at=st.integers(min_value=0, max_value=10_000).map(
             lambda s: EPOCH + timedelta(seconds=s)
         ),
+        source=st.sampled_from(["github:o/r", "standupless:OMNI", "timer"]),
     ),
     max_size=40,
 )
@@ -44,11 +46,12 @@ def test_coalesce_yields_one_wake_per_agent(events: list[Event]) -> None:
 
 
 @given(events_strategy)
-def test_coalesce_keeps_first_event_per_id(events: list[Event]) -> None:
-    """Coalescing keeps only the first event seen for each agent and event ID."""
+def test_coalesce_keeps_one_preferred_event_per_id(events: list[Event]) -> None:
+    """Coalescing keeps one event per agent and key: the first, unless a later one is preferred."""
     expected: dict[tuple[str, str], Event] = {}
     for event in events:
-        expected.setdefault((event.agent_id, event.event_id), event)
+        key = (event.agent_id, event.event_id)
+        expected[key] = prefer(expected[key], event) if key in expected else event
     kept = {(e.agent_id, e.event_id): e for wake in coalesce(events) for e in wake.events}
     assert kept == expected
 
@@ -63,6 +66,9 @@ def test_coalesce_is_idempotent_and_ordered(events: list[Event]) -> None:
     for wake in wakes:
         times = [e.occurred_at for e in wake.events]
         assert times == sorted(times)
+        for source in wake.sources:
+            source_times = [e.occurred_at for e in wake.from_source(source)]
+            assert source_times == sorted(source_times)
 
 
 @given(
@@ -108,7 +114,7 @@ def test_merge_wakes_matches_coalescing_everything(first: list[Event], second: l
 
 def test_merge_wakes_rejects_different_agents() -> None:
     """Wakes for different agents cannot merge."""
-    event = Event("1", AgentId("a"), WakeReason.TIMER, EPOCH)
+    event = Event("1", AgentId("a"), WakeReason.TIMED_REWAKE, EPOCH)
     with pytest.raises(ValueError, match="different agents"):
         merge_wakes(Wake(AgentId("a"), (event,)), Wake(AgentId("b"), ()))
 
@@ -119,5 +125,5 @@ def test_drop_own_events_keeps_humans_and_anonymous_events() -> None:
     human = Actor("u-1", "tyler")
     mine = Event("1", AgentId("a"), WakeReason.COMMENT, EPOCH, actor=me)
     theirs = Event("2", AgentId("a"), WakeReason.COMMENT, EPOCH, actor=human)
-    anonymous = Event("3", AgentId("a"), WakeReason.TIMER, EPOCH)
+    anonymous = Event("3", AgentId("a"), WakeReason.TIMED_REWAKE, EPOCH)
     assert drop_own_events([mine, theirs, anonymous], {"app-1"}) == [theirs, anonymous]

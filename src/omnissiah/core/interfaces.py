@@ -51,9 +51,10 @@ class EventSource(Protocol):
     async def poll(self, cursor: str | None) -> EventPage:
         """Read the events after a cursor.
 
-        Delivery is at least once. Callers deduplicate on `(agent_id, event_id)`, which
-        `coalesce` does, and persist the returned cursor only after the events are
-        enqueued.
+        Delivery is at least once. Each `event_id` is an idempotency key from
+        `omnissiah.core.events.event_key`, so a change seen by both a poll and a webhook
+        carries one key. Callers deduplicate on `(agent_id, event_id)`, which `coalesce`
+        does, and persist the returned cursor only after the events are enqueued.
 
         Args:
             cursor: The cursor from the previous page, or None to start from the
