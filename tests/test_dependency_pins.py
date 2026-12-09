@@ -724,6 +724,6 @@ def test_annotations_and_summary_in_actions(
 
 
 def test_this_repository_passes() -> None:
-    """The org repository's own files meet the standard they enforce."""
-    root = Path(__file__).resolve().parents[2]
+    """This repository's own files meet the standard its CI enforces."""
+    root = Path(__file__).resolve().parents[1]
     assert dependency_pins.main(["--repo-root", str(root), "--today", TODAY]) == 0
