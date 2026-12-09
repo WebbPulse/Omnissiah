@@ -55,6 +55,20 @@ def wake(
     return Wake(AgentId(agent), events)
 
 
+def rewake(clock: ManualClock, agent: str, *event_ids: str) -> Wake:
+    """Build a wake of timed re-wakes stamped with the clock's current time.
+
+    Args:
+        clock: The clock to stamp the events with.
+        agent: The agent to wake.
+        *event_ids: The IDs of the wake's events.
+
+    Returns:
+        The wake.
+    """
+    return wake(clock, agent, *event_ids, reason=WakeReason.TIMED_REWAKE)
+
+
 def ids(lease: Lease) -> list[str]:
     """List the event IDs of a lease's wake.
 
@@ -408,6 +422,51 @@ class LockQueueContract:
             AgentId("a"),
             AgentId("b"),
         }
+
+    async def test_a_pending_rewake_does_not_delay_an_upstream_event(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """A comment merged into a re-wake parked an hour out is claimable at once."""
+        await queue.enqueue(rewake(clock, "a", "r"), not_before=clock() + timedelta(hours=1))
+        await queue.enqueue(wake(clock, "a", "c"))
+        assert ids(await must_claim(queue)) == ["c", "r"]
+
+    async def test_an_incoming_rewake_does_not_delay_an_upstream_event(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """A re-wake merged into a pending comment keeps the comment's time."""
+        start = clock()
+        await queue.enqueue(wake(clock, "a", "c"), not_before=start + TTL)
+        await queue.enqueue(rewake(clock, "a", "r"), not_before=start + timedelta(hours=1))
+        assert await queue.claim("w1", TTL) is None
+        clock.advance(TTL)
+        assert ids(await must_claim(queue)) == ["c", "r"]
+
+    async def test_two_rewakes_keep_the_earlier_time(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """Merging two re-wakes keeps the earlier `not_before` in either order."""
+        start = clock()
+        await queue.enqueue(rewake(clock, "a", "r1"), not_before=start + TTL * 2)
+        await queue.enqueue(rewake(clock, "a", "r2"), not_before=start + TTL)
+        await queue.enqueue(rewake(clock, "b", "r1"), not_before=start + TTL)
+        await queue.enqueue(rewake(clock, "b", "r2"), not_before=start + TTL * 2)
+        assert await queue.claim("w1", TTL) is None
+        clock.advance(TTL)
+        assert {(await must_claim(queue)).agent_id for _ in range(2)} == {
+            AgentId("a"),
+            AgentId("b"),
+        }
+
+    async def test_a_released_rewake_does_not_delay_a_pending_upstream_event(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """A re-wake released with a late `retry_at` rides along with a pending comment."""
+        await queue.enqueue(rewake(clock, "a", "r"))
+        lease = await must_claim(queue)
+        await queue.enqueue(wake(clock, "a", "c"))
+        await queue.release(lease, retry_at=clock() + timedelta(hours=1))
+        assert ids(await must_claim(queue, "w2")) == ["c", "r"]
 
     async def test_a_parked_agent_does_not_block_others(
         self, queue: LockQueue, clock: ManualClock

@@ -26,6 +26,7 @@ from omnissiah.core import (
     TurnOutcome,
     TurnResult,
     merge_wakes,
+    merged_not_before,
     unseen_entries,
 )
 from omnissiah.core.registry import merge_change, with_status, with_wake
@@ -642,6 +643,8 @@ class InMemoryLockQueue:
     def _requeue(self, wake: Wake, not_before: datetime) -> None:
         """Merge a wake into the agent's pending wake.
 
+        The merged wake's claimable time is chosen by `merged_not_before`.
+
         Args:
             wake: The wake to add.
             not_before: The earliest time it may be claimed.
@@ -650,8 +653,10 @@ class InMemoryLockQueue:
         if current is None:
             self.pending[wake.agent_id] = _Pending(wake, not_before)
         else:
+            current.not_before = merged_not_before(
+                current.wake, current.not_before, wake, not_before
+            )
             current.wake = merge_wakes(current.wake, wake)
-            current.not_before = max(current.not_before, not_before)
 
     def _reap_expired(self) -> None:
         """Return the wakes of expired leases to the queue."""

@@ -432,7 +432,7 @@ class LockQueue(Protocol):
         Args:
             wake: The wake to add.
             not_before: The earliest time the wake may be claimed, or None for now. When
-                merging, the later of the two times wins.
+                merging, `merged_not_before` chooses the merged wake's time.
         """
         ...
 
