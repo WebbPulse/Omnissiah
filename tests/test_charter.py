@@ -366,3 +366,22 @@ def test_manifest_error_names_the_charter() -> None:
     with pytest.raises(ManifestError) as raised:
         parse_manifest(json.dumps(_document(_charter(allowed_hosts=[]))), "m.yaml")
     assert raised.value.problems[0].startswith("m.yaml: scopes[0].qa_charter")
+
+
+def test_ephemeral_identity_account_names_its_signing_key() -> None:
+    """An ephemeral-identity account parses with the KMS key it signs with as its id."""
+    accounts = [
+        *CHARTER["accounts"],
+        {"name": "carol", "secret": {"store": "ephemeral-identity", "id": "alias/qa-identity"}},
+    ]
+    charter = _parse(_document(_charter(accounts=accounts)))
+    assert charter.account("carol").secret == SecretRef(
+        SecretStore.EPHEMERAL_IDENTITY, "alias/qa-identity"
+    )
+
+
+def test_unknown_secret_store_is_rejected() -> None:
+    """A secret store outside the enum fails manifest validation."""
+    accounts = [{"name": "dave", "secret": {"store": "vault", "id": "qa/dave"}}]
+    with pytest.raises(ManifestError):
+        _parse(_document(_charter(accounts=accounts)))

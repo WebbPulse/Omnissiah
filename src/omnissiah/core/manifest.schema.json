@@ -254,12 +254,12 @@
         "description": { "type": "string" },
         "secret": {
           "title": "secret reference",
-          "description": "Where the runner reads the account's credentials: an AWS Secrets Manager secret name or ARN, or an environment variable name for local mode.",
+          "description": "Where the runner reads the account's credentials: an AWS Secrets Manager secret name or ARN, an environment variable name for local mode, or, for ephemeral-identity, the KMS key id, ARN or alias the runner signs with to create a throwaway user per session.",
           "type": "object",
           "additionalProperties": false,
           "required": ["store", "id"],
           "properties": {
-            "store": { "enum": ["aws-secrets-manager", "environment"] },
+            "store": { "enum": ["aws-secrets-manager", "environment", "ephemeral-identity"] },
             "id": { "type": "string", "minLength": 1 }
           },
           "if": { "properties": { "store": { "const": "environment" } } },

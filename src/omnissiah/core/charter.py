@@ -23,6 +23,8 @@ Example:
       accounts:
         - name: alice
           secret: {store: aws-secrets-manager, id: example/staging/qa-alice}
+        - name: bob
+          secret: {store: ephemeral-identity, id: alias/example-staging-identity}
       allowed_actions: [navigate, snapshot, screenshot, click, fill, login]
       forbidden:
         - id: payment
@@ -65,10 +67,15 @@ class SecretStore(StrEnum):
     Attributes:
         AWS_SECRETS_MANAGER: An AWS Secrets Manager secret, by name or ARN.
         ENVIRONMENT: An environment variable of the runner's process, for local mode.
+        EPHEMERAL_IDENTITY: No stored credential: the runner creates a throwaway user for
+            each session through the app's ephemeral e2e user route, authorised by an
+            identity token it signs with the KMS key this reference names by id, ARN or
+            alias, and deletes the user when the session ends.
     """
 
     AWS_SECRETS_MANAGER = "aws-secrets-manager"
     ENVIRONMENT = "environment"
+    EPHEMERAL_IDENTITY = "ephemeral-identity"
 
 
 @dataclass(frozen=True, slots=True)
