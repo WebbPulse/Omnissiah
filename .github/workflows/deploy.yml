@@ -20,7 +20,7 @@ jobs:
     name: deploy
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
     permissions:
       contents: read
@@ -75,30 +75,40 @@ jobs:
               ;;
           esac
           echo "Assumed role ${role_name} in account ${account}"
-      - name: Check that the webhook ingress exists
+      - name: Wait for the webhook ingress to exist
         id: ingress
+        env:
+          WAIT_SECONDS: "480"
         run: |
           set -euo pipefail
-          set +e
-          err="$(aws lambda get-function-configuration --function-name "${INGRESS_FUNCTION}" \
-            --query FunctionName --output text 2>&1 >/dev/null)"
-          status=$?
-          set -e
-          if [ "${status}" -eq 0 ]; then
-            echo "present=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          case "${err}" in
-            *ResourceNotFoundException*|*"Function not found"*)
-              echo "::notice::${INGRESS_FUNCTION} does not exist yet; the workspace apply creates it, and the next deploy ships the code."
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            set +e
+            err="$(aws lambda get-function-configuration --function-name "${INGRESS_FUNCTION}" \
+              --query FunctionName --output text 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "${status}" -eq 0 ]; then
+              aws lambda wait function-active-v2 --function-name "${INGRESS_FUNCTION}"
+              echo "present=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            case "${err}" in
+              *ResourceNotFoundException*|*"Function not found"*) ;;
+              *)
+                echo "${err}"
+                echo "::error::get-function-configuration failed for ${INGRESS_FUNCTION} for a reason other than the function not existing."
+                exit 1
+                ;;
+            esac
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::notice::${INGRESS_FUNCTION} still does not exist after ${WAIT_SECONDS}s; the workspace apply creates it, and the next deploy ships the code."
               echo "present=false" >> "${GITHUB_OUTPUT}"
-              ;;
-            *)
-              echo "${err}"
-              echo "::error::get-function-configuration failed for ${INGRESS_FUNCTION} for a reason other than the function not existing."
-              exit 1
-              ;;
-          esac
+              exit 0
+            fi
+            echo "Waiting for the workspace apply to create ${INGRESS_FUNCTION}"
+            sleep 20
+          done
       - name: Deploy the webhook ingress
         if: steps.ingress.outputs.present == 'true'
         run: |
