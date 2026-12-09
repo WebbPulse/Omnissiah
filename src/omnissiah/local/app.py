@@ -36,6 +36,7 @@ from claude_agent_sdk import project_key_for_directory
 from omnissiah.adapters.github import (
     FilePrivateKey,
     GitHubAppAuth,
+    GitHubOpenPullRequests,
     GitHubPoller,
     RepoRef,
     manifest_router,
@@ -61,7 +62,7 @@ from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
-from omnissiah.core.rewake import schedule_rewake
+from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -107,7 +108,7 @@ if TYPE_CHECKING:
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
-    from omnissiah.local.config import Keychain, LocalConfig
+    from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
     from omnissiah.local.supervisor import SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
     from omnissiah.verification import Sandbox
@@ -758,7 +759,8 @@ class PollerInputs:
         shaper: Shapes each SME's wakes onto the queue, or None to enqueue them as they
             come.
         redactor: Where the GitHub App registers its key and every token it mints, or
-            None to register them nowhere.
+            None to register them nowhere. Unused when `github_app` is given.
+        github_app: The GitHub App to poll as, or None to build one from the config.
     """
 
     config: LocalConfig
@@ -770,6 +772,7 @@ class PollerInputs:
     http: httpx.AsyncClient
     shaper: TrafficShaper | None = None
     redactor: Redactor | None = None
+    github_app: GitHubAppAuth | None = None
 
 
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
@@ -798,12 +801,9 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         pollers.append(standupless_poll_loop(poller, cursor, sink))
     repos = sorted({rule.repo for scope in inputs.manifest.scopes for rule in scope.repos})
     if config.github is not None and repos:
-        app = GitHubAppAuth(
-            config.github.app_id,
-            FilePrivateKey(config.github.private_key_file),
-            client=inputs.http,
-            redactor=inputs.redactor,
-        )
+        app = inputs.github_app
+        if app is None:
+            app = github_app(config.github, inputs.http, inputs.redactor)
         github = GitHubPoller(
             [RepoRef.parse(repo) for repo in repos],
             app,
@@ -813,6 +813,54 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         )
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), sink))
     return pollers
+
+
+def github_app(
+    config: GitHubConfig, http: httpx.AsyncClient, redactor: Redactor | None
+) -> GitHubAppAuth:
+    """Build the GitHub App local mode acts as.
+
+    Args:
+        config: The App's settings.
+        http: The HTTP client to call GitHub with.
+        redactor: Where the App registers its key and every token it mints, or None.
+
+    Returns:
+        The App, reading its private key file before every token it mints.
+    """
+    return GitHubAppAuth(
+        config.app_id,
+        FilePrivateKey(config.private_key_file),
+        client=http,
+        redactor=redactor,
+    )
+
+
+def local_open_work(
+    inputs: UpInputs,
+    tracker: Tracker,
+    registry: RegistryStore,
+    app: GitHubAppAuth | None,
+    http: httpx.AsyncClient,
+) -> OpenWork:
+    """Check the tracker, and GitHub when an App is configured, for an SME's open work.
+
+    Args:
+        inputs: The configuration and collaborators.
+        tracker: The tracker to read issues from.
+        registry: The SME registry.
+        app: The GitHub App, or None when none is configured.
+        http: The HTTP client to call GitHub with.
+
+    Returns:
+        A check that finds started tracker work or an open pull request the SME owns.
+    """
+    tracker_work = tracker_open_work(tracker, registry)
+    github = inputs.config.github
+    if github is None or app is None:
+        return tracker_work
+    pulls = GitHubOpenPullRequests(inputs.manifest, app, app_slug=github.app_slug, client=http)
+    return any_open_work(tracker_work, pulls)
 
 
 def standupless_config(config: LocalConfig) -> StanduplessConfig:
@@ -975,8 +1023,18 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         )
     )
     http = await stack.enter_async_context(httpx.AsyncClient())
+    app = None if config.github is None else github_app(config.github, http, inputs.redactor)
     poller_inputs = PollerInputs(
-        config, manifest, store, queue, inputs.tracker_token, linear, http, shaper, inputs.redactor
+        config,
+        manifest,
+        store,
+        queue,
+        inputs.tracker_token,
+        linear,
+        http,
+        shaper,
+        inputs.redactor,
+        app,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
@@ -991,7 +1049,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         project_key=local_project_key(workdir),
         pollers=pollers,
         config=inputs.supervisor_config,
-        open_work=tracker_open_work(tracker, store),
+        open_work=local_open_work(inputs, tracker, store, app, http),
         on_capped=shaper.note_capped,
         kill_switch=store,
     )

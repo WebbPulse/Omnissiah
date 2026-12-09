@@ -792,19 +792,22 @@ api_url = "http://127.0.0.1:9"
 """
 
 
-async def _pending_after_one_turn(tmp_path: Path, assignee: Actor | None) -> list[QueueEntry]:
+async def _pending_after_one_turn(
+    tmp_path: Path, assignee: Actor | None, config_text: str = OFFLINE_CONFIG
+) -> list[QueueEntry]:
     """Run `omnissiah up` wiring for one turn of the core SME over one started issue.
 
     Args:
         tmp_path: The directory to write the config and data into.
         assignee: Who the started issue is assigned to.
+        config_text: The local config file's text.
 
     Returns:
         The queue's agents with a pending wake once the supervisor has stopped.
     """
     (tmp_path / "manifest.yaml").write_text(MANIFEST)
     path = tmp_path / "config.toml"
-    path.write_text(OFFLINE_CONFIG)
+    path.write_text(config_text)
     config = load_config(path, {})
     tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
     tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
@@ -870,6 +873,57 @@ async def test_up_rewakes_an_sme_left_with_open_work(tmp_path: Path) -> None:
 async def test_up_leaves_an_sme_without_open_work_asleep(tmp_path: Path) -> None:
     """A turn that leaves no work held by Omnissiah queues no re-wake."""
     assert await _pending_after_one_turn(tmp_path, None) == []
+
+
+GITHUB_OFFLINE_CONFIG = (
+    OFFLINE_CONFIG
+    + """
+[github]
+app_id = "1"
+app_slug = "omnissiah"
+private_key_file = "key.pem"
+"""
+)
+
+
+async def test_up_rewakes_an_sme_whose_own_pull_request_is_open(tmp_path: Path) -> None:
+    """With no tracker work, an open pull request the App opened for the SME re-wakes it."""
+    _app_key(tmp_path / "key.pem")
+    base = "/repos/WebbPulse/Omnissiah"
+    pull = {
+        "number": 5,
+        "state": "open",
+        "user": {"login": "omnissiah[bot]", "id": 7, "type": "Bot"},
+        "head": {"ref": "tw/x", "sha": "a" * 40, "repo": {"id": 1}},
+        "base": {"ref": "staging", "sha": "c" * 40, "repo": {"id": 1}},
+    }
+
+    def open_pulls(request: httpx.Request) -> httpx.Response:
+        """Serve the open pull request to the open-work check, and fail the poller's list.
+
+        Args:
+            request: The list request.
+
+        Returns:
+            The pull request for an unsorted listing, otherwise a server error.
+        """
+        if "sort" in request.url.params:
+            return httpx.Response(502, json={"message": "not under test"})
+        return httpx.Response(200, json=[pull])
+
+    started = datetime.now(UTC)
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        github.get(f"{base}/installation").respond(200, json={"id": 42})
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": "minted", "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        github.get(f"{base}/pulls").mock(side_effect=open_pulls)
+        files = github.get(f"{base}/pulls/5/files").respond(200, json=[{"filename": "x.py"}])
+        (entry,) = await _pending_after_one_turn(tmp_path, None, GITHUB_OFFLINE_CONFIG)
+    assert files.called
+    assert entry.agent_id == CORE
+    assert entry.not_before is not None
+    assert timedelta(minutes=59) <= entry.not_before - started <= timedelta(hours=1, minutes=2)
 
 
 async def test_up_counts_each_claimed_wake_against_the_hourly_cap(tmp_path: Path) -> None:
