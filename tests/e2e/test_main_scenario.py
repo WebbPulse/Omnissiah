@@ -37,6 +37,7 @@ pytestmark = pytest.mark.anyio
 
 TIMEOUT_SECONDS: Final = 240.0
 TICKET_TITLE: Final = "Change the shared path"
+KEYLESS_LINK: Final = "attachments/url with 403 (INSUFFICIENT_SCOPE)"
 
 LINEAR_PROJECT_CREATE: Final = """
 mutation E2eProjectCreate($name: String!, $team: String!) {
@@ -179,6 +180,8 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
                 timeout=TIMEOUT_SECONDS,
             )
         )
+        if any(KEYLESS_LINK in failure for failure in trace.failures):
+            pytest.xfail("STUP-879: Standupless API keys cannot link a URL to an issue")
         ticket, comments = await _comments(tracker, trace)
         links = await _standupless_links(http, standupless, ticket)
     issue = await tracker.get_issue(ticket)
