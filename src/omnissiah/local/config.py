@@ -36,9 +36,12 @@ point at a Standupless other than the hosted one. Its token defaults to the keyc
 account `standupless-api-token` and the variable `STANDUPLESS_API_TOKEN`. A Linear tracker
 takes `tracker.linear_auth` to say whether its credential is a personal API key (the
 default) or an OAuth access token; either way it defaults to the keychain account
-`linear-api-token` and the variable `LINEAR_API_KEY`. Only an OAuth token minted for an
-app installed as the app actor receives agent sessions, so mentions and delegation wake an
-SME only in `oauth` mode. An optional `[github]` table with `app_id`, `app_slug` and
+`linear-api-token` and the variable `LINEAR_API_KEY`. With `linear_auth = "app"` local
+mode instead mints its own app-actor token from an OAuth app's client ID, in the keychain
+account `linear-client-id` or `LINEAR_CLIENT_ID`, and client secret, in the keychain
+account `linear-client-secret` or `LINEAR_CLIENT_SECRET`. Only an app-actor token
+receives agent sessions, so mentions and delegation wake an SME only in `oauth` mode with
+such a token, or in `app` mode. An optional `[github]` table with `app_id`, `app_slug` and
 `private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
 An optional `daily_budget_usd` caps what every SME together may spend in one UTC day; once
 it is used up no turn starts anywhere until midnight UTC. Without it there is no daily cap.
@@ -128,13 +131,25 @@ DEFAULT_TRACKER_KEYCHAIN_ACCOUNT = {
     TrackerKind.LINEAR: "linear-api-token",
     TrackerKind.STANDUPLESS: "standupless-api-token",
 }
+LINEAR_CLIENT_SECRET_VAR = "LINEAR_CLIENT_SECRET"  # noqa: S105  # nosec B105
+LINEAR_CLIENT_SECRET_ACCOUNT = "linear-client-secret"  # noqa: S105  # nosec B105
+LINEAR_CLIENT_ID_VAR = "LINEAR_CLIENT_ID"
+LINEAR_CLIENT_ID_ACCOUNT = "linear-client-id"
 
 
 class LinearAuth(StrEnum):
-    """How a Linear credential is presented: a personal API key or an OAuth access token."""
+    """How local mode authenticates to Linear.
+
+    Attributes:
+        API_KEY: A personal API key, sent bare.
+        OAUTH: A pre-minted OAuth access token, sent as a bearer token.
+        APP: An OAuth app's client ID and secret, from which local mode mints its own
+            app-actor token on start and again before it expires or once it is rejected.
+    """
 
     API_KEY = "api_key"
     OAUTH = "oauth"
+    APP = "app"
 
 
 class AuthMode(StrEnum):
@@ -339,14 +354,17 @@ class Credentials:
     Attributes:
         claude_oauth_token: The Claude OAuth token, in OAuth mode when one was found.
         claude_oauth_source: Where the OAuth token came from.
-        tracker_token: The tracker token, when one was found.
+        tracker_token: The tracker token, or with `linear_auth = "app"` the Linear client
+            secret, when one was found.
         tracker_source: Where the tracker token came from.
+        linear_client_id: With `linear_auth = "app"`, the Linear client ID when found.
     """
 
     claude_oauth_token: Secret | None
     claude_oauth_source: TokenSource | None
     tracker_token: Secret | None
     tracker_source: TokenSource | None = None
+    linear_client_id: Secret | None = None
 
 
 def default_config_path(environ: Mapping[str, str]) -> Path:
@@ -584,6 +602,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
+    app = kind is TrackerKind.LINEAR and linear_auth is LinearAuth.APP
 
     return LocalConfig(
         source=source,
@@ -591,9 +610,10 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         data_dir=data_dir,
         tracker=TrackerConfig(
             kind=kind,
-            credential_env=credential_env or DEFAULT_TRACKER_CREDENTIAL_ENV[kind],
+            credential_env=credential_env
+            or (LINEAR_CLIENT_SECRET_VAR if app else DEFAULT_TRACKER_CREDENTIAL_ENV[kind]),
             keychain_account=value_of("tracker.keychain_account")
-            or DEFAULT_TRACKER_KEYCHAIN_ACCOUNT[kind],
+            or (LINEAR_CLIENT_SECRET_ACCOUNT if app else DEFAULT_TRACKER_KEYCHAIN_ACCOUNT[kind]),
             workspace_id=value_of("tracker.workspace_id"),
             api_url=value_of("tracker.api_url"),
             linear_auth=linear_auth,
@@ -686,12 +706,31 @@ def resolve_credentials(
     tracker_token, tracker_source = lookup_secret(
         keychain, service, config.tracker.keychain_account, environ, config.tracker.credential_env
     )
+    client_id = None
+    if linear_app(config):
+        client_id, _ = lookup_secret(
+            keychain, service, LINEAR_CLIENT_ID_ACCOUNT, environ, LINEAR_CLIENT_ID_VAR
+        )
     if config.auth.mode is not AuthMode.OAUTH:
-        return Credentials(None, None, tracker_token, tracker_source)
+        return Credentials(None, None, tracker_token, tracker_source, client_id)
     oauth, oauth_source = lookup_secret(
         keychain, service, config.auth.keychain_account, environ, OAUTH_VAR
     )
-    return Credentials(oauth, oauth_source, tracker_token, tracker_source)
+    return Credentials(oauth, oauth_source, tracker_token, tracker_source, client_id)
+
+
+def linear_app(config: LocalConfig) -> bool:
+    """Report whether local mode mints its own Linear app-actor token.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        True for a Linear tracker with `linear_auth = "app"`.
+    """
+    return (
+        config.tracker.kind is TrackerKind.LINEAR and config.tracker.linear_auth is LinearAuth.APP
+    )
 
 
 def lookup_secret(
@@ -748,7 +787,21 @@ def credential_problems(
         One line per missing credential, naming where to put it. Empty if all were found.
     """
     problems: list[str] = []
-    if credentials.tracker_token is None:
+    if linear_app(config):
+        if credentials.linear_client_id is None:
+            problems.append(
+                "tracker: no Linear client ID in the keychain "
+                f"(service {config.auth.keychain_service!r}, "
+                f"account {LINEAR_CLIENT_ID_ACCOUNT!r}) or in {LINEAR_CLIENT_ID_VAR}"
+            )
+        if credentials.tracker_token is None:
+            problems.append(
+                "tracker: no Linear client secret in the keychain "
+                f"(service {config.auth.keychain_service!r}, "
+                f"account {config.tracker.keychain_account!r}) or in "
+                f"{config.tracker.credential_env}"
+            )
+    elif credentials.tracker_token is None:
         problems.append(
             f"tracker: no {config.tracker.kind} token in the keychain "
             f"(service {config.auth.keychain_service!r}, "

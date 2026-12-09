@@ -12,6 +12,7 @@ from omnissiah.local.config import (
     ConfigError,
     SystemKeychain,
     TokenSource,
+    TrackerKind,
     check,
     load_config,
     resolve_credentials,
@@ -71,7 +72,10 @@ def check_command(
         if credentials.tracker_source is TokenSource.ENVIRONMENT
         else "keychain"
     )
-    typer.echo(f"  tracker:  {loaded.tracker.kind} (token found in {tracker_source})")
+    tracker_mode = (
+        f" via {loaded.tracker.linear_auth}" if loaded.tracker.kind is TrackerKind.LINEAR else ""
+    )
+    typer.echo(f"  tracker:  {loaded.tracker.kind}{tracker_mode} (token found in {tracker_source})")
     typer.echo(f"  auth:     {loaded.auth.mode}{oauth}")
     typer.echo(f"  manifest: {loaded.manifest}")
     typer.echo(f"  data_dir: {loaded.data_dir}")

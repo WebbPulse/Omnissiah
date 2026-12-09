@@ -415,7 +415,10 @@ async def _assembled(  # noqa: PLR0913
     captured: list[RuntimeInputs] = []
 
     async def opener(
-        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
     ) -> tuple[Tracker, LinearClient | None]:
         """Hand over the in-memory tracker.
 
@@ -756,6 +759,100 @@ async def test_open_tracker_needs_a_linear_token(tmp_path: Path) -> None:
         assert tracker is not None
 
 
+LINEAR_GRAPHQL = "https://api.linear.app/graphql"
+LINEAR_OAUTH = "https://api.linear.app/oauth/token"
+LINEAR_CLIENT_SECRET = "linear-client-secret-value"  # noqa: S105
+LINEAR_MINTED = ("lin_oauth_first_minted", "lin_oauth_second_minted")
+LINEAR_VIEWER = {"data": {"viewer": {"id": "app-1", "displayName": "Omnissiah", "app": True}}}
+
+
+def _linear_app_config(tmp_path: Path) -> LocalConfig:
+    """Write and load a Linear config that mints its own app-actor token.
+
+    Args:
+        tmp_path: The directory to write into.
+
+    Returns:
+        The loaded config.
+    """
+    _config(tmp_path, "linear")
+    path = tmp_path / "config.toml"
+    path.write_text(path.read_text().replace('workspace_id = "ws-1"', 'linear_auth = "app"'))
+    return load_config(path, {})
+
+
+def _linear_app_credentials(**environ: str) -> KeychainCredentials:
+    """Build the Linear client secret's provider over the variables given.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        The provider, reading `LINEAR_CLIENT_SECRET` as an app-mode config names it.
+    """
+    return KeychainCredentials(
+        AuthMode.API_KEY,
+        InMemoryKeychain(),
+        "omnissiah",
+        "linear-client-secret",
+        "LINEAR_CLIENT_SECRET",
+        environ,
+    )
+
+
+async def test_open_tracker_mints_the_linear_app_actor_token(tmp_path: Path) -> None:
+    """App mode mints from the client ID and secret, acts as the app actor and redacts all."""
+    redactor = Redactor([])
+    credentials = _linear_app_credentials(
+        LINEAR_CLIENT_ID="client-1", LINEAR_CLIENT_SECRET=LINEAR_CLIENT_SECRET
+    )
+    with respx.mock(assert_all_called=True) as linear:
+        mint = linear.post(LINEAR_OAUTH).mock(
+            side_effect=[
+                httpx.Response(200, json={"access_token": token}) for token in LINEAR_MINTED
+            ]
+        )
+        api = linear.post(LINEAR_GRAPHQL).mock(
+            side_effect=[httpx.Response(401), httpx.Response(200, json=LINEAR_VIEWER)]
+        )
+        async with AsyncExitStack() as stack:
+            tracker, client = await open_tracker(
+                _linear_app_config(tmp_path), credentials, stack, redactor
+            )
+            assert mint.call_count == 1
+            me = await tracker.whoami()
+    assert client is not None
+    assert me.kind is ActorKind.APP
+    assert mint.call_count == 2
+    assert api.calls.last.request.headers["Authorization"] == f"Bearer {LINEAR_MINTED[1]}"
+    scrubbed = redactor.scrub(" ".join(LINEAR_MINTED))
+    assert not any(token in scrubbed for token in LINEAR_MINTED)
+
+
+async def test_open_tracker_in_linear_app_mode_needs_the_client_id(tmp_path: Path) -> None:
+    """App mode refuses to start without a client ID, naming no secret."""
+    credentials = _linear_app_credentials(LINEAR_CLIENT_SECRET=LINEAR_CLIENT_SECRET)
+    async with AsyncExitStack() as stack:
+        with pytest.raises(UpError, match="no Linear client ID and secret") as raised:
+            await open_tracker(_linear_app_config(tmp_path), credentials, stack)
+    assert LINEAR_CLIENT_SECRET not in str(raised.value)
+
+
+async def test_open_tracker_reports_a_refused_linear_grant_without_the_secret(
+    tmp_path: Path,
+) -> None:
+    """A refused grant stops `up` with Linear's error code and never the secret."""
+    credentials = _linear_app_credentials(
+        LINEAR_CLIENT_ID="client-1", LINEAR_CLIENT_SECRET=LINEAR_CLIENT_SECRET
+    )
+    with respx.mock() as linear:
+        linear.post(LINEAR_OAUTH).respond(401, json={"error": "invalid_client"})
+        async with AsyncExitStack() as stack:
+            with pytest.raises(UpError, match="invalid_client") as raised:
+                await open_tracker(_linear_app_config(tmp_path), credentials, stack)
+    assert LINEAR_CLIENT_SECRET not in str(raised.value)
+
+
 async def test_run_up_refuses_without_a_claude_credential(tmp_path: Path) -> None:
     """`run_up` fails before opening anything when no Claude credential is found."""
     config = _config(tmp_path)
@@ -917,7 +1014,10 @@ async def _pending_after_one_turn(
     runtimes: list[StopAfterTurn] = []
 
     async def opener(
-        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
     ) -> tuple[Tracker, LinearClient | None]:
         """Hand over the in-memory tracker.
 
