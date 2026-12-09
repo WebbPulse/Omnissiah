@@ -1,8 +1,8 @@
-"""Local mode's Linear `EventSource`: polls sessions, prompts and issues by time cursor.
+"""Local mode's Linear `EventSource`: polls sessions, prompts, issues and comments.
 
 Each poll reads the agent sessions Linear most recently updated, newest first, until it
-passes the cursor, the prompt activities created since the cursor, and the issues
-updated since the cursor. They become events through
+passes the cursor, the prompt activities created since the cursor, the issues updated
+since the cursor, and the comments created since the cursor. They become events through
 `omnissiah.adapters.linear.normalize`, the same path webhook ingress uses, so a change
 carries one idempotency key however it was seen.
 
@@ -15,14 +15,22 @@ Standupless poller. When an agent's scope grows, each open issue that newly fall
 it sends one `issue_entered_scope` event, once. The first poll reads every scope to learn
 who holds what and sends none of these, so a fresh install does not wake every SME.
 
+Every new comment on an open issue inside a scope wakes its agents, classified as on
+Standupless: a sign-off or advice request, a `mention` of the app, or a plain `comment`.
+This works with an API key as well as with an OAuth app actor, which has agent sessions.
+A comment that belongs to one of the app's agent sessions is left to the session and
+prompt streams. The first poll starts the comment stream at the clock rather than
+`lookback` ago, so the comments already written are history.
+
 The cursor is an opaque JSON string holding, for each stream, the newest time seen and
 the IDs seen at exactly that time, so a later poll can ask for everything at or after it
 and still skip what it already returned; the scopes the poll routed by; and the agents
 holding each tracked issue. The caller keeps it as local operational state, in a
 `CursorFile`, and saves it only after the events are delivered. A cursor from before
-issues were tracked is upgraded in place by reading every scope once.
+issues were tracked is upgraded in place by reading every scope once, and one from
+before comments were read starts the comment stream at the clock.
 
-At the default 30 second interval a steady-state poll costs three requests, about 360 an
+At the default 30 second interval a steady-state poll costs four requests, about 480 an
 hour, well inside the 2,500 an hour a personal API key gets and the 5,000 an OAuth app
 gets. `linear_poll_loop` backs off exponentially on errors and waits at least as long as Linear's
 Retry-After when rate limited.
@@ -37,13 +45,16 @@ from typing import TYPE_CHECKING, Final, cast
 
 from omnissiah.adapters.linear import queries
 from omnissiah.adapters.linear.client import LinearError, LinearRateLimitedError
-from omnissiah.adapters.linear.nodes import is_open, issue_from_node, scope_filter
+from omnissiah.adapters.linear.nodes import actor_from_node, is_open, issue_from_node, scope_filter
 from omnissiah.adapters.linear.normalize import (
     LINEAR_SOURCE,
     LinearChange,
+    LinearCommented,
     LinearIssueUpdated,
     LinearPrompted,
     LinearSessionCreated,
+    comment_events,
+    comment_from_stream_node,
     holders,
     issue_entered,
     issue_update_from_node,
@@ -59,6 +70,7 @@ from omnissiah.adapters.linear.parse import (
     field_datetime,
     field_object,
     field_optional_object,
+    field_optional_str,
     field_str,
 )
 from omnissiah.adapters.polling import PollLoop, PollSchedule, Pushback
@@ -72,12 +84,13 @@ if TYPE_CHECKING:
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.adapters.polling import CursorFile, EventSink, PollTiming
     from omnissiah.core.interfaces import EventSource
-    from omnissiah.core.models import Issue
+    from omnissiah.core.models import Actor, Issue
 
 type ScopeProvider = Callable[[], Awaitable[Mapping[AgentId, Scope]]]
 
-CURSOR_VERSION: Final = 2
-LEGACY_CURSOR_VERSION: Final = 1
+CURSOR_VERSION: Final = 3
+UNTRACKED_CURSOR_VERSION: Final = 1
+UNCOMMENTED_CURSOR_VERSION: Final = 2
 DEFAULT_LOOKBACK: Final = timedelta(hours=1)
 DEFAULT_INTERVAL_SECONDS: Final = 30.0
 MIN_INTERVAL_SECONDS: Final = 10.0
@@ -154,6 +167,8 @@ class LinearCursor:
             has tracked issues yet.
         held: The agents holding each open issue inside a scope, by issue UUID, or None
             if no poll has tracked issues yet.
+        comments: How far new comments have been read, or None if no poll has read
+            comments yet.
     """
 
     sessions: Mark
@@ -161,6 +176,7 @@ class LinearCursor:
     scopes: Mapping[AgentId, Scope] | None = None
     issues: Mark | None = None
     held: Mapping[str, Held] | None = None
+    comments: Mark | None = None
 
     def encode(self) -> str:
         """Serialize the cursor.
@@ -179,6 +195,8 @@ class LinearCursor:
             }
         if self.issues is not None:
             body["issues"] = _mark_body(self.issues)
+        if self.comments is not None:
+            body["comments"] = _mark_body(self.comments)
         if self.held is not None:
             body["held"] = {
                 issue_id: {"key": entry.key, "agents": list(entry.agents)}
@@ -191,7 +209,8 @@ class LinearCursor:
         """Parse a cursor that `encode` produced.
 
         A cursor from before issues were tracked carries no issue stream, so the poll
-        that reads it learns who holds what afresh.
+        that reads it learns who holds what afresh. One from before comments were read
+        carries no comment stream, so the poll that reads it starts that stream.
 
         Args:
             raw: The serialized cursor.
@@ -212,17 +231,18 @@ class LinearCursor:
             raise LinearCursorError(msg)
         fields = cast("dict[str, object]", body)
         version = fields.get("v")
-        if version not in {CURSOR_VERSION, LEGACY_CURSOR_VERSION}:
+        if version not in {CURSOR_VERSION, UNCOMMENTED_CURSOR_VERSION, UNTRACKED_CURSOR_VERSION}:
             msg = f"unsupported cursor version {version!r}"
             raise LinearCursorError(msg)
-        current = version == CURSOR_VERSION
+        tracked = version != UNTRACKED_CURSOR_VERSION
         try:
             return cls(
                 sessions=_mark_from(fields, "sessions"),
                 prompts=_mark_from(fields, "prompts"),
                 scopes=_scopes_from(fields),
-                issues=_mark_from(fields, "issues") if current else None,
-                held=_held_from(fields) if current else None,
+                issues=_mark_from(fields, "issues") if tracked else None,
+                held=_held_from(fields) if tracked else None,
+                comments=_mark_from(fields, "comments") if version == CURSOR_VERSION else None,
             )
         except (LinearResponseError, ValueError) as error:
             msg = f"cursor is malformed: {error}"
@@ -411,7 +431,7 @@ class LinearEventSource:
         self._source = source
         self._lookback = lookback
         self._clock = clock
-        self._app_id: str | None = None
+        self._viewer: tuple[Actor, str | None] | None = None
 
     async def poll(self, cursor: str | None) -> EventPage:
         """Read the sessions, prompts and issue changes after a cursor.
@@ -429,11 +449,27 @@ class LinearEventSource:
         position = self._start() if cursor is None else LinearCursor.decode(cursor)
         started = self._clock().astimezone(UTC)
         scopes = dict(await self._scopes())
-        app_id = await self._viewer_id()
+        me, me_url = await self._me()
+        app_id = me.actor_id
         sessions = await self._new_sessions(position.sessions, app_id)
         prompts = await self._new_prompts(position.prompts, app_id)
         changes: list[LinearChange] = [*sessions, *prompts]
-        events = [event for change in changes for event in normalize(change, scopes, self._source)]
+        events = drop_own_events(
+            [event for change in changes for event in normalize(change, scopes, self._source)],
+            {app_id},
+        )
+        if position.comments is None:
+            comments = Mark(at=started)
+        else:
+            commented = await self._new_comments(position.comments)
+            events.extend(
+                event
+                for change in commented
+                for event in comment_events(change, scopes, me, me_url=me_url, source=self._source)
+            )
+            comments = position.comments.advance(
+                [(c.comment.comment_id, c.comment.created_at) for c in commented]
+            )
         held, entered = await self._rescope(position, scopes)
         events.extend(entered)
         if position.issues is None or position.held is None:
@@ -448,10 +484,10 @@ class LinearEventSource:
             scopes=scopes,
             issues=issues,
             held=held,
+            comments=comments,
         )
-        own = drop_own_events(events, {app_id})
         return EventPage(
-            events=tuple(sorted(own, key=event_order)), cursor=after.encode(), has_more=False
+            events=tuple(sorted(events, key=event_order)), cursor=after.encode(), has_more=False
         )
 
     def _start(self) -> LinearCursor:
@@ -602,16 +638,44 @@ class LinearEventSource:
             if after is None:
                 return found
 
-    async def _viewer_id(self) -> str:
-        """Return the app user's ID.
+    async def _me(self) -> tuple[Actor, str | None]:
+        """Return the actor Omnissiah acts as on Linear, and its profile URL.
 
         Returns:
-            The ID, fetched once and then cached.
+            The actor and its profile URL, if Linear reports one, fetched once and then
+            cached.
         """
-        if self._app_id is None:
-            data = await self._client.execute("Viewer", queries.VIEWER)
-            self._app_id = field_str(field_object(data, "viewer"), "id")
-        return self._app_id
+        if self._viewer is None:
+            data = await self._client.execute("Viewer", queries.VIEWER_PROFILE)
+            viewer = field_object(data, "viewer")
+            self._viewer = (actor_from_node(viewer), field_optional_str(viewer, "url"))
+        return self._viewer
+
+    async def _new_comments(self, mark: Mark) -> list[LinearCommented]:
+        """Read the comments on issues created since a mark.
+
+        Args:
+            mark: How far comments have been read.
+
+        Returns:
+            The new comments, oldest first.
+        """
+        found: list[LinearCommented] = []
+        after: str | None = None
+        since = mark.at.astimezone(UTC).isoformat()
+        while True:
+            data = await self._client.execute(
+                "NewComments", queries.NEW_COMMENTS, {"since": since, "after": after}
+            )
+            for node in connection_nodes(data, "comments"):
+                change = comment_from_stream_node(node)
+                if change is not None and mark.is_new(
+                    change.comment.comment_id, change.comment.created_at
+                ):
+                    found.append(change)
+            after = connection_next_cursor(data, "comments")
+            if after is None:
+                return sorted(found, key=lambda change: change.comment.created_at)
 
     async def _new_sessions(self, mark: Mark, app_id: str) -> list[LinearSessionCreated]:
         """Read this app's sessions created since a mark.

@@ -15,6 +15,12 @@ scope newly holds an open issue, because it was created there, moved there by a 
 project or label change, or reopened, gets an `issue_entered_scope` keyed by the issue's
 key, the agent and the issue's `updatedAt`.
 
+New comments on issues (`Comment` `create`) go through `comment_events`, classified by
+`omnissiah.core.events.comment_reason` as on Standupless: a sign-off or advice request,
+a `mention` of the app, or a plain `comment`, each keyed by comment ID. A comment that
+belongs to one of the app's own agent sessions, the @mention that opened it or a reply
+in its thread, is left to the session path above, so it yields one event, not two.
+
 Keys come from Linear's own identifiers alone, so a change seen by a poll and by a
 webhook yields one event.
 """
@@ -25,7 +31,12 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING, Final
 
-from omnissiah.adapters.linear.nodes import is_open, issue_from_node, optional_actor
+from omnissiah.adapters.linear.nodes import (
+    comment_from_node,
+    is_open,
+    issue_from_node,
+    optional_actor,
+)
 from omnissiah.adapters.linear.parse import (
     field_datetime,
     field_object,
@@ -33,14 +44,14 @@ from omnissiah.adapters.linear.parse import (
     field_optional_str,
     field_str,
 )
-from omnissiah.core.events import event_key
+from omnissiah.core.events import comment_reason, event_key
 from omnissiah.core.models import Event, WakeReason
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
     from datetime import datetime
 
-    from omnissiah.core.models import Actor, AgentId, Issue, Scope
+    from omnissiah.core.models import Actor, AgentId, Comment, Issue, Scope
 
 LINEAR_SOURCE: Final = "linear"
 
@@ -292,4 +303,103 @@ def normalize(
             source=source,
         )
         for agent_id in route(session.issue, scopes)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class LinearCommented:
+    """Someone commented on a Linear issue.
+
+    Attributes:
+        comment: The comment.
+        issue: The issue it is on.
+        session_apps: The app users owning an agent session the comment belongs to,
+            directly or through the root of its thread.
+    """
+
+    comment: Comment
+    issue: Issue
+    session_apps: frozenset[str]
+
+
+def _session_app(node: Mapping[str, object]) -> set[str]:
+    """Read the app user owning a node's agent session.
+
+    Args:
+        node: A comment node.
+
+    Returns:
+        The app user's ID, or nothing if the comment has no agent session.
+    """
+    session = field_optional_object(node, "agentSession")
+    if session is None:
+        return set()
+    return {field_str(field_object(session, "appUser"), "id")}
+
+
+def comment_from_stream_node(node: Mapping[str, object]) -> LinearCommented | None:
+    """Read a comment node from the poller's comment stream.
+
+    Args:
+        node: The comment node, with its issue and agent sessions.
+
+    Returns:
+        The comment, or None for one that is not on an issue.
+
+    Raises:
+        LinearResponseError: If the node is malformed.
+    """
+    issue_node = field_optional_object(node, "issue")
+    if issue_node is None:
+        return None
+    issue = issue_from_node(issue_node)
+    parent = field_optional_object(node, "parent")
+    apps = _session_app(node) | (set[str]() if parent is None else _session_app(parent))
+    return LinearCommented(
+        comment=comment_from_node(issue.key, node),
+        issue=issue,
+        session_apps=frozenset(apps),
+    )
+
+
+def comment_events(
+    change: LinearCommented,
+    scopes: Mapping[AgentId, Scope],
+    me: Actor,
+    *,
+    me_url: str | None = None,
+    source: str = LINEAR_SOURCE,
+) -> list[Event]:
+    """Turn a new comment into one event per agent whose scope holds its open issue.
+
+    Args:
+        change: The comment.
+        scopes: Each agent's scope.
+        me: The actor Omnissiah acts as on Linear.
+        me_url: That actor's profile URL, which a Linear mention of it links to.
+        source: The upstream stream name, as on `Event.source`.
+
+    Returns:
+        The events, empty for a comment in one of Omnissiah's own agent sessions, for
+        Omnissiah's own comment that is not a request, or for an issue no scope holds.
+    """
+    if me.actor_id in change.session_apps:
+        return []
+    comment = change.comment
+    mentions = {me.actor_id} if me_url and me_url in comment.body else set[str]()
+    reason = comment_reason(comment, mentions, me)
+    if reason is None:
+        return []
+    return [
+        Event(
+            event_id=event_key(reason, source, comment.comment_id),
+            agent_id=agent_id,
+            reason=reason,
+            occurred_at=comment.created_at.astimezone(UTC),
+            subject=change.issue.title,
+            actor=comment.author,
+            issue=change.issue.key,
+            source=source,
+        )
+        for agent_id in holders(change.issue, scopes)
     ]

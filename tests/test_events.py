@@ -14,6 +14,7 @@ from omnissiah.core import (
     Actor,
     ActorKind,
     AgentId,
+    Comment,
     EnvelopeError,
     Event,
     IssueKey,
@@ -27,6 +28,7 @@ from omnissiah.core import (
     event_key,
     key_family,
 )
+from omnissiah.core.events import ADVICE_MARKER, SIGNOFF_MARKER, comment_reason
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 SOURCES = ("github:WebbPulse/omnissiah", "standupless:OMNI", "timer")
@@ -314,3 +316,29 @@ def test_decode_wake_rejects_malformed_bodies(body: object, message: str) -> Non
     """A wake body must hold an agent and a list of event objects."""
     with pytest.raises(EnvelopeError, match=message):
         decode_wake(_envelope(body, kind="wake"))
+
+
+ME = Actor("me", "Omnissiah", ActorKind.APP)
+SOMEONE = Actor("ada", "Ada", ActorKind.HUMAN)
+
+
+@pytest.mark.parametrize(
+    ("author", "body", "mentions", "reason"),
+    [
+        (SOMEONE, "Looks fine", set[str](), WakeReason.COMMENT),
+        (SOMEONE, "Over to you", {"me"}, WakeReason.MENTION),
+        (SOMEONE, "Over to them", {"bob"}, WakeReason.COMMENT),
+        (ME, f"{SIGNOFF_MARKER} please sign off", set[str](), WakeReason.SIGNOFF_REQUESTED),
+        (ME, f"{ADVICE_MARKER} thoughts?", {"me"}, WakeReason.ADVICE_REQUESTED),
+        (SOMEONE, f"{ADVICE_MARKER} thoughts?", set[str](), WakeReason.ADVICE_REQUESTED),
+        (ME, "Done", set[str](), None),
+        (ME, "Note to self", {"me"}, None),
+    ],
+)
+def test_comment_reason_classifies_every_tracker_the_same_way(
+    author: Actor, body: str, mentions: set[str], reason: WakeReason | None
+) -> None:
+    """Requests always wake, Omnissiah's other comments never do, mentions beat comments."""
+    comment = Comment("c-1", IssueKey("ENG-1"), author, body, EPOCH)
+
+    assert comment_reason(comment, mentions, ME) == reason
