@@ -8,8 +8,12 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import httpx
 import pytest
+import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.polling import lock_queue_sink
@@ -508,6 +512,63 @@ async def test_assembled_tools_confine_an_sme_to_the_projects_it_is_routed(
         assert "OMNI-1" in own
         refusal = await _call_as(tools, ROADMAP, "get_issue", issue="WEB-1")
         assert "WEB-1 is outside this SME's tracker scope" in refusal
+
+
+MINTED = "installation-token-without-a-known-shape"
+
+
+def _app_key(path: Path) -> None:
+    """Write a fresh GitHub App private key readable only by its owner.
+
+    Args:
+        path: Where to write it.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    path.chmod(0o600)
+
+
+async def test_a_minted_github_token_is_masked_from_tool_writes(tmp_path: Path) -> None:
+    """A token the GitHub poller minted never reaches the tracker through an SME's comment."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_issue(_issue(1))
+    polled = anyio.Event()
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+
+        def pulls(_request: httpx.Request) -> httpx.Response:
+            """Serve no open pull requests and note that GitHub was polled.
+
+            Returns:
+                An empty page.
+            """
+            polled.set()
+            return httpx.Response(200, json=[])
+
+        github.get("/repos/WebbPulse/Omnissiah/pulls").mock(side_effect=pulls)
+        async with AsyncExitStack() as stack:
+            supervisor, runtime_inputs = await _assembled(tmp_path, tracker, stack)
+            _app_key(tmp_path / "key.pem")
+            async with anyio.create_task_group() as group:
+                group.start_soon(supervisor.run)
+                with anyio.fail_after(10):
+                    await polled.wait()
+                supervisor.stop()
+            body = f"debug: token={MINTED}"
+            await _call(runtime_inputs.tools, "comment_on_issue", issue="OMNI-1", body=body)
+    (comment,) = tracker.comments[IssueKey("OMNI-1")]
+    assert MINTED not in comment.body
+    assert "[REDACTED]" in comment.body
 
 
 def _layout(tmp_path: Path) -> SandboxLayout:
