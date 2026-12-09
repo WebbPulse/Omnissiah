@@ -1,0 +1,357 @@
+"""Cleaners that find and remove what e2e runs left on each live service.
+
+Each cleaner lists only objects whose title, name or branch carries a well-formed run
+tag, inside the e2e tenant it was built for: the Standupless `omnissiah-e2e` team, the
+Linear e2e team, or the sandbox GitHub repository. An untagged object is never listed,
+so nothing else in those tenants can be removed.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Final
+from urllib.parse import quote
+
+from omnissiah.adapters.linear.parse import (
+    as_list,
+    as_object,
+    connection_next_cursor,
+    connection_nodes,
+    field_object,
+    field_optional_str,
+    field_str,
+)
+from tests.e2e.isolation import TAG_PREFIX, Leftover, LeftoverKind, RunNamespace
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    import httpx
+
+    from omnissiah.adapters.linear import LinearClient
+
+PAGE_LIMIT: Final = 100
+STANDUPLESS: Final = "standupless"
+LINEAR: Final = "linear"
+GITHUB: Final = "github"
+
+LINEAR_ISSUES: Final = """
+query E2eIssues($team: ID!, $tag: String!, $after: String) {
+  issues(first: 100, after: $after, filter: {team: {id: {eq: $team}}, title: {contains: $tag}}) {
+    nodes { id title }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+LINEAR_PROJECTS: Final = """
+query E2eProjects($tag: String!, $after: String) {
+  projects(first: 100, after: $after, filter: {name: {contains: $tag}}) {
+    nodes { id name }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+LINEAR_LABELS: Final = """
+query E2eLabels($tag: String!, $after: String) {
+  issueLabels(first: 100, after: $after, filter: {name: {contains: $tag}}) {
+    nodes { id name }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+LINEAR_DELETES: Final = {
+    LeftoverKind.ISSUE: ("E2eIssueDelete", "issueDelete"),
+    LeftoverKind.PROJECT: ("E2eProjectDelete", "projectDelete"),
+    LeftoverKind.LABEL: ("E2eLabelDelete", "issueLabelDelete"),
+}
+
+
+def _tagged(system: str, kind: LeftoverKind, ident: str, label: str) -> Leftover | None:
+    """Build a leftover from an object, if its label carries a run tag.
+
+    Args:
+        system: The service.
+        kind: What the object is.
+        ident: Its id.
+        label: Its title, name or branch.
+
+    Returns:
+        The leftover, or None if the label holds no well-formed tag.
+    """
+    run = RunNamespace.find(label)
+    return None if run is None else Leftover(system, kind, ident, label, run)
+
+
+def _json(response: httpx.Response) -> object:
+    """Fail on an error status, then decode a JSON body.
+
+    Args:
+        response: The response.
+
+    Returns:
+        The decoded body.
+    """
+    response.raise_for_status()
+    decoded: object = response.json()
+    return decoded
+
+
+class StanduplessCleaner:
+    """Removes tagged issues, projects and labels from the Standupless e2e team."""
+
+    def __init__(self, http: httpx.AsyncClient, workspace_id: str, team_id: str) -> None:
+        """Create a cleaner.
+
+        Args:
+            http: A client whose base URL is the API and that sends the e2e API key.
+            workspace_id: The e2e workspace.
+            team_id: The e2e team, the only one the cleaner lists issues and labels in.
+        """
+        self._http = http
+        self._team_id = team_id
+        self._base = f"/api/workspaces/{quote(workspace_id, safe='')}"
+
+    @property
+    def system(self) -> str:
+        """The service's name."""
+        return STANDUPLESS
+
+    async def _pages(
+        self, path: str, field: str, params: Mapping[str, str]
+    ) -> list[Mapping[str, object]]:
+        """Read every page of a cursor-paged listing.
+
+        Args:
+            path: The listing's path under the workspace.
+            field: The field holding each page's items.
+            params: The query for every page.
+
+        Returns:
+            The items of every page.
+        """
+        items: list[Mapping[str, object]] = []
+        cursor: str | None = None
+        while True:
+            query = dict(params) | ({"cursor": cursor} if cursor else {})
+            body = as_object(_json(await self._http.get(f"{self._base}{path}", params=query)), path)
+            items.extend(as_object(item, field) for item in as_list(body.get(field), field))
+            cursor = field_optional_str(body, "next_cursor")
+            if not cursor:
+                return items
+
+    async def leftovers(self) -> list[Leftover]:
+        """List the team's tagged issues, the tagged projects and the team's tagged labels.
+
+        Returns:
+            The tagged objects.
+        """
+        limit = str(PAGE_LIMIT)
+        issues = await self._pages(
+            "/issues", "issues", {"team_id": self._team_id, "content": TAG_PREFIX, "limit": limit}
+        )
+        projects = await self._pages("/projects", "items", {"limit": limit})
+        labels = as_object(
+            _json(
+                await self._http.get(f"{self._base}/teams/{quote(self._team_id, safe='')}/labels")
+            ),
+            "labels",
+        )
+        found = [
+            *(
+                _tagged(
+                    STANDUPLESS, LeftoverKind.ISSUE, field_str(row, "id"), field_str(row, "title")
+                )
+                for row in issues
+            ),
+            *(
+                _tagged(
+                    STANDUPLESS,
+                    LeftoverKind.PROJECT,
+                    field_str(row, "project_id"),
+                    field_str(row, "name"),
+                )
+                for row in projects
+            ),
+            *(
+                _tagged(
+                    STANDUPLESS, LeftoverKind.LABEL, field_str(row, "id"), field_str(row, "name")
+                )
+                for row in (
+                    as_object(item, "label") for item in as_list(labels.get("labels"), "labels")
+                )
+            ),
+        ]
+        return [leftover for leftover in found if leftover is not None]
+
+    async def remove(self, leftover: Leftover) -> None:
+        """Delete one tagged object; a deleted issue waits in the team's trash.
+
+        Args:
+            leftover: The object.
+        """
+        ident = quote(leftover.ident, safe="")
+        paths = {
+            LeftoverKind.ISSUE: f"/issues/{ident}",
+            LeftoverKind.PROJECT: f"/projects/{ident}",
+            LeftoverKind.LABEL: f"/teams/{quote(self._team_id, safe='')}/labels/{ident}",
+        }
+        response = await self._http.delete(f"{self._base}{paths[leftover.kind]}")
+        if response.status_code != 404:
+            response.raise_for_status()
+
+
+class LinearCleaner:
+    """Removes tagged issues, projects and labels from the Linear e2e workspace."""
+
+    def __init__(self, client: LinearClient, team_id: str) -> None:
+        """Create a cleaner.
+
+        Args:
+            client: A client acting as the e2e app actor.
+            team_id: The e2e team, the only one the cleaner lists issues in.
+        """
+        self._client = client
+        self._team_id = team_id
+
+    @property
+    def system(self) -> str:
+        """The service's name."""
+        return LINEAR
+
+    async def _nodes(
+        self, operation: str, query: str, root: str, variables: Mapping[str, str]
+    ) -> list[Mapping[str, object]]:
+        """Read every page of a connection.
+
+        Args:
+            operation: The query's operation name.
+            query: The query.
+            root: The connection's field.
+            variables: The variables for every page.
+
+        Returns:
+            Every node.
+        """
+        nodes: list[Mapping[str, object]] = []
+        after: str | None = None
+        while True:
+            data = await self._client.execute(operation, query, {**variables, "after": after})
+            nodes.extend(connection_nodes(data, root))
+            after = connection_next_cursor(data, root)
+            if after is None:
+                return nodes
+
+    async def leftovers(self) -> list[Leftover]:
+        """List the team's tagged issues and the workspace's tagged projects and labels.
+
+        Returns:
+            The tagged objects.
+        """
+        issues = await self._nodes(
+            "E2eIssues", LINEAR_ISSUES, "issues", {"team": self._team_id, "tag": TAG_PREFIX}
+        )
+        projects = await self._nodes(
+            "E2eProjects", LINEAR_PROJECTS, "projects", {"tag": TAG_PREFIX}
+        )
+        labels = await self._nodes("E2eLabels", LINEAR_LABELS, "issueLabels", {"tag": TAG_PREFIX})
+        found = [
+            *(
+                _tagged(LINEAR, LeftoverKind.ISSUE, field_str(node, "id"), field_str(node, "title"))
+                for node in issues
+            ),
+            *(
+                _tagged(
+                    LINEAR, LeftoverKind.PROJECT, field_str(node, "id"), field_str(node, "name")
+                )
+                for node in projects
+            ),
+            *(
+                _tagged(LINEAR, LeftoverKind.LABEL, field_str(node, "id"), field_str(node, "name"))
+                for node in labels
+            ),
+        ]
+        return [leftover for leftover in found if leftover is not None]
+
+    async def remove(self, leftover: Leftover) -> None:
+        """Delete one tagged object; a deleted issue goes to Linear's trash.
+
+        Args:
+            leftover: The object.
+
+        Raises:
+            RuntimeError: If Linear reports the deletion did not succeed.
+        """
+        operation, mutation = LINEAR_DELETES[leftover.kind]
+        query = f"mutation {operation}($id: String!) {{ {mutation}(id: $id) {{ success }} }}"
+        data = await self._client.execute(operation, query, {"id": leftover.ident})
+        if field_object(data, mutation).get("success") is not True:
+            msg = f"Linear {mutation} did not succeed"
+            raise RuntimeError(msg)
+
+
+class GitHubCleaner:
+    """Closes tagged pull requests and deletes tagged branches in the sandbox repository."""
+
+    def __init__(self, http: httpx.AsyncClient, repo: str) -> None:
+        """Create a cleaner.
+
+        Args:
+            http: A client whose base URL is the GitHub API and that sends a token
+                allowed to write the sandbox repository's contents and pull requests.
+            repo: The sandbox repository, as `owner/name`.
+        """
+        self._http = http
+        self._repo = repo
+
+    @property
+    def system(self) -> str:
+        """The service's name."""
+        return GITHUB
+
+    async def leftovers(self) -> list[Leftover]:
+        """List open pull requests from tagged branches, and the tagged branches.
+
+        Returns:
+            The tagged objects.
+        """
+        pulls = as_list(
+            _json(
+                await self._http.get(
+                    f"/repos/{self._repo}/pulls", params={"state": "open", "per_page": PAGE_LIMIT}
+                )
+            ),
+            "pulls",
+        )
+        refs = as_list(
+            _json(
+                await self._http.get(f"/repos/{self._repo}/git/matching-refs/heads/{TAG_PREFIX}-")
+            ),
+            "refs",
+        )
+        found: list[Leftover | None] = []
+        for item in pulls:
+            pull = as_object(item, "pull")
+            head = field_str(field_object(pull, "head"), "ref")
+            number = pull.get("number")
+            if isinstance(number, int):
+                found.append(_tagged(GITHUB, LeftoverKind.PULL_REQUEST, str(number), head))
+        for item in refs:
+            ref = field_str(as_object(item, "ref"), "ref").removeprefix("refs/heads/")
+            found.append(_tagged(GITHUB, LeftoverKind.BRANCH, ref, ref))
+        return [leftover for leftover in found if leftover is not None]
+
+    async def remove(self, leftover: Leftover) -> None:
+        """Close a tagged pull request, or delete a tagged branch.
+
+        Args:
+            leftover: The object.
+        """
+        if leftover.kind is LeftoverKind.PULL_REQUEST:
+            response = await self._http.patch(
+                f"/repos/{self._repo}/pulls/{leftover.ident}", json={"state": "closed"}
+            )
+        else:
+            response = await self._http.delete(
+                f"/repos/{self._repo}/git/refs/heads/{quote(leftover.ident, safe='/')}"
+            )
+        if response.status_code not in {404, 422}:
+            response.raise_for_status()
