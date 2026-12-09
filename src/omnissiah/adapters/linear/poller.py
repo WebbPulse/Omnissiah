@@ -231,7 +231,11 @@ class LinearCursor:
             raise LinearCursorError(msg)
         fields = cast("dict[str, object]", body)
         version = fields.get("v")
-        if version not in {CURSOR_VERSION, UNCOMMENTED_CURSOR_VERSION, UNTRACKED_CURSOR_VERSION}:
+        if not isinstance(version, int) or version not in {
+            CURSOR_VERSION,
+            UNCOMMENTED_CURSOR_VERSION,
+            UNTRACKED_CURSOR_VERSION,
+        }:
             msg = f"unsupported cursor version {version!r}"
             raise LinearCursorError(msg)
         tracked = version != UNTRACKED_CURSOR_VERSION

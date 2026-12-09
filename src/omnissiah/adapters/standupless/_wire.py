@@ -7,7 +7,7 @@ surfacing later as a confusing domain error.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TypeGuard
 
 type JsonObject = dict[str, object]
@@ -228,14 +228,18 @@ def timestamp(body: JsonObject, field: str) -> datetime:
         The timestamp, timezone-aware when the API sent an offset.
 
     Raises:
-        StanduplessProtocolError: If the field is missing or not an ISO 8601 timestamp.
+        StanduplessProtocolError: If the field is missing, not an ISO 8601 timestamp or
+            out of range in UTC.
     """
     raw = string(body, field)
     try:
-        return datetime.fromisoformat(raw)
-    except ValueError as error:
-        msg = f"expected {field!r} to be an ISO 8601 timestamp"
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is not None:
+            parsed.astimezone(UTC)
+    except (ValueError, OverflowError) as error:
+        msg = f"expected {field!r} to be an ISO 8601 timestamp UTC can represent"
         raise StanduplessProtocolError(msg) from error
+    return parsed
 
 
 def error_code(body: object) -> str | None:

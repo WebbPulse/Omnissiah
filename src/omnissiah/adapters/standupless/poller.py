@@ -622,7 +622,7 @@ def _decode_state(cursor: str) -> _State:
             for issue_id, raw in _object(body.get("issues"), "issues").items()
         }
         return _State(_text(body.get("synced_at"), "synced_at"), scopes, issues)
-    except (ValueError, TypeError) as error:
+    except (ValueError, TypeError, OverflowError) as error:
         if isinstance(error, CursorError):
             raise
         msg = "cursor is malformed"
