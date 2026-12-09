@@ -38,6 +38,11 @@ issue or project outside them is refused before anything is read or written. Sig
 advice requests post on the issue under discussion, which must be in scope, and reach the
 other SME only through its wake.
 
+Every string argument of a write loses the secret values in `ToolContext.redactor` and
+the distinctive token shapes before the call is made, so nothing the process holds is
+published to the tracker or forge; the audit trail records how many were masked, never
+what. Refusal and failure messages are cleaned the same way.
+
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
 collected during the turn on `rewakes` and `requests`, and the caller enqueues them after
 the turn.
@@ -49,7 +54,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
@@ -77,7 +82,7 @@ from omnissiah.core.verification import (
     plan_checks,
     render_evidence,
 )
-from omnissiah.observability.redaction import redact_text
+from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
 from omnissiah.tools.arguments import (
     Arguments,
     choice,
@@ -261,17 +266,68 @@ def _target(arguments: Arguments) -> str:
     return " ".join(str(arguments[key]) for key in TARGET_KEYS if key in arguments)
 
 
-def _shadow_detail(arguments: Arguments) -> str:
+def _shadow_detail(arguments: Arguments, known: Redactor) -> str:
     """Describe a shadowed call for the audit trail.
 
     Args:
         arguments: The call's arguments.
+        known: The secret values to mask.
 
     Returns:
         The arguments as sorted JSON, redacted and cut to `SHADOW_DETAIL_LIMIT` characters.
     """
-    rendered = redact_text(json.dumps(arguments, sort_keys=True, default=str))
+    rendered = redact_text(json.dumps(arguments, sort_keys=True, default=str), known)
     return rendered[:SHADOW_DETAIL_LIMIT]
+
+
+def _markers(value: object) -> int:
+    """Count the redaction markers in a value.
+
+    Args:
+        value: Any JSON-shaped value.
+
+    Returns:
+        How many times `[REDACTED]` appears in its JSON rendering.
+    """
+    return json.dumps(value, default=str).count(REDACTED)
+
+
+def _scrub_value(value: object, known: Redactor) -> object:
+    """Mask secrets in every string inside an argument value.
+
+    Args:
+        value: A JSON-shaped argument value.
+        known: The secret values to mask.
+
+    Returns:
+        A copy with each string passed through `redact_tokens`; lists and mappings are
+        walked, anything else is returned unchanged.
+    """
+    if isinstance(value, str):
+        return redact_tokens(value, known)
+    if isinstance(value, list):
+        return [_scrub_value(item, known) for item in cast("list[object]", value)]
+    if isinstance(value, dict):
+        items = cast("dict[object, object]", value)
+        return {key: _scrub_value(item, known) for key, item in items.items()}
+    return value
+
+
+def _scrub(arguments: Arguments, known: Redactor) -> tuple[Arguments, int]:
+    """Mask secrets in every string argument of a write.
+
+    Each string, at any depth, loses the registered secret values and then the
+    distinctive token shapes, so nothing the process holds reaches the tracker or forge.
+
+    Args:
+        arguments: The model's arguments.
+        known: The secret values to mask.
+
+    Returns:
+        The cleaned arguments and how many secrets were masked.
+    """
+    cleaned = {name: _scrub_value(value, known) for name, value in arguments.items()}
+    return cleaned, _markers(cleaned) - _markers(dict(arguments))
 
 
 def _result(output: str) -> ToolResult:
@@ -527,8 +583,14 @@ class SmeToolset:
             )
             await self._record(spec, AuditOutcome.DENIED, arguments, detail)
             return _error(f"denied: {detail}")
+        known = self._context.redactor
+        redactions = 0
+        if spec.writes:
+            arguments, redactions = _scrub(arguments, known)
         if spec.writes and self._context.shadowed:
-            await self._record(spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments))
+            await self._record(
+                spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments, known)
+            )
             return _result(
                 f"shadow: {spec.name} was recorded, not performed. This SME runs in shadow "
                 "autonomy, so nothing reaches the tracker, forge or repository."
@@ -536,14 +598,15 @@ class SmeToolset:
         try:
             output = await spec.run(arguments)
         except ToolDeniedError as denial:
-            detail = redact_text(str(denial))
+            detail = redact_text(str(denial), known)
             await self._record(spec, AuditOutcome.DENIED, arguments, detail)
             return _error(f"denied: {detail}")
         except Exception as error:  # noqa: BLE001
-            detail = redact_text(f"{type(error).__name__}: {error}")
+            detail = redact_text(f"{type(error).__name__}: {error}", known)
             await self._record(spec, AuditOutcome.FAILED, arguments, detail)
             return _error(f"failed: {detail}")
-        await self._record(spec, AuditOutcome.DONE, arguments, "")
+        detail = f"redacted {redactions} secret(s) from the arguments" if redactions else ""
+        await self._record(spec, AuditOutcome.DONE, arguments, detail)
         return _result(output)
 
     def _define(self) -> tuple[_Tool, ...]:
@@ -1398,7 +1461,7 @@ class SmeToolset:
                 outcome=AuditOutcome.DONE if decision.allowed else AuditOutcome.DENIED,
                 at=self._clock(),
                 target=f"{repo} {head_sha}",
-                detail=redact_text(detail),
+                detail=redact_text(detail, self._context.redactor),
                 shadow=self._context.shadowed,
             )
         )

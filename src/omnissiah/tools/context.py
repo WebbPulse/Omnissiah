@@ -13,6 +13,7 @@ from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.models import Scope
 from omnissiah.core.registry import AUTONOMY_ORDER
+from omnissiah.observability.redaction import Redactor
 from omnissiah.tools.ownership import caller_scopes
 
 if TYPE_CHECKING:
@@ -171,6 +172,8 @@ class ToolContext:
         tracker_scope: The issues the SME may read and write, such as the scope its
             events are routed by. With None, it is the projects of the SME's own
             project scopes in the manifest; an initiative SME then reaches no issue.
+        redactor: The secret values the process holds. They are masked, with the secret
+            shapes, from every write's arguments and every refusal or failure message.
     """
 
     agent_id: AgentId
@@ -180,6 +183,7 @@ class ToolContext:
     repos: Mapping[str, RepoAccess] = field(default_factory=dict[str, RepoAccess])
     verifier: Verifier | None = None
     tracker_scope: Scope | None = None
+    redactor: Redactor = field(default_factory=Redactor)
 
     @property
     def issue_scope(self) -> Scope | None:

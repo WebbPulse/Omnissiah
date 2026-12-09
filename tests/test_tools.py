@@ -35,7 +35,7 @@ from omnissiah.core import (
 )
 from omnissiah.core.manifest import Autonomy, Manifest, parse_manifest
 from omnissiah.core.verification import CheckStatus as VerificationStatus
-from omnissiah.observability import TrackerAuditMirror
+from omnissiah.observability import REDACTED, Redactor, TrackerAuditMirror
 from omnissiah.tools import (
     ADVICE_SOURCE,
     SERVER_NAME,
@@ -134,6 +134,7 @@ class World:
         manifest: The scope manifest.
         agent_id: The SME.
         tracker_scope: The SME's explicit tracker scope, or None to derive it.
+        redactor: The secret values the process holds.
         clock: The clock shared by the tracker and the toolset.
         tracker: The tracker.
         forge: The forge.
@@ -148,6 +149,7 @@ class World:
     manifest: Manifest = MANIFEST
     agent_id: AgentId = SME
     tracker_scope: Scope | None = None
+    redactor: Redactor = field(default_factory=Redactor)
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
     tracker: InMemoryTracker = field(init=False)
@@ -182,6 +184,7 @@ class World:
             repos={REPO: access},
             verifier=self.verifier,
             tracker_scope=self.tracker_scope,
+            redactor=self.redactor,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -1274,3 +1277,58 @@ scopes:
     documents, error = await world.call("list_documents", project_id="INIT")
     assert not error
     assert "the roadmap" in documents
+
+
+TRACKER_TOKEN = "standupless-tracker-token-0001"  # noqa: S105
+INSTALLATION_TOKEN = "ghs_" + "i" * 36
+PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize("secret", [TRACKER_TOKEN, INSTALLATION_TOKEN, PEM])
+async def test_a_comment_carrying_a_secret_is_posted_redacted_and_audited(secret: str) -> None:
+    """A known value or a token shape in a write's text is masked before it is sent."""
+    world = World(Autonomy.OBSERVE, redactor=Redactor([TRACKER_TOKEN]))
+    _, error = await world.call("comment_on_issue", issue=ISSUE, body=f"the key is {secret} ok")
+    assert not error
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body == f"the key is {REDACTED} ok"
+    (event,) = world.audit.events
+    assert event.outcome is AuditOutcome.DONE
+    assert event.detail == "redacted 1 secret(s) from the arguments"
+    assert secret not in event.detail
+
+
+async def test_a_clean_write_records_no_redaction() -> None:
+    """A write without secrets is sent as written and audited with no detail."""
+    world = World(Autonomy.OBSERVE, redactor=Redactor([TRACKER_TOKEN]))
+    await world.call("comment_on_issue", issue=ISSUE, body="the token is refreshed hourly")
+    assert world.tracker.comments[ISSUE][0].body == "the token is refreshed hourly"
+    assert world.audit.events[0].detail == ""
+
+
+async def test_pull_request_text_is_redacted_before_it_reaches_the_forge() -> None:
+    """Pull request comments carry no known secret."""
+    world = World(Autonomy.OBSERVE, redactor=Redactor([TRACKER_TOKEN]))
+    world.add_pull_request(author=HUMAN)
+    await world.call("comment_on_pull_request", repo=REPO, number=1, body=f"use {TRACKER_TOKEN}")
+    assert world.forge.comments[1] == [f"use {REDACTED}"]
+
+
+async def test_a_refusal_naming_a_known_secret_is_redacted() -> None:
+    """A denial message echoing a known secret loses it, in the reply and the audit."""
+    world = World(Autonomy.OBSERVE, redactor=Redactor([TRACKER_TOKEN]))
+    text, error = await world.call("list_documents", project_id=TRACKER_TOKEN)
+    assert error
+    assert TRACKER_TOKEN not in text
+    assert text == f"denied: project {REDACTED} is outside this SME's tracker scope"
+    assert TRACKER_TOKEN not in world.audit.events[0].detail
+
+
+async def test_a_failure_naming_a_known_secret_is_redacted() -> None:
+    """A failure message echoing a known secret loses it, in the reply and the audit."""
+    world = World(Autonomy.OBSERVE, redactor=Redactor([TRACKER_TOKEN]))
+    text, error = await world.call("get_issue", issue=TRACKER_TOKEN)
+    assert error
+    assert TRACKER_TOKEN not in text
+    assert REDACTED in text
+    assert TRACKER_TOKEN not in world.audit.events[0].detail
