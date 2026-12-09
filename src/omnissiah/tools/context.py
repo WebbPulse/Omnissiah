@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import Tracker, Verifier
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Actor, AgentId, Review
+    from omnissiah.core.subagents import SubagentPool
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
@@ -146,6 +147,7 @@ class RepoAccess:
         worktrees: The directory new branches are checked out under, one per branch.
         required_checks: Check names that must each have passed before a merge, on top of
             every reported check passing.
+        subagents: The SME's subagents in this repository, or None if it has none.
     """
 
     forge: ReviewingForge
@@ -153,6 +155,7 @@ class RepoAccess:
     workspace: BranchWorkspace
     worktrees: Path
     required_checks: frozenset[str] = frozenset()
+    subagents: SubagentPool | None = None
 
 
 @dataclass(frozen=True, slots=True)
