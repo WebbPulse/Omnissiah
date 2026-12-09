@@ -278,6 +278,7 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert options.betas == []
     assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
     assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert client.prompts == [render_wake(WAKE)]
     assert client.connected
     assert client.disconnected

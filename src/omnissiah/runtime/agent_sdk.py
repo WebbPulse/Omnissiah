@@ -60,6 +60,7 @@ MICRO_USD_PER_USD = 1_000_000
 AUTH_ERRORS = frozenset({"authentication_failed", "billing_error"})
 AUTH_STATUSES = frozenset({401, 403})
 RATE_LIMIT_STATUS = 429
+AGENT_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 class SdkClient(Protocol):
@@ -357,10 +358,12 @@ class AgentSdkRuntime:
         """Resolve the credential and build the SDK environment.
 
         Returns:
-            The plaintext environment for one query.
+            The plaintext environment for one query, with the CLI's auto-memory off so
+            durable facts go to the tracker rather than memory files.
         """
         credential = await self._credentials.resolve()
-        return sdk_environment(self._config.sdk_env(credential), self._environ)
+        env = sdk_environment(self._config.sdk_env(credential), self._environ)
+        return env | AGENT_ENV
 
     async def preflight(self) -> RuntimeStatus:
         """Start the CLI with the configured environment and read its context window.
