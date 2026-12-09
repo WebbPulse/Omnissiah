@@ -9,3 +9,8 @@ dist/
 .hypothesis/
 .coverage
 htmlcov/
+
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
