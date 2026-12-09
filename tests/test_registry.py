@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from fakes import InMemoryRegistryStore, InMemoryTracker
 from omnissiah.core.manifest import (
     Autonomy,
     Manifest,
@@ -33,6 +32,7 @@ from omnissiah.core.registry import (
     with_status,
     with_wake,
 )
+from tests.fakes import InMemoryRegistryStore, InMemoryTracker
 
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import RegistryStore

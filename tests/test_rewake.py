@@ -6,7 +6,6 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from fakes import InMemoryLockQueue, ManualClock
 from omnissiah.core import (
     DEFAULT_REWAKE_DELAY,
     DEFAULT_REWAKE_NOTE,
@@ -26,6 +25,7 @@ from omnissiah.core import (
     schedule_rewake,
     wake_me_in,
 )
+from tests.fakes import InMemoryLockQueue, ManualClock
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 AGENT = AgentId("sme-omni")
