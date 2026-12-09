@@ -84,6 +84,7 @@ curl -u <client id> https://api.linear.app/oauth/token \
 | Task | Command |
 |---|---|
 | Check the config and credentials | `omnissiah config check` |
+| Validate a manifest in a repository's CI | `git ls-files \| omnissiah validate manifest.yaml --repo <owner/name> --files - --project <ID>` |
 | Start, in the foreground | `omnissiah up` |
 | Stop | Ctrl-C, or `SIGTERM`. Turns in flight finish first. |
 | See every SME, its queue and lease | `omnissiah status` |
