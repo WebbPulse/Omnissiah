@@ -346,6 +346,7 @@ class SmeTools:
         audit: AuditSink,
         overrides: FileAutonomyOverrides,
         verifier: Verifier | None = None,
+        redactor: Redactor | None = None,
     ) -> None:
         """Create the factory.
 
@@ -357,7 +358,10 @@ class SmeTools:
             overrides: The runtime autonomy overrides, by scope id.
             verifier: Runs a change's required checks before it is pushed, or None to
                 refuse every push, pull request and merge that needs checks.
+            redactor: The process's live secret values, masked from every write, or None
+                to mask only the distinctive token shapes.
         """
+        self._redactor = redactor if redactor is not None else Redactor()
         self._verifier = verifier
         self._overrides = overrides
         self._registry = registry
@@ -384,6 +388,7 @@ class SmeTools:
             manifest=self._manifest,
             verifier=self._verifier,
             tracker_scope=scopes.get(agent_id),
+            redactor=self._redactor,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -752,6 +757,8 @@ class PollerInputs:
         http: The HTTP client for GitHub.
         shaper: Shapes each SME's wakes onto the queue, or None to enqueue them as they
             come.
+        redactor: Where the GitHub App registers its key and every token it mints, or
+            None to register them nowhere.
     """
 
     config: LocalConfig
@@ -762,6 +769,7 @@ class PollerInputs:
     linear: LinearClient | None
     http: httpx.AsyncClient
     shaper: TrafficShaper | None = None
+    redactor: Redactor | None = None
 
 
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
@@ -794,6 +802,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             config.github.app_id,
             FilePrivateKey(config.github.private_key_file),
             client=inputs.http,
+            redactor=inputs.redactor,
         )
         github = GitHubPoller(
             [RepoRef.parse(repo) for repo in repos],
@@ -910,7 +919,8 @@ class UpInputs:
         manifest: The scope manifest.
         claude: The Agent SDK's credential provider.
         tracker_token: The tracker token's provider.
-        redactor: Masks credential values in check output.
+        redactor: The live credential values, masked from logs, check output and every
+            tool write. The GitHub App adds its key and each token it mints.
         runtime_factory: Builds the runtime turns run on.
         tracker_opener: Opens the tracker.
         supervisor_config: The supervisor's scheduling, or None for the defaults.
@@ -952,7 +962,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
     )
-    tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier)
+    tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier, inputs.redactor)
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
@@ -966,7 +976,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     )
     http = await stack.enter_async_context(httpx.AsyncClient())
     poller_inputs = PollerInputs(
-        config, manifest, store, queue, inputs.tracker_token, linear, http, shaper
+        config, manifest, store, queue, inputs.tracker_token, linear, http, shaper, inputs.redactor
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
