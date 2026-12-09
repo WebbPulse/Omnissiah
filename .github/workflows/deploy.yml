@@ -75,13 +75,39 @@ jobs:
               ;;
           esac
           echo "Assumed role ${role_name} in account ${account}"
+      - name: Check that the webhook ingress exists
+        id: ingress
+        run: |
+          set -euo pipefail
+          set +e
+          err="$(aws lambda get-function-configuration --function-name "${INGRESS_FUNCTION}" \
+            --query FunctionName --output text 2>&1 >/dev/null)"
+          status=$?
+          set -e
+          if [ "${status}" -eq 0 ]; then
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          case "${err}" in
+            *ResourceNotFoundException*|*"Function not found"*)
+              echo "::notice::${INGRESS_FUNCTION} does not exist yet; the workspace apply creates it, and the next deploy ships the code."
+              echo "present=false" >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "${err}"
+              echo "::error::get-function-configuration failed for ${INGRESS_FUNCTION} for a reason other than the function not existing."
+              exit 1
+              ;;
+          esac
       - name: Deploy the webhook ingress
+        if: steps.ingress.outputs.present == 'true'
         run: |
           set -euo pipefail
           aws lambda update-function-code --function-name "${INGRESS_FUNCTION}" \
             --zip-file fileb://build/ingress.zip --query CodeSha256 --output text
           aws lambda wait function-updated-v2 --function-name "${INGRESS_FUNCTION}"
       - name: Smoke-test that an unsigned delivery is refused
+        if: steps.ingress.outputs.present == 'true'
         run: |
           set -euo pipefail
           printf '%s' '{"version":"2.0","requestContext":{"http":{"method":"POST"}},"pathParameters":{"provider":"github","org_id":"smoke"},"headers":{"x-github-event":"ping"},"body":"{}","isBase64Encoded":false}' > build/smoke.json
