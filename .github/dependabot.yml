@@ -20,10 +20,24 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+      semver-major-days: 14
     groups:
       python-dev:
         dependency-type: development
       python-runtime:
         dependency-type: production
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: terraform
+    directory: /terraform
+    target-branch: staging
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      terraform:
+        patterns: ["*"]
     commit-message:
       prefix: deps

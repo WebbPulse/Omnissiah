@@ -41,6 +41,15 @@ a supervisor that starts with it engaged claims nothing. Engage and release it w
 `omnissiah kill-switch on` and `off`; the oncall runbooks are the Standupless document
 "Omnissiah oncall runbooks" (01M9CVEE2BTJJPTCMA7628WXTM) under the OMNI team.
 
+The global daily budget, when the supervisor is given one, is all or nothing. Before every
+claim the supervisor reserves `turn_reservation_micro_usd` against it, under
+`BUDGET_HOLDER` since the SME is not known until the claim, and claims nothing
+while that does not fit: no SME starts a turn until settled turns free enough or the budget
+resets at midnight UTC. Unlike the kill switch, running turns finish, and pollers keep
+running, so wakes stay queued. Each turn's reservation is settled at what the turn reports
+it cost; a turn that raised or was cancelled keeps its whole reservation, since its spend is
+unknown. A budget that cannot be read counts as exhausted.
+
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
 new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
 after that is cancelled and its wake released, so it runs again on the next start. The
@@ -66,6 +75,7 @@ from omnissiah.core import (
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RATE_LIMIT_BACKOFF,
     DEFAULT_RETRY_MAX_DELAY,
+    AgentId,
     AuthMode,
     LeaseLostError,
     RetryPolicy,
@@ -73,6 +83,8 @@ from omnissiah.core import (
     default_rewake,
     schedule_rewake,
 )
+from omnissiah.core.budget import next_budget_reset, usd_to_micro
+from omnissiah.core.models import DEFAULT_MAX_BUDGET_USD
 from omnissiah.core.turn import SmeUnavailableError, run_sme_turn
 from omnissiah.observability import log_context
 
@@ -80,11 +92,12 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from omnissiah.core import (
-        AgentId,
+        Budget,
         Lease,
         LockQueue,
         OpenWork,
         RateLimit,
+        Reservation,
         Runtime,
         SessionStore,
         TurnResult,
@@ -96,6 +109,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+BUDGET_HOLDER = AgentId("supervisor")
 
 type Sleep = Callable[[timedelta], Awaitable[None]]
 type Clock = Callable[[], datetime]
@@ -171,6 +185,9 @@ class SupervisorConfig:
         rate_limit_jitter: Added to every usage-limit reset time before claims resume.
         kill_switch_interval: How often the kill switch is read while turns run, which
             bounds how long a running turn outlives the switch being engaged.
+        turn_reservation_micro_usd: What each turn reserves against the daily budget
+            before its wake is claimed, in millionths of a US dollar. Defaults to the
+            default per-turn spend cap.
         holder: The name this process claims leases under.
     """
 
@@ -186,6 +203,7 @@ class SupervisorConfig:
     auth_retry: timedelta = timedelta(minutes=15)
     rate_limit_jitter: timedelta = timedelta(seconds=30)
     kill_switch_interval: timedelta = timedelta(seconds=2)
+    turn_reservation_micro_usd: int = usd_to_micro(DEFAULT_MAX_BUDGET_USD)
     holder: str = field(default_factory=default_holder)
 
     def __post_init__(self) -> None:
@@ -193,8 +211,8 @@ class SupervisorConfig:
 
         Raises:
             ValueError: If the concurrency limit or attempt cap is below one, a duration
-                is not positive, the failure backoff's ceiling is below its start, or
-                leases would expire before they are renewed.
+                is not positive, the failure backoff's ceiling is below its start, leases
+                would expire before they are renewed, or the turn reservation is negative.
         """
         if self.max_concurrent_turns < 1:
             msg = "max_concurrent_turns must be at least 1"
@@ -225,6 +243,9 @@ class SupervisorConfig:
         if self.max_failure_retry < self.failure_retry:
             msg = "max_failure_retry must not be shorter than failure_retry"
             raise ValueError(msg)
+        if self.turn_reservation_micro_usd < 0:
+            msg = "turn_reservation_micro_usd must not be negative"
+            raise ValueError(msg)
 
     @property
     def retry_policy(self) -> RetryPolicy:
@@ -247,6 +268,17 @@ class _Held:
 
     lease: Lease
     lost: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Funding:
+    """What a turn about to be claimed holds against the daily budget.
+
+    Attributes:
+        reservation: The turn's reservation, or None when there is no budget.
+    """
+
+    reservation: Reservation | None
 
 
 async def _first(*awaitables: Awaitable[object]) -> None:
@@ -280,6 +312,7 @@ class Supervisor:
         open_work: OpenWork | None = None,
         on_capped: CappedHook | None = None,
         kill_switch: KillSwitch | None = None,
+        budget: Budget | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -300,6 +333,8 @@ class Supervisor:
                 None to only log it.
             kill_switch: The global kill switch, read before every claim and while
                 turns run, or None to run without one.
+            budget: The global daily budget each turn reserves against before its wake
+                is claimed, or None to run without one.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -315,6 +350,8 @@ class Supervisor:
         self._on_capped = on_capped
         self._kill_switch = kill_switch
         self._killed: KillSwitchState | None = None
+        self._budget = budget
+        self._budget_exhausted = False
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -331,6 +368,11 @@ class Supervisor:
     def killed(self) -> KillSwitchState | None:
         """The kill switch as last read, if it was engaged, or None."""
         return self._killed
+
+    @property
+    def budget_exhausted(self) -> bool:
+        """Whether the daily budget had no room for a turn when last tried."""
+        return self._budget_exhausted
 
     def stop(self) -> None:
         """Ask the supervisor to shut down gracefully. Safe to call more than once."""
@@ -421,11 +463,16 @@ class Supervisor:
                 running = asyncio.wait(set(self._turns), return_when=asyncio.FIRST_COMPLETED)
                 await _first(running, self._stopping.wait())
                 continue
-            lease = await self._claim()
-            if lease is None:
+            funding = await self._fund()
+            if funding is None:
                 await self._pause(self._config.idle_interval)
                 continue
-            task = asyncio.create_task(self._handle(lease), name=f"turn:{lease.agent_id}")
+            lease = await self._claim()
+            if lease is None:
+                await self._refund(funding, 0)
+                await self._pause(self._config.idle_interval)
+                continue
+            task = asyncio.create_task(self._handle(lease, funding), name=f"turn:{lease.agent_id}")
             self._turns.add(task)
             task.add_done_callback(self._turns.discard)
 
@@ -464,6 +511,54 @@ class Supervisor:
                     task.cancel()
         return state
 
+    async def _fund(self) -> _Funding | None:
+        """Reserve the next turn's share of the daily budget.
+
+        A budget that fails to answer is logged and counts as exhausted.
+
+        Returns:
+            The funding to claim a wake with, or None if the budget has no room for a turn.
+        """
+        if self._budget is None:
+            return _Funding(None)
+        amount = self._config.turn_reservation_micro_usd
+        try:
+            reservation = await self._budget.reserve(BUDGET_HOLDER, amount)
+        except Exception:
+            logger.exception("reserving against the daily budget failed")
+            reservation = None
+        if reservation is None:
+            if not self._budget_exhausted:
+                logger.warning(
+                    "daily budget exhausted; claiming nothing until it frees or resets",
+                    extra={
+                        "reservation_micro_usd": amount,
+                        "resets_at": next_budget_reset(self._clock()).isoformat(),
+                    },
+                )
+            self._budget_exhausted = True
+            return None
+        if self._budget_exhausted:
+            logger.info("daily budget has room; claims resumed")
+        self._budget_exhausted = False
+        return _Funding(reservation)
+
+    async def _refund(self, funding: _Funding, spent_micro_usd: int | None) -> None:
+        """Settle a turn's reservation, logging rather than raising if the budget fails.
+
+        Args:
+            funding: The turn's funding.
+            spent_micro_usd: What the turn cost, or None to keep the whole reservation.
+        """
+        reservation = funding.reservation
+        if reservation is None or self._budget is None:
+            return
+        spent = reservation.micro_usd if spent_micro_usd is None else spent_micro_usd
+        try:
+            await self._budget.settle(reservation, spent)
+        except Exception:
+            logger.exception("settling against the daily budget failed")
+
     async def _claim(self) -> Lease | None:
         """Claim the next wake, treating a queue failure as nothing claimable.
 
@@ -495,11 +590,32 @@ class Supervisor:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _handle(self, lease: Lease) -> None:
+    async def _handle(self, lease: Lease, funding: _Funding) -> None:
+        """Run one claimed wake's turn, settle its funding, and end its lease by the outcome.
+
+        Args:
+            lease: The lease on the wake.
+            funding: What the turn holds against the daily budget.
+
+        Raises:
+            asyncio.CancelledError: If the supervisor cancelled the turn at shutdown or
+                for the kill switch. The lease was released and the funding settled first.
+        """
+        spent: int | None = None
+        try:
+            spent = await self._run(lease)
+        finally:
+            await self._refund(funding, spent)
+
+    async def _run(self, lease: Lease) -> int | None:
         """Run one claimed wake's turn and end its lease by the outcome.
 
         Args:
             lease: The lease on the wake.
+
+        Returns:
+            What the turn cost, in millionths of a US dollar, or None if it is unknown
+            because the turn raised.
 
         Raises:
             asyncio.CancelledError: If the supervisor cancelled the turn at shutdown or
@@ -522,7 +638,7 @@ class Supervisor:
                 result = await turn
             except asyncio.CancelledError:
                 if held.lost:
-                    return
+                    return None
                 await asyncio.wait({turn})
                 cause = "the kill switch" if self._killed is not None else "shutdown"
                 logger.warning("turn cancelled; releasing its wake", extra={"cause": cause})
@@ -531,15 +647,16 @@ class Supervisor:
             except SmeUnavailableError as error:
                 logger.info("SME unavailable", extra={"status": error.sme.status.value})
                 await self._release(held, self._clock() + self._config.unavailable_retry)
-                return
+                return 0
             except Exception:
                 logger.exception("turn raised")
                 await self._fail(held)
-                return
+                return None
             finally:
                 keeper.cancel()
                 await asyncio.gather(keeper, return_exceptions=True)
             await self._settle(held, result)
+            return result.cost_micro_usd
 
     async def _keep_alive(self, held: _Held, turn: asyncio.Task[TurnResult]) -> None:
         """Renew a running turn's lease, and cancel the turn if the lease is lost.

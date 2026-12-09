@@ -18,6 +18,7 @@ from omnissiah.adapters.linear.parse import (
     connection_nodes,
     field_bool,
     field_float,
+    field_id,
     field_object,
     field_optional_object,
     field_optional_str,
@@ -33,6 +34,7 @@ from omnissiah.core.models import (
     IssueKey,
     StatusCategory,
     TrackerCapability,
+    check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from omnissiah.adapters.linear.client import LinearClient
-    from omnissiah.core.models import AgentActivity, Scope
+    from omnissiah.core.models import AgentActivity, PlanStep, Scope, SessionLink
 
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
@@ -187,7 +189,7 @@ class LinearTracker:
         updated = await self._client.execute(
             "IssueUpdate",
             queries.ISSUE_UPDATE,
-            {"id": field_str(issue, "id"), "input": {"stateId": field_str(state, "id")}},
+            {"id": field_id(issue, "id"), "input": {"stateId": field_id(state, "id")}},
         )
         return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
@@ -213,7 +215,7 @@ class LinearTracker:
         linked = await self._client.execute(
             "AttachmentLinkUrl",
             queries.ATTACHMENT_LINK_URL,
-            {"issueId": field_str(issue, "id"), "url": url, "title": title},
+            {"issueId": field_id(issue, "id"), "url": url, "title": title},
         )
         _succeeded("attachmentLinkURL", linked)
 
@@ -247,7 +249,7 @@ class LinearTracker:
             )
         return [
             Document(
-                document_id=field_str(node, "id"),
+                document_id=field_id(node, "id"),
                 title=field_str(node, "title"),
                 content=field_optional_str(node, "content") or "",
             )
@@ -263,7 +265,7 @@ class LinearTracker:
         nodes = await self._paginate("Projects", queries.PROJECTS, {}, _root, "projects")
         return [
             TrackerProject(
-                project_id=field_str(node, "id"),
+                project_id=field_id(node, "id"),
                 name=field_str(node, "name"),
                 state=_scope_state(
                     node,
@@ -283,7 +285,7 @@ class LinearTracker:
         nodes = await self._paginate("Initiatives", queries.INITIATIVES, {}, _root, "initiatives")
         initiatives: list[TrackerInitiative] = []
         for node in nodes:
-            initiative_id = field_str(node, "id")
+            initiative_id = field_id(node, "id")
             projects = connection_nodes(node, "projects")
             after = connection_next_cursor(node, "projects")
             if after is not None:
@@ -302,7 +304,7 @@ class LinearTracker:
                     state=_scope_state(
                         node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES
                     ),
-                    project_ids=frozenset(field_str(project, "id") for project in projects),
+                    project_ids=frozenset(field_id(project, "id") for project in projects),
                 )
             )
         return initiatives
@@ -337,7 +339,8 @@ class LinearTracker:
         """Publish an activity into a native Linear agent session.
 
         Only thoughts and actions can be ephemeral on Linear, so the flag is dropped for
-        other kinds. An action's first line is its verb and the rest is its parameter.
+        other kinds. An action is published with its structured fields; one built without
+        them is published with its body as the action and an empty parameter.
 
         Args:
             session: The session to report into.
@@ -357,6 +360,50 @@ class LinearTracker:
         )
         _succeeded("agentActivityCreate", data)
 
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Show links, a plan or a summary on a native Linear agent session.
+
+        Sends one `agentSessionUpdate` with only the fields given, and nothing at all when
+        none are. Links are added, so links the session already shows are kept.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session.
+            plan: The plan to show in place of the current one, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            KeyError: If Linear has no such session.
+            ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+        """
+        check_session_update(plan, summary)
+        update: dict[str, object] = {}
+        if external_urls:
+            update["addedExternalUrls"] = [
+                {"label": link.label, "url": link.url} for link in external_urls
+            ]
+        if plan is not None:
+            update["plan"] = [
+                {"content": step.content, "status": step.status.value} for step in plan
+            ]
+        if summary is not None:
+            update["summary"] = summary
+        if not update:
+            return
+        data = await self._client.execute(
+            "AgentSessionUpdate",
+            queries.AGENT_SESSION_UPDATE,
+            {"id": session.session_id, "input": update},
+        )
+        _succeeded("agentSessionUpdate", data)
+
     async def _find_open_session(self, key: IssueKey, me: Actor) -> AgentSessionRef | None:
         """Find this app's most recently updated open session on an issue.
 
@@ -372,11 +419,11 @@ class LinearTracker:
             issue = field_optional_object(node, "issue")
             if (
                 issue is not None
-                and field_str(issue, "identifier") == key
-                and field_str(field_object(node, "appUser"), "id") == me.actor_id
+                and field_id(issue, "identifier") == key
+                and field_id(field_object(node, "appUser"), "id") == me.actor_id
                 and field_str(node, "status") in OPEN_SESSION_STATUSES
             ):
-                return AgentSessionRef(session_id=field_str(node, "id"), issue=key)
+                return AgentSessionRef(session_id=field_id(node, "id"), issue=key)
         return None
 
     async def _create_session(self, key: IssueKey, issue_id: str) -> AgentSessionRef:
@@ -396,7 +443,7 @@ class LinearTracker:
         )
         payload = _succeeded("agentSessionCreateOnIssue", data)
         return AgentSessionRef(
-            session_id=field_str(field_object(payload, "agentSession"), "id"), issue=key
+            session_id=field_id(field_object(payload, "agentSession"), "id"), issue=key
         )
 
     async def _issue_id(self, key: IssueKey) -> str:
@@ -418,7 +465,7 @@ class LinearTracker:
         issue = field_optional_object(data, "issue")
         if issue is None:
             raise LinearNotFoundError(key)
-        issue_id = field_str(issue, "id")
+        issue_id = field_id(issue, "id")
         self._issue_ids[key] = issue_id
         return issue_id
 
@@ -432,7 +479,7 @@ class LinearTracker:
             The issue.
         """
         issue = issue_from_node(node)
-        self._issue_ids[issue.key] = field_str(node, "id")
+        self._issue_ids[issue.key] = field_id(node, "id")
         return issue
 
     async def _paginate(  # noqa: PLR0913
@@ -547,11 +594,17 @@ def _activity_content(activity: AgentActivity) -> dict[str, str]:
         activity: The activity to publish.
 
     Returns:
-        The content object, with an action split into its verb and parameter.
+        The content object: an action's structured fields, or any other kind's body.
     """
     if activity.kind is ActivityKind.ACTION:
-        action, _, parameter = activity.body.partition("\n")
-        return {"type": "action", "action": action.strip(), "parameter": parameter.strip()}
+        content = {
+            "type": "action",
+            "action": activity.action if activity.action is not None else activity.body,
+            "parameter": activity.parameter or "",
+        }
+        if activity.result is not None:
+            content["result"] = activity.result
+        return content
     return {"type": activity.kind.value, "body": activity.body}
 
 

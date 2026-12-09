@@ -23,6 +23,7 @@ from omnissiah.core import (
     Issue,
     IssueKey,
     MergeMethod,
+    MergeState,
     PullRequest,
     PullRequestState,
     ReviewState,
@@ -56,7 +57,13 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
-from omnissiah.tools.toolset import GATE_TOOL, PR_BODY_LIMIT, SHADOW_DETAIL_LIMIT, utc_now
+from omnissiah.tools.toolset import (
+    GATE_TOOL,
+    PR_BODY_LIMIT,
+    SHADOW_DETAIL_LIMIT,
+    names_issue,
+    utc_now,
+)
 from tests.fakes import (
     BASE_SHA,
     EPOCH,
@@ -73,7 +80,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.github.git import GitWorkspace
     from omnissiah.tools import BranchWorkspace, ReviewingForge
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HUMAN = Actor("u-1", "tyler")
@@ -189,7 +196,7 @@ class World:
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
     def add_pull_request(self, number: int = 1, *, author: Actor = BOT) -> PullRequest:
-        """Store a pull request in the forge.
+        """Store a pull request in the forge, changing `src/a.py` unless told otherwise.
 
         Args:
             number: Its number.
@@ -210,6 +217,7 @@ class World:
             author=author,
         )
         self.forge.add_pull_request(pull_request)
+        self.forge.files.setdefault(number, ("src/a.py",))
         return pull_request
 
     async def call(self, name: str, **arguments: object) -> tuple[str, bool]:
@@ -526,7 +534,7 @@ async def test_propose_cannot_merge() -> None:
     world = World(Autonomy.PROPOSE)
     world.add_pull_request()
     world.forge.checks[HEAD] = [_passing("pytest")]
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert "needs act autonomy" in text
     assert world.forge.merges == []
@@ -538,11 +546,207 @@ async def test_act_merges_its_own_passing_pull_request_at_the_checked_head() -> 
     world.add_pull_request()
     world.check_out("tw/x", HEAD, "src/a.py")
     world.forge.checks[HEAD] = [_passing("pytest"), _passing("ruff")]
-    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert not error
-    assert merged == f'{{"merged": 1, "sha": "{HEAD}"}}'
+    assert json.loads(merged) == {"merged": 1, "sha": HEAD, "method": "squash"}
     assert world.forge.merges == [(1, MergeMethod.SQUASH)]
     assert world.forge.pull_requests[1].state is PullRequestState.MERGED
+
+
+async def test_a_merge_attaches_its_evidence_and_tells_the_issue() -> None:
+    """The gate's evidence lands on the pull request, and the issue hears what merged."""
+    world = World(Autonomy.ACT)
+    world.add_pull_request()
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error
+    (evidence,) = world.forge.comments[1]
+    assert evidence.startswith("### Verification evidence")
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body == (
+        f"**Merged** https://forge.invalid/pull/1 into `staging` with squash at `{HEAD}`"
+    )
+
+
+async def test_a_release_pull_request_merges_with_a_merge_commit() -> None:
+    """A pull request from a release head keeps the branches' shared history."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(
+        replace(world.add_pull_request(), head_ref="staging", base_ref="main")
+    )
+    world.check_out("staging", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error
+    assert json.loads(merged)["method"] == "merge"
+    assert world.forge.merges == [(1, MergeMethod.MERGE)]
+
+
+@pytest.mark.parametrize(
+    ("head_ref", "expected"),
+    [("tw/x", MergeMethod.REBASE), ("release", MergeMethod.MERGE)],
+)
+def test_the_repository_convention_picks_the_merge_method(
+    head_ref: str, expected: MergeMethod
+) -> None:
+    """A repository's own method applies, except to its release heads."""
+    world = World(Autonomy.ACT)
+    access = replace(
+        world.context.repos[REPO],
+        merge_method=MergeMethod.REBASE,
+        release_heads=frozenset({"release"}),
+    )
+    pull_request = replace(world.add_pull_request(), head_ref=head_ref)
+    assert access.merge_method_for(pull_request) is expected
+
+
+@pytest.mark.parametrize(
+    "state",
+    [MergeState.BLOCKED, MergeState.BEHIND, MergeState.DIRTY, MergeState.UNKNOWN],
+)
+async def test_a_merge_the_forge_would_refuse_is_denied(state: MergeState) -> None:
+    """Omnissiah's gates passing is not enough: the forge must report it mergeable."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(), merge_state=state))
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert error
+    assert f"the forge reports pull request #1 as {state}, not mergeable" in text
+    assert world.forge.merges == []
+    assert world.forge.comments == {}
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_a_merge_proceeds_when_only_optional_checks_failed() -> None:
+    """GitHub's `unstable` state still merges, since the branch rules allow it."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(), merge_state=MergeState.UNSTABLE))
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+
+
+async def test_a_draft_pull_request_is_not_merged() -> None:
+    """Only a ready pull request merges."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert error
+    assert "is a draft" in text
+    assert world.forge.merges == []
+
+
+async def test_marking_its_own_draft_ready_lets_it_merge() -> None:
+    """An SME takes its own draft out of draft, and the merge then accepts it."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    readied, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert not error
+    assert json.loads(readied) == {"ready": 1, "was_draft": True}
+    assert world.forge.readied == [1]
+    assert not world.forge.pull_requests[1].draft
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+    assert world.outcomes[0] == ("mark_ready_for_review", AuditOutcome.DONE)
+
+
+async def test_marking_a_ready_pull_request_ready_changes_nothing() -> None:
+    """A pull request that is already ready is left as it is."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    world.forge.files[1] = ("src/a.py",)
+    readied, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert not error
+    assert json.loads(readied) == {"ready": 1, "was_draft": False}
+    assert world.forge.readied == []
+
+
+async def test_a_human_pull_request_is_not_marked_ready() -> None:
+    """Only a pull request Omnissiah opened can be marked ready by an SME."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(author=HUMAN), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error
+    assert "only pull requests opened by omnissiah may be marked ready" in text
+    assert world.forge.readied == []
+    assert world.outcomes == [("mark_ready_for_review", AuditOutcome.DENIED)]
+
+
+async def test_another_smes_pull_request_is_not_marked_ready() -> None:
+    """A pull request changing none of the SME's paths belongs to another SME."""
+    world = World(Autonomy.ACT, manifest=SPLIT, agent_id=DOCS)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error
+    assert "changes no path this SME's scopes own" in text
+    assert world.forge.readied == []
+    assert world.forge.pull_requests[1].draft
+
+
+async def test_a_closed_pull_request_is_not_marked_ready() -> None:
+    """Only an open pull request is marked ready."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(
+        replace(world.add_pull_request(), draft=True, state=PullRequestState.CLOSED)
+    )
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error
+    assert "is closed, not open" in text
+    assert world.forge.readied == []
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "denied", "shadowed"),
+    [
+        (Autonomy.OBSERVE, True, False),
+        (Autonomy.SHADOW, False, True),
+        (Autonomy.PROPOSE, False, False),
+    ],
+)
+async def test_marking_ready_is_gated_by_autonomy(
+    autonomy: Autonomy, *, denied: bool, shadowed: bool
+) -> None:
+    """Marking ready needs propose; shadow records it without writing."""
+    world = World(autonomy)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error is denied
+    if denied:
+        assert "needs propose autonomy" in text
+    assert world.audit.events[-1].shadow is shadowed
+    assert world.forge.readied == ([] if denied or shadowed else [1])
+
+
+async def test_a_merge_for_an_issue_outside_the_scope_is_denied() -> None:
+    """The issue told about the merge must be the SME's own, checked before merging."""
+    world = World(Autonomy.ACT)
+    world.tracker.add_issue(
+        Issue(
+            IssueKey("WEB-9"), "Theirs", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB"
+        )
+    )
+    world.add_pull_request()
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call(
+        "merge_pull_request", repo=REPO, number=1, issue=IssueKey("WEB-9")
+    )
+    assert error
+    assert text.startswith("denied: ")
+    assert world.forge.merges == []
 
 
 @pytest.mark.parametrize(
@@ -564,7 +768,7 @@ async def test_merge_gates_refuse(author: Actor, checks: list[CheckRun], reason:
     world = World(Autonomy.ACT)
     world.add_pull_request(author=author)
     world.forge.checks[HEAD] = checks
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="merge")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert text.startswith("denied: ")
     assert reason in text
@@ -578,7 +782,7 @@ async def test_merge_of_a_fork_fails_in_the_forge() -> None:
     world.forge.add_pull_request(replace(world.add_pull_request(), head_repo_id=8))
     world.check_out()
     world.forge.checks[HEAD] = [_passing("pytest")]
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="rebase")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert text.startswith("failed: PermissionError")
 
@@ -819,7 +1023,7 @@ async def test_shadow_is_still_refused_a_merge() -> None:
     """Shadow reaches only as far as propose, so a merge is denied, not shadowed."""
     world = World(Autonomy.SHADOW)
     world.add_pull_request()
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert text == "denied: merge_pull_request needs act autonomy; this SME has shadow"
     assert world.forge.merges == []
@@ -1001,7 +1205,7 @@ async def test_merge_is_refused_when_the_evidence_is_for_an_older_head() -> None
     world.add_pull_request()
     world.check_out("tw/x", "b" * 40, "src/a.py")
     world.forge.checks[HEAD] = [_passing("pytest")]
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert f"evidence is for {'b' * 12}, not the head commit {HEAD[:12]}" in text
     assert world.forge.merges == []
@@ -1021,7 +1225,7 @@ async def test_merge_reruns_the_checks_at_the_head_and_refuses_a_failure() -> No
     world.add_pull_request()
     path = world.check_out("tw/x", HEAD, "src/a.py")
     world.forge.checks[HEAD] = [_passing("pytest")]
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert "pytest: timed out after 0s" in text
     assert [(worktree, sha) for _, worktree, sha in verifier.calls] == [(path, HEAD)]
@@ -1174,14 +1378,14 @@ async def test_a_two_scope_merge_needs_the_other_scopes_signoff_at_head() -> Non
     """The merge is refused without the other owner's sign-off, and proceeds with it."""
     world = World(Autonomy.ACT, manifest=SPLIT)
     _mergeable(world)
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert f"scopes `docs` own paths pull request #1 changes and have not signed off {HEAD}" in (
         text
     )
     assert world.forge.merges == []
     await _call_as(world, DOCS, "sign_off", repo=REPO, number=1, approve=True, body="ok")
-    _, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert not error
     assert world.forge.merges == [(1, MergeMethod.SQUASH)]
 
@@ -1194,7 +1398,7 @@ async def test_a_signoff_at_an_older_head_does_not_count() -> None:
     world.forge.add_pull_request(old)
     await _call_as(world, DOCS, "sign_off", repo=REPO, number=1, approve=True, body="ok")
     world.forge.add_pull_request(replace(old, head_sha=HEAD))
-    _, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert world.forge.merges == []
 
@@ -1205,7 +1409,7 @@ async def test_a_later_change_request_withdraws_the_signoff() -> None:
     _mergeable(world)
     for approve in (True, False):
         await _call_as(world, DOCS, "sign_off", repo=REPO, number=1, approve=approve, body="b")
-    _, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert world.forge.merges == []
 
@@ -1217,7 +1421,7 @@ async def test_a_signoff_record_written_by_someone_else_does_not_count() -> None
     await _call_as(world, DOCS, "sign_off", repo=REPO, number=1, approve=True, body="ok")
     (review,) = world.forge.reviews[1]
     world.forge.reviews[1] = [replace(review, author=HUMAN)]
-    _, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert world.forge.merges == []
 
@@ -1227,9 +1431,185 @@ async def test_a_merge_touching_an_unowned_path_is_refused() -> None:
     world = World(Autonomy.ACT, manifest=SPLIT)
     _mergeable(world)
     world.forge.files[1] = ("src/a.py", "README.md")
-    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert error
     assert "no scope owns `README.md`" in text
+
+
+def _docs_issue(world: World) -> IssueKey:
+    """Store an issue in the docs SME's own project.
+
+    Args:
+        world: The world.
+
+    Returns:
+        The issue's key.
+    """
+    key = IssueKey("DOCS-1")
+    status = Status("Todo", StatusCategory.UNSTARTED)
+    world.tracker.add_issue(Issue(key, "Ours", status, project_id="DOCS"))
+    return key
+
+
+async def test_another_smes_green_signed_off_pull_request_is_not_merged() -> None:
+    """An SME may not merge a passing pull request that changes none of its paths."""
+    world = World(Autonomy.ACT, manifest=SPLIT, agent_id=DOCS)
+    issue = _docs_issue(world)
+    world.add_pull_request()
+    world.forge.files[1] = ("src/a.py",)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    await _call_as(world, SME, "sign_off", repo=REPO, number=1, approve=True, body="ok")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=issue)
+    assert error
+    assert "pull request #1 changes no path this SME's scopes own" in text
+    assert world.forge.merges == []
+
+
+async def test_a_pull_request_touching_one_of_its_paths_merges_for_the_sme() -> None:
+    """An SME owning one changed path merges once the other owner has signed off."""
+    world = World(Autonomy.ACT, manifest=SPLIT, agent_id=DOCS)
+    issue = _docs_issue(world)
+    _mergeable(world)
+    await _call_as(world, SME, "sign_off", repo=REPO, number=1, approve=True, body="ok")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=issue)
+    assert not error
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+
+
+async def test_opening_a_cross_scope_pull_request_asks_the_other_owner_to_sign_off() -> None:
+    """The other owning scope's SME gets a sign-off request for the head, posted on the issue."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    world.forge.heads["tw/x"] = HEAD
+    text, error = await world.call(
+        "open_pull_request",
+        repo=REPO,
+        issue=ISSUE,
+        title="OMNI-1: Fix it",
+        body="Fixes OMNI-1",
+        head="tw/x",
+        base="staging",
+        cross_scope=True,
+    )
+    assert not error
+    assert json.loads(text)["signoffs_requested"] == ["docs"]
+    (event,) = world.toolset.requests
+    assert event.agent_id == DOCS
+    assert event.reason is WakeReason.SIGNOFF_REQUESTED
+    assert event.source == SIGNOFF_SOURCE
+    assert event.event_id == event_key(
+        WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, REPO.casefold(), 1, HEAD
+    )
+    assert event.issue == ISSUE
+    assert event.pull_request == 1
+    assert HEAD in event.subject
+    (request,) = [
+        comment.body
+        for comment in world.tracker.comments[ISSUE]
+        if comment.body.startswith("**Sign-off requested**")
+    ]
+    assert request.startswith("**Sign-off requested** from `project-OMNI` to scopes `docs`")
+    assert f"Head: `{HEAD}`" in request
+
+
+async def test_a_single_scope_pull_request_asks_nobody() -> None:
+    """A pull request inside the SME's own paths needs and requests no sign-off."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.heads["tw/x"] = HEAD
+    text, error = await _open(world)
+    assert not error
+    assert json.loads(text)["signoffs_requested"] == []
+    assert world.toolset.requests == ()
+
+
+async def test_pushing_a_new_head_to_a_pull_request_asks_for_sign_off_once() -> None:
+    """Each new head is asked for once, even when pushed twice, and needs no issue."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.add_pull_request()
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    results = [
+        await world.call(
+            "push_branch", repo=REPO, branch="tw/x", message="m", number=1, cross_scope=True
+        )
+        for _ in range(2)
+    ]
+    assert [json.loads(text)["signoffs_requested"] for text, _ in results] == [["docs"], []]
+    (event,) = world.toolset.requests
+    assert event.agent_id == DOCS
+    assert event.issue is None
+    assert event.occurred_at == EPOCH
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_a_push_without_a_pull_request_asks_nobody() -> None:
+    """A branch with no pull request yet has nothing to sign off."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    _, error = await world.call(
+        "push_branch", repo=REPO, branch="tw/x", message="m", cross_scope=True
+    )
+    assert not error
+    assert world.toolset.requests == ()
+
+
+async def test_sign_off_posts_the_verdict_on_the_issue_the_pull_request_names() -> None:
+    """The signer may post on the requester's issue when the pull request names it."""
+    world = World(Autonomy.OBSERVE, manifest=SPLIT, agent_id=DOCS)
+    world.forge.add_pull_request(replace(world.add_pull_request(), title="OMNI-1: Fix it"))
+    world.forge.files[1] = ("src/a.py", "docs/guide.md")
+    text, error = await world.call(
+        "sign_off", repo=REPO, number=1, approve=False, body="Rename it", issue=ISSUE
+    )
+    assert not error
+    assert "review" in json.loads(text)
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body.startswith("**Changes requested** by `project-DOCS` for scopes `docs`")
+    assert comment.body.endswith("Rename it")
+    assert '"agent": "project-DOCS"' in world.forge.reviews[1][0].body
+
+
+async def test_sign_off_on_an_unnamed_outside_issue_is_refused_before_any_review() -> None:
+    """An issue outside the signer's scope that the pull request does not name is refused."""
+    world = World(Autonomy.OBSERVE, manifest=SPLIT, agent_id=DOCS)
+    world.add_pull_request()
+    world.forge.files[1] = ("src/a.py", "docs/guide.md")
+    text, error = await world.call(
+        "sign_off", repo=REPO, number=1, approve=True, body="ok", issue=ISSUE
+    )
+    assert error
+    assert "outside this SME's tracker scope" in text
+    assert world.forge.reviews == {}
+    assert world.tracker.comments[ISSUE] == []
+
+
+@pytest.mark.parametrize(
+    ("title", "head", "named"),
+    [
+        ("OMNI-1: Fix it", "tw/x", True),
+        ("t", "tw/omni-1-fix", True),
+        ("OMNI-12: Other", "tw/omni-12", False),
+        ("XOMNI-1", "tw/x", False),
+    ],
+)
+def test_names_issue_matches_whole_keys(title: str, head: str, *, named: bool) -> None:
+    """The key must stand on its own in the title or head branch."""
+    pull_request = PullRequest(1, title, "u", head, "staging", HEAD, 7, 7, BOT)
+    assert names_issue(pull_request, ISSUE) is named
+
+
+async def test_the_requesting_sme_cannot_sign_off_for_the_other_scope() -> None:
+    """The requester's own sign-off covers only its scopes, so the merge stays closed."""
+    world = World(Autonomy.ACT, manifest=SPLIT)
+    _mergeable(world)
+    _, error = await world.call("sign_off", repo=REPO, number=1, approve=True, body="ok")
+    assert not error
+    assert '"scopes": ["omnissiah"]' in world.forge.reviews[1][0].body
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert error
+    assert "scopes `docs` own paths" in text
+    assert world.forge.merges == []
 
 
 OUTSIDE = IssueKey("WEB-9")

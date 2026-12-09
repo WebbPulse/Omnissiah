@@ -16,22 +16,25 @@ from omnissiah.adapters.github import GitHubApiError, GitHubAppAuth, GitHubForge
 from omnissiah.core.models import (
     Actor,
     ActorKind,
+    AuthMode,
     CheckConclusion,
     CheckRun,
     CheckStatus,
     MergeMethod,
+    MergeState,
     PullRequestDraft,
     PullRequestState,
     ReviewState,
     Secret,
 )
+from tests.fakes import StaticCredentialProvider
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
     from omnissiah.core.interfaces import Forge
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 API = "https://api.github.com"
 REPO = RepoRef("WebbPulse", "omnissiah")
@@ -42,26 +45,6 @@ MOVED = "b" * 40
 MINTED = "ghs_forgeinstallation"
 APP_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
 HUMAN_USER: dict[str, object] = {"login": "T-Webb1", "id": 8, "type": "User"}
-
-
-class StaticKey:
-    """A private key source that always returns the same key."""
-
-    def __init__(self, pem: str) -> None:
-        """Hold the key.
-
-        Args:
-            pem: The PEM-encoded private key.
-        """
-        self._key = Secret(pem)
-
-    async def resolve(self) -> Secret | None:
-        """Return the key.
-
-        Returns:
-            The key.
-        """
-        return self._key
 
 
 @pytest.fixture(scope="module")
@@ -105,7 +88,9 @@ async def forge(private_pem: str) -> AsyncIterator[GitHubForge]:
         The forge.
     """
     async with httpx.AsyncClient() as client:
-        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
         yield GitHubForge(REPO, app, client=client)
 
 
@@ -130,6 +115,7 @@ def _pull(
         The payload.
     """
     return {
+        "mergeable_state": "clean",
         "number": number,
         "title": "OMNI-36: Forge",
         "html_url": f"https://github.com/WebbPulse/omnissiah/pull/{number}",
@@ -494,6 +480,43 @@ async def test_merge_refuses_a_moved_or_closed_pull_request(
     assert not route.called
 
 
+@pytest.mark.parametrize("state", ["blocked", "behind", "dirty", "draft", "unknown", "new"])
+async def test_merge_defers_to_githubs_mergeability(
+    forge: GitHubForge, router: respx.MockRouter, state: str
+) -> None:
+    """A pull request GitHub does not report as mergeable is not merged."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "mergeable_state": state})
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True})
+
+    with pytest.raises(ValueError, match="GitHub reports pull request 5 as"):
+        await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+    assert not route.called
+
+
+@pytest.mark.parametrize("state", ["clean", "has_hooks", "unstable"])
+async def test_merge_proceeds_when_github_reports_it_mergeable(
+    forge: GitHubForge, router: respx.MockRouter, state: str
+) -> None:
+    """GitHub's mergeable states let the merge through to GitHub's own rules."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "mergeable_state": state})
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True})
+
+    await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+
+    assert route.called
+
+
+async def test_a_pull_request_reads_githubs_merge_state(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """The merge state is read when GitHub reports it, and unknown values stay unknown."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "mergeable_state": "blocked"})
+    router.get(f"{PULLS}/6").respond(200, json={**_pull(6), "mergeable_state": "brand_new"})
+
+    assert (await forge.get_pull_request(5)).merge_state is MergeState.BLOCKED
+    assert (await forge.get_pull_request(6)).merge_state is MergeState.UNKNOWN
+
+
 async def test_merge_conflict_from_github_means_the_head_moved(
     forge: GitHubForge, router: respx.MockRouter
 ) -> None:
@@ -515,3 +538,79 @@ async def test_merge_blocked_by_branch_protection(
     with pytest.raises(GitHubApiError, match="not mergeable") as raised:
         await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
     assert raised.value.status_code == 405
+
+
+async def test_mark_ready_runs_the_graphql_mutation_on_the_pull_request_node(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A draft is taken out of draft through GraphQL, under the installation token."""
+    draft = {**_pull(), "node_id": "PR_node5"}
+    ready = {**draft, "draft": False}
+    router.get(f"{PULLS}/5").mock(
+        side_effect=[httpx.Response(200, json=draft), httpx.Response(200, json=ready)]
+    )
+    route = router.post("/graphql").respond(
+        200, json={"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}
+    )
+
+    marked = await forge.mark_ready_for_review(5)
+
+    assert not marked.draft
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["variables"] == {"id": "PR_node5"}
+    assert "markPullRequestReadyForReview" in sent["query"]
+    assert route.calls.last.request.headers["Authorization"] == f"Bearer {MINTED}"
+
+
+async def test_mark_ready_leaves_a_ready_pull_request_alone(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request that is not a draft sends no mutation."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "draft": False, "node_id": "PR_n"})
+    route = router.post("/graphql").respond(200, json={})
+
+    marked = await forge.mark_ready_for_review(5)
+
+    assert not marked.draft
+    assert not route.called
+
+
+async def test_mark_ready_refuses_a_fork_or_closed_pull_request(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Forks and closed pull requests are never marked ready."""
+    route = router.post("/graphql").respond(200, json={})
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(head_repo_id=None), "node_id": "n"})
+    router.get(f"{PULLS}/6").respond(200, json={**_pull(6, state="closed"), "node_id": "n"})
+
+    with pytest.raises(PermissionError, match="fork"):
+        await forge.mark_ready_for_review(5)
+    with pytest.raises(ValueError, match="not open"):
+        await forge.mark_ready_for_review(6)
+    assert not route.called
+
+
+async def test_mark_ready_surfaces_graphql_errors(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """GraphQL reports a refusal with a 200; it still fails the call."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "node_id": "PR_n"})
+    router.post("/graphql").respond(
+        200, json={"data": None, "errors": [{"message": "Resource not accessible by integration"}]}
+    )
+
+    with pytest.raises(GitHubApiError, match="Resource not accessible by integration"):
+        await forge.mark_ready_for_review(5)
+
+
+async def test_mark_ready_fails_when_github_leaves_it_a_draft(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A mutation that answers with the pull request still a draft is a failure."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "node_id": "PR_n"})
+    router.post("/graphql").respond(
+        200, json={"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": True}}}}
+    )
+
+    with pytest.raises(GitHubApiError, match="left pull request 5 a draft"):
+        await forge.mark_ready_for_review(5)

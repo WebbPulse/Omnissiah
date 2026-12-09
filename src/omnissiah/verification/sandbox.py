@@ -11,10 +11,12 @@ the operating system enforces the rest:
   interface, a read-only root, an empty HOME with the toolchain mounted back read-only,
   and writes only to the worktree and the throwaway directory.
 
-Credential paths are denied last, so no allowed path can expose them. When no sandbox
-works on a host, `UnavailableSandbox` makes the verifier refuse every check, closing the
-gate. `UnconfinedSandbox` is the explicit degraded mode: scrubbed environment and
-throwaway HOME, but no operating-system confinement.
+Both keep the worktree's `.git`, and the git directories it points at, read-only, so a
+check cannot rewrite the git state Omnissiah later acts on. Credential paths are denied
+last, so no allowed path can expose them. When no sandbox works on a host,
+`UnavailableSandbox` makes the verifier refuse every check, closing the gate.
+`UnconfinedSandbox` is the explicit degraded mode: scrubbed environment and throwaway
+HOME, but no operating-system confinement.
 """
 
 from __future__ import annotations
@@ -316,7 +318,7 @@ class SeatbeltSandbox(_Probed):
         """Build the Seatbelt profile for one run.
 
         Later rules override earlier ones for the same operation, so the denials of
-        credential paths come last.
+        git state and credential paths come after the writable paths.
 
         Args:
             worktree: The worktree root.
@@ -338,6 +340,7 @@ class SeatbeltSandbox(_Probed):
             f"(allow file-read-data {_subpaths(readable)})",
             '(deny file-write* (subpath "/"))',
             f"(allow file-write* {_subpaths(writable)} {_literals(DEVICE_WRITES)})",
+            f"(deny file-write* {_subpaths(_git_state(worktree))})",
         ]
         if self.policy.denied_paths:
             denied = _subpaths(self.policy.denied_paths)
@@ -392,7 +395,8 @@ class BubblewrapSandbox(_Probed):
     ) -> tuple[str, ...]:
         """Run the command in new namespaces with the real HOME replaced by an empty one.
 
-        Mounts apply in order, so the credential masks come after every bind.
+        Mounts apply in order, so the read-only git state and the credential masks come
+        after the writable binds.
 
         Args:
             command: The check's command.
@@ -420,11 +424,14 @@ class BubblewrapSandbox(_Probed):
             "--tmpfs",
             str(self.policy.home),
         ]
-        for path in (*self.policy.read_paths, *_git_dirs(worktree)):
+        for path in self.policy.read_paths:
             if path.exists():
                 args += ["--ro-bind", str(path), str(path)]
         for path in (layout.root, worktree):
             args += ["--bind", str(path), str(path)]
+        for path in _git_state(worktree):
+            if path.exists():
+                args += ["--ro-bind", str(path), str(path)]
         for path in self.policy.denied_paths:
             if path.is_dir():
                 args += ["--tmpfs", str(path)]
@@ -583,6 +590,19 @@ async def _try(sandbox: Sandbox) -> str | None:
         detail = output.decode("utf-8", errors="replace").strip()[:PROBE_OUTPUT_CHARS]
         return f"{sandbox.name} probe exited {process.returncode}: {detail}"
     return None
+
+
+def _git_state(worktree: Path) -> tuple[Path, ...]:
+    """List the git state a check may read but never write.
+
+    Args:
+        worktree: The worktree root.
+
+    Returns:
+        The worktree's `.git`, file or directory, whether or not it exists yet, then
+        the git directories it points at.
+    """
+    return _unique((worktree.resolve() / ".git", *_git_dirs(worktree)))
 
 
 def _git_dirs(worktree: Path) -> tuple[Path, ...]:

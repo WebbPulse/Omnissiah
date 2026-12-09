@@ -1,5 +1,6 @@
 """Tests for session-store logic and the in-memory store's SDK conformance."""
 
+from collections.abc import Callable
 from pathlib import PurePosixPath
 
 import claude_agent_sdk
@@ -15,6 +16,7 @@ from omnissiah.core import (
     unseen_entries,
 )
 from tests.fakes import InMemorySessionStore
+from tests.session_store_contract import SessionStoreContract
 
 pytestmark = pytest.mark.anyio
 
@@ -23,6 +25,19 @@ KEY: SessionKey = {"project_key": "-work-sme", "session_id": "s1"}
 
 class SdkSessionStore(InMemorySessionStore, claude_agent_sdk.SessionStore):
     """The in-memory store, declared as the SDK's protocol to prove the shapes line up."""
+
+
+class TestInMemorySessionStoreContract(SessionStoreContract):
+    """The shared `SessionStore` contract, run against the in-memory fake."""
+
+    @pytest.fixture
+    def store_factory(self) -> Callable[[], claude_agent_sdk.SessionStore]:
+        """Make in-memory stores.
+
+        Returns:
+            A callable that makes an empty store on each call.
+        """
+        return SdkSessionStore
 
 
 def test_unseen_entries_dedupes_on_uuid_only() -> None:

@@ -7,7 +7,8 @@ events. Agent-session changes go through `normalize`:
   is a `mention` keyed by its comment ID; any other session, such as one started by
   delegating the issue, is a `delegation` keyed by its session ID.
 - A follow-up prompt in a session (`AgentSessionEvent` `prompted`), a `comment` keyed by
-  the prompt activity's ID.
+  the prompt activity's ID, or a `stop` keyed the same way when the prompt carries
+  Linear's `stop` signal because a human pressed stop.
 
 Issue creates and updates (`Issue` `create` and `update`) go through `issue_entered`,
 which needs the agents whose scope held the issue before the change. Each agent whose
@@ -16,8 +17,8 @@ project or label change, or reopened, gets an `issue_entered_scope` keyed by the
 key, the agent and the issue's `updatedAt`.
 
 New comments on issues (`Comment` `create`) go through `comment_events`, classified by
-`omnissiah.core.events.comment_reason` as on Standupless: a sign-off or advice request,
-a `mention` of the app, or a plain `comment`, each keyed by comment ID. A comment that
+`omnissiah.core.events.comment_reason` as on Standupless: a `mention` of the app or a
+plain `comment`, never a sign-off or advice request, each keyed by comment ID. A comment that
 belongs to one of the app's own agent sessions, the @mention that opened it or a reply
 in its thread, is left to the session path above, so it yields one event, not two.
 
@@ -39,10 +40,10 @@ from omnissiah.adapters.linear.nodes import (
 )
 from omnissiah.adapters.linear.parse import (
     field_datetime,
+    field_id,
     field_object,
     field_optional_object,
     field_optional_str,
-    field_str,
 )
 from omnissiah.core.events import comment_reason, event_key
 from omnissiah.core.models import Event, WakeReason
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import Actor, AgentId, Comment, Issue, Scope
 
 LINEAR_SOURCE: Final = "linear"
+STOP_SIGNAL: Final = "stop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +89,7 @@ class LinearPrompted:
         created_at: When Linear recorded the prompt.
         author: The user who sent the prompt, if Linear reports one.
         body: The prompt's text.
+        stop: Whether the prompt asks the agent to stop.
     """
 
     activity_id: str
@@ -94,6 +97,7 @@ class LinearPrompted:
     created_at: datetime
     author: Actor | None
     body: str
+    stop: bool = False
 
 
 type LinearChange = LinearSessionCreated | LinearPrompted
@@ -127,7 +131,7 @@ def issue_update_from_node(node: Mapping[str, object]) -> LinearIssueUpdated:
         LinearResponseError: If the node is malformed.
     """
     return LinearIssueUpdated(
-        issue_id=field_str(node, "id"),
+        issue_id=field_id(node, "id"),
         issue=issue_from_node(node),
         updated_at=field_datetime(node, "updatedAt"),
     )
@@ -199,12 +203,12 @@ def session_from_node(node: Mapping[str, object]) -> LinearSessionCreated | None
         return None
     comment = field_optional_object(node, "comment")
     return LinearSessionCreated(
-        session_id=field_str(node, "id"),
-        app_user_id=field_str(field_object(node, "appUser"), "id"),
+        session_id=field_id(node, "id"),
+        app_user_id=field_id(field_object(node, "appUser"), "id"),
         created_at=field_datetime(node, "createdAt"),
         issue=issue_from_node(issue),
         creator=optional_actor(node, "creator"),
-        comment_id=None if comment is None else field_str(comment, "id"),
+        comment_id=None if comment is None else field_id(comment, "id"),
     )
 
 
@@ -226,11 +230,12 @@ def prompt_from_node(node: Mapping[str, object]) -> LinearPrompted | None:
     content = field_optional_object(node, "content")
     body = None if content is None else field_optional_str(content, "body")
     return LinearPrompted(
-        activity_id=field_str(node, "id"),
+        activity_id=field_id(node, "id"),
         session=session,
         created_at=field_datetime(node, "createdAt"),
         author=optional_actor(node, "user"),
         body=body or "",
+        stop=field_optional_str(node, "signal") == STOP_SIGNAL,
     )
 
 
@@ -246,7 +251,7 @@ def change_key(change: LinearChange, source: str = LINEAR_SOURCE) -> tuple[WakeR
     """
     match change:
         case LinearPrompted():
-            reason = WakeReason.COMMENT
+            reason = WakeReason.STOP if change.stop else WakeReason.COMMENT
             return reason, event_key(reason, source, change.activity_id)
         case LinearSessionCreated(comment_id=str() as comment_id):
             reason = WakeReason.MENTION
@@ -334,7 +339,7 @@ def _session_app(node: Mapping[str, object]) -> set[str]:
     session = field_optional_object(node, "agentSession")
     if session is None:
         return set()
-    return {field_str(field_object(session, "appUser"), "id")}
+    return {field_id(field_object(session, "appUser"), "id")}
 
 
 def comment_from_stream_node(node: Mapping[str, object]) -> LinearCommented | None:
@@ -381,7 +386,7 @@ def comment_events(
 
     Returns:
         The events, empty for a comment in one of Omnissiah's own agent sessions, for
-        Omnissiah's own comment that is not a request, or for an issue no scope holds.
+        Omnissiah's own comment, or for an issue no scope holds.
     """
     if me.actor_id in change.session_apps:
         return []

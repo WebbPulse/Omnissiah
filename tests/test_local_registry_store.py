@@ -30,7 +30,7 @@ from omnissiah.local.registry_store import (
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import KillSwitch
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 CORE = AgentId("initiative-I1")
 CHILD = AgentId("project-OMNI")

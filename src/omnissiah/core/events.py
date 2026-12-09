@@ -31,10 +31,10 @@ per number, so `ci_failed` and `ci_passed`, and `pr_merged` and `pr_closed`, sta
 families: the reason is part of the key.
 
 Every tracker poller classifies a new comment the same way, through `comment_reason`: a
-comment carrying `SIGNOFF_MARKER` or `ADVICE_MARKER` is a `signoff_requested` or
-`advice_requested`, even when Omnissiah posted it, since one SME posts it for another;
-any other comment by Omnissiah's own actor is dropped; a comment mentioning that actor is
-a `mention`; and anything else is a `comment`.
+comment by Omnissiah's own actor is dropped, a comment mentioning that actor is a
+`mention`, and anything else is a `comment`. Comment text never makes a
+`signoff_requested` or `advice_requested`, since anyone who can comment could write it;
+the SME tools deliver those requests to the owning SME as events of their own.
 
 Events and wakes cross process boundaries through SQLite rows and SQS messages as a JSON
 envelope, `{"version": 1, "type": "event" | "wake", "body": {...}}`. Decoding is strict:
@@ -56,8 +56,6 @@ if TYPE_CHECKING:
 
     from omnissiah.core.models import Comment
 
-SIGNOFF_MARKER = "<!-- omnissiah:signoff-request -->"
-ADVICE_MARKER = "<!-- omnissiah:advice-request -->"
 KEY_VERSION = 1
 ENVELOPE_VERSION = 1
 
@@ -498,13 +496,9 @@ def comment_reason(comment: Comment, mentions: Collection[str], me: Actor) -> Wa
         me: The actor Omnissiah acts as on the comment's tracker.
 
     Returns:
-        Why the comment wakes agents, or None for Omnissiah's own comment that is not a
-        request.
+        A `mention` or a `comment`, whatever the comment's text says, or None for
+        Omnissiah's own comment.
     """
-    if SIGNOFF_MARKER in comment.body:
-        return WakeReason.SIGNOFF_REQUESTED
-    if ADVICE_MARKER in comment.body:
-        return WakeReason.ADVICE_REQUESTED
     if comment.author.actor_id == me.actor_id:
         return None
     if me.actor_id in mentions:

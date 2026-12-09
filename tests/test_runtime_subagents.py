@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator
     from pathlib import Path
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 OMNI = AgentId("omni")
 TOKEN = "oauth-token"  # noqa: S105

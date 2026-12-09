@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -134,6 +134,26 @@ def get_optional_str(payload: Mapping[str, object], key: str) -> str | None:
     return None if payload.get(key) is None else get_str(payload, key)
 
 
+def get_id(payload: Mapping[str, object], key: str) -> str:
+    """Read a required string identifier, which must hold more than whitespace.
+
+    Args:
+        payload: The object to read from.
+        key: The field name.
+
+    Returns:
+        The identifier.
+
+    Raises:
+        GitHubApiError: If the field is missing, not a string, or blank.
+    """
+    value = get_str(payload, key)
+    if not value.strip():
+        msg = f"expected {key} to be a non-empty identifier"
+        raise GitHubApiError(msg)
+    return value
+
+
 def get_int(payload: Mapping[str, object], key: str) -> int:
     """Read a required integer field.
 
@@ -188,7 +208,8 @@ def get_datetime(payload: Mapping[str, object], key: str) -> datetime:
         The field's value, time zone aware.
 
     Raises:
-        GitHubApiError: If the field is missing, malformed or has no time zone.
+        GitHubApiError: If the field is missing, malformed, has no time zone or is out of
+            range in UTC.
     """
     raw = get_str(payload, key)
     try:
@@ -199,4 +220,9 @@ def get_datetime(payload: Mapping[str, object], key: str) -> datetime:
     if parsed.tzinfo is None:
         msg = f"expected {key} to carry a time zone"
         raise GitHubApiError(msg)
+    try:
+        parsed.astimezone(UTC)
+    except OverflowError:
+        msg = f"expected {key} to be a time UTC can represent"
+        raise GitHubApiError(msg) from None
     return parsed

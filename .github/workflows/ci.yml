@@ -8,6 +8,10 @@ on:
 
 permissions: {}
 
+env:
+  UV_VERSION: 0.12.10
+  UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -25,6 +29,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
       - run: uv sync --locked --only-group lint
       - run: uv run --no-sync ruff check --output-format=github
@@ -42,6 +49,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
       - run: uv sync --locked
       - run: uv run --no-sync pyright
@@ -58,9 +68,12 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync pytest --cov
+      - run: uv run --no-sync pytest -m "unit or component or functional" --cov
 
   smoke:
     name: smoke
@@ -74,6 +87,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
       - run: uv sync --locked
       - run: uv run --no-sync pytest tests/test_up_smoke.py tests/test_smoke.py --durations=0
@@ -90,6 +106,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
       - run: uv sync --locked --only-group lint
       - run: uv run --no-sync bandit -r src
@@ -128,8 +147,12 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
-      - run: uvx zizmor@1.33.1 --format=github .github
+      - run: uv sync --locked --only-group lint
+      - run: uv run --no-sync zizmor --format=github .github
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -153,18 +176,40 @@ jobs:
       - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
         with:
           tflint_version: v0.66.0
+          checksums: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
       - run: terraform fmt -check -recursive -diff
       - run: terraform init -backend=false -input=false -lockfile=readonly
       - run: terraform validate -no-color
+      - run: terraform test -no-color
       - run: tflint --init
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - run: tflint --format compact
 
+  dependency-pins:
+    name: dependency-pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv lock --check
+      - run: uv sync --locked --only-group lint
+      - run: uv run --no-sync python scripts/dependency_pins.py --repo-root . --allowlist .github/dependency-pins.toml
+
   all-checks-passed:
     name: all-checks-passed
     if: always()
-    needs: [lint, typecheck, test, smoke, bandit, actionlint, zizmor, terraform]
+    needs: [lint, typecheck, test, smoke, bandit, actionlint, zizmor, terraform, dependency-pins]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

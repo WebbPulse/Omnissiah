@@ -18,6 +18,7 @@ import typer
 
 from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.manifest import manifest_app
+from omnissiah.cli.validate import VALIDATE_HELP, validate_command
 from omnissiah.core.manifest import Autonomy, Manifest, ManifestError, load_manifest
 from omnissiah.core.models import AgentId
 from omnissiah.core.registry import PauseOrigin
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
+app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 
 ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG_OPTION_HELP)]
 SmeArgument = Annotated[str, typer.Argument(help="The SME's agent ID, as `status` lists it.")]

@@ -187,7 +187,10 @@ class SessionStoreContract:
     @settings(
         max_examples=50,
         deadline=None,
-        suppress_health_check=[HealthCheck.function_scoped_fixture],
+        suppress_health_check=[
+            HealthCheck.function_scoped_fixture,
+            HealthCheck.differing_executors,
+        ],
     )
     @given(batches=st.lists(st.lists(entries(), max_size=4), max_size=4))
     def test_append_load_round_trip(

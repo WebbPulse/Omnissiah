@@ -62,7 +62,7 @@ from tests.fakes import (
     StaticCredentialProvider,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 OMNI = AgentId("omni")
 WORKDIR = PurePosixPath("/work/omni")
@@ -371,6 +371,23 @@ async def test_turn_serves_a_fresh_toolset_for_its_sme() -> None:
     assert "mcp__omnissiah__wake_me_in" in options.allowed_tools
 
 
+@pytest.mark.parametrize(
+    ("messages", "summary"),
+    [
+        ([_result(result="  Fixed the bug.\n")], "Fixed the bug."),
+        ([_result(result="   ")], None),
+        ([_result()], None),
+        ([_result(result="partial", is_error=True, subtype="error_during_execution")], None),
+    ],
+)
+async def test_a_completed_turn_carries_the_final_message_as_its_summary(
+    messages: list[Message], summary: str | None
+) -> None:
+    """Only a completed turn's non-blank final message becomes its summary."""
+    result = await Harness(messages).runtime.run_turn(WAKE, None)
+    assert result.summary == summary
+
+
 async def test_resume_passes_the_session_id() -> None:
     """A turn with a session resumes it by ID, with the environment set again."""
     harness = Harness([_result(total_cost_usd=None)])
@@ -617,6 +634,20 @@ async def test_a_turn_asking_for_bash_or_webfetch_is_denied_and_audited(
     assert (event.agent_id, event.tool, event.outcome) == (OMNI, tool, AuditOutcome.DENIED)
     allowed = await check("Read", {"file_path": str(WORKDIR / "a.txt")}, ToolPermissionContext())
     assert isinstance(allowed, PermissionResultAllow)
+
+
+async def test_a_grep_is_allowed_with_git_excluded() -> None:
+    """The permission check hands the CLI a Grep input that excludes `.git`."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    check = harness.clients[0].options.can_use_tool
+    assert check is not None
+    grep = await check("Grep", {"pattern": "token"}, ToolPermissionContext())
+    assert isinstance(grep, PermissionResultAllow)
+    assert grep.updated_input == {"pattern": "token", "glob": "!.[gG][iI][tT]"}
+    read = await check("Read", {"file_path": str(WORKDIR / "a.txt")}, ToolPermissionContext())
+    assert isinstance(read, PermissionResultAllow)
+    assert read.updated_input is None
 
 
 async def test_runtime_max_turns_is_configurable() -> None:

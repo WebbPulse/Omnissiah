@@ -157,6 +157,45 @@ def default_rewake(
     return replace(rewake, default=True)
 
 
+def any_open_work(*checks: OpenWork) -> OpenWork:
+    """Combine open-work checks: an SME has open work if any of them finds some.
+
+    Every check is asked until one finds open work. A check that fails does not stop the
+    others, so one unreachable source cannot hide open work another one sees.
+
+    Args:
+        checks: The checks, asked in order.
+
+    Returns:
+        The combined check. It raises the first failure only when no check found open work.
+    """
+
+    async def open_work(agent_id: AgentId) -> bool:
+        """Ask each check in turn.
+
+        Args:
+            agent_id: The SME whose turn completed.
+
+        Returns:
+            True as soon as one check finds open work, False if none does.
+
+        Raises:
+            Exception: The first check's failure, when no check found open work.
+        """
+        failure: Exception | None = None
+        for check in checks:
+            try:
+                if await check(agent_id):
+                    return True
+            except Exception as error:  # noqa: BLE001
+                failure = failure or error
+        if failure is not None:
+            raise failure
+        return False
+
+    return open_work
+
+
 async def schedule_rewake(queue: LockQueue, rewake: Rewake) -> None:
     """Put a re-wake on the queue, claimable from its due time.
 

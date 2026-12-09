@@ -41,7 +41,7 @@ from tests.fakes import InMemoryAutonomyOverrides, InMemoryRegistryStore, InMemo
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import RegistryStore
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 WOKE = datetime(2026, 12, 8, 12, tzinfo=UTC)

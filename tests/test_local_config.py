@@ -12,6 +12,7 @@ from omnissiah.local.config import (
     AuthMode,
     ConfigError,
     Credentials,
+    LinearAuth,
     Secret,
     TokenSource,
     TrackerKind,
@@ -22,6 +23,7 @@ from omnissiah.local.config import (
     resolve_credentials,
     runtime_env,
 )
+from tests.fakes import InMemoryKeychain
 
 VALID = """\
 manifest = "manifest.yaml"
@@ -50,31 +52,7 @@ TRACKER_ENV = {"STANDUPLESS_API_TOKEN": "tracker-value"}
 NULL_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
 
 
-class FakeKeychain:
-    """An in-memory keychain."""
-
-    def __init__(self, entries: dict[tuple[str, str], str] | None = None) -> None:
-        """Create the keychain.
-
-        Args:
-            entries: Stored values keyed by service and account.
-        """
-        self.entries = entries or {}
-
-    def get_password(self, service: str, username: str) -> str | None:
-        """Look up a stored value.
-
-        Args:
-            service: The service name.
-            username: The account name.
-
-        Returns:
-            The stored value, or None.
-        """
-        return self.entries.get((service, username))
-
-
-STORED = FakeKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
+STORED = InMemoryKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
 
 
 def _write(tmp_path: Path, text: str = VALID, *, manifest: bool = True) -> Path:
@@ -182,6 +160,54 @@ def test_reports_every_problem(tmp_path: Path) -> None:
     assert any(problem.startswith("manifest:") for problem in problems)
 
 
+def test_daily_budget_is_off_unless_set(tmp_path: Path) -> None:
+    """Without `daily_budget_usd` there is no daily cap."""
+    assert load_config(_write(tmp_path), {}).daily_budget_usd is None
+
+
+@pytest.mark.parametrize("value", ["25", "12.5", '"40"'])
+def test_daily_budget_accepts_numbers_and_numeric_strings(tmp_path: Path, value: str) -> None:
+    """The daily budget may be a TOML number or a numeric string."""
+    config = load_config(_write(tmp_path, f"daily_budget_usd = {value}\n" + VALID), {})
+    assert config.daily_budget_usd == float(value.strip('"'))
+
+
+def test_daily_budget_can_be_overridden_from_the_environment(tmp_path: Path) -> None:
+    """`OMNISSIAH_DAILY_BUDGET_USD` overrides the file."""
+    environ = {override_variable("daily_budget_usd"): "7.5"}
+    config = load_config(_write(tmp_path, "daily_budget_usd = 25\n" + VALID), environ)
+    assert config.daily_budget_usd == 7.5
+
+
+@pytest.mark.parametrize("value", ["0", "-3", '"lots"', '"nan"', '"inf"', "true"])
+def test_rejects_a_daily_budget_that_is_not_a_positive_number(tmp_path: Path, value: str) -> None:
+    """Zero, negative, non-numeric and non-finite budgets are reported."""
+    problems = _problems(_write(tmp_path, f"daily_budget_usd = {value}\n" + VALID))
+    assert any(problem.startswith("daily_budget_usd:") for problem in problems)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "problem"),
+    [
+        (
+            "manifest",
+            "~no-such-user-omnissiah/m.yaml",
+            "names a home directory that cannot be found",
+        ),
+        ("data_dir", "~no-such-user-omnissiah", "names a home directory that cannot be found"),
+        ("manifest", "a\\u0000b.yaml", "must not contain a NUL character"),
+    ],
+)
+def test_rejects_a_path_that_cannot_be_used(
+    tmp_path: Path, key: str, value: str, problem: str
+) -> None:
+    """An unknown `~user` or a NUL byte in a path is a problem, not a crash."""
+    settings = {"manifest": "manifest.yaml", "data_dir": "data", key: value}
+    head = "".join(f'{name} = "{setting}"\n' for name, setting in settings.items())
+    text = head + '[tracker]\nkind = "standupless"\n'
+    assert _problems(_write(tmp_path, text)) == (f"{key}: {problem}",)
+
+
 def test_rejects_bad_credential_env_name(tmp_path: Path) -> None:
     """`tracker.credential_env` must be a variable name, not a token value."""
     text = VALID + f'credential_env = "{SENTINEL}"\n'
@@ -208,7 +234,7 @@ def test_oauth_token_prefers_keychain(tmp_path: Path) -> None:
 def test_oauth_token_falls_back_to_environment(tmp_path: Path) -> None:
     """Without a keychain entry the OAuth token comes from the environment."""
     config = load_config(_write(tmp_path), {})
-    credentials = resolve_credentials(config, {OAUTH_VAR: SENTINEL}, FakeKeychain())
+    credentials = resolve_credentials(config, {OAUTH_VAR: SENTINEL}, InMemoryKeychain())
     assert credentials.claude_oauth_source is TokenSource.ENVIRONMENT
     assert credentials.claude_oauth_token is not None
     assert credentials.claude_oauth_token.reveal() == SENTINEL
@@ -228,7 +254,7 @@ def test_secrets_are_redacted(tmp_path: Path) -> None:
 def test_check_reports_missing_manifest_and_credentials(tmp_path: Path) -> None:
     """The checks flag a missing manifest and each missing credential."""
     config = load_config(_write(tmp_path, manifest=False), {})
-    problems = check(config, {}, resolve_credentials(config, {}, FakeKeychain()))
+    problems = check(config, {}, resolve_credentials(config, {}, InMemoryKeychain()))
     assert any("does not exist" in problem for problem in problems)
     assert any("STANDUPLESS_API_TOKEN" in problem for problem in problems)
     assert any("claude setup-token" in problem for problem in problems)
@@ -326,6 +352,21 @@ def test_cli_config_check_uses_environment_token(tmp_path: Path) -> None:
     assert SENTINEL not in result.output
 
 
+def test_cli_config_check_reports_linear_app_mode(tmp_path: Path) -> None:
+    """The CLI names Linear's app mode and never prints the client secret."""
+    path = _write(tmp_path, LINEAR_APP)
+    env = {
+        **NULL_KEYRING,
+        OAUTH_VAR: "oauth-value",
+        "LINEAR_CLIENT_ID": "client-1",
+        "LINEAR_CLIENT_SECRET": SENTINEL,
+    }
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "tracker:  linear via app (token found in $LINEAR_CLIENT_SECRET)" in result.output
+    assert SENTINEL not in result.output
+
+
 def test_cli_config_check_fails(tmp_path: Path) -> None:
     """`omnissiah config check` exits non-zero and lists problems."""
     path = _write(tmp_path, manifest=False)
@@ -356,6 +397,68 @@ def test_load_reads_tracker_connection_and_github(tmp_path: Path) -> None:
     assert config.github.private_key_file == tmp_path / "app.pem"
 
 
+LINEAR_APP = VALID.replace('kind = "standupless"', 'kind = "linear"') + 'linear_auth = "app"\n'
+
+
+def test_linear_app_mode_reads_the_client_secret_by_default(tmp_path: Path) -> None:
+    """App mode looks for the client secret, not an API key, unless told otherwise."""
+    config = load_config(_write(tmp_path, LINEAR_APP), {})
+    assert config.tracker.linear_auth is LinearAuth.APP
+    assert config.tracker.credential_env == "LINEAR_CLIENT_SECRET"
+    assert config.tracker.keychain_account == "linear-client-secret"
+
+
+def test_linear_app_mode_resolves_the_client_id_and_secret(tmp_path: Path) -> None:
+    """App mode finds the client ID beside the client secret and reports no problem."""
+    config = load_config(_write(tmp_path, LINEAR_APP), {})
+    environ = {"LINEAR_CLIENT_ID": "client-1", "LINEAR_CLIENT_SECRET": SENTINEL}
+    credentials = resolve_credentials(config, environ, InMemoryKeychain())
+    assert credentials.linear_client_id is not None
+    assert credentials.linear_client_id.reveal() == "client-1"
+    assert credentials.tracker_token is not None
+    assert credentials.tracker_token.reveal() == SENTINEL
+    assert not [problem for problem in check(config, environ, credentials) if "Linear" in problem]
+
+
+def test_linear_app_mode_reports_a_missing_client_id_and_secret(tmp_path: Path) -> None:
+    """Without either credential app mode names both, and where it looked."""
+    config = load_config(_write(tmp_path, LINEAR_APP), {})
+    problems = check(config, {}, resolve_credentials(config, {}, InMemoryKeychain()))
+    assert any(
+        "no Linear client ID" in problem and "LINEAR_CLIENT_ID" in problem for problem in problems
+    )
+    assert any(
+        "no Linear client secret" in problem and "LINEAR_CLIENT_SECRET" in problem
+        for problem in problems
+    )
+
+
+GITHUB = '\n[github]\napp_id = "42"\napp_slug = "omni-bot"\nprivate_key_file = "app.pem"\n'
+
+
+def test_github_workspace_defaults_under_the_cache_directory(tmp_path: Path) -> None:
+    """Without `github.workspace_dir`, clones go under `$XDG_CACHE_HOME/omnissiah/repos`."""
+    environ = {"XDG_CACHE_HOME": str(tmp_path / "cache")}
+    config = load_config(_write(tmp_path, VALID + GITHUB), environ)
+    assert config.github is not None
+    assert config.github.workspace_dir == tmp_path / "cache" / "omnissiah" / "repos"
+
+
+def test_github_workspace_is_configurable(tmp_path: Path) -> None:
+    """`github.workspace_dir` resolves against the config file's directory."""
+    config = load_config(_write(tmp_path, VALID + GITHUB + 'workspace_dir = "repos"\n'), {})
+    assert config.github is not None
+    assert config.github.workspace_dir == tmp_path / "repos"
+
+
+def test_github_workspace_must_lie_outside_the_data_directory(tmp_path: Path) -> None:
+    """Verification checks cannot read the data directory, so worktrees may not live there."""
+    text = VALID + GITHUB + 'workspace_dir = "data/repos"\n'
+    with pytest.raises(ConfigError) as caught:
+        load_config(_write(tmp_path, text), {})
+    assert any(problem.startswith("github.workspace_dir") for problem in caught.value.problems)
+
+
 def test_load_rejects_partial_github_table(tmp_path: Path) -> None:
     """A GitHub table missing a key names every missing key."""
     text = VALID + '\n[github]\napp_id = "42"\n'
@@ -379,7 +482,7 @@ def test_check_needs_workspace_and_key_file(tmp_path: Path) -> None:
 def test_tracker_token_prefers_keychain(tmp_path: Path) -> None:
     """The tracker token comes from the keychain before the environment."""
     config = load_config(_write(tmp_path), {})
-    keychain = FakeKeychain({("omnissiah", "standupless-api-token"): "from-keychain"})
+    keychain = InMemoryKeychain({("omnissiah", "standupless-api-token"): "from-keychain"})
     credentials = resolve_credentials(config, TRACKER_ENV, keychain)
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "from-keychain"
@@ -389,7 +492,7 @@ def test_tracker_token_prefers_keychain(tmp_path: Path) -> None:
 def test_tracker_token_falls_back_to_environment(tmp_path: Path) -> None:
     """With no keychain entry the tracker token comes from its variable."""
     config = load_config(_write(tmp_path), {})
-    credentials = resolve_credentials(config, TRACKER_ENV, FakeKeychain())
+    credentials = resolve_credentials(config, TRACKER_ENV, InMemoryKeychain())
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "tracker-value"
     assert credentials.tracker_source is TokenSource.ENVIRONMENT
@@ -403,7 +506,7 @@ def test_tracker_keychain_account_is_configurable(tmp_path: Path) -> None:
     )
     custom = VALID + 'keychain_account = "other"\n'
     config = load_config(_write(tmp_path, custom), {})
-    keychain = FakeKeychain({("omnissiah", "other"): "custom-value"})
+    keychain = InMemoryKeychain({("omnissiah", "other"): "custom-value"})
     credentials = resolve_credentials(config, {}, keychain)
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "custom-value"

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from omnissiah.local.supervisor import Poller
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 SCHEDULE = PollSchedule(
     interval=timedelta(seconds=30),

@@ -36,10 +36,15 @@ point at a Standupless other than the hosted one. Its token defaults to the keyc
 account `standupless-api-token` and the variable `STANDUPLESS_API_TOKEN`. A Linear tracker
 takes `tracker.linear_auth` to say whether its credential is a personal API key (the
 default) or an OAuth access token; either way it defaults to the keychain account
-`linear-api-token` and the variable `LINEAR_API_KEY`. Only an OAuth token minted for an
-app installed as the app actor receives agent sessions, so mentions and delegation wake an
-SME only in `oauth` mode. An optional `[github]` table with `app_id`, `app_slug` and
+`linear-api-token` and the variable `LINEAR_API_KEY`. With `linear_auth = "app"` local
+mode instead mints its own app-actor token from an OAuth app's client ID, in the keychain
+account `linear-client-id` or `LINEAR_CLIENT_ID`, and client secret, in the keychain
+account `linear-client-secret` or `LINEAR_CLIENT_SECRET`. Only an app-actor token
+receives agent sessions, so mentions and delegation wake an SME only in `oauth` mode with
+such a token, or in `app` mode. An optional `[github]` table with `app_id`, `app_slug` and
 `private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
+An optional `daily_budget_usd` caps what every SME together may spend in one UTC day; once
+it is used up no turn starts anywhere until midnight UTC. Without it there is no daily cap.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
@@ -47,6 +52,7 @@ dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
@@ -86,6 +92,7 @@ KNOWN_KEYS = frozenset(
     {
         "manifest",
         "data_dir",
+        "daily_budget_usd",
         "tracker.kind",
         "tracker.credential_env",
         "tracker.workspace_id",
@@ -99,8 +106,10 @@ KNOWN_KEYS = frozenset(
         "github.app_id",
         "github.app_slug",
         "github.private_key_file",
+        "github.workspace_dir",
     }
 )
+NUMERIC_KEYS = frozenset({"daily_budget_usd"})
 GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
 SECRET_KEY_ALLOWLIST = frozenset({"tracker.credential_env"})
@@ -122,13 +131,25 @@ DEFAULT_TRACKER_KEYCHAIN_ACCOUNT = {
     TrackerKind.LINEAR: "linear-api-token",
     TrackerKind.STANDUPLESS: "standupless-api-token",
 }
+LINEAR_CLIENT_SECRET_VAR = "LINEAR_CLIENT_SECRET"  # noqa: S105  # nosec B105
+LINEAR_CLIENT_SECRET_ACCOUNT = "linear-client-secret"  # noqa: S105  # nosec B105
+LINEAR_CLIENT_ID_VAR = "LINEAR_CLIENT_ID"
+LINEAR_CLIENT_ID_ACCOUNT = "linear-client-id"
 
 
 class LinearAuth(StrEnum):
-    """How a Linear credential is presented: a personal API key or an OAuth access token."""
+    """How local mode authenticates to Linear.
+
+    Attributes:
+        API_KEY: A personal API key, sent bare.
+        OAUTH: A pre-minted OAuth access token, sent as a bearer token.
+        APP: An OAuth app's client ID and secret, from which local mode mints its own
+            app-actor token on start and again before it expires or once it is rejected.
+    """
 
     API_KEY = "api_key"
     OAUTH = "oauth"
+    APP = "app"
 
 
 class AuthMode(StrEnum):
@@ -275,11 +296,14 @@ class GitHubConfig:
         app_slug: The App's slug, so its own changes wake no one.
         private_key_file: The PEM file holding the App's private key, readable only by its
             owner.
+        workspace_dir: Where repository clones and SME worktrees live. It lies outside
+            the data directory, which verification checks may not read.
     """
 
     app_id: str
     app_slug: str
     private_key_file: Path
+    workspace_dir: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +334,8 @@ class LocalConfig:
         tracker: The tracker settings.
         auth: The Claude authentication settings.
         github: The GitHub App for the pull request poller, or None to poll no forge.
+        daily_budget_usd: The global daily spending cap across every SME, in US dollars,
+            or None for no daily cap.
     """
 
     source: Path
@@ -318,6 +344,7 @@ class LocalConfig:
     tracker: TrackerConfig
     auth: AuthConfig
     github: GitHubConfig | None = None
+    daily_budget_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,14 +354,17 @@ class Credentials:
     Attributes:
         claude_oauth_token: The Claude OAuth token, in OAuth mode when one was found.
         claude_oauth_source: Where the OAuth token came from.
-        tracker_token: The tracker token, when one was found.
+        tracker_token: The tracker token, or with `linear_auth = "app"` the Linear client
+            secret, when one was found.
         tracker_source: Where the tracker token came from.
+        linear_client_id: With `linear_auth = "app"`, the Linear client ID when found.
     """
 
     claude_oauth_token: Secret | None
     claude_oauth_source: TokenSource | None
     tracker_token: Secret | None
     tracker_source: TokenSource | None = None
+    linear_client_id: Secret | None = None
 
 
 def default_config_path(environ: Mapping[str, str]) -> Path:
@@ -365,6 +395,19 @@ def default_data_dir(environ: Mapping[str, str]) -> Path:
     """
     base = environ.get("XDG_DATA_HOME") or str(Path("~/.local/share").expanduser())
     return Path(base) / "omnissiah"
+
+
+def default_workspace_dir(environ: Mapping[str, str]) -> Path:
+    """Find the directory for repository clones and worktrees when the config names none.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        `omnissiah/repos` under `$XDG_CACHE_HOME`, which defaults to `~/.cache`.
+    """
+    base = environ.get("XDG_CACHE_HOME") or str(Path("~/.cache").expanduser())
+    return Path(base) / "omnissiah" / "repos"
 
 
 def override_variable(key: str) -> str:
@@ -426,6 +469,8 @@ def _flatten(document: Mapping[str, object], problems: list[str]) -> dict[str, s
             )
         elif key not in KNOWN_KEYS:
             problems.append(f"{key}: unknown setting")
+        elif key in NUMERIC_KEYS and isinstance(value, int | float) and not isinstance(value, bool):
+            settings[key] = str(value)
         elif not isinstance(value, str):
             problems.append(f"{key}: must be a string")
         else:
@@ -433,17 +478,26 @@ def _flatten(document: Mapping[str, object], problems: list[str]) -> dict[str, s
     return settings
 
 
-def _resolve_path(raw: str, base: Path) -> Path:
+def _resolve_path(key: str, raw: str, base: Path, problems: list[str]) -> Path | None:
     """Expand `~` in a configured path and anchor a relative one.
 
     Args:
+        key: The dotted key the path is set under, to name in a problem.
         raw: The path as configured.
         base: The directory a relative path is relative to.
+        problems: Collects a problem if the path cannot be used.
 
     Returns:
-        The absolute path.
+        The absolute path, or None if it holds a NUL byte or names an unknown home.
     """
-    path = Path(raw).expanduser()
+    if "\0" in raw:
+        problems.append(f"{key}: must not contain a NUL character")
+        return None
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:
+        problems.append(f"{key}: names a home directory that cannot be found")
+        return None
     return path if path.is_absolute() else (base / path).absolute()
 
 
@@ -523,10 +577,10 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             key: The dotted key.
 
         Returns:
-            The absolute path, or None if it is not set.
+            The absolute path, or None if it is not set or cannot be used.
         """
         entry = settings.get(key)
-        return _resolve_path(*entry) if entry else None
+        return _resolve_path(key, *entry, problems) if entry else None
 
     kind_value = value_of("tracker.kind")
     kind = None
@@ -536,7 +590,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         kind = _choice(TrackerKind, "tracker.kind", kind_value, problems)
     mode = _choice(AuthMode, "auth.mode", value_of("auth.mode") or AuthMode.OAUTH, problems)
     manifest = path_of("manifest")
-    if manifest is None:
+    if value_of("manifest") is None:
         problems.append(f"manifest: required (or set {override_variable('manifest')})")
 
     credential_env = value_of("tracker.credential_env")
@@ -546,20 +600,29 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
     linear_auth = _choice(
         LinearAuth, "tracker.linear_auth", value_of("tracker.linear_auth") or "api_key", problems
     )
-    github = _github_config(value_of, path_of, problems)
+    data_dir = path_of("data_dir") or default_data_dir(env)
+    github = _github_config(value_of, path_of, problems, default_workspace_dir(env))
+    if github is not None and github.workspace_dir.is_relative_to(data_dir):
+        problems.append(
+            "github.workspace_dir: must lie outside data_dir, which verification checks "
+            "may not read"
+        )
+    daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
+    app = kind is TrackerKind.LINEAR and linear_auth is LinearAuth.APP
 
     return LocalConfig(
         source=source,
         manifest=manifest,
-        data_dir=path_of("data_dir") or default_data_dir(env),
+        data_dir=data_dir,
         tracker=TrackerConfig(
             kind=kind,
-            credential_env=credential_env or DEFAULT_TRACKER_CREDENTIAL_ENV[kind],
+            credential_env=credential_env
+            or (LINEAR_CLIENT_SECRET_VAR if app else DEFAULT_TRACKER_CREDENTIAL_ENV[kind]),
             keychain_account=value_of("tracker.keychain_account")
-            or DEFAULT_TRACKER_KEYCHAIN_ACCOUNT[kind],
+            or (LINEAR_CLIENT_SECRET_ACCOUNT if app else DEFAULT_TRACKER_KEYCHAIN_ACCOUNT[kind]),
             workspace_id=value_of("tracker.workspace_id"),
             api_url=value_of("tracker.api_url"),
             linear_auth=linear_auth,
@@ -571,13 +634,37 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             keychain_account=value_of("auth.keychain_account") or DEFAULT_KEYCHAIN_ACCOUNT,
         ),
         github=github,
+        daily_budget_usd=daily_budget_usd,
     )
+
+
+def _daily_budget(raw: str | None, problems: list[str]) -> float | None:
+    """Parse the daily budget setting.
+
+    Args:
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is invalid.
+
+    Returns:
+        The cap in US dollars, or None if it is not set or invalid.
+    """
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        problems.append("daily_budget_usd: must be a positive number of US dollars")
+        return None
+    return value
 
 
 def _github_config(
     value_of: Callable[[str], str | None],
     path_of: Callable[[str], Path | None],
     problems: list[str],
+    default_workspace: Path,
 ) -> GitHubConfig | None:
     """Read the optional `[github]` table, which is all or nothing.
 
@@ -585,6 +672,7 @@ def _github_config(
         value_of: Looks up a merged setting.
         path_of: Looks up a merged path setting, resolved.
         problems: The list to append problems to.
+        default_workspace: The workspace directory when `github.workspace_dir` is unset.
 
     Returns:
         The GitHub settings, or None if none of them is set or some are missing.
@@ -598,7 +686,12 @@ def _github_config(
         missing = [key for key in GITHUB_KEYS if value_of(key) is None]
         problems.extend(f"{key}: required when [github] is configured" for key in missing)
         return None
-    return GitHubConfig(app_id=app_id, app_slug=app_slug, private_key_file=key_file)
+    return GitHubConfig(
+        app_id=app_id,
+        app_slug=app_slug,
+        private_key_file=key_file,
+        workspace_dir=path_of("github.workspace_dir") or default_workspace,
+    )
 
 
 def resolve_credentials(
@@ -622,12 +715,31 @@ def resolve_credentials(
     tracker_token, tracker_source = lookup_secret(
         keychain, service, config.tracker.keychain_account, environ, config.tracker.credential_env
     )
+    client_id = None
+    if linear_app(config):
+        client_id, _ = lookup_secret(
+            keychain, service, LINEAR_CLIENT_ID_ACCOUNT, environ, LINEAR_CLIENT_ID_VAR
+        )
     if config.auth.mode is not AuthMode.OAUTH:
-        return Credentials(None, None, tracker_token, tracker_source)
+        return Credentials(None, None, tracker_token, tracker_source, client_id)
     oauth, oauth_source = lookup_secret(
         keychain, service, config.auth.keychain_account, environ, OAUTH_VAR
     )
-    return Credentials(oauth, oauth_source, tracker_token, tracker_source)
+    return Credentials(oauth, oauth_source, tracker_token, tracker_source, client_id)
+
+
+def linear_app(config: LocalConfig) -> bool:
+    """Report whether local mode mints its own Linear app-actor token.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        True for a Linear tracker with `linear_auth = "app"`.
+    """
+    return (
+        config.tracker.kind is TrackerKind.LINEAR and config.tracker.linear_auth is LinearAuth.APP
+    )
 
 
 def lookup_secret(
@@ -684,7 +796,21 @@ def credential_problems(
         One line per missing credential, naming where to put it. Empty if all were found.
     """
     problems: list[str] = []
-    if credentials.tracker_token is None:
+    if linear_app(config):
+        if credentials.linear_client_id is None:
+            problems.append(
+                "tracker: no Linear client ID in the keychain "
+                f"(service {config.auth.keychain_service!r}, "
+                f"account {LINEAR_CLIENT_ID_ACCOUNT!r}) or in {LINEAR_CLIENT_ID_VAR}"
+            )
+        if credentials.tracker_token is None:
+            problems.append(
+                "tracker: no Linear client secret in the keychain "
+                f"(service {config.auth.keychain_service!r}, "
+                f"account {config.tracker.keychain_account!r}) or in "
+                f"{config.tracker.credential_env}"
+            )
+    elif credentials.tracker_token is None:
         problems.append(
             f"tracker: no {config.tracker.kind} token in the keychain "
             f"(service {config.auth.keychain_service!r}, "

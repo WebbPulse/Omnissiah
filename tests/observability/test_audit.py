@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -10,7 +11,9 @@ import pytest
 from omnissiah.core.models import (
     Actor,
     ActorKind,
+    AgentActivity,
     AgentId,
+    AgentSessionRef,
     AuditEvent,
     AuditOutcome,
     Event,
@@ -21,11 +24,12 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.progress import LiveSessions
 from omnissiah.observability import TrackerAuditMirror, is_mirrored, render_mirror
 from omnissiah.observability.audit import DETAIL_LIMIT, HEADING
 from tests.fakes import EPOCH, InMemoryAuditSink, InMemoryTracker
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HUMAN = Actor("u-1", "tyler")
@@ -193,3 +197,54 @@ def test_render_shortens_and_redacts_details() -> None:
     assert "gate closed" in body
     assert "x" * DETAIL_LIMIT not in body
     assert secret not in body
+
+
+async def test_actions_on_the_session_issue_post_to_the_session_not_the_comment() -> None:
+    """With a live session, its issue's actions become activities and leave its comment."""
+    inner, tracker, _ = _setup()
+    live = LiveSessions()
+    mirror = TrackerAuditMirror(inner, tracker, live=live)
+    session = await tracker.open_agent_session(FIRST)
+    live.start(SME, session)
+    async with mirror.turn(Wake(SME, (CAUSE, replace(CAUSE, event_id="e2", issue=SECOND)))):
+        await mirror.record(_event("set_issue_status"))
+        await mirror.record(_event("merge_pull_request", AuditOutcome.DENIED, detail="no\nreview"))
+        await mirror.record(_event("open_pull_request", issue=None))
+        await mirror.record(_event("set_issue_status", issue=SECOND))
+    assert tracker.activities[session.session_id] == [
+        AgentActivity.of_action("set_issue_status", FIRST),
+        AgentActivity.of_action("merge_pull_request", FIRST, result="denied: no review"),
+        AgentActivity.of_action("open_pull_request", "owner/repo 4"),
+    ]
+    assert not tracker.comments[FIRST]
+    (comment,) = tracker.comments[SECOND]
+    assert "`open_pull_request`" in comment.body
+    assert "`set_issue_status`" in comment.body
+    assert "merge_pull_request" not in comment.body
+
+
+async def test_a_refused_action_activity_falls_back_to_the_comment(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An action the session refuses is logged and still lands in the issue's comment."""
+    inner, tracker, _ = _setup()
+    live = LiveSessions()
+    mirror = TrackerAuditMirror(inner, tracker, live=live)
+    live.start(SME, AgentSessionRef("gone", FIRST))
+    with caplog.at_level(logging.WARNING, logger="omnissiah.observability.audit"):
+        async with mirror.turn(WAKE):
+            await mirror.record(_event("set_issue_status"))
+    (comment,) = tracker.comments[FIRST]
+    assert "`set_issue_status`" in comment.body
+    assert "audit action to session on OMNI-1 failed" in caplog.text
+
+
+async def test_without_a_live_session_actions_only_comment() -> None:
+    """A mirror sharing a board on which the agent has no session behaves as before."""
+    inner, tracker, _ = _setup()
+    mirror = TrackerAuditMirror(inner, tracker, live=LiveSessions())
+    async with mirror.turn(WAKE):
+        await mirror.record(_event("set_issue_status"))
+    (comment,) = tracker.comments[FIRST]
+    assert "`set_issue_status`" in comment.body
+    assert not any(tracker.activities.values())

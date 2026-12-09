@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
 
+pytestmark = pytest.mark.component
+
 
 class TestLocalSessionStoreContract(SessionStoreContract):
     """The shared `SessionStore` contract, run against `LocalSessionStore`."""

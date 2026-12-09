@@ -18,7 +18,7 @@ Pre-alpha. Nothing here is usable yet.
 
 ## Running locally
 
-Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`.
+Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`. With a `[github]` App configured, each SME's clones and worktrees go under `~/.cache/omnissiah/repos`. Set `github.workspace_dir` to move them anywhere outside the data directory.
 
 With Linear:
 
@@ -27,7 +27,7 @@ manifest = "manifest.yaml"
 
 [tracker]
 kind = "linear"
-linear_auth = "oauth"
+linear_auth = "app"
 
 [github]
 app_id = "<app id>"
@@ -48,14 +48,17 @@ Credentials come from the macOS keychain, under service `omnissiah`:
 | Account | Holds | Fallback variable |
 |---|---|---|
 | `claude-oauth-token` | The Claude login token from `claude setup-token` | `CLAUDE_CODE_OAUTH_TOKEN` |
-| `linear-api-token` | The Linear OAuth access token, or a personal API key, for a Linear tracker | `LINEAR_API_KEY` |
+| `linear-client-id` | The Linear OAuth app's client ID, with `linear_auth = "app"` | `LINEAR_CLIENT_ID` |
+| `linear-client-secret` | The Linear OAuth app's client secret, with `linear_auth = "app"` | `LINEAR_CLIENT_SECRET` |
+| `linear-api-token` | A Linear OAuth access token or personal API key, with `linear_auth = "oauth"` or `"api_key"` | `LINEAR_API_KEY` |
 | `standupless-api-token` | The Standupless API token, for a Standupless tracker | `STANDUPLESS_API_TOKEN` |
 
 Add each one without echoing it, and paste the value at the prompt:
 
 ```
 security add-generic-password -s omnissiah -a claude-oauth-token -w
-security add-generic-password -s omnissiah -a linear-api-token -w
+security add-generic-password -s omnissiah -a linear-client-id -w
+security add-generic-password -s omnissiah -a linear-client-secret -w
 security add-generic-password -s omnissiah -a standupless-api-token -w
 ```
 
@@ -64,23 +67,24 @@ security add-generic-password -s omnissiah -a standupless-api-token -w
 SMEs wake on Linear agent sessions, which Linear opens only for an OAuth app acting as itself. A personal API key (`linear_auth = "api_key"`, the default) can read and write issues but receives no agent sessions, so mentions and delegation never wake an SME.
 
 1. In Linear, under Settings, API, create an OAuth application and turn on client credentials.
-2. Mint an app-actor token with the scopes `read`, `write`, `app:assignable`, `app:mentionable` and `initiative:read`. curl prompts for the client secret:
+2. Store its client ID as `linear-client-id` and its client secret as `linear-client-secret`, and set `linear_auth = "app"`.
 
-   ```
-   curl -u <client id> https://api.linear.app/oauth/token \
-     -d grant_type=client_credentials \
-     -d scope=read,write,app:assignable,app:mentionable,initiative:read
-   ```
+`omnissiah up` then mints its own app-actor token with the scopes `read`, `write`, `app:assignable`, `app:mentionable` and `initiative:read`. A client-credentials token lasts 30 days, so `up` mints a new one after 29 days, and once more whenever Linear rejects the current one. The token lives only in memory and is scrubbed from logs. The app appears in Linear as a user that can be mentioned and delegated issues.
 
-3. Store the response's `access_token` as `linear-api-token`, and set `linear_auth = "oauth"`.
+To manage the token yourself instead, mint one with the same grant, store its `access_token` as `linear-api-token`, set `linear_auth = "oauth"`, and replace it before it expires:
 
-The app then appears in Linear as a user that can be mentioned and delegated issues. A client-credentials token expires after 30 days; mint and store a new one before then.
+```
+curl -u <client id> https://api.linear.app/oauth/token \
+  -d grant_type=client_credentials \
+  -d scope=read,write,app:assignable,app:mentionable,initiative:read
+```
 
 `tracker.keychain_account` and `auth.keychain_account` change the account names.
 
 | Task | Command |
 |---|---|
 | Check the config and credentials | `omnissiah config check` |
+| Validate a manifest in a repository's CI | `git ls-files \| omnissiah validate manifest.yaml --repo <owner/name> --files - --project <ID>` |
 | Start, in the foreground | `omnissiah up` |
 | Stop | Ctrl-C, or `SIGTERM`. Turns in flight finish first. |
 | See every SME, its queue and lease | `omnissiah status` |

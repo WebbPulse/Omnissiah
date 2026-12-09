@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import itertools
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from omnissiah.core import (
+    MERGEABLE_STATES,
     AgentSessionRef,
     AuthMode,
     Comment,
@@ -29,6 +30,7 @@ from omnissiah.core import (
     TrafficState,
     TurnOutcome,
     TurnResult,
+    check_session_update,
     merge_wakes,
     merged_not_before,
     unseen_entries,
@@ -54,12 +56,14 @@ if TYPE_CHECKING:
         Issue,
         IssueKey,
         MergeMethod,
+        PlanStep,
         PullRequestDraft,
         RuntimeConfig,
         Scope,
         SdkEnv,
         Secret,
         SessionKey,
+        SessionLink,
         SessionListSubkeysKey,
         SessionRef,
         SessionStoreEntry,
@@ -175,6 +179,9 @@ class InMemoryTracker:
         self.documents: dict[str, list[Document]] = {}
         self.sessions: dict[IssueKey, AgentSessionRef] = {}
         self.activities: dict[str, list[AgentActivity]] = {}
+        self.session_links: dict[str, list[SessionLink]] = {}
+        self.session_plans: dict[str, tuple[PlanStep, ...]] = {}
+        self.session_summaries: dict[str, str] = {}
         self.projects: dict[str, TrackerProject] = {}
         self.initiatives: dict[str, TrackerInitiative] = {}
         self._ids = itertools.count(1)
@@ -356,6 +363,37 @@ class InMemoryTracker:
             log.append(activity)
             await self.comment(session.issue, activity.body)
 
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Record links, a plan and a summary, or drop them without native sessions.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session.
+            plan: The plan to show, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            KeyError: If the tracker has no such session.
+        """
+        check_session_update(plan, summary)
+        if session.session_id not in self.activities:
+            raise KeyError(session.session_id)
+        if TrackerCapability.AGENT_SESSIONS not in self.capabilities:
+            return
+        links = self.session_links.setdefault(session.session_id, [])
+        links.extend(link for link in external_urls if link not in links)
+        if plan is not None:
+            self.session_plans[session.session_id] = tuple(plan)
+        if summary is not None:
+            self.session_summaries[session.session_id] = summary
+
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List every stored project.
 
@@ -374,7 +412,11 @@ class InMemoryTracker:
 
 
 class InMemoryForge:
-    """A single-repository forge held in dictionaries."""
+    """A single-repository forge held in dictionaries.
+
+    Attributes:
+        readied: The numbers of the pull requests taken out of draft, in order.
+    """
 
     def __init__(self, me: Actor, repo_id: int = 1) -> None:
         """Create an empty forge.
@@ -394,6 +436,7 @@ class InMemoryForge:
         self.requested: dict[int, list[str]] = {}
         self.merges: list[tuple[int, MergeMethod]] = []
         self.files: dict[int, tuple[str, ...]] = {}
+        self.readied: list[int] = []
         self._numbers = itertools.count(1)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
@@ -520,7 +563,8 @@ class InMemoryForge:
 
         Raises:
             PermissionError: If the pull request comes from a fork.
-            ValueError: If the head moved or the pull request is not open.
+            ValueError: If the head moved, the pull request is not open, or its merge
+                state says the forge would not merge it.
         """
         pull_request = self._pull_request(number)
         if pull_request.is_fork:
@@ -532,8 +576,40 @@ class InMemoryForge:
         if pull_request.head_sha != expected_head_sha:
             msg = "head moved since review"
             raise ValueError(msg)
+        if pull_request.merge_state is not None and pull_request.merge_state not in (
+            MERGEABLE_STATES
+        ):
+            msg = f"the forge reports {pull_request.merge_state}"
+            raise ValueError(msg)
         self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
         self.merges.append((number, method))
+
+    async def mark_ready_for_review(self, number: int) -> PullRequest:
+        """Take a pull request out of draft.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request afterwards; one already ready is returned as it is.
+
+        Raises:
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        pull_request = self._pull_request(number)
+        if pull_request.is_fork:
+            msg = "refusing to mark a fork pull request ready"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = "pull request is not open"
+            raise ValueError(msg)
+        if not pull_request.draft:
+            return pull_request
+        ready = replace(pull_request, draft=False)
+        self.pull_requests[number] = ready
+        self.readied.append(number)
+        return ready
 
     async def submit_review(
         self, number: int, body: str, *, event: ReviewVerdict = "COMMENT"
@@ -971,6 +1047,29 @@ class InMemoryLockQueue:
         self._live(lease)
         del self.leases[lease.agent_id]
         self._requeue(lease.wake, retry_at or self.clock())
+
+
+@dataclass(slots=True)
+class InMemoryKeychain:
+    """An OS keychain held in memory, empty unless given entries.
+
+    Attributes:
+        entries: Stored values keyed by service and account.
+    """
+
+    entries: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
+
+    def get_password(self, service: str, username: str) -> str | None:
+        """Look up a stored value.
+
+        Args:
+            service: The service name.
+            username: The account name.
+
+        Returns:
+            The stored value, or None.
+        """
+        return self.entries.get((service, username))
 
 
 @dataclass(slots=True)

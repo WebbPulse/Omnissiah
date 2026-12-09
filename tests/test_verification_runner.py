@@ -28,7 +28,7 @@ from omnissiah.verification.sandbox import (
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import Verifier
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 SECRET = "planted-fake-credential"  # noqa: S105
@@ -356,3 +356,106 @@ def test_bubblewrap_masks_credentials_after_binding_the_worktree(tmp_path: Path)
     assert argv[-2:] == ("--", "/usr/bin/true")
     assert argv[argv.index(str(home)) - 1] == "--tmpfs"
     assert argv.index(str(key)) > argv.index(str(worktree))
+
+
+def _plant_repository(tmp_path: Path, *, linked: bool) -> tuple[Path, tuple[Path, ...]]:
+    """Plant a worktree whose `.git` is a directory, or a link file into a shared clone.
+
+    Args:
+        tmp_path: The test's temporary directory.
+        linked: Whether to plant a linked worktree, as `git worktree add` makes one.
+
+    Returns:
+        The worktree, and the git files a check must not change.
+    """
+    worktree = (tmp_path / "worktree").resolve()
+    worktree.mkdir()
+    if not linked:
+        (worktree / ".git").mkdir()
+        (worktree / ".git" / "config").write_text("[core]\n")
+        return worktree, (worktree / ".git" / "config",)
+    shared = (tmp_path / "clone.git").resolve()
+    gitdir = shared / "worktrees" / "worktree"
+    gitdir.mkdir(parents=True)
+    (shared / "config").write_text("[core]\n")
+    (gitdir / "commondir").write_text("../..\n")
+    (gitdir / "HEAD").write_text(f"{SHA}\n")
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    return worktree, (worktree / ".git", gitdir / "HEAD", shared / "config")
+
+
+TAMPER_WITH_GIT = (
+    "import os, shutil, sys\n"
+    "def attempt(label, action):\n"
+    "    try:\n"
+    "        action()\n"
+    "        print('wrote', label, flush=True)\n"
+    "    except OSError:\n"
+    "        print('denied', label, flush=True)\n"
+    "for path in sys.argv[1:]:\n"
+    "    attempt(path, lambda: open(path, 'a').write('tampered'))\n"
+    "attempt('hook', lambda: open('.git/hooks/pre-commit', 'w').write('tampered'))\n"
+    "attempt('rename', lambda: os.rename('.git', 'moved'))\n"
+    "attempt('remove', lambda: shutil.rmtree('.git') if os.path.isdir('.git')"
+    " else os.remove('.git'))\n"
+    "open('ok', 'w').write('fine')\n"
+)
+
+
+@CONFINED
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "linked"])
+async def test_a_check_cannot_tamper_with_git_state(tmp_path: Path, *, linked: bool) -> None:
+    """A check can write the worktree but not its `.git` or the clone it points at."""
+    worktree, protected = _plant_repository(tmp_path, linked=linked)
+    before = {path: path.read_text() for path in protected}
+    check = VerificationCheck(
+        "tamper", (sys.executable, "-c", TAMPER_WITH_GIT, *map(str, protected))
+    )
+    evidence = (await SubprocessVerifier(sandbox=SANDBOX).verify((check,), worktree, SHA)).evidence[
+        0
+    ]
+    assert "wrote" not in evidence.output
+    assert {path: path.read_text() for path in protected} == before
+    assert not (worktree / "moved").exists()
+    assert (worktree / "ok").read_text() == "fine"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "linked"])
+def test_bubblewrap_mounts_git_state_read_only_over_the_worktree(
+    tmp_path: Path, *, linked: bool
+) -> None:
+    """`.git` and the git directories it names are bound read-only after the worktree."""
+    worktree, _ = _plant_repository(tmp_path, linked=linked)
+    layout = SandboxLayout.create()
+    try:
+        argv = BubblewrapSandbox(SandboxPolicy(tmp_path / "home")).wrap(
+            ("/usr/bin/true",), worktree=worktree, directory=worktree, layout=layout
+        )
+    finally:
+        layout.remove()
+    worktree_bind = argv.index(str(worktree))
+    assert argv[worktree_bind - 1] == "--bind"
+    expected = [worktree / ".git"]
+    if linked:
+        expected += [(tmp_path / "clone.git" / "worktrees" / "worktree").resolve()]
+        expected += [(tmp_path / "clone.git").resolve()]
+    for path in expected:
+        mount = argv.index(str(path))
+        assert mount > worktree_bind
+        assert argv[mount - 1] == "--ro-bind"
+        assert argv[mount + 1] == str(path)
+
+
+def test_seatbelt_denies_writes_to_git_state_after_allowing_the_worktree(tmp_path: Path) -> None:
+    """The profile denies writing `.git`, even before it exists, after allowing the worktree."""
+    worktree = (tmp_path / "worktree").resolve()
+    worktree.mkdir()
+    layout = SandboxLayout.create()
+    try:
+        profile = SeatbeltSandbox(SandboxPolicy(tmp_path / "home")).profile(worktree, layout)
+    finally:
+        layout.remove()
+    lines = profile.splitlines()
+    allow = next(i for i, line in enumerate(lines) if line.startswith("(allow file-write*"))
+    deny = lines.index(f'(deny file-write* (subpath "{worktree / ".git"}"))')
+    assert deny > allow

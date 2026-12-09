@@ -25,8 +25,10 @@ from omnissiah.adapters.standupless._wire import (
     StanduplessProtocolError,
     as_object,
     flag,
+    identifier,
     integer,
     objects,
+    optional_identifier,
     optional_string,
     string,
     strings,
@@ -42,6 +44,7 @@ from omnissiah.core.models import (
     IssueKey,
     Status,
     StatusCategory,
+    check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
@@ -50,7 +53,13 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from omnissiah.core.interfaces import CredentialProvider
-    from omnissiah.core.models import AgentActivity, Scope, TrackerCapability
+    from omnissiah.core.models import (
+        AgentActivity,
+        PlanStep,
+        Scope,
+        SessionLink,
+        TrackerCapability,
+    )
 
 DEFAULT_API_URL = "https://api.standupless.dev"
 DEFAULT_WEB_URL = "https://standupless.dev"
@@ -297,11 +306,11 @@ class StanduplessTracker:
             StanduplessAPIError: If the API refuses a request.
         """
         raw = await self._read_issue(key)
-        issue_id = string(raw, "id")
+        issue_id = identifier(raw, "id")
         if category is StatusCategory.TRIAGE:
             status_id = TRIAGE_STATUS_ID
         else:
-            status_id = await self._default_status_id(string(raw, "team_id"), category)
+            status_id = await self._default_status_id(identifier(raw, "team_id"), category)
         path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}"
         moved = await self._http.request("PATCH", path, json={"status_id": status_id}, missing=key)
         return await self.issue_from_wire(moved)
@@ -349,7 +358,7 @@ class StanduplessTracker:
         listing = await self._document_listing(project_id)
         documents: list[Document] = []
         for summary in objects(listing, "documents"):
-            document_id = string(summary, "document_id")
+            document_id = identifier(summary, "document_id")
             path = f"{self._workspace_path}/documents/{quote(document_id, safe='')}"
             full = await self._http.request("GET", path, missing=document_id)
             documents.append(
@@ -394,6 +403,30 @@ class StanduplessTracker:
         if activity.is_final:
             await self.comment(session.issue, activity.body)
 
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Check a session update and drop it: Standupless has no native agent sessions.
+
+        Pull requests reach a Standupless issue through `attach_link` instead.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session.
+            plan: The plan to show, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+        """
+        del session, external_urls
+        check_session_update(plan, summary)
+
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List the workspace's projects, archived ones included.
 
@@ -411,7 +444,7 @@ class StanduplessTracker:
         )
         return [
             TrackerProject(
-                project_id=string(row, "project_id"),
+                project_id=identifier(row, "project_id"),
                 name=string(row, "name"),
                 state=_project_state(row),
             )
@@ -435,7 +468,7 @@ class StanduplessTracker:
         )
         return [
             TrackerInitiative(
-                initiative_id=string(row, "initiative_id"),
+                initiative_id=identifier(row, "initiative_id"),
                 name=string(row, "name"),
                 state=(
                     TrackerScopeState.CLOSED
@@ -467,7 +500,7 @@ class StanduplessTracker:
                 name=string(workspace, "name"),
                 kind=ActorKind.APP,
             )
-        return Actor(actor_id=string(me, "id"), name=string(me, "display_name"))
+        return Actor(actor_id=identifier(me, "id"), name=string(me, "display_name"))
 
     async def _read_issue(self, key: IssueKey) -> JsonObject:
         """Read an issue's raw representation by key.
@@ -517,10 +550,10 @@ class StanduplessTracker:
         Returns:
             The issue.
         """
-        key = string(raw, "key")
-        team_id = string(raw, "team_id")
-        assignee_id = optional_string(raw, "assignee_id")
-        parent_key = optional_string(raw, "parent_key")
+        key = identifier(raw, "key")
+        team_id = identifier(raw, "team_id")
+        assignee_id = optional_identifier(raw, "assignee_id")
+        parent_key = optional_identifier(raw, "parent_key")
         return Issue(
             key=IssueKey(key),
             title=string(raw, "title"),
@@ -529,7 +562,7 @@ class StanduplessTracker:
             url=await self._issue_url(key),
             assignee=await self._member(assignee_id) if assignee_id else None,
             labels=await self._label_names(team_id, strings(raw, "label_ids")),
-            project_id=optional_string(raw, "project_id"),
+            project_id=optional_identifier(raw, "project_id"),
             parent=IssueKey(parent_key) if parent_key else None,
         )
 
@@ -544,10 +577,10 @@ class StanduplessTracker:
             The comment.
         """
         author = as_object(raw.get("author"), "a comment's author")
-        author_id = string(author, "user_id")
+        author_id = identifier(author, "user_id")
         kind = ActorKind.APP if author_id.startswith(SERVICE_SUBJECT_PREFIX) else ActorKind.HUMAN
         return Comment(
-            comment_id=string(raw, "comment_id"),
+            comment_id=identifier(raw, "comment_id"),
             issue=key,
             author=Actor(
                 actor_id=author_id,
@@ -556,7 +589,7 @@ class StanduplessTracker:
             ),
             body=string(raw, "body"),
             created_at=timestamp(raw, "created_at"),
-            parent_id=optional_string(raw, "parent_comment_id"),
+            parent_id=optional_identifier(raw, "parent_comment_id"),
         )
 
     async def _status_of(self, raw: JsonObject) -> Status:
@@ -571,10 +604,10 @@ class StanduplessTracker:
         Raises:
             StanduplessProtocolError: If the issue's team has no such status.
         """
-        status_id = string(raw, "status_id")
+        status_id = identifier(raw, "status_id")
         if status_id == TRIAGE_STATUS_ID or flag(raw, "in_triage"):
             return Status(TRIAGE_STATUS_NAME, StatusCategory.TRIAGE)
-        team_id = string(raw, "team_id")
+        team_id = identifier(raw, "team_id")
         statuses = await self._team_statuses(team_id)
         if status_id not in statuses:
             statuses = await self._team_statuses(team_id, refresh=True)
@@ -626,8 +659,8 @@ class StanduplessTracker:
                 missing=team_id,
             )
             self._statuses[team_id] = {
-                string(row, "id"): _TeamStatus(
-                    status_id=string(row, "id"),
+                identifier(row, "id"): _TeamStatus(
+                    status_id=identifier(row, "id"),
                     status=Status(string(row, "name"), _category(string(row, "category"))),
                     position=integer(row, "position"),
                     hidden=flag(row, "hidden"),
@@ -656,7 +689,7 @@ class StanduplessTracker:
                 params={"include_hidden": True},
                 missing=team_id,
             )
-            labels = {string(row, "id"): string(row, "name") for row in objects(body, "labels")}
+            labels = {identifier(row, "id"): string(row, "name") for row in objects(body, "labels")}
             self._labels[team_id] = labels
         return tuple(labels[label_id] for label_id in label_ids if label_id in labels)
 
@@ -675,7 +708,7 @@ class StanduplessTracker:
                 "GET", f"{self._workspace_path}/members", missing="members"
             )
             self._members = {
-                string(row, "user_id"): string(row, "display_name")
+                identifier(row, "user_id"): string(row, "display_name")
                 for row in objects(body, "members")
             }
         return Actor(actor_id=user_id, name=self._members.get(user_id, user_id))
@@ -689,7 +722,7 @@ class StanduplessTracker:
         if self._team_ids_by_key is None:
             body = await self._http.request("GET", f"{self._workspace_path}/teams", missing="teams")
             self._team_ids_by_key = {
-                string(row, "key_prefix"): string(row, "id") for row in objects(body, "teams")
+                string(row, "key_prefix"): identifier(row, "id") for row in objects(body, "teams")
             }
         return self._team_ids_by_key
 

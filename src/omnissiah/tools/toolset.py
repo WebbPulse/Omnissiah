@@ -10,23 +10,38 @@ Each call is checked against the SME's autonomy first:
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
 - propose: also move issues, attach links, create and push branches, spawn, message and
-  stop subagents, open pull requests
-  and request reviews.
-- act: also merge its own pull requests once every check, and every required one, passed.
+  stop subagents, open pull requests, mark its own ready for review and request reviews.
+- act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
+  describes.
 
-Pushing a branch, opening a pull request, signing one off and merging one are held to
-scope ownership, as `omnissiah.tools.ownership` describes. A push or pull request may
-change only paths the SME's own scopes own, unless the SME declares it cross-scope; a
-path no scope owns is always refused. A sign-off needs one of the SME's scopes to own a
-changed path, and is recorded in the review for that scope and the pull request's head. A
-merge needs a recorded sign-off at the head from every other scope that owns a changed
-path. No model-written forge text may contain a sign-off record.
+Pushing a branch, opening a pull request, marking one ready, signing one off and merging
+one are held to scope ownership, as `omnissiah.tools.ownership` describes. A push or pull
+request may change only paths the SME's own scopes own, unless the SME declares it
+cross-scope; a path no scope owns is always refused. Opening a pull request, or pushing a
+new head to one, asks the SME of every other scope that owns a changed path for its
+sign-off at that head: a `signoff_requested` event for that SME, and a comment on the
+issue when one is named. A sign-off needs one of the SME's scopes to own a changed path,
+and is recorded in the review for that SME, its scopes and the pull request's head, and
+on the issue when one is named. A merge needs a recorded sign-off at the head from every
+other scope that owns a changed path, given by that scope's own SME. Only the SME's own
+pull request, opened by Omnissiah and changing a path one of its scopes owns, may be
+marked ready, so that a draft becomes one a merge accepts. No model-written forge text
+may contain a sign-off record.
+
+A merge happens only when every gate of Omnissiah's own holds and the forge also allows
+it: the pull request is the SME's own and not a draft, every other owning scope signed
+off its head, every check and every required one passed on the forge, the verification
+gate passes at the head and its evidence is attached to the pull request, and the forge
+reports the pull request as mergeable. The forge's branch rules still decide; nothing
+asks to bypass them. The merge method follows the repository's convention, a merge
+commit for a release, and the issue is told what merged.
 
 Pushing a branch, opening a pull request and merging one also pass a verification gate.
 The tool finds the scopes that own the changed paths, runs their declared checks in the
 branch's worktree through the context's `Verifier`, and refuses the action unless every
 check passed on the commit at stake. An allowed push or pull request carries the
-evidence on the pull request and the ticket, and every gate decision is audited under
+evidence on the pull request and the ticket, an allowed merge carries it on the pull
+request before merging, and every gate decision is audited under
 `GATE_TOOL`.
 
 Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refused or
@@ -37,7 +52,9 @@ Every tracker tool is confined to the SME's own issues and documents, as
 `ToolContext.issue_scope` and `ToolContext.document_scope` define them. A call naming an
 issue or project outside them is refused before anything is read or written. Sign-off and
 advice requests post on the issue under discussion, which must be in scope, and reach the
-other SME only through its wake.
+other SME only through its wake. The one exception is a sign-off verdict, which may also
+be posted on an issue the pull request names in its title or head branch, since the issue
+asking for it belongs to the requesting SME.
 
 Every string argument of a write loses the secret values in `ToolContext.redactor` and
 the distinctive token shapes before the call is made, so nothing the process holds is
@@ -62,14 +79,15 @@ from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import (
+    MERGEABLE_STATES,
     AuditEvent,
     AuditOutcome,
     ChecksState,
     Event,
     Issue,
     IssueKey,
-    MergeMethod,
     PullRequestDraft,
+    PullRequestState,
     StatusCategory,
     WakeReason,
     combine_checks,
@@ -108,6 +126,7 @@ from omnissiah.tools.ownership import (
     approvals,
     caller_scopes,
     ownership,
+    signers,
 )
 
 if TYPE_CHECKING:
@@ -118,7 +137,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import AuditSink
     from omnissiah.core.manifest import Scope, VerificationCheck
-    from omnissiah.core.models import PullRequest
+    from omnissiah.core.models import AgentId, PullRequest
     from omnissiah.core.rewake import Rewake
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
@@ -412,6 +431,23 @@ def _ids(values: Iterable[str]) -> str:
     return ", ".join(f"`{value}`" for value in sorted(values))
 
 
+def names_issue(pull_request: PullRequest, key: IssueKey) -> bool:
+    """Tell whether a pull request names an issue in its title or head branch.
+
+    The key matches case-insensitively as a whole word, so `OMNI-2` is not found in
+    `OMNI-20` and is found in a branch such as `tw/omni-2-fix`.
+
+    Args:
+        pull_request: The pull request.
+        key: The issue's key.
+
+    Returns:
+        True if the title or head branch names the issue.
+    """
+    pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![0-9])", re.IGNORECASE)
+    return any(pattern.search(value) for value in (pull_request.title, pull_request.head_ref))
+
+
 def worktree_path(root: Path, branch: str) -> Path:
     """Choose where a branch's worktree lives.
 
@@ -450,6 +486,25 @@ class _Route:
 
 SIGNOFF = _Route(WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, "Sign-off requested")
 ADVICE = _Route(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "Advice requested")
+
+
+@dataclass(frozen=True, slots=True)
+class _Ask:
+    """A pull request head that other scopes must sign off.
+
+    Attributes:
+        repo: The repository as `owner/name`.
+        pull_request: The pull request.
+        sha: The head to sign off.
+        scopes: The ids of the other scopes that own a changed path.
+        issue: The issue to post the request on, if any.
+    """
+
+    repo: str
+    pull_request: PullRequest
+    sha: str
+    scopes: frozenset[str]
+    issue: IssueKey | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,6 +550,7 @@ class SmeToolset:
         self._rewakes: list[Rewake] = []
         self._requests: list[Event] = []
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
+        self._asked: set[tuple[AgentId, str]] = set()
         self._tools = self._define()
 
     @property
@@ -750,8 +806,9 @@ class SmeToolset:
             ),
             _Tool(
                 "sign_off",
-                "Give or withhold your scope's sign-off on a pull request that changes "
-                "paths your scope owns, as an approving or change-requesting review.",
+                "Give or withhold your scope's sign-off on a pull request's current head "
+                "when it changes paths your scope owns, as an approving or "
+                "change-requesting review, and on the requesting issue if you name it.",
                 _schema(
                     {
                         "repo": REPO,
@@ -761,6 +818,9 @@ class SmeToolset:
                             "description": "True to sign off, false to request changes",
                         },
                         "body": BODY,
+                        "issue": _string(
+                            "The issue the sign-off request came from, to post the verdict on"
+                        ),
                     },
                     "repo",
                     "number",
@@ -790,7 +850,9 @@ class SmeToolset:
                 "push_branch",
                 "Commit every change in a branch's worktree, run the checks its scopes "
                 "require there, and push the branch only if they all pass. With nothing "
-                "new to commit, verifies and pushes the worktree's current commit.",
+                "new to commit, verifies and pushes the worktree's current commit. When it "
+                "updates an open pull request, every other scope that owns a changed path "
+                "is asked to sign off the new head.",
                 _schema(
                     {
                         "repo": REPO,
@@ -862,7 +924,8 @@ class SmeToolset:
                 "open_pull_request",
                 "Run the checks the branch's scopes require in its worktree, then open a "
                 "pull request from the pushed branch only if they all pass. The evidence "
-                "is appended to the body and posted on the issue.",
+                "is appended to the body and posted on the issue, and every other scope "
+                "that owns a changed path is asked to sign off.",
                 _schema(
                     {
                         "repo": REPO,
@@ -906,19 +969,28 @@ class SmeToolset:
                 self._request_review,
             ),
             _Tool(
+                "mark_ready_for_review",
+                "Take your own draft pull request out of draft, so reviewers see it and it "
+                "can merge. Only a pull request you opened that changes paths your scopes "
+                "own can be marked ready.",
+                _schema({"repo": REPO, "number": NUMBER}, "repo", "number"),
+                propose,
+                self._mark_ready_for_review,
+            ),
+            _Tool(
                 "merge_pull_request",
-                "Merge your own pull request at its current head, once every check has passed "
-                "on the forge, the required checks pass again in its branch's worktree, and "
-                "every other scope that owns a changed path has signed off that head.",
+                "Merge your own ready pull request, one that changes a path your scopes own, "
+                "at its current head, once every check has "
+                "passed on the forge, the required checks pass again in its branch's "
+                "worktree, every other scope that owns a changed path has signed off that "
+                "head, and the forge reports it mergeable. The evidence is attached to the "
+                "pull request, the repository's merge method is used, a merge commit for a "
+                "release, and the merge is posted on the issue.",
                 _schema(
-                    {
-                        "repo": REPO,
-                        "number": NUMBER,
-                        "method": _enum("How to merge", [method.value for method in MergeMethod]),
-                    },
+                    {"repo": REPO, "number": NUMBER, "issue": ISSUE},
                     "repo",
                     "number",
-                    "method",
+                    "issue",
                 ),
                 act,
                 self._merge_pull_request,
@@ -1204,15 +1276,19 @@ class SmeToolset:
         identity opened, so there the verdict is a comment review and lives only in the
         record.
 
+        With `issue`, the verdict is also posted there. The issue must be in the SME's
+        tracker scope or be named by the pull request's title or head branch, and is
+        checked before anything is written.
+
         Args:
-            arguments: `repo`, `number`, `approve` and `body`.
+            arguments: `repo`, `number`, `approve`, `body` and optionally `issue`.
 
         Returns:
-            The review.
+            The review, and the tracker comment if one was posted.
 
         Raises:
             ToolDeniedError: If none of the SME's scopes owns a path the pull request
-                changes.
+                changes, or the issue is neither in scope nor named by the pull request.
         """
         access, pull_request = await self._pull_request(arguments)
         approve = flag(arguments, "approve", default=False)
@@ -1226,8 +1302,13 @@ class SmeToolset:
                 f"pull request #{pull_request.number} changes in {repo}"
             )
             raise ToolDeniedError(msg)
+        issue = optional_text(arguments, "issue")
+        key = None if issue is None else await self._verdict_issue(IssueKey(issue), pull_request)
         record = SignoffRecord(
-            scopes=tuple(sorted(split.own)), sha=pull_request.head_sha, approve=approve
+            scopes=tuple(sorted(split.own)),
+            sha=pull_request.head_sha,
+            approve=approve,
+            agent=self._context.agent_id,
         )
         own_pull_request = pull_request.author.actor_id == access.identity.actor_id
         event: ReviewVerdict = "APPROVE" if approve else "REQUEST_CHANGES"
@@ -1236,7 +1317,36 @@ class SmeToolset:
             f"{body.rstrip()}\n\n{record.render()}",
             event="COMMENT" if own_pull_request else event,
         )
-        return render(review)
+        if key is None:
+            return render(review)
+        verdict = "Signed off" if approve else "Changes requested"
+        lines = [
+            f"**{verdict}** by `{self._context.agent_id}` for scopes {_ids(record.scopes)}",
+            f"Pull request: {pull_request.url}",
+            f"Head: `{record.sha}`",
+            "",
+            body,
+        ]
+        comment = await self._context.tracker.comment(key, "\n".join(lines))
+        return render({"review": review, "comment": comment})
+
+    async def _verdict_issue(self, key: IssueKey, pull_request: PullRequest) -> IssueKey:
+        """Check that a sign-off verdict may be posted on an issue.
+
+        Args:
+            key: The issue named in the call.
+            pull_request: The pull request being signed off.
+
+        Returns:
+            The issue's key.
+
+        Raises:
+            ToolDeniedError: If the issue is neither in the SME's tracker scope nor named
+                by the pull request's title or head branch.
+        """
+        if names_issue(pull_request, key):
+            return key
+        return (await self._issue(key)).key
 
     async def _create_branch(self, arguments: Arguments) -> str:
         """Create a branch in its own worktree.
@@ -1300,12 +1410,25 @@ class SmeToolset:
                 await access.forge.comment_on_pull_request(integer(arguments, "number"), evidence)
             if issue is not None:
                 await self._context.tracker.comment(IssueKey(issue), evidence)
+        requested: list[str] = []
+        if "number" in arguments and split.others:
+            pull_request = await access.forge.get_pull_request(integer(arguments, "number"))
+            requested = await self._ask_signers(
+                _Ask(
+                    repo=repo,
+                    pull_request=pull_request,
+                    sha=sha,
+                    scopes=split.others,
+                    issue=None if issue is None else IssueKey(issue),
+                )
+            )
         return render(
             {
                 "branch": branch,
                 "sha": sha,
                 "evidence": evidence,
                 "signoffs_needed": sorted(split.others),
+                "signoffs_requested": requested,
             }
         )
 
@@ -1366,7 +1489,16 @@ class SmeToolset:
         )
         if evidence is not None:
             await self._context.tracker.comment(issue, evidence)
-        return render({"pull_request": opened, "signoffs_needed": sorted(split.others)})
+        requested = await self._ask_signers(
+            _Ask(repo=repo, pull_request=opened, sha=sha, scopes=split.others, issue=issue)
+        )
+        return render(
+            {
+                "pull_request": opened,
+                "signoffs_needed": sorted(split.others),
+                "signoffs_requested": requested,
+            }
+        )
 
     async def _request_review(self, arguments: Arguments) -> str:
         """Ask people to review a pull request.
@@ -1383,27 +1515,67 @@ class SmeToolset:
         await access.forge.request_review(number, reviewers)
         return render({"number": number, "requested": reviewers})
 
-    async def _merge_pull_request(self, arguments: Arguments) -> str:
-        """Merge the SME's own pull request once its checks pass.
+    async def _mark_ready_for_review(self, arguments: Arguments) -> str:
+        """Take the SME's own draft pull request out of draft.
 
         Args:
-            arguments: `repo`, `number` and `method`.
+            arguments: `repo` and `number`.
 
         Returns:
-            The merged pull request's number and the commit merged.
+            The pull request's number and whether it was a draft before the call.
 
         Raises:
-            ToolDeniedError: If the pull request is not the SME's own, it changes a path no
-                scope owns, another owning scope has not signed off its head, a check has
-                not passed, a required check is missing, or the verification gate is
-                closed for the pull request's head.
+            ToolDeniedError: If the pull request is not open, or is not the SME's own:
+                opened by another author, from a fork, or changing no path the SME's
+                scopes own.
         """
         access, pull_request = await self._pull_request(arguments)
-        method = choice(arguments, "method", MergeMethod)
+        repo = text(arguments, "repo")
+        if pull_request.author.actor_id != access.identity.actor_id or pull_request.is_fork:
+            msg = f"only pull requests opened by {access.identity.name} may be marked ready"
+            raise ToolDeniedError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request #{pull_request.number} is {pull_request.state}, not open"
+            raise ToolDeniedError(msg)
+        files = await access.forge.list_files(pull_request.number)
+        if not ownership(self._context.manifest, repo, files, self._scopes).own:
+            msg = (
+                f"pull request #{pull_request.number} changes no path this SME's scopes "
+                "own, so it is another SME's"
+            )
+            raise ToolDeniedError(msg)
+        was_draft = pull_request.draft
+        if was_draft:
+            await access.forge.mark_ready_for_review(pull_request.number)
+        return render({"ready": pull_request.number, "was_draft": was_draft})
+
+    async def _merge_pull_request(self, arguments: Arguments) -> str:
+        """Merge the SME's own pull request once Omnissiah's gates and the forge allow it.
+
+        Args:
+            arguments: `repo`, `number` and `issue`.
+
+        Returns:
+            The merged pull request's number, the commit merged and the method used.
+
+        Raises:
+            ToolDeniedError: If the pull request is not the SME's own or is a draft, the
+                issue is outside the SME's tracker scope, it changes a path no scope owns
+                or no path the SME's scopes own, another owning scope has not signed off
+                its head, a check has not passed, a required check is missing, the
+                verification gate is closed for its head, or the forge does not report it
+                as mergeable.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        repo = text(arguments, "repo")
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
             raise ToolDeniedError(msg)
-        await self._require_signoffs(text(arguments, "repo"), access, pull_request)
+        if pull_request.draft:
+            msg = f"pull request #{pull_request.number} is a draft; only a ready one merges"
+            raise ToolDeniedError(msg)
+        issue = await self._issue_key(arguments)
+        await self._require_signoffs(repo, access, pull_request)
         checks = await access.forge.list_checks(pull_request.head_sha)
         state = combine_checks(checks)
         if state is not ChecksState.SUCCESS:
@@ -1413,11 +1585,18 @@ class SmeToolset:
         if missing:
             msg = f"required checks have not run: {', '.join(sorted(missing))}"
             raise ToolDeniedError(msg)
+        merge_state = pull_request.merge_state
+        if merge_state is not None and merge_state not in MERGEABLE_STATES:
+            msg = (
+                f"the forge reports pull request #{pull_request.number} as {merge_state}, "
+                "not mergeable"
+            )
+            raise ToolDeniedError(msg)
         path = self._worktree(access, pull_request.head_ref)
-        await self._verify(
+        verified = await self._verify(
             "merge_pull_request",
             _Change(
-                repo=text(arguments, "repo"),
+                repo=repo,
                 access=access,
                 worktree=path,
                 base=pull_request.base_ref,
@@ -1426,10 +1605,20 @@ class SmeToolset:
             ),
             await access.workspace.changed_paths(path, pull_request.base_ref),
         )
+        if verified.evidence is not None:
+            await access.forge.comment_on_pull_request(pull_request.number, verified.evidence)
+        method = access.merge_method_for(pull_request)
         await access.forge.merge(
             pull_request.number, method=method, expected_head_sha=pull_request.head_sha
         )
-        return render({"merged": pull_request.number, "sha": pull_request.head_sha})
+        await self._context.tracker.comment(
+            issue,
+            f"**Merged** {pull_request.url} into `{pull_request.base_ref}` with {method} at "
+            f"`{pull_request.head_sha}`",
+        )
+        return render(
+            {"merged": pull_request.number, "sha": pull_request.head_sha, "method": method}
+        )
 
     @property
     def _scopes(self) -> tuple[Scope, ...]:
@@ -1466,7 +1655,7 @@ class SmeToolset:
     async def _require_signoffs(
         self, repo: str, access: RepoAccess, pull_request: PullRequest
     ) -> None:
-        """Check that every other owning scope signed off a pull request's head.
+        """Check that the SME owns a pull request and every other owning scope signed off.
 
         Args:
             repo: The repository as `owner/name`.
@@ -1474,18 +1663,27 @@ class SmeToolset:
             pull_request: The pull request to merge.
 
         Raises:
-            ToolDeniedError: If it changes a path no scope owns, or another scope that owns
-                a changed path has no standing sign-off at its head.
+            ToolDeniedError: If it changes a path no scope owns, no path the SME's scopes
+                own, or another scope that owns a changed path has no standing sign-off at
+                its head.
         """
         files = await access.forge.list_files(pull_request.number)
         split = ownership(self._context.manifest, repo, files, self._scopes)
         if split.unowned:
             msg = f"no scope owns {_ids(split.unowned)} in {repo}"
             raise ToolDeniedError(msg)
+        if not split.own:
+            msg = (
+                f"pull request #{pull_request.number} changes no path this SME's scopes "
+                "own, so it is another SME's to merge"
+            )
+            raise ToolDeniedError(msg)
         if not split.others:
             return
         reviews = await access.forge.list_reviews(pull_request.number)
-        missing = split.others - approvals(reviews, access.identity, pull_request.head_sha)
+        missing = split.others - approvals(
+            reviews, access.identity, pull_request.head_sha, self._context.manifest
+        )
         if missing:
             msg = (
                 f"scopes {_ids(missing)} own paths pull request #{pull_request.number} "
@@ -1575,6 +1773,61 @@ class SmeToolset:
             if gate(plan, record, change.worktree_sha).allowed:
                 self._records[key] = record
         return record
+
+    async def _ask_signers(self, ask: _Ask) -> list[str]:
+        """Ask every other owning scope's SME to sign off a pull request's head.
+
+        Each SME gets one `signoff_requested` event naming its scopes, keyed by the
+        repository, pull request and head, so asking twice for the same head is one
+        request. With an issue, the request is also posted there.
+
+        Args:
+            ask: The pull request, its head and the scopes to ask.
+
+        Returns:
+            The ids of the scopes asked, sorted.
+        """
+        asked: list[str] = []
+        pull_request = ask.pull_request
+        event_id = event_key(
+            WakeReason.SIGNOFF_REQUESTED,
+            SIGNOFF_SOURCE,
+            ask.repo.casefold(),
+            pull_request.number,
+            ask.sha,
+        )
+        for target, scope_ids in signers(self._context.manifest, ask.scopes).items():
+            if target == self._context.agent_id or (target, event_id) in self._asked:
+                continue
+            self._asked.add((target, event_id))
+            subject = (
+                f"Sign off {ask.repo}#{pull_request.number} at {ask.sha} for scopes "
+                f"{_ids(scope_ids)}"
+            )
+            occurred_at = self._clock()
+            if ask.issue is not None:
+                sender = f"`{self._context.agent_id}`"
+                lines = [
+                    f"**{SIGNOFF.heading}** from {sender} to scopes {_ids(scope_ids)}",
+                    f"Pull request: {pull_request.url}",
+                    f"Head: `{ask.sha}`",
+                ]
+                comment = await self._context.tracker.comment(ask.issue, "\n".join(lines))
+                occurred_at = comment.created_at
+            self._requests.append(
+                Event(
+                    event_id=event_id,
+                    agent_id=target,
+                    reason=WakeReason.SIGNOFF_REQUESTED,
+                    occurred_at=occurred_at,
+                    subject=subject,
+                    issue=ask.issue,
+                    pull_request=pull_request.number,
+                    source=SIGNOFF_SOURCE,
+                )
+            )
+            asked.extend(scope_ids)
+        return sorted(asked)
 
     async def _route(
         self,

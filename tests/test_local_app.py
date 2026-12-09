@@ -1,6 +1,7 @@
 """Tests for the wiring `omnissiah up` runs on."""
 
 import json
+import subprocess  # nosec B404
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -8,9 +9,14 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import httpx
 import pytest
+import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
+from omnissiah.adapters.github import GitHubAppAuth, GitIdentity, RepoRef
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.polling import lock_queue_sink
 from omnissiah.core import Runtime, Tracker
@@ -47,6 +53,7 @@ from omnissiah.core.registry import (
     Sme,
     SmeChange,
     SmeStatus,
+    TrackerInitiative,
     TrackerProject,
 )
 from omnissiah.core.traffic import TrafficPolicy
@@ -58,6 +65,7 @@ from omnissiah.local.app import (
     PollerInputs,
     RuntimeInputs,
     SmeTools,
+    SyncingWorkspace,
     UpError,
     UpInputs,
     assemble,
@@ -84,6 +92,7 @@ from omnissiah.tools import SmeToolset
 from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
     InMemoryAuditSink,
+    InMemoryKeychain,
     InMemoryLockQueue,
     InMemoryTracker,
     ManualClock,
@@ -92,13 +101,15 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
+    from omnissiah.local.app import WorkspaceFactory
     from omnissiah.local.supervisor import Supervisor
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 CORE = AgentId("project-OMNI")
 NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
+BOT_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
 MANIFEST = """\
 version: 1
 scopes:
@@ -111,30 +122,6 @@ scopes:
     autonomy: observe
     model: claude-opus-5-5
 """
-
-
-class DictKeychain:
-    """An in-memory keychain."""
-
-    def __init__(self, entries: dict[tuple[str, str], str]) -> None:
-        """Create the keychain.
-
-        Args:
-            entries: Stored values keyed by service and account.
-        """
-        self.entries = entries
-
-    def get_password(self, service: str, username: str) -> str | None:
-        """Look up a stored value.
-
-        Args:
-            service: The service name.
-            username: The account name.
-
-        Returns:
-            The stored value, or None.
-        """
-        return self.entries.get((service, username))
 
 
 def _sme(
@@ -188,7 +175,7 @@ async def _tools(tmp_path: Path) -> tuple[SmeTools, FileAutonomyOverrides, Sqlit
 
 
 async def _call(tools: SmeTools, name: str, **arguments: object) -> str:
-    """Build a turn's toolset and call one tool the way the SDK does.
+    """Build a turn's toolset for the core SME and call one tool the way the SDK does.
 
     Args:
         tools: The toolset factory.
@@ -198,7 +185,22 @@ async def _call(tools: SmeTools, name: str, **arguments: object) -> str:
     Returns:
         The result's text.
     """
-    toolset = await tools(CORE)
+    return await _call_as(tools, CORE, name, **arguments)
+
+
+async def _call_as(tools: SmeTools, agent_id: AgentId, name: str, **arguments: object) -> str:
+    """Build a turn's toolset for an SME and call one tool the way the SDK does.
+
+    Args:
+        tools: The toolset factory.
+        agent_id: The SME whose turn calls it.
+        name: The tool's name.
+        **arguments: The model's arguments.
+
+    Returns:
+        The result's text.
+    """
+    toolset = await tools(agent_id)
     (tool,) = [tool for tool in toolset.tools if tool.name == name]
     result: dict[str, Any] = await tool.handler(dict(arguments))
     (content,) = result["content"]
@@ -242,14 +244,14 @@ async def test_follow_up_runtime_schedules_rewakes(tmp_path: Path) -> None:
 def test_keychain_credentials_prefer_the_keychain() -> None:
     """The keychain entry wins over the variable, which is the fallback."""
     environ = {"TOKEN": "from-env"}
-    keychain = DictKeychain({("omnissiah", "acct"): "from-keychain"})
+    keychain = InMemoryKeychain({("omnissiah", "acct"): "from-keychain"})
     found = KeychainCredentials(
         AuthMode.SUBSCRIPTION, keychain, "omnissiah", "acct", "TOKEN", environ
     ).lookup()
     assert found is not None
     assert found.reveal() == "from-keychain"
     fallback = KeychainCredentials(
-        AuthMode.SUBSCRIPTION, DictKeychain({}), "omnissiah", "acct", "TOKEN", environ
+        AuthMode.SUBSCRIPTION, InMemoryKeychain(), "omnissiah", "acct", "TOKEN", environ
     ).lookup()
     assert fallback is not None
     assert fallback.reveal() == "from-env"
@@ -351,6 +353,7 @@ workspace_id = "ws-1"
 app_id = "1"
 app_slug = "omnissiah"
 private_key_file = "key.pem"
+workspace_dir = "repos"
 """
 
 
@@ -382,19 +385,40 @@ def _credentials(value: str = "t") -> KeychainCredentials:
     """
     environ = {"TOKEN": value} if value else {}
     return KeychainCredentials(
-        AuthMode.SUBSCRIPTION, DictKeychain({}), "omnissiah", None, "TOKEN", environ
+        AuthMode.SUBSCRIPTION, InMemoryKeychain(), "omnissiah", None, "TOKEN", environ
     )
 
 
-async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
-    """`assemble` syncs the registry and hands the runtime the verifier-backed tools."""
+async def _assembled(  # noqa: PLR0913
+    tmp_path: Path,
+    tracker: InMemoryTracker,
+    stack: AsyncExitStack,
+    *,
+    manifest: str = MANIFEST,
+    redactor: Redactor | None = None,
+    origin: Path | None = None,
+) -> tuple["Supervisor", RuntimeInputs]:
+    """Assemble local mode over an in-memory tracker and a scripted runtime.
+
+    Args:
+        tmp_path: The directory to write the config into.
+        tracker: The tracker to open.
+        stack: Closes what assembly opened.
+        manifest: The scope manifest's text.
+        redactor: Masks credential values, or None for one holding the test token.
+        origin: A local repository every clone is made from, or None for GitHub.
+
+    Returns:
+        The supervisor and what its runtime was built from.
+    """
     config = _config(tmp_path)
-    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
-    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
     captured: list[RuntimeInputs] = []
 
     async def opener(
-        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
     ) -> tuple[Tracker, LinearClient | None]:
         """Hand over the in-memory tracker.
 
@@ -417,21 +441,239 @@ async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
 
     inputs = UpInputs(
         config=config,
-        manifest=parse_manifest(MANIFEST),
+        manifest=parse_manifest(manifest),
         claude=_credentials(),
         tracker_token=_credentials(),
-        redactor=Redactor(["t"]),
+        redactor=redactor if redactor is not None else Redactor(["t"]),
         runtime_factory=factory,
         tracker_opener=opener,
     )
+    if origin is not None:
+        inputs = replace(inputs, workspace_factory=_cloning(origin))
+    supervisor = await assemble(inputs, stack)
+    (runtime_inputs,) = captured
+    return supervisor, runtime_inputs
+
+
+def _cloning(origin: Path) -> "WorkspaceFactory":
+    """Build workspaces that clone a local repository instead of GitHub.
+
+    Args:
+        origin: The repository to clone.
+
+    Returns:
+        The workspace factory.
+    """
+
+    async def token() -> Secret:
+        """Hand git a token the local remote ignores.
+
+        Returns:
+            The token.
+        """
+        return Secret("unused")
+
+    def factory(
+        _repo: RepoRef, clone_dir: Path, _app: GitHubAppAuth, identity: GitIdentity
+    ) -> SyncingWorkspace:
+        """Clone the local repository, committing as the given identity.
+
+        Args:
+            clone_dir: Where the clone lives.
+            identity: Who commits.
+
+        Returns:
+            The workspace.
+        """
+        return SyncingWorkspace(clone_dir, remote_url=str(origin), token=token, identity=identity)
+
+    return factory
+
+
+def _git(cwd: Path, *args: str) -> str:
+    """Run git and return its trimmed output.
+
+    Args:
+        cwd: The directory to run in.
+        *args: The git arguments.
+
+    Returns:
+        Standard output.
+    """
+    result = subprocess.run(  # noqa: S603
+        ["git", *args],  # noqa: S607
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _origin(tmp_path: Path) -> Path:
+    """Create a bare repository with a `staging` branch holding one commit.
+
+    Args:
+        tmp_path: The directory to create it in.
+
+    Returns:
+        The bare repository.
+    """
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    origin.mkdir()
+    seed.mkdir()
+    _git(origin, "init", "--quiet", "--bare", "--initial-branch=staging")
+    _git(seed, "init", "--quiet", "--initial-branch=staging")
+    (seed / "README").write_text("staging\n")
+    _git(seed, "add", "README")
+    _git(seed, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "seed")
+    _git(seed, "push", "--quiet", str(origin), "staging")
+    return origin
+
+
+PROPOSING_MANIFEST = MANIFEST.replace("autonomy: observe", "autonomy: propose")
+
+
+async def test_assembled_tools_check_out_an_sme_branch_from_its_manifest_repo(
+    tmp_path: Path,
+) -> None:
+    """An SME's create_branch clones its repository and checks out a worktree of its own."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        bot = github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST, origin=origin
+            )
+            _app_key(tmp_path / "key.pem")
+            first = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Omnissiah", branch="tw/omni-1"
+            )
+            again = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Omnissiah", branch="tw/omni-2"
+            )
+    worktree = tmp_path / "repos" / "worktrees" / "WebbPulse" / "Omnissiah" / CORE / "tw-omni-1"
+    assert json.loads(first)["worktree"] == str(worktree)
+    assert "tw-omni-2" in again
+    assert _git(worktree, "branch", "--show-current") == "tw/omni-1"
+    assert (worktree / "README").read_text() == "staging\n"
+    clone = tmp_path / "repos" / "clones" / "WebbPulse" / "Omnissiah"
+    assert _git(clone, "config", "--get", "remote.origin.url") == str(origin)
+    assert bot.call_count == 1
+
+
+async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
+    """`assemble` syncs the registry and hands the runtime the verifier-backed tools."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
     async with AsyncExitStack() as stack:
-        supervisor = await assemble(inputs, stack)
-        (runtime_inputs,) = captured
+        supervisor, runtime_inputs = await _assembled(tmp_path, tracker, stack)
         profile = await runtime_inputs.profiles(CORE)
         assert profile.model == "claude-opus-5-5"
-        assert runtime_inputs.workdir(CORE) == config.data_dir / "work" / CORE
+        assert runtime_inputs.workdir(CORE) == tmp_path / "data" / "work" / CORE
         assert await _call(runtime_inputs.tools, "wake_me_in", duration="1h", reason="r")
         assert supervisor.paused_until is None
+
+
+ROADMAP = AgentId("initiative-INIT")
+CONFINED_MANIFEST = (
+    MANIFEST
+    + """\
+  - id: roadmap
+    tracker: {kind: initiative, id: INIT}
+    repos: [{repo: WebbPulse/roadmap, paths: ["**"]}]
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
+"""
+)
+
+
+async def test_assembled_tools_confine_an_sme_to_the_projects_it_is_routed(
+    tmp_path: Path,
+) -> None:
+    """An initiative SME reaches its child project's issues and is refused any other's."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_project(TrackerProject(project_id="WEB", name="Site"))
+    tracker.add_initiative(
+        TrackerInitiative(initiative_id="INIT", name="Roadmap", project_ids=frozenset({"OMNI"}))
+    )
+    tracker.add_issue(_issue(1))
+    tracker.add_issue(replace(_issue(1), key=IssueKey("WEB-1"), project_id="WEB"))
+    async with AsyncExitStack() as stack:
+        _, runtime_inputs = await _assembled(tmp_path, tracker, stack, manifest=CONFINED_MANIFEST)
+        tools = runtime_inputs.tools
+        own = await _call_as(tools, ROADMAP, "get_issue", issue="OMNI-1")
+        assert "outside" not in own
+        assert "OMNI-1" in own
+        refusal = await _call_as(tools, ROADMAP, "get_issue", issue="WEB-1")
+        assert "WEB-1 is outside this SME's tracker scope" in refusal
+
+
+MINTED = "installation-token-without-a-known-shape"
+
+
+def _app_key(path: Path) -> None:
+    """Write a fresh GitHub App private key readable only by its owner.
+
+    Args:
+        path: Where to write it.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    path.chmod(0o600)
+
+
+async def test_a_minted_github_token_is_masked_from_tool_writes(tmp_path: Path) -> None:
+    """A token the GitHub poller minted never reaches the tracker through an SME's comment."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_issue(_issue(1))
+    polled = anyio.Event()
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+
+        def pulls(_request: httpx.Request) -> httpx.Response:
+            """Serve no open pull requests and note that GitHub was polled.
+
+            Returns:
+                An empty page.
+            """
+            polled.set()
+            return httpx.Response(200, json=[])
+
+        github.get("/repos/WebbPulse/Omnissiah/pulls").mock(side_effect=pulls)
+        github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
+        async with AsyncExitStack() as stack:
+            supervisor, runtime_inputs = await _assembled(tmp_path, tracker, stack)
+            _app_key(tmp_path / "key.pem")
+            async with anyio.create_task_group() as group:
+                group.start_soon(supervisor.run)
+                with anyio.fail_after(10):
+                    await polled.wait()
+                supervisor.stop()
+            body = f"debug: token={MINTED}"
+            await _call(runtime_inputs.tools, "comment_on_issue", issue="OMNI-1", body=body)
+    (comment,) = tracker.comments[IssueKey("OMNI-1")]
+    assert MINTED not in comment.body
+    assert "[REDACTED]" in comment.body
 
 
 def _layout(tmp_path: Path) -> SandboxLayout:
@@ -517,11 +759,105 @@ async def test_open_tracker_needs_a_linear_token(tmp_path: Path) -> None:
         assert tracker is not None
 
 
+LINEAR_GRAPHQL = "https://api.linear.app/graphql"
+LINEAR_OAUTH = "https://api.linear.app/oauth/token"
+LINEAR_CLIENT_SECRET = "linear-client-secret-value"  # noqa: S105
+LINEAR_MINTED = ("lin_oauth_first_minted", "lin_oauth_second_minted")
+LINEAR_VIEWER = {"data": {"viewer": {"id": "app-1", "displayName": "Omnissiah", "app": True}}}
+
+
+def _linear_app_config(tmp_path: Path) -> LocalConfig:
+    """Write and load a Linear config that mints its own app-actor token.
+
+    Args:
+        tmp_path: The directory to write into.
+
+    Returns:
+        The loaded config.
+    """
+    _config(tmp_path, "linear")
+    path = tmp_path / "config.toml"
+    path.write_text(path.read_text().replace('workspace_id = "ws-1"', 'linear_auth = "app"'))
+    return load_config(path, {})
+
+
+def _linear_app_credentials(**environ: str) -> KeychainCredentials:
+    """Build the Linear client secret's provider over the variables given.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        The provider, reading `LINEAR_CLIENT_SECRET` as an app-mode config names it.
+    """
+    return KeychainCredentials(
+        AuthMode.API_KEY,
+        InMemoryKeychain(),
+        "omnissiah",
+        "linear-client-secret",
+        "LINEAR_CLIENT_SECRET",
+        environ,
+    )
+
+
+async def test_open_tracker_mints_the_linear_app_actor_token(tmp_path: Path) -> None:
+    """App mode mints from the client ID and secret, acts as the app actor and redacts all."""
+    redactor = Redactor([])
+    credentials = _linear_app_credentials(
+        LINEAR_CLIENT_ID="client-1", LINEAR_CLIENT_SECRET=LINEAR_CLIENT_SECRET
+    )
+    with respx.mock(assert_all_called=True) as linear:
+        mint = linear.post(LINEAR_OAUTH).mock(
+            side_effect=[
+                httpx.Response(200, json={"access_token": token}) for token in LINEAR_MINTED
+            ]
+        )
+        api = linear.post(LINEAR_GRAPHQL).mock(
+            side_effect=[httpx.Response(401), httpx.Response(200, json=LINEAR_VIEWER)]
+        )
+        async with AsyncExitStack() as stack:
+            tracker, client = await open_tracker(
+                _linear_app_config(tmp_path), credentials, stack, redactor
+            )
+            assert mint.call_count == 1
+            me = await tracker.whoami()
+    assert client is not None
+    assert me.kind is ActorKind.APP
+    assert mint.call_count == 2
+    assert api.calls.last.request.headers["Authorization"] == f"Bearer {LINEAR_MINTED[1]}"
+    scrubbed = redactor.scrub(" ".join(LINEAR_MINTED))
+    assert not any(token in scrubbed for token in LINEAR_MINTED)
+
+
+async def test_open_tracker_in_linear_app_mode_needs_the_client_id(tmp_path: Path) -> None:
+    """App mode refuses to start without a client ID, naming no secret."""
+    credentials = _linear_app_credentials(LINEAR_CLIENT_SECRET=LINEAR_CLIENT_SECRET)
+    async with AsyncExitStack() as stack:
+        with pytest.raises(UpError, match="no Linear client ID and secret") as raised:
+            await open_tracker(_linear_app_config(tmp_path), credentials, stack)
+    assert LINEAR_CLIENT_SECRET not in str(raised.value)
+
+
+async def test_open_tracker_reports_a_refused_linear_grant_without_the_secret(
+    tmp_path: Path,
+) -> None:
+    """A refused grant stops `up` with Linear's error code and never the secret."""
+    credentials = _linear_app_credentials(
+        LINEAR_CLIENT_ID="client-1", LINEAR_CLIENT_SECRET=LINEAR_CLIENT_SECRET
+    )
+    with respx.mock() as linear:
+        linear.post(LINEAR_OAUTH).respond(401, json={"error": "invalid_client"})
+        async with AsyncExitStack() as stack:
+            with pytest.raises(UpError, match="invalid_client") as raised:
+                await open_tracker(_linear_app_config(tmp_path), credentials, stack)
+    assert LINEAR_CLIENT_SECRET not in str(raised.value)
+
+
 async def test_run_up_refuses_without_a_claude_credential(tmp_path: Path) -> None:
     """`run_up` fails before opening anything when no Claude credential is found."""
     config = _config(tmp_path)
     with pytest.raises(UpError, match="no Claude credential"):
-        await run_up(config, {}, DictKeychain({}), echo=None)
+        await run_up(config, {}, InMemoryKeychain(), echo=None)
     assert not config.data_dir.exists()
 
 
@@ -655,19 +991,22 @@ api_url = "http://127.0.0.1:9"
 """
 
 
-async def _pending_after_one_turn(tmp_path: Path, assignee: Actor | None) -> list[QueueEntry]:
+async def _pending_after_one_turn(
+    tmp_path: Path, assignee: Actor | None, config_text: str = OFFLINE_CONFIG
+) -> list[QueueEntry]:
     """Run `omnissiah up` wiring for one turn of the core SME over one started issue.
 
     Args:
         tmp_path: The directory to write the config and data into.
         assignee: Who the started issue is assigned to.
+        config_text: The local config file's text.
 
     Returns:
         The queue's agents with a pending wake once the supervisor has stopped.
     """
     (tmp_path / "manifest.yaml").write_text(MANIFEST)
     path = tmp_path / "config.toml"
-    path.write_text(OFFLINE_CONFIG)
+    path.write_text(config_text)
     config = load_config(path, {})
     tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
     tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
@@ -675,7 +1014,10 @@ async def _pending_after_one_turn(tmp_path: Path, assignee: Actor | None) -> lis
     runtimes: list[StopAfterTurn] = []
 
     async def opener(
-        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
     ) -> tuple[Tracker, LinearClient | None]:
         """Hand over the in-memory tracker.
 
@@ -733,6 +1075,124 @@ async def test_up_rewakes_an_sme_left_with_open_work(tmp_path: Path) -> None:
 async def test_up_leaves_an_sme_without_open_work_asleep(tmp_path: Path) -> None:
     """A turn that leaves no work held by Omnissiah queues no re-wake."""
     assert await _pending_after_one_turn(tmp_path, None) == []
+
+
+async def test_up_claims_nothing_once_the_daily_budget_is_exhausted(tmp_path: Path) -> None:
+    """A daily budget too small for one turn leaves the queued wake unclaimed."""
+    (tmp_path / "manifest.yaml").write_text(MANIFEST)
+    path = tmp_path / "config.toml"
+    path.write_text("daily_budget_usd = 1\n" + OFFLINE_CONFIG)
+    config = load_config(path, {})
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    runtimes: list[ScriptedRuntime] = []
+
+    async def opener(
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    def factory(inputs: RuntimeInputs) -> Runtime:
+        """Run turns on a scripted runtime the test can inspect.
+
+        Args:
+            inputs: What the runtime is built from.
+
+        Returns:
+            The runtime.
+        """
+        runtime = ScriptedRuntime(inputs.config, inputs.credentials)
+        runtimes.append(runtime)
+        return runtime
+
+    config.data_dir.mkdir(parents=True)
+    seed = SqliteLockQueue(config.data_dir)
+    await seed.enqueue(Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW),)))
+    seed.close()
+    inputs = UpInputs(
+        config=config,
+        manifest=parse_manifest(MANIFEST),
+        claude=_credentials(),
+        tracker_token=_credentials(),
+        redactor=Redactor(["t"]),
+        runtime_factory=factory,
+        tracker_opener=opener,
+    )
+    async with AsyncExitStack() as stack:
+        supervisor = await assemble(inputs, stack)
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as group:
+                group.start_soon(supervisor.run)
+                for _ in range(1000):
+                    if supervisor.budget_exhausted:
+                        break
+                    await anyio.sleep(0.01)
+                supervisor.stop()
+    assert supervisor.budget_exhausted
+    (runtime,) = runtimes
+    assert runtime.turns == []
+    queue = SqliteLockQueue(config.data_dir)
+    pending = [entry.agent_id for entry in await queue.snapshot() if entry.pending_events]
+    queue.close()
+    assert pending == [CORE]
+
+
+GITHUB_OFFLINE_CONFIG = (
+    OFFLINE_CONFIG
+    + """
+[github]
+app_id = "1"
+app_slug = "omnissiah"
+private_key_file = "key.pem"
+"""
+)
+
+
+async def test_up_rewakes_an_sme_whose_own_pull_request_is_open(tmp_path: Path) -> None:
+    """With no tracker work, an open pull request the App opened for the SME re-wakes it."""
+    _app_key(tmp_path / "key.pem")
+    base = "/repos/WebbPulse/Omnissiah"
+    pull = {
+        "number": 5,
+        "state": "open",
+        "user": {"login": "omnissiah[bot]", "id": 7, "type": "Bot"},
+        "head": {"ref": "tw/x", "sha": "a" * 40, "repo": {"id": 1}},
+        "base": {"ref": "staging", "sha": "c" * 40, "repo": {"id": 1}},
+    }
+
+    def open_pulls(request: httpx.Request) -> httpx.Response:
+        """Serve the open pull request to the open-work check, and fail the poller's list.
+
+        Args:
+            request: The list request.
+
+        Returns:
+            The pull request for an unsorted listing, otherwise a server error.
+        """
+        if "sort" in request.url.params:
+            return httpx.Response(502, json={"message": "not under test"})
+        return httpx.Response(200, json=[pull])
+
+    started = datetime.now(UTC)
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        github.get(f"{base}/installation").respond(200, json={"id": 42})
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": "minted", "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        github.get(f"{base}/pulls").mock(side_effect=open_pulls)
+        files = github.get(f"{base}/pulls/5/files").respond(200, json=[{"filename": "x.py"}])
+        (entry,) = await _pending_after_one_turn(tmp_path, None, GITHUB_OFFLINE_CONFIG)
+    assert files.called
+    assert entry.agent_id == CORE
+    assert entry.not_before is not None
+    assert timedelta(minutes=59) <= entry.not_before - started <= timedelta(hours=1, minutes=2)
 
 
 async def test_up_counts_each_claimed_wake_against_the_hourly_cap(tmp_path: Path) -> None:

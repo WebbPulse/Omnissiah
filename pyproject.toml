@@ -45,6 +45,7 @@ lint = [
     "ruff>=0.8",
     "types-jsonschema>=4.23",
     "types-pyyaml>=6.0.12",
+    "zizmor>=1.33.1",
 ]
 
 [build-system]
@@ -78,7 +79,7 @@ convention = "google"
 "tests/**" = ["S101", "PLR2004"]
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "scripts"]
 exclude = [".claude", ".venv"]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"

@@ -6,7 +6,9 @@ import base64
 import os
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,6 +18,7 @@ from omnissiah.adapters.github import (
     GitIdentity,
     GitWorkspace,
     NothingToCommitError,
+    UntrustedWorktreeError,
 )
 from omnissiah.core.manifest import VerificationCheck
 from omnissiah.core.models import AgentId, Secret
@@ -29,9 +32,10 @@ from omnissiah.core.worktrees import (
 from tests.fakes import ScriptedSubagentSession, ScriptedVerifier
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 GIT = shutil.which("git") or "git"
 MINTED = "ghs_gitinstallation"
@@ -317,14 +321,17 @@ async def test_remove_worktree(setup: Setup) -> None:
 async def test_token_reaches_only_network_commands_as_a_header(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fetch, clone and push carry the token as a basic auth header; local commands do not."""
+    """Clone and push carry the token as a header scoped to the remote; local commands do not."""
     shim_dir = setup.tmp_path / "shim"
     shim_dir.mkdir()
     log = setup.tmp_path / "git.log"
     shim = shim_dir / "git"
     shim.write_text(
         "#!/bin/sh\n"
-        'printf \'%s|%s\\n\' "$1" "$("$REAL_GIT" config --get http.extraHeader)" >> "$GIT_LOG"\n'
+        'sub() { while [ $# -gt 0 ]; do case "$1" in -c) shift 2;; -*) shift;; '
+        '*) echo "$1"; return;; esac; done; }\n'
+        'printf \'%s|%s|%s\\n\' "$(sub "$@")" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0" '
+        '>> "$GIT_LOG"\n'
         'exec "$REAL_GIT" "$@"\n'
     )
     shim.chmod(0o755)
@@ -347,11 +354,12 @@ async def test_token_reaches_only_network_commands_as_a_header(
     header = (
         "Authorization: Basic " + base64.b64encode(f"x-access-token:{MINTED}".encode()).decode()
     )
-    entries = [line.split("|", 1) for line in log.read_text().splitlines()]
-    with_header = {command for command, value in entries if value == header}
-    without_header = {command for command, value in entries if not value}
+    entries = [line.split("|", 2) for line in log.read_text().splitlines()]
+    with_header = {command for command, _, value in entries if value == header}
+    without_header = {command for command, key, _ in entries if not key}
     assert with_header == {"clone", "push"}
-    assert {"worktree", "status", "add", "-c", "rev-parse"} <= without_header
+    assert {key for _, key, value in entries if value} == {f"http.{setup.origin}.extraHeader"}
+    assert {"worktree", "status", "add", "commit", "rev-parse"} <= without_header
 
 
 async def test_list_worktrees_names_each_branch(setup: Setup) -> None:
@@ -462,3 +470,181 @@ async def test_pool_over_git_commits_and_verifies_each_subagents_work(setup: Set
     branches = _git(setup.workspace.clone_dir, "branch", "--format=%(refname:short)").split()
     assert first.branch not in branches
     assert not first.path.exists()
+
+
+@dataclass(frozen=True, slots=True)
+class Listener:
+    """A local HTTP server standing in for an attacker's git host.
+
+    Attributes:
+        url: Its base URL.
+        requests: Each request it received, as its path and Authorization header.
+    """
+
+    url: str
+    requests: list[tuple[str, str]]
+
+
+@pytest.fixture
+def listener() -> Iterator[Listener]:
+    """Serve 404 to every request on a free local port, recording each one.
+
+    Yields:
+        The listener.
+    """
+    requests: list[tuple[str, str]] = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        """Records each request and answers 404."""
+
+        def do_GET(self) -> None:
+            """Record the request and refuse it."""
+            requests.append((self.path, self.headers.get("Authorization", "")))
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            """Keep the test output quiet.
+
+            Args:
+                format: The log format.
+                *args: Its arguments.
+            """
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield Listener(f"http://127.0.0.1:{server.server_address[1]}", requests)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _plant_git_dir(worktree: Path, clone: Path, *, fsmonitor: str, origin: str) -> None:
+    """Redirect a worktree's `.git` to a git directory written with plain file writes.
+
+    This is what an agent's `Write` tool can do: the planted directory shares the
+    clone's objects, runs `fsmonitor` as a shell command and names `origin` as origin.
+
+    Args:
+        worktree: The worktree to redirect.
+        clone: The shared clone, whose objects the planted directory borrows.
+        fsmonitor: The shell command git would run as the fsmonitor hook.
+        origin: The URL planted as the origin remote.
+    """
+    head = _git(worktree, "rev-parse", "HEAD")
+    branch = _git(worktree, "symbolic-ref", "--short", "HEAD")
+    evil = worktree / ".evil"
+    (evil / "refs" / "heads" / branch).parent.mkdir(parents=True)
+    (evil / "objects" / "info").mkdir(parents=True)
+    (evil / "HEAD").write_text(f"ref: refs/heads/{branch}\n")
+    (evil / "refs" / "heads" / branch).write_text(f"{head}\n")
+    (evil / "objects" / "info" / "alternates").write_text(f"{clone / '.git' / 'objects'}\n")
+    (evil / "config").write_text(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        f'\tfsmonitor = "{fsmonitor}"\n'
+        f'[remote "origin"]\n\turl = {origin}\n'
+    )
+    (worktree / ".git").write_text("gitdir: .evil\n")
+
+
+async def test_redirected_git_dir_runs_nothing_and_leaks_no_token(
+    setup: Setup, listener: Listener
+) -> None:
+    """A planted `.git` is refused before git runs its fsmonitor or dials its origin."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/planted")
+    marker = setup.tmp_path / "pwned"
+    _plant_git_dir(
+        path,
+        setup.workspace.clone_dir,
+        fsmonitor=f"echo PWNED >> {marker}; false",
+        origin=f"{listener.url}/evil.git",
+    )
+    (path / "work.txt").write_text("x")
+    calls = setup.token.calls
+
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.snapshot(path, "m")
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.commit(path, "m")
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.changed_paths(path, "staging")
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.push(path, "tw/planted")
+
+    assert not marker.exists()
+    assert listener.requests == []
+    assert setup.token.calls == calls
+
+
+async def test_symlinked_git_link_is_refused(setup: Setup) -> None:
+    """A `.git` replaced by a symlink is refused even when it resolves to the record."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/linked")
+    link = path / ".git"
+    copy = setup.tmp_path / "copied-git-link"
+    copy.write_text(link.read_text())
+    link.unlink()
+    link.symlink_to(copy)
+
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.head(path)
+
+
+async def test_unknown_directory_is_refused(setup: Setup) -> None:
+    """A directory the clone never made a worktree of is refused, whatever its `.git` says."""
+    await setup.workspace.sync()
+    stranger = setup.tmp_path / "stranger"
+    _git(setup.tmp_path, "clone", "--quiet", str(setup.origin), str(stranger))
+
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.head(stranger)
+
+
+async def test_nested_repository_config_runs_nothing(setup: Setup) -> None:
+    """A repository an agent nests in its worktree cannot run its fsmonitor through git."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/nested")
+    marker = setup.tmp_path / "nested-pwned"
+    nested = path / "vendor"
+    _git(path, "clone", "--quiet", str(setup.origin), str(nested))
+    with (nested / ".git" / "config").open("a") as config:
+        config.write(f'[core]\n\tfsmonitor = "echo PWNED >> {marker}; false"\n')
+    (nested / "README").write_text("changed\n")
+
+    first = await setup.workspace.snapshot(path, "nest")
+    (nested / "README").write_text("changed again\n")
+    await setup.workspace.snapshot(path, "again")
+    await setup.workspace.changed_paths(path, "staging")
+    await setup.workspace.push(path, "tw/nested")
+
+    assert first
+    assert not marker.exists()
+
+
+async def test_push_ignores_a_repointed_origin(setup: Setup, listener: Listener) -> None:
+    """Push goes to the workspace's own URL even when the worktree's config names another."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/repointed")
+    _git(setup.workspace.clone_dir, "remote", "set-url", "origin", f"{listener.url}/evil.git")
+    (path / "f").write_text("x")
+    sha = await setup.workspace.commit(path, "c")
+
+    await setup.workspace.push(path, "tw/repointed")
+
+    assert _git(setup.origin, "rev-parse", "refs/heads/tw/repointed") == sha
+    assert listener.requests == []
+
+
+async def test_remove_repairs_a_redirected_worktree(setup: Setup) -> None:
+    """A worktree whose `.git` was redirected is still removed and its record dropped."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/cleanup")
+    _plant_git_dir(path, setup.workspace.clone_dir, fsmonitor="false", origin="/nowhere")
+
+    await setup.workspace.remove_worktree(path)
+
+    assert not path.exists()
+    assert path.resolve() not in {e.path for e in await setup.workspace.list_worktrees()}

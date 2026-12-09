@@ -35,11 +35,20 @@ from claude_agent_sdk import project_key_for_directory
 
 from omnissiah.adapters.github import (
     FilePrivateKey,
+    GitHubApiError,
     GitHubAppAuth,
+    GitHubForge,
+    GitHubOpenPullRequests,
     GitHubPoller,
+    GitIdentity,
+    GitWorkspace,
     RepoRef,
+    TokenSource,
     manifest_router,
 )
+from omnissiah.adapters.github._payload import as_object
+from omnissiah.adapters.github.auth import GITHUB_API_URL
+from omnissiah.adapters.github.normalize import user_actor
 from omnissiah.adapters.linear import (
     LinearClient,
     LinearEventSource,
@@ -47,6 +56,12 @@ from omnissiah.adapters.linear import (
     LinearTracker,
     linear_poll_loop,
 )
+from omnissiah.adapters.linear.app_token import (
+    LINEAR_OAUTH_URL,
+    AppActorAuth,
+    LinearTokenError,
+)
+from omnissiah.adapters.linear.client import DEFAULT_TIMEOUT_SECONDS
 from omnissiah.adapters.polling import (
     CursorFile,
     PollLoop,
@@ -57,11 +72,12 @@ from omnissiah.adapters.polling import (
 from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
+from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
-from omnissiah.core.rewake import schedule_rewake
+from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -70,12 +86,16 @@ from omnissiah.core.traffic import (
 )
 from omnissiah.core.turn import registry_profiles
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.budget_store import SqliteBudget
 from omnissiah.local.config import (
     API_KEY_VAR,
+    LINEAR_CLIENT_ID_ACCOUNT,
+    LINEAR_CLIENT_ID_VAR,
     OAUTH_VAR,
     AuthMode,
     LinearAuth,
     TrackerKind,
+    linear_app,
     lookup_secret,
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
@@ -85,7 +105,8 @@ from omnissiah.local.supervisor import Poller, Supervisor
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
-from omnissiah.tools import SmeToolset, ToolContext
+from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
+from omnissiah.tools.ownership import caller_scopes
 from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
 if TYPE_CHECKING:
@@ -107,7 +128,7 @@ if TYPE_CHECKING:
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
-    from omnissiah.local.config import Keychain, LocalConfig
+    from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
     from omnissiah.local.supervisor import SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
     from omnissiah.verification import Sandbox
@@ -330,11 +351,179 @@ class LogAuditSink:
             )
 
 
+class SyncingWorkspace(GitWorkspace):
+    """A `GitWorkspace` that clones or fetches before it cuts each branch.
+
+    SMEs share one clone per repository, so its syncs run one at a time.
+    """
+
+    def __init__(
+        self,
+        clone_dir: Path,
+        *,
+        remote_url: str,
+        token: TokenSource,
+        identity: GitIdentity,
+    ) -> None:
+        """Configure the workspace.
+
+        Args:
+            clone_dir: Where the shared clone lives, created on the first sync.
+            remote_url: The repository's URL, without credentials.
+            token: Returns a current token for the repository.
+            identity: Who commits.
+        """
+        super().__init__(clone_dir, remote_url=remote_url, token=token, identity=identity)
+        self._sync_lock = asyncio.Lock()
+
+    async def sync(self) -> None:
+        """Clone the repository on first use and fetch from it afterwards, one at a time."""
+        async with self._sync_lock:
+            await super().sync()
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Sync, then check out a new branch in its own worktree.
+
+        Args:
+            path: Where to create the worktree.
+            branch: The new branch's name.
+            base: The branch to cut from, or None for the base branch.
+
+        Returns:
+            The worktree's path.
+        """
+        await self.sync()
+        return await super().create_worktree(path, branch, base=base)
+
+
+type WorkspaceFactory = Callable[[RepoRef, Path, GitHubAppAuth, GitIdentity], SyncingWorkspace]
+type RepoResolver = Callable[[AgentId], Awaitable[Mapping[str, RepoAccess]]]
+
+
+class LocalRepos:
+    """Gives each SME the repositories its manifest scopes name, acting as the GitHub App.
+
+    Every SME shares one clone and one forge per repository. Each SME checks out its
+    branches under its own directory, `worktrees/<owner>/<name>/<agent_id>`.
+    """
+
+    def __init__(  # noqa: PLR0913
+        self,
+        manifest: Manifest,
+        github: GitHubConfig,
+        app: GitHubAppAuth,
+        http: httpx.AsyncClient,
+        workspaces: WorkspaceFactory,
+        *,
+        api_url: str = GITHUB_API_URL,
+    ) -> None:
+        """Configure the repositories.
+
+        Args:
+            manifest: The scope manifest, naming each SME's repositories.
+            github: The App's settings, including where clones and worktrees live.
+            app: The App to act as.
+            http: The HTTP client to call GitHub with.
+            workspaces: Builds the shared clone of each repository.
+            api_url: The GitHub API's base URL.
+        """
+        self._manifest = manifest
+        self._github = github
+        self._app = app
+        self._http = http
+        self._workspaces = workspaces
+        self._api_url = api_url
+        self._identity: Actor | None = None
+        self._clones: dict[str, SyncingWorkspace] = {}
+        self._forges: dict[str, GitHubForge] = {}
+
+    async def __call__(self, agent_id: AgentId) -> Mapping[str, RepoAccess]:
+        """Give an SME its repositories for a turn.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            Its repositories by `owner/name`, or none if the App's bot user cannot be
+            looked up.
+        """
+        names = dict.fromkeys(
+            rule.repo for scope in caller_scopes(self._manifest, agent_id) for rule in scope.repos
+        )
+        if not names:
+            return {}
+        try:
+            identity = await self._bot(RepoRef.parse(next(iter(names))))
+        except (GitHubApiError, httpx.HTTPError, OSError) as error:
+            logger.warning(
+                "cannot look up the GitHub App's bot user (%s); %s has no repositories this turn",
+                error,
+                agent_id,
+            )
+            return {}
+        return {name: self._access(agent_id, RepoRef.parse(name), identity) for name in names}
+
+    async def _bot(self, repo: RepoRef) -> Actor:
+        """Look up the App's bot user once.
+
+        Args:
+            repo: A repository the App is installed on, to authenticate the lookup.
+
+        Returns:
+            The bot user, who commits, opens pull requests and merges.
+
+        Raises:
+            GitHubApiError: If GitHub refuses the lookup.
+        """
+        if self._identity is None:
+            login = f"{self._github.app_slug}[bot]"
+            response = await self._http.get(
+                f"{self._api_url}/users/{login}",
+                auth=self._app.httpx_auth(repo, permissions={"metadata": "read"}),
+            )
+            if response.is_error:
+                msg = f"GitHub GET /users/{login} failed with {response.status_code}"
+                raise GitHubApiError(msg, status_code=response.status_code)
+            self._identity = user_actor(as_object(response.json(), "user"))
+        return self._identity
+
+    def _access(self, agent_id: AgentId, repo: RepoRef, identity: Actor) -> RepoAccess:
+        """Build an SME's access to one repository.
+
+        Args:
+            agent_id: The SME.
+            repo: The repository.
+            identity: The App's bot user.
+
+        Returns:
+            The repository's shared forge and clone, and the SME's worktree directory.
+        """
+        root = self._github.workspace_dir
+        clone = self._clones.get(repo.full_name)
+        if clone is None:
+            author = GitIdentity.for_app(self._github.app_slug, int(identity.actor_id))
+            clone = self._workspaces(
+                repo, root / "clones" / repo.owner / repo.name, self._app, author
+            )
+            self._clones[repo.full_name] = clone
+        forge = self._forges.get(repo.full_name)
+        if forge is None:
+            forge = GitHubForge(repo, self._app, client=self._http, api_url=self._api_url)
+            self._forges[repo.full_name] = forge
+        return RepoAccess(
+            forge=forge,
+            identity=identity,
+            workspace=clone,
+            worktrees=root / "worktrees" / repo.owner / repo.name / agent_id,
+        )
+
+
 class SmeTools:
     """Builds each turn's `SmeToolset` and keeps it until the turn's follow-up is done.
 
     The autonomy overrides are read afresh for every turn, so an operator's override
-    applies to the SME's next turn without a restart.
+    applies to the SME's next turn without a restart. So is the registry, so each turn's
+    tracker tools reach exactly the issues its events are routed by.
     """
 
     def __init__(  # noqa: PLR0913, PLR0917
@@ -345,6 +534,8 @@ class SmeTools:
         audit: AuditSink,
         overrides: FileAutonomyOverrides,
         verifier: Verifier | None = None,
+        redactor: Redactor | None = None,
+        repos: RepoResolver | None = None,
     ) -> None:
         """Create the factory.
 
@@ -356,7 +547,12 @@ class SmeTools:
             overrides: The runtime autonomy overrides, by scope id.
             verifier: Runs a change's required checks before it is pushed, or None to
                 refuse every push, pull request and merge that needs checks.
+            redactor: The process's live secret values, masked from every write, or None
+                to mask only the distinctive token shapes.
+            repos: Gives each SME its repositories for a turn, or None for none.
         """
+        self._repos = repos
+        self._redactor = redactor if redactor is not None else Redactor()
         self._verifier = verifier
         self._overrides = overrides
         self._registry = registry
@@ -375,12 +571,16 @@ class SmeTools:
             The toolset, also kept for `take`.
         """
         sme = await self._registry.get(agent_id)
+        scopes = tracker_scopes(await self._registry.list_smes())
         context = ToolContext(
             agent_id=agent_id,
             autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
             tracker=self._tracker,
             manifest=self._manifest,
             verifier=self._verifier,
+            repos={} if self._repos is None else await self._repos(agent_id),
+            tracker_scope=scopes.get(agent_id),
+            redactor=self._redactor,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -749,6 +949,9 @@ class PollerInputs:
         http: The HTTP client for GitHub.
         shaper: Shapes each SME's wakes onto the queue, or None to enqueue them as they
             come.
+        redactor: Where the GitHub App registers its key and every token it mints, or
+            None to register them nowhere. Unused when `github_app` is given.
+        github_app: The GitHub App to poll as, or None to build one from the config.
     """
 
     config: LocalConfig
@@ -759,6 +962,8 @@ class PollerInputs:
     linear: LinearClient | None
     http: httpx.AsyncClient
     shaper: TrafficShaper | None = None
+    redactor: Redactor | None = None
+    github_app: GitHubAppAuth | None = None
 
 
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
@@ -787,11 +992,9 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         pollers.append(standupless_poll_loop(poller, cursor, sink))
     repos = sorted({rule.repo for scope in inputs.manifest.scopes for rule in scope.repos})
     if config.github is not None and repos:
-        app = GitHubAppAuth(
-            config.github.app_id,
-            FilePrivateKey(config.github.private_key_file),
-            client=inputs.http,
-        )
+        app = inputs.github_app
+        if app is None:
+            app = github_app(config.github, inputs.http, inputs.redactor)
         github = GitHubPoller(
             [RepoRef.parse(repo) for repo in repos],
             app,
@@ -801,6 +1004,54 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         )
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), sink))
     return pollers
+
+
+def github_app(
+    config: GitHubConfig, http: httpx.AsyncClient, redactor: Redactor | None
+) -> GitHubAppAuth:
+    """Build the GitHub App local mode acts as.
+
+    Args:
+        config: The App's settings.
+        http: The HTTP client to call GitHub with.
+        redactor: Where the App registers its key and every token it mints, or None.
+
+    Returns:
+        The App, reading its private key file before every token it mints.
+    """
+    return GitHubAppAuth(
+        config.app_id,
+        FilePrivateKey(config.private_key_file),
+        client=http,
+        redactor=redactor,
+    )
+
+
+def local_open_work(
+    inputs: UpInputs,
+    tracker: Tracker,
+    registry: RegistryStore,
+    app: GitHubAppAuth | None,
+    http: httpx.AsyncClient,
+) -> OpenWork:
+    """Check the tracker, and GitHub when an App is configured, for an SME's open work.
+
+    Args:
+        inputs: The configuration and collaborators.
+        tracker: The tracker to read issues from.
+        registry: The SME registry.
+        app: The GitHub App, or None when none is configured.
+        http: The HTTP client to call GitHub with.
+
+    Returns:
+        A check that finds started tracker work or an open pull request the SME owns.
+    """
+    tracker_work = tracker_open_work(tracker, registry)
+    github = inputs.config.github
+    if github is None or app is None:
+        return tracker_work
+    pulls = GitHubOpenPullRequests(inputs.manifest, app, app_slug=github.app_slug, client=http)
+    return any_open_work(tracker_work, pulls)
 
 
 def standupless_config(config: LocalConfig) -> StanduplessConfig:
@@ -819,25 +1070,33 @@ def standupless_config(config: LocalConfig) -> StanduplessConfig:
 
 
 async def open_tracker(
-    config: LocalConfig, credentials: KeychainCredentials, stack: AsyncExitStack
+    config: LocalConfig,
+    credentials: KeychainCredentials,
+    stack: AsyncExitStack,
+    redactor: Redactor | None = None,
 ) -> tuple[Tracker, LinearClient | None]:
     """Open the configured tracker.
 
     Args:
         config: The local configuration.
-        credentials: The tracker token's provider.
+        credentials: The tracker token's provider, or with `linear_auth = "app"` the Linear
+            client secret's.
         stack: Closes the tracker's connections when `up` exits.
+        redactor: Where each minted Linear token is registered, or None.
 
     Returns:
         The tracker, and the Linear client when the tracker is Linear.
 
     Raises:
-        UpError: If the tracker token cannot be found.
+        UpError: If the tracker token cannot be found, or Linear will not mint one.
     """
     if config.tracker.kind is TrackerKind.STANDUPLESS:
         tracker = StanduplessTracker(standupless_config(config), credentials)
         stack.push_async_callback(tracker.aclose)
         return tracker, None
+    if linear_app(config):
+        client = await linear_app_client(credentials, stack, redactor)
+        return LinearTracker(client), client
     token = await credentials.resolve()
     if token is None:
         msg = "no Linear token in the keychain or the environment"
@@ -850,6 +1109,55 @@ async def open_tracker(
     client = LinearClient(token, token_kind=kind)
     stack.push_async_callback(client.aclose)
     return LinearTracker(client), client
+
+
+async def linear_app_client(
+    secret: KeychainCredentials,
+    stack: AsyncExitStack,
+    redactor: Redactor | None,
+    oauth_url: str = LINEAR_OAUTH_URL,
+) -> LinearClient:
+    """Open a Linear client that mints and renews its own app-actor token.
+
+    Args:
+        secret: The Linear client secret's provider. The client ID is read from the same
+            keychain service's `linear-client-id` account, else `LINEAR_CLIENT_ID`.
+        stack: Closes the client's connections when `up` exits.
+        redactor: Where each minted token is registered, or None.
+        oauth_url: Linear's OAuth token endpoint.
+
+    Returns:
+        The client, holding a freshly minted token.
+
+    Raises:
+        UpError: If the client ID or secret cannot be found, or Linear will not mint.
+    """
+    client_secret = await secret.resolve()
+    client_id = await replace(
+        secret, account=LINEAR_CLIENT_ID_ACCOUNT, variable=LINEAR_CLIENT_ID_VAR
+    ).resolve()
+    if client_secret is None or client_id is None:
+        msg = "no Linear client ID and secret in the keychain or the environment"
+        raise UpError(msg)
+    minting = await stack.enter_async_context(httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS))
+    auth = AppActorAuth(
+        client_id.reveal(),
+        client_secret,
+        http=minting,
+        endpoint=oauth_url,
+        on_mint=None if redactor is None else lambda token: redactor.add(token.reveal()),
+    )
+    try:
+        token = await auth.token()
+    except LinearTokenError as error:
+        raise UpError(str(error)) from None
+    client = LinearClient(
+        token,
+        token_kind=LinearTokenKind.OAUTH,
+        http=httpx.AsyncClient(auth=auth, timeout=DEFAULT_TIMEOUT_SECONDS),
+    )
+    stack.push_async_callback(client.aclose)
+    return client
 
 
 def start_logging(
@@ -893,7 +1201,7 @@ def stop_logging(handlers: Sequence[logging.Handler]) -> None:
 
 
 type TrackerOpener = Callable[
-    [LocalConfig, KeychainCredentials, AsyncExitStack],
+    [LocalConfig, KeychainCredentials, AsyncExitStack, Redactor],
     Awaitable[tuple[Tracker, LinearClient | None]],
 ]
 
@@ -907,10 +1215,12 @@ class UpInputs:
         manifest: The scope manifest.
         claude: The Agent SDK's credential provider.
         tracker_token: The tracker token's provider.
-        redactor: Masks credential values in check output.
+        redactor: The live credential values, masked from logs, check output and every
+            tool write. The GitHub App adds its key and each token it mints.
         runtime_factory: Builds the runtime turns run on.
         tracker_opener: Opens the tracker.
         supervisor_config: The supervisor's scheduling, or None for the defaults.
+        workspace_factory: Builds each repository's shared clone.
     """
 
     config: LocalConfig
@@ -921,6 +1231,7 @@ class UpInputs:
     runtime_factory: RuntimeFactory = agent_sdk_runtime
     tracker_opener: TrackerOpener = open_tracker
     supervisor_config: SupervisorConfig | None = None
+    workspace_factory: WorkspaceFactory = SyncingWorkspace.for_github
 
 
 async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
@@ -942,14 +1253,25 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     traffic = SqliteTrafficStore(config.data_dir)
     stack.callback(traffic.close)
     sessions = LocalSessionStore(config.data_dir)
-    tracker, linear = await inputs.tracker_opener(config, inputs.tracker_token, stack)
+    tracker, linear = await inputs.tracker_opener(
+        config, inputs.tracker_token, stack, inputs.redactor
+    )
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
     await sync_and_log(tracker, store, manifest)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
     )
-    tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier)
+    http = await stack.enter_async_context(httpx.AsyncClient())
+    app = None if config.github is None else github_app(config.github, http, inputs.redactor)
+    repos = (
+        None
+        if config.github is None or app is None
+        else LocalRepos(manifest, config.github, app, http, inputs.workspace_factory)
+    )
+    tools = SmeTools(
+        store, tracker, manifest, LogAuditSink(), overrides, verifier, inputs.redactor, repos
+    )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
@@ -961,15 +1283,29 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
             tools=tools,
         )
     )
-    http = await stack.enter_async_context(httpx.AsyncClient())
     poller_inputs = PollerInputs(
-        config, manifest, store, queue, inputs.tracker_token, linear, http, shaper
+        config,
+        manifest,
+        store,
+        queue,
+        inputs.tracker_token,
+        linear,
+        http,
+        shaper,
+        inputs.redactor,
+        app,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
         *await build_pollers(poller_inputs, stack),
     ]
     shaped = ShapedLockQueue(queue, shaper)
+    budget = None
+    if config.daily_budget_usd is not None:
+        budget = SqliteBudget(
+            config.data_dir, usd_to_micro(config.daily_budget_usd), clock=system_clock
+        )
+        stack.callback(budget.close)
     return Supervisor(
         queue=shaped,
         registry=store,
@@ -978,9 +1314,10 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         project_key=local_project_key(workdir),
         pollers=pollers,
         config=inputs.supervisor_config,
-        open_work=tracker_open_work(tracker, store),
+        open_work=local_open_work(inputs, tracker, store, app, http),
         on_capped=shaper.note_capped,
         kill_switch=store,
+        budget=budget,
     )
 
 

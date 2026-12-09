@@ -18,8 +18,10 @@ from omnissiah.adapters.github.git import (
     GitWorkspace,
     NothingToCommitError,
     TokenSource,
+    UntrustedWorktreeError,
 )
 from omnissiah.adapters.github.normalize import ChangeKind, GitHubChange, change_events
+from omnissiah.adapters.github.open_work import GitHubOpenPullRequests
 from omnissiah.adapters.github.poller import GitHubPoller, PollPolicy, Router, manifest_router
 
 __all__ = [
@@ -32,6 +34,7 @@ __all__ = [
     "GitHubAuthError",
     "GitHubChange",
     "GitHubForge",
+    "GitHubOpenPullRequests",
     "GitHubPoller",
     "GitIdentity",
     "GitWorkspace",
@@ -44,6 +47,7 @@ __all__ = [
     "ReviewEvent",
     "Router",
     "TokenSource",
+    "UntrustedWorktreeError",
     "change_events",
     "manifest_router",
 ]

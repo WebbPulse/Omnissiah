@@ -9,7 +9,9 @@ from omnissiah.adapters.linear.parse import (
     connection_nodes,
     field_bool,
     field_datetime,
+    field_id,
     field_object,
+    field_optional_id,
     field_optional_object,
     field_optional_str,
     field_str,
@@ -69,7 +71,7 @@ def actor_from_node(node: Mapping[str, object]) -> Actor:
         The actor, an app if the user is an app user.
     """
     return Actor(
-        actor_id=field_str(node, "id"),
+        actor_id=field_id(node, "id"),
         name=field_str(node, "displayName"),
         kind=ActorKind.APP if field_bool(node, "app") else ActorKind.HUMAN,
     )
@@ -102,7 +104,7 @@ def issue_from_node(node: Mapping[str, object]) -> Issue:
     project = field_optional_object(node, "project")
     parent = field_optional_object(node, "parent")
     return Issue(
-        key=IssueKey(field_str(node, "identifier")),
+        key=IssueKey(field_id(node, "identifier")),
         title=field_str(node, "title"),
         status=Status(
             name=field_str(state, "name"), category=state_category(field_str(state, "type"))
@@ -112,8 +114,8 @@ def issue_from_node(node: Mapping[str, object]) -> Issue:
         assignee=optional_actor(node, "assignee"),
         delegate=optional_actor(node, "delegate"),
         labels=tuple(field_str(label, "name") for label in connection_nodes(node, "labels")),
-        project_id=None if project is None else field_str(project, "id"),
-        parent=None if parent is None else IssueKey(field_str(parent, "identifier")),
+        project_id=None if project is None else field_id(project, "id"),
+        parent=None if parent is None else IssueKey(field_id(parent, "identifier")),
     )
 
 
@@ -163,10 +165,10 @@ def comment_author(node: Mapping[str, object]) -> Actor:
     bot = field_optional_object(node, "botActor")
     if bot is not None:
         name = field_optional_str(bot, "name") or "bot"
-        return Actor(actor_id=field_optional_str(bot, "id") or name, name=name, kind=ActorKind.APP)
+        return Actor(actor_id=field_optional_id(bot, "id") or name, name=name, kind=ActorKind.APP)
     external = field_optional_object(node, "externalUser")
     if external is not None:
-        return Actor(actor_id=field_str(external, "id"), name=field_str(external, "displayName"))
+        return Actor(actor_id=field_id(external, "id"), name=field_str(external, "displayName"))
     return Actor(actor_id="unknown", name="unknown")
 
 
@@ -182,10 +184,10 @@ def comment_from_node(key: IssueKey, node: Mapping[str, object]) -> Comment:
     """
     parent = field_optional_object(node, "parent")
     return Comment(
-        comment_id=field_str(node, "id"),
+        comment_id=field_id(node, "id"),
         issue=key,
         author=comment_author(node),
         body=field_str(node, "body"),
         created_at=field_datetime(node, "createdAt"),
-        parent_id=None if parent is None else field_str(parent, "id"),
+        parent_id=None if parent is None else field_id(parent, "id"),
     )

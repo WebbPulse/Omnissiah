@@ -1,5 +1,8 @@
 """The GitHub `Forge`: one repository's pull requests, reviews and checks over the REST API.
 
+Taking a pull request out of draft has no REST endpoint, so `mark_ready_for_review` alone
+uses the GraphQL API, under the same token.
+
 Every request carries an installation token scoped to the forge's one repository, minted by
 `GitHubAppAuth`, so the forge acts as the App and can touch nothing else. A pull request
 whose head lives in another repository, or in a deleted one, is a fork, and `merge` refuses
@@ -18,6 +21,7 @@ from omnissiah.adapters.github._payload import (
     as_object,
     get_bool,
     get_datetime,
+    get_id,
     get_int,
     get_object,
     get_optional_object,
@@ -26,11 +30,13 @@ from omnissiah.adapters.github._payload import (
 )
 from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION
 from omnissiah.core.models import (
+    MERGEABLE_STATES,
     Actor,
     ActorKind,
     CheckConclusion,
     CheckRun,
     CheckStatus,
+    MergeState,
     PullRequest,
     PullRequestState,
     Review,
@@ -42,12 +48,23 @@ if TYPE_CHECKING:
 
     import httpx
 
-    from omnissiah.adapters.github.auth import GitHubAppAuth, RepoRef
+    from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
     from omnissiah.core.models import MergeMethod, PullRequestDraft
 
 type ReviewEvent = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
 PAGE_SIZE = 100
+
+FORGE_PERMISSIONS: Mapping[str, PermissionLevel] = {
+    "pull_requests": "write",
+    "contents": "write",
+    "checks": "read",
+}
+
+_MARK_READY_MUTATION = (
+    "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+    "{ pullRequest { isDraft } } }"
+)
 
 _REVIEW_STATES = {
     "APPROVED": ReviewState.APPROVED,
@@ -67,7 +84,7 @@ def _actor(payload: Mapping[str, object]) -> Actor:
         The actor, an app when GitHub marks it as a bot.
     """
     kind = ActorKind.APP if payload.get("type") == "Bot" else ActorKind.HUMAN
-    return Actor(str(get_int(payload, "id")), get_str(payload, "login"), kind)
+    return Actor(str(get_int(payload, "id")), get_id(payload, "login"), kind)
 
 
 def _pull_request(payload: Mapping[str, object]) -> PullRequest:
@@ -82,6 +99,7 @@ def _pull_request(payload: Mapping[str, object]) -> PullRequest:
     head = get_object(payload, "head")
     base = get_object(payload, "base")
     head_repo = get_optional_object(head, "repo")
+    reported = get_optional_str(payload, "mergeable_state")
     if get_optional_str(payload, "merged_at") is not None:
         state = PullRequestState.MERGED
     elif get_str(payload, "state") == "closed":
@@ -100,7 +118,23 @@ def _pull_request(payload: Mapping[str, object]) -> PullRequest:
         author=_actor(get_object(payload, "user")),
         state=state,
         draft=get_bool(payload, "draft", default=False),
+        merge_state=None if reported is None else _merge_state(reported),
     )
+
+
+def _merge_state(value: str) -> MergeState:
+    """Read GitHub's `mergeable_state`.
+
+    Args:
+        value: The reported state.
+
+    Returns:
+        The state, or `MergeState.UNKNOWN` for one GitHub added after this was written.
+    """
+    try:
+        return MergeState(value)
+    except ValueError:
+        return MergeState.UNKNOWN
 
 
 def _review(payload: Mapping[str, object]) -> Review | None:
@@ -182,7 +216,7 @@ class GitHubForge:
             api_url: The GitHub REST API root, for GitHub Enterprise Server.
         """
         self.repo = repo
-        self._auth = app.httpx_auth(repo)
+        self._auth = app.httpx_auth(repo, permissions=FORGE_PERMISSIONS)
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._base = f"{self._api_root}repos/{repo.owner}/{repo.name}"
@@ -385,11 +419,60 @@ class GitHubForge:
             missing=f"pull request {number}",
         )
 
+    async def mark_ready_for_review(self, number: int) -> PullRequest:
+        """Take a draft pull request out of draft, with GraphQL's `markPullRequestReadyForReview`.
+
+        REST cannot clear the draft flag, so this mutation runs on the GraphQL API under
+        the same repository-scoped installation token. A pull request that is already
+        ready is returned as it is.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request as GitHub reports it afterwards.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+            GitHubApiError: If GitHub refuses the mutation or leaves it a draft.
+        """
+        response = await self._request("GET", f"/pulls/{number}", missing=f"pull request {number}")
+        payload = as_object(response.json(), "pull request")
+        pull_request = _pull_request(payload)
+        if pull_request.is_fork:
+            msg = f"refusing to mark pull request {number} from a fork ready"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request {number} is {pull_request.state}, not open"
+            raise ValueError(msg)
+        if not pull_request.draft:
+            return pull_request
+        result = await self._request(
+            "POST",
+            f"{self._api_root}graphql",
+            json={
+                "query": _MARK_READY_MUTATION,
+                "variables": {"id": get_id(payload, "node_id")},
+            },
+        )
+        _raise_for_graphql_errors(result, f"marking pull request {number} ready")
+        data = get_object(as_object(result.json(), "GraphQL result"), "data")
+        marked = get_object(get_object(data, "markPullRequestReadyForReview"), "pullRequest")
+        if get_bool(marked, "isDraft", default=True):
+            msg = f"GitHub left pull request {number} a draft"
+            raise GitHubApiError(msg, status_code=result.status_code)
+        return await self.get_pull_request(number)
+
     async def merge(self, number: int, *, method: MergeMethod, expected_head_sha: str) -> None:
         """Merge a pull request, but only at the commit that was reviewed.
 
         GitHub receives `expected_head_sha` as the merge's required head, so a push that
-        lands between this check and the merge still fails the merge.
+        lands between this check and the merge still fails the merge. GitHub's own
+        mergeability is authoritative: a pull request it does not report as mergeable,
+        including one whose mergeability it has not computed yet, is not merged. The
+        merge never asks to bypass a ruleset or branch protection.
 
         Args:
             number: The pull request number.
@@ -399,8 +482,8 @@ class GitHubForge:
         Raises:
             KeyError: If the repository has no such pull request.
             PermissionError: If the pull request comes from a fork.
-            ValueError: If the pull request is not open, or its head is no longer
-                `expected_head_sha`.
+            ValueError: If the pull request is not open, its head is no longer
+                `expected_head_sha`, or GitHub does not report it as mergeable.
             GitHubApiError: If GitHub refuses the merge, such as for branch protection.
         """
         pull_request = await self.get_pull_request(number)
@@ -412,6 +495,9 @@ class GitHubForge:
             raise ValueError(msg)
         if pull_request.head_sha != expected_head_sha:
             msg = f"pull request {number} head moved since review"
+            raise ValueError(msg)
+        if pull_request.merge_state not in MERGEABLE_STATES:
+            msg = f"GitHub reports pull request {number} as {pull_request.merge_state}"
             raise ValueError(msg)
         response = await self._send(
             "PUT",
@@ -533,6 +619,27 @@ class GitHubForge:
             next_path = response.links.get("next", {}).get("url")
             next_params = None
         return items
+
+
+def _raise_for_graphql_errors(response: httpx.Response, what: str) -> None:
+    """Fail when a GraphQL response reports errors, which GitHub sends with a 200.
+
+    Args:
+        response: The response.
+        what: The operation, for the error message.
+
+    Raises:
+        GitHubApiError: If the response carries any error.
+    """
+    errors = as_object(response.json(), "GraphQL result").get("errors")
+    if not errors:
+        return
+    messages = [
+        get_optional_str(as_object(error, "GraphQL error"), "message") or "unknown error"
+        for error in as_list(errors, "GraphQL errors")
+    ]
+    msg = f"GitHub {what} failed: {'; '.join(messages)}"
+    raise GitHubApiError(msg, status_code=response.status_code)
 
 
 def _raise_for_status(response: httpx.Response, what: str) -> None:

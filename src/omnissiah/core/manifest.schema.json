@@ -47,7 +47,8 @@
         "autonomy": { "$ref": "#/$defs/autonomy" },
         "model": { "$ref": "#/$defs/model" },
         "traffic": { "$ref": "#/$defs/traffic" },
-        "turn_limits": { "$ref": "#/$defs/turnLimits" }
+        "turn_limits": { "$ref": "#/$defs/turnLimits" },
+        "qa_charter": { "$ref": "#/$defs/qaCharter" }
       }
     },
     "scopeId": {
@@ -182,6 +183,155 @@
           "minimum": 0,
           "maximum": 604800,
           "default": 600
+        }
+      }
+    },
+    "qaCharter": {
+      "title": "QA charter",
+      "description": "Opts the scope into exploratory QA: where a session may go, as which test accounts, what it may and must never do, and its budget. The target URL's host must be on the allow list.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_url", "allowed_hosts", "allowed_actions", "budget"],
+      "properties": {
+        "target_url": {
+          "description": "The absolute http or https URL every session starts at.",
+          "type": "string",
+          "minLength": 1
+        },
+        "allowed_hosts": {
+          "description": "Every host a session may load, including each auth-gate host the target redirects through. Anything else is refused. '*.example.com' allows every subdomain of example.com, but not example.com itself.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/qaHost" }
+        },
+        "accounts": {
+          "description": "The test accounts a session may log in as. Names must be unique.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/qaAccount" }
+        },
+        "allowed_actions": {
+          "description": "The browser actions a session may take.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["navigate", "snapshot", "screenshot", "click", "fill", "login"] }
+        },
+        "forbidden": {
+          "description": "Actions the agent must never take, on top of the built-in delete-account, payment and real-email entries. An entry with a built-in id replaces it. Ids must be unique.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/qaForbidden" }
+        },
+        "focus": {
+          "description": "The product areas to explore first.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "budget": { "$ref": "#/$defs/qaBudget" }
+      }
+    },
+    "qaHost": {
+      "title": "host name",
+      "description": "A lower-case host name, optionally prefixed with '*.' to allow its subdomains.",
+      "type": "string",
+      "pattern": "^(?:\\*\\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$"
+    },
+    "qaSlug": {
+      "title": "slug",
+      "description": "A lower-case slug.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "qaAccount": {
+      "title": "test account",
+      "description": "A dedicated test account, named by a reference into a secret store. Never put a credential here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "secret"],
+      "properties": {
+        "name": { "$ref": "#/$defs/qaSlug" },
+        "description": { "type": "string" },
+        "secret": {
+          "title": "secret reference",
+          "description": "Where the runner reads the account's credentials: an AWS Secrets Manager secret name or ARN, an environment variable name for local mode, or, for ephemeral-identity, the KMS key id, ARN or alias the runner signs with to create a throwaway user per session.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["store", "id"],
+          "properties": {
+            "store": { "enum": ["aws-secrets-manager", "environment", "ephemeral-identity"] },
+            "id": { "type": "string", "minLength": 1 }
+          },
+          "if": { "properties": { "store": { "const": "environment" } } },
+          "then": {
+            "properties": {
+              "id": { "title": "environment variable name", "pattern": "^[A-Z_][A-Z0-9_]*$" }
+            }
+          },
+          "else": {
+            "properties": {
+              "id": {
+                "title": "secret name or ARN",
+                "pattern": "^[A-Za-z0-9/_+=.@:-]{1,2048}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "qaForbidden": {
+      "title": "forbidden action",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description"],
+      "properties": {
+        "id": { "$ref": "#/$defs/qaSlug" },
+        "description": {
+          "description": "What the agent must never do, in words the model is given.",
+          "type": "string",
+          "minLength": 1
+        },
+        "paths": {
+          "description": "URL path globs the runner refuses to load on any allowed host. '*' and '?' match within one segment, and a '**' segment matches zero or more whole segments, so '/billing/**' does not match '/billing' itself.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "title": "URL path glob",
+            "type": "string",
+            "pattern": "^/(?:[^/\\\\]+(?:/[^/\\\\]+)*)?$"
+          }
+        }
+      }
+    },
+    "qaBudget": {
+      "title": "QA budget",
+      "description": "Hard caps on each exploratory session; the runner stops a session that reaches one.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_tokens", "max_minutes", "max_pages"],
+      "properties": {
+        "max_tokens": {
+          "description": "The most model tokens, input and output together.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000000
+        },
+        "max_minutes": {
+          "description": "The longest a session may run, in minutes.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "max_pages": {
+          "description": "The most page navigations.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        },
+        "max_budget_usd": {
+          "description": "The most a session may spend, in US dollars. Must not exceed the scope's turn_limits.max_budget_usd, which is the default.",
+          "type": "number",
+          "exclusiveMinimum": 0
         }
       }
     },

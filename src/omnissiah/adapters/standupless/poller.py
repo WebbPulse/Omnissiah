@@ -8,9 +8,9 @@ identifiers alone, so a later webhook path produces the same keys:
 - `issue_entered_scope` when an open issue newly falls inside an agent's scope: it was
   created there, moved there by a team, project or label change, or reopened. Keyed by
   issue key, agent ID and the issue's `updated_at`.
-- `signoff_requested`, `advice_requested`, `mention` or `comment` for a new comment, as
-  `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
-  own comments are dropped, except requests, which one SME posts for another.
+- `mention` or `comment` for a new comment, as `omnissiah.core.events.comment_reason`
+  classifies it, keyed by comment ID. Omnissiah's own comments are dropped. Sign-off and
+  advice requests never come from comment text; the SME tools deliver them as events.
 
 Every agent whose scope holds the issue gets its own copy of the event.
 
@@ -45,6 +45,7 @@ from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
     flag,
+    identifier,
     objects,
     optional_string,
     string,
@@ -208,7 +209,7 @@ class StanduplessPoller:
 
         events: list[_Pending | None] = []
         for row in rows:
-            issue_id = string(row, "id")
+            issue_id = identifier(row, "id")
             issue = await self._tracker.issue_from_wire(row)
             agents = _agents_holding(issue, scopes)
             if not agents:
@@ -385,7 +386,7 @@ def _comment_events(
         me: The actor Omnissiah acts as.
 
     Returns:
-        The change, or None for Omnissiah's own comment that is not a request.
+        The change, or None for Omnissiah's own comment.
     """
     comment, row = found
     reason = comment_reason(comment, strings(row, "mentions"), me)
@@ -622,7 +623,7 @@ def _decode_state(cursor: str) -> _State:
             for issue_id, raw in _object(body.get("issues"), "issues").items()
         }
         return _State(_text(body.get("synced_at"), "synced_at"), scopes, issues)
-    except (ValueError, TypeError) as error:
+    except (ValueError, TypeError, OverflowError) as error:
         if isinstance(error, CursorError):
             raise
         msg = "cursor is malformed"

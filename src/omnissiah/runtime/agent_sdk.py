@@ -221,7 +221,8 @@ def permission_check(guard: BuiltinGuard) -> CanUseTool:
         guard: The guard that decides and audits each call.
 
     Returns:
-        A callback that allows what the guard allows and denies the rest with its reason.
+        A callback that allows what the guard allows, scoped by its policy, and denies
+        the rest with its reason.
     """
 
     async def can_use_tool(
@@ -235,11 +236,12 @@ def permission_check(guard: BuiltinGuard) -> CanUseTool:
             _context: The CLI's suggestions, unused.
 
         Returns:
-            Allow, or deny with the reason.
+            Allow, with the input rewritten where the policy scopes it, or deny with
+            the reason.
         """
         reason = await guard.check(tool, arguments)
         if reason is None:
-            return PermissionResultAllow()
+            return PermissionResultAllow(updated_input=guard.policy.scoped_input(tool, arguments))
         return PermissionResultDeny(message=f"denied: {reason}")
 
     return can_use_tool
@@ -435,7 +437,21 @@ class _TurnState:
             cost_micro_usd=cost,
             rate_limit=rate_limit,
             notes=tuple(self.notes),
+            summary=self._summary(outcome),
         )
+
+    def _summary(self, outcome: TurnOutcome) -> str | None:
+        """Take the model's final message as the turn's summary.
+
+        Args:
+            outcome: How the turn ended.
+
+        Returns:
+            The result message's text for a completed turn, or None.
+        """
+        if outcome is not TurnOutcome.COMPLETED or self.result is None:
+            return None
+        return (self.result.result or "").strip() or None
 
 
 class AgentSdkRuntime:

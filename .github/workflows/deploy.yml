@@ -1,0 +1,50 @@
+name: deploy
+
+on:
+  push:
+    branches: [staging, main]
+
+permissions: {}
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy
+    if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Assume the deploy role
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: omnissiah-deploy-${{ github.run_id }}
+      - name: Verify the assumed identity
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          arn="$(aws sts get-caller-identity --query Arn --output text)"
+          role_name="${DEPLOY_ROLE_ARN##*/}"
+          if [ "${account}" != "${EXPECTED_ACCOUNT_ID}" ]; then
+            echo "::error::Assumed account ${account} does not match AWS_ACCOUNT_ID ${EXPECTED_ACCOUNT_ID}"
+            exit 1
+          fi
+          case "${arn}" in
+            "arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/${role_name}/"*) ;;
+            *)
+              echo "::error::Caller ${arn%/*} is not the deploy role ${role_name}"
+              exit 1
+              ;;
+          esac
+          echo "Assumed role ${role_name} in account ${account}"

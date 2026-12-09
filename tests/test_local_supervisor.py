@@ -45,6 +45,7 @@ from omnissiah.local.supervisor import (
 )
 from tests.fakes import (
     EPOCH,
+    InMemoryBudget,
     InMemoryKillSwitch,
     InMemoryLockQueue,
     InMemoryRegistryStore,
@@ -56,11 +57,11 @@ if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
 
-    from omnissiah.core import Lease, LockQueue, OpenWork, SessionRef
+    from omnissiah.core import Lease, LockQueue, OpenWork, Reservation, SessionRef
     from omnissiah.core.registry import KillSwitchState
     from omnissiah.local.supervisor import CappedHook
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 ALPHA = AgentId("alpha")
 BETA = AgentId("beta")
@@ -401,6 +402,7 @@ def harness(  # noqa: PLR0913
     open_work: OpenWork | None = None,
     on_capped: CappedHook | None = None,
     kill_switch: InMemoryKillSwitch | None = None,
+    budget: InMemoryBudget | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -412,6 +414,7 @@ def harness(  # noqa: PLR0913
         open_work: The open-work check, if any.
         on_capped: Records a capped turn, if anything should.
         kill_switch: The kill switch, or None to run without one.
+        budget: The daily budget, or None to run without one.
 
     Returns:
         The harness.
@@ -434,6 +437,7 @@ def harness(  # noqa: PLR0913
         open_work=open_work,
         on_capped=on_capped,
         kill_switch=kill_switch,
+        budget=budget,
         clock=clock,
         sleep=time.sleep,
     )
@@ -955,6 +959,163 @@ async def test_a_failed_kill_switch_read_keeps_the_last_state() -> None:
     await h.shutdown()
 
 
+TURN = 100
+BUDGETED = replace(CONFIG, turn_reservation_micro_usd=TURN)
+
+
+class BrokenBudget(InMemoryBudget):
+    """A budget whose reservations can be made to fail."""
+
+    def __init__(self, cap_micro_usd: int) -> None:
+        """Start working.
+
+        Args:
+            cap_micro_usd: The daily cap.
+        """
+        super().__init__(cap_micro_usd)
+        self.broken = False
+
+    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
+        """Reserve, or fail if broken.
+
+        Args:
+            agent_id: The agent.
+            micro_usd: The amount.
+
+        Returns:
+            The reservation, or None if it does not fit.
+
+        Raises:
+            OSError: If broken.
+        """
+        if self.broken:
+            msg = "database is locked"
+            raise OSError(msg)
+        return await super().reserve(agent_id, micro_usd)
+
+
+async def test_an_exhausted_budget_claims_nothing_until_it_frees(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With no room for a turn nothing is claimed, polls go on, and wakes stay queued."""
+    budget = InMemoryBudget(TURN)
+    held = await budget.reserve(ALPHA, TURN)
+    assert held is not None
+    poller = CountingPoller(interval=timedelta(seconds=10), wake=wake(ALPHA))
+    h = harness(ALPHA, pollers=(poller,), config=BUDGETED, budget=budget)
+    poller.queue = h.queue
+    caplog.set_level(logging.INFO, logger=supervisor_module.__name__)
+    await h.start()
+    await h.time.advance(timedelta(minutes=5))
+    assert h.runtime.started == []
+    assert poller.polls > 1
+    assert ALPHA in h.queue.pending
+    assert h.supervisor.budget_exhausted
+    assert caplog.text.count("daily budget exhausted") == 1
+    await budget.settle(held, 0)
+    await h.time.advance(BUDGETED.idle_interval)
+    assert h.runtime.started == [ALPHA]
+    assert "daily budget has room; claims resumed" in caplog.text
+    await h.shutdown()
+
+
+async def test_running_turns_finish_when_the_budget_runs_out() -> None:
+    """A turn already running is never cancelled; the next waits for room."""
+    runtime = GatedRuntime(gated=True)
+    runtime.outcomes[ALPHA] = TurnResult(ALPHA, TurnOutcome.COMPLETED, None, cost_micro_usd=40)
+    budget = InMemoryBudget(TURN)
+    h = harness(ALPHA, BETA, runtime=runtime, config=BUDGETED, budget=budget)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.queue.enqueue(wake(BETA))
+    await h.start()
+    assert h.runtime.started == [ALPHA]
+    assert h.supervisor.budget_exhausted
+    await h.time.advance(timedelta(minutes=1))
+    h.runtime.open(ALPHA)
+    await h.time.advance(BUDGETED.idle_interval)
+    assert h.runtime.cancelled == []
+    assert ALPHA not in h.queue.pending
+    assert budget.ledger.committed_micro_usd == 40
+    assert h.runtime.started == [ALPHA]
+    assert BETA in h.queue.pending
+    await h.shutdown()
+
+
+async def test_a_turn_settles_at_its_reported_cost_and_frees_the_rest() -> None:
+    """The unspent part of a reservation lets the next turn start."""
+    runtime = GatedRuntime()
+    runtime.outcomes[ALPHA] = TurnResult(ALPHA, TurnOutcome.COMPLETED, None, cost_micro_usd=30)
+    budget = InMemoryBudget(TURN * 2)
+    h = harness(
+        ALPHA,
+        BETA,
+        runtime=runtime,
+        config=replace(BUDGETED, max_concurrent_turns=1),
+        budget=budget,
+    )
+    await h.queue.enqueue(wake(ALPHA))
+    await h.queue.enqueue(wake(BETA))
+    await h.start()
+    await h.time.advance(BUDGETED.idle_interval)
+    assert h.runtime.started == [ALPHA, BETA]
+    assert budget.ledger.committed_micro_usd == 30
+    await h.shutdown()
+
+
+async def test_a_turn_that_raises_keeps_its_whole_reservation() -> None:
+    """A turn whose spend is unknown is charged its full reservation."""
+    budget = InMemoryBudget(TURN * 5)
+    h = harness(ALPHA, runtime=GatedRuntime(raises={ALPHA}), config=BUDGETED, budget=budget)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.runtime.started == [ALPHA]
+    assert budget.ledger.committed_micro_usd == TURN
+    await h.shutdown()
+
+
+async def test_a_turn_cancelled_by_the_kill_switch_keeps_its_whole_reservation() -> None:
+    """Cancelling a turn mid-flight charges its full reservation."""
+    switch = InMemoryKillSwitch()
+    budget = InMemoryBudget(TURN * 5)
+    h = harness(
+        ALPHA, runtime=GatedRuntime(gated=True), config=BUDGETED, kill_switch=switch, budget=budget
+    )
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    await switch.engage_kill_switch("runaway", h.clock.now)
+    await h.time.advance(BUDGETED.kill_switch_interval)
+    assert h.runtime.cancelled == [ALPHA]
+    assert budget.ledger.committed_micro_usd == TURN
+    await h.shutdown()
+
+
+async def test_an_unused_reservation_is_returned_when_nothing_is_claimable() -> None:
+    """Reserving for an empty queue holds nothing once the claim comes back empty."""
+    budget = InMemoryBudget(TURN)
+    h = harness(ALPHA, config=BUDGETED, budget=budget)
+    await h.start()
+    await h.time.advance(BUDGETED.idle_interval * 3)
+    assert budget.ledger.committed_micro_usd == 0
+    assert not h.supervisor.budget_exhausted
+    await h.shutdown()
+
+
+async def test_a_budget_that_fails_counts_as_exhausted() -> None:
+    """A failing reservation claims nothing, and claims resume once it answers again."""
+    budget = BrokenBudget(TURN)
+    budget.broken = True
+    h = harness(ALPHA, config=BUDGETED, budget=budget)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    await h.time.advance(BUDGETED.idle_interval * 3)
+    assert h.runtime.started == []
+    assert h.supervisor.budget_exhausted
+    budget.broken = False
+    await h.time.advance(BUDGETED.idle_interval)
+    assert h.runtime.started == [ALPHA]
+    await h.shutdown()
+
+
 async def test_a_lease_lost_at_the_end_of_a_turn_is_logged_not_raised() -> None:
     """Completing or releasing a lost lease does not crash the supervisor."""
     runtime = GatedRuntime(outcomes={BETA: TurnResult(BETA, TurnOutcome.FAILED, None, 0)})
@@ -1076,6 +1237,7 @@ def test_has_no_cloud_dependency() -> None:
         ({"max_failed_attempts": 0}, "max_failed_attempts"),
         ({"max_failure_retry": timedelta(minutes=1)}, "max_failure_retry"),
         ({"kill_switch_interval": timedelta(0)}, "kill_switch_interval must be positive"),
+        ({"turn_reservation_micro_usd": -1}, "turn_reservation_micro_usd"),
     ],
 )
 def test_rejects_an_invalid_config(changes: dict[str, object], message: str) -> None:

@@ -7,7 +7,7 @@ surfacing later as a confusing domain error.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TypeGuard
 
 type JsonObject = dict[str, object]
@@ -149,6 +149,42 @@ def optional_string(body: JsonObject, field: str) -> str | None:
     return value
 
 
+def identifier(body: JsonObject, field: str) -> str:
+    """Read a required identifier, which must hold more than whitespace.
+
+    Args:
+        body: The object to read from.
+        field: The field's name.
+
+    Returns:
+        The identifier.
+
+    Raises:
+        StanduplessProtocolError: If the field is missing, not a string, or blank.
+    """
+    value = string(body, field)
+    if not value.strip():
+        msg = f"expected {field!r} to be a non-empty identifier"
+        raise StanduplessProtocolError(msg)
+    return value
+
+
+def optional_identifier(body: JsonObject, field: str) -> str | None:
+    """Read an identifier that may be missing or null, but never blank.
+
+    Args:
+        body: The object to read from.
+        field: The field's name.
+
+    Returns:
+        The identifier, or None when it is missing or null.
+
+    Raises:
+        StanduplessProtocolError: If the field holds something other than a string, or is blank.
+    """
+    return None if body.get(field) is None else identifier(body, field)
+
+
 def strings(body: JsonObject, field: str) -> tuple[str, ...]:
     """Read a field holding an array of strings, treating a missing field as empty.
 
@@ -228,14 +264,18 @@ def timestamp(body: JsonObject, field: str) -> datetime:
         The timestamp, timezone-aware when the API sent an offset.
 
     Raises:
-        StanduplessProtocolError: If the field is missing or not an ISO 8601 timestamp.
+        StanduplessProtocolError: If the field is missing, not an ISO 8601 timestamp or
+            out of range in UTC.
     """
     raw = string(body, field)
     try:
-        return datetime.fromisoformat(raw)
-    except ValueError as error:
-        msg = f"expected {field!r} to be an ISO 8601 timestamp"
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is not None:
+            parsed.astimezone(UTC)
+    except (ValueError, OverflowError) as error:
+        msg = f"expected {field!r} to be an ISO 8601 timestamp UTC can represent"
         raise StanduplessProtocolError(msg) from error
+    return parsed
 
 
 def error_code(body: object) -> str | None:
