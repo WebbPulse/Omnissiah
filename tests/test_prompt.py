@@ -86,11 +86,13 @@ def test_project_sme_prompt_names_identity_tracker_and_scope(manifest: Manifest)
     assert "Never merge, not even when every check is green" in prompt
 
 
-def test_initiative_sme_prompt_is_written_for_shared_code(manifest: Manifest) -> None:
-    """An initiative SME's prompt names the initiative and its description."""
+def test_initiative_sme_prompt_coordinates_without_writing_code(manifest: Manifest) -> None:
+    """An initiative SME's prompt coordinates project SMEs and does not write code."""
     prompt = build_sme_prompt(manifest, "shared-ui")
     assert "tracker initiative PLATFORM" in prompt
-    assert "review and sign off on changes other SMEs propose" in prompt
+    assert "you do not write code yourself" in prompt
+    assert "assign it to the project SME that owns those paths" in prompt
+    assert "land your own work" not in prompt
     assert "The shared component library." in prompt
     assert "- WebbPulse/web: packages/ui/**, packages/tokens/**" in prompt
     assert "Autonomy: act" in prompt
