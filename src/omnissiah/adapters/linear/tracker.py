@@ -6,8 +6,13 @@ from typing import TYPE_CHECKING, Final
 
 from omnissiah.adapters.linear import queries
 from omnissiah.adapters.linear.client import LinearError, LinearNotFoundError
+from omnissiah.adapters.linear.nodes import (
+    actor_from_node,
+    issue_from_node,
+    optional_actor,
+    state_category,
+)
 from omnissiah.adapters.linear.parse import (
-    LinearResponseError,
     connection_next_cursor,
     connection_nodes,
     field_bool,
@@ -27,7 +32,6 @@ from omnissiah.core.models import (
     Document,
     Issue,
     IssueKey,
-    Status,
     StatusCategory,
     TrackerCapability,
 )
@@ -39,14 +43,6 @@ if TYPE_CHECKING:
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.core.models import AgentActivity, Scope
 
-LINEAR_STATE_TYPES: Final[Mapping[str, StatusCategory]] = {
-    "triage": StatusCategory.TRIAGE,
-    "backlog": StatusCategory.BACKLOG,
-    "unstarted": StatusCategory.UNSTARTED,
-    "started": StatusCategory.STARTED,
-    "completed": StatusCategory.COMPLETED,
-    "canceled": StatusCategory.CANCELLED,
-}
 CLOSED_STATE_TYPES: Final = ("completed", "canceled")
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
@@ -87,7 +83,7 @@ class LinearTracker:
         """
         if self._me is None:
             data = await self._client.execute("Viewer", queries.VIEWER)
-            self._me = _actor(field_object(data, "viewer"))
+            self._me = actor_from_node(field_object(data, "viewer"))
         return self._me
 
     async def get_issue(self, key: IssueKey) -> Issue:
@@ -183,7 +179,9 @@ class LinearTracker:
         if issue is None:
             raise LinearNotFoundError(key)
         states = connection_nodes(field_object(issue, "team"), "states")
-        matching = [state for state in states if _category(field_str(state, "type")) is category]
+        matching = [
+            state for state in states if state_category(field_str(state, "type")) is category
+        ]
         if not matching:
             msg = f"the team of {key} has no {category.value} state"
             raise ValueError(msg)
@@ -435,7 +433,7 @@ class LinearTracker:
         Returns:
             The issue.
         """
-        issue = _issue(node)
+        issue = issue_from_node(node)
         self._issue_ids[issue.key] = field_str(node, "id")
         return issue
 
@@ -548,81 +546,6 @@ def _scope_filter(scope: Scope) -> dict[str, object]:
     return issue_filter
 
 
-def _category(state_type: str) -> StatusCategory:
-    """Map a Linear workflow state type to a status category.
-
-    Args:
-        state_type: The state's type, such as "started".
-
-    Returns:
-        The status category.
-
-    Raises:
-        LinearResponseError: If the type is not one Linear documents.
-    """
-    category = LINEAR_STATE_TYPES.get(state_type)
-    if category is None:
-        msg = f"unknown Linear workflow state type {state_type!r}"
-        raise LinearResponseError(msg)
-    return category
-
-
-def _actor(node: Mapping[str, object]) -> Actor:
-    """Convert a user node.
-
-    Args:
-        node: The user node.
-
-    Returns:
-        The actor, an app if the user is an app user.
-    """
-    return Actor(
-        actor_id=field_str(node, "id"),
-        name=field_str(node, "displayName"),
-        kind=ActorKind.APP if field_bool(node, "app") else ActorKind.HUMAN,
-    )
-
-
-def _optional_actor(node: Mapping[str, object], key: str) -> Actor | None:
-    """Convert a nullable user field.
-
-    Args:
-        node: The object holding the field.
-        key: The field's name.
-
-    Returns:
-        The actor, or None if the field is null.
-    """
-    user = field_optional_object(node, key)
-    return None if user is None else _actor(user)
-
-
-def _issue(node: Mapping[str, object]) -> Issue:
-    """Convert an issue node.
-
-    Args:
-        node: The issue node.
-
-    Returns:
-        The issue.
-    """
-    state = field_object(node, "state")
-    project = field_optional_object(node, "project")
-    parent = field_optional_object(node, "parent")
-    return Issue(
-        key=IssueKey(field_str(node, "identifier")),
-        title=field_str(node, "title"),
-        status=Status(name=field_str(state, "name"), category=_category(field_str(state, "type"))),
-        body=field_optional_str(node, "description") or "",
-        url=field_optional_str(node, "url") or "",
-        assignee=_optional_actor(node, "assignee"),
-        delegate=_optional_actor(node, "delegate"),
-        labels=tuple(field_str(label, "name") for label in connection_nodes(node, "labels")),
-        project_id=None if project is None else field_str(project, "id"),
-        parent=None if parent is None else IssueKey(field_str(parent, "identifier")),
-    )
-
-
 def _comment_author(node: Mapping[str, object]) -> Actor:
     """Work out who wrote a comment.
 
@@ -632,7 +555,7 @@ def _comment_author(node: Mapping[str, object]) -> Actor:
     Returns:
         The user, else the integration bot, else the external user who wrote it.
     """
-    user = _optional_actor(node, "user")
+    user = optional_actor(node, "user")
     if user is not None:
         return user
     bot = field_optional_object(node, "botActor")

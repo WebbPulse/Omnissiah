@@ -157,3 +157,38 @@ mutation AgentActivityCreate($input: AgentActivityCreateInput!) {
   agentActivityCreate(input: $input) { success }
 }
 """
+
+_SESSION_FIELDS: Final = f"""
+    id createdAt updatedAt
+    appUser {{ id }}
+    creator {{ {_USER_FIELDS} }}
+    comment {{ id }}
+    issue {{ {_ISSUE_FIELDS} }}
+"""
+
+UPDATED_AGENT_SESSIONS: Final = f"""
+query UpdatedAgentSessions($after: String) {{
+  agentSessions(first: {PAGE_SIZE}, after: $after, orderBy: updatedAt) {{
+    nodes {{ {_SESSION_FIELDS} }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
+PROMPT_ACTIVITIES: Final = f"""
+query PromptActivities($since: DateTimeOrDuration!, $after: String) {{
+  agentActivities(
+    first: {PAGE_SIZE}
+    after: $after
+    filter: {{ type: {{ eq: "prompt" }}, createdAt: {{ gte: $since }} }}
+  ) {{
+    nodes {{
+      id createdAt
+      user {{ {_USER_FIELDS} }}
+      content {{ ... on AgentActivityPromptContent {{ body }} }}
+      agentSession {{ {_SESSION_FIELDS} }}
+    }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
