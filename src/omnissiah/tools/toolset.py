@@ -113,6 +113,7 @@ from omnissiah.core.verification import (
     render_evidence,
 )
 from omnissiah.core.worktrees import WorktreeOutcome
+from omnissiah.observability import SpanFields, SpanName, traced
 from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
 from omnissiah.tools.arguments import (
     Arguments,
@@ -671,6 +672,26 @@ class SmeToolset:
         )
 
     async def _call(self, spec: _Tool, arguments: Arguments) -> ToolResult:
+        """Run a tool inside a TOOL_CALL span naming the ticket and pull request it acts on.
+
+        Args:
+            spec: The tool.
+            arguments: The model's arguments.
+
+        Returns:
+            The rendered result, or an error result if refused or failed.
+        """
+        fields = SpanFields(tool_name=spec.name)
+        issue = arguments.get("issue")
+        if isinstance(issue, str) and issue:
+            fields["ticket_key"] = issue
+        number = arguments.get("number")
+        if isinstance(number, int) and not isinstance(number, bool):
+            fields["pr"] = number
+        with traced(SpanName.TOOL_CALL, **fields):
+            return await self._gated_call(spec, arguments)
+
+    async def _gated_call(self, spec: _Tool, arguments: Arguments) -> ToolResult:
         """Check autonomy, run a tool and audit the call.
 
         Args:

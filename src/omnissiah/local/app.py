@@ -123,13 +123,17 @@ from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import Poller, Supervisor
+from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import (
     JsonFormatter,
     Redactor,
     TrackerAuditMirror,
     configure_logging,
+    configure_tracing,
+    exporter_from_env,
     log_context,
+    reset_tracing,
 )
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.runtime.subagents import AgentSdkSubagentLauncher
@@ -175,6 +179,8 @@ if TYPE_CHECKING:
     from omnissiah.local.supervisor import SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
     from omnissiah.verification import Sandbox
+
+LOCAL_SERVICE_NAME = "omnissiah-local"
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("omnissiah.audit")
@@ -1636,8 +1642,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     manifest = inputs.manifest
     store = SqliteRegistryStore(config.data_dir)
     stack.callback(store.close)
-    queue = SqliteLockQueue(config.data_dir)
-    stack.callback(queue.close)
+    stored_queue = SqliteLockQueue(config.data_dir)
+    stack.callback(stored_queue.close)
+    queue = TracedLockQueue(stored_queue)
     traffic = SqliteTrafficStore(config.data_dir)
     stack.callback(traffic.close)
     sessions = LocalSessionStore(config.data_dir)
@@ -1748,8 +1755,13 @@ async def run_up(  # noqa: PLR0913
         echo: Where to copy the structured log besides its file, or None.
 
     Raises:
-        UpError: If local mode cannot start with this configuration.
+        UpError: If local mode cannot start with this configuration, such as an
+            unsupported `OMNISSIAH_TRACES_EXPORTER`.
     """
+    try:
+        exporter = exporter_from_env(environ)
+    except ValueError as error:
+        raise UpError(str(error)) from error
     claude = claude_credentials(config, environ, keychain)
     tracker_token = tracker_credentials(config, environ, keychain)
     claude_secret = claude.lookup()
@@ -1769,9 +1781,11 @@ async def run_up(  # noqa: PLR0913
         supervisor_config=supervisor_config,
     )
     handlers = start_logging(config.data_dir, redactor, echo)
+    configure_tracing(LOCAL_SERVICE_NAME, exporter)
     try:
         async with AsyncExitStack() as stack:
             supervisor = await assemble(inputs, stack)
             await supervisor.serve()
     finally:
+        reset_tracing()
         stop_logging(handlers)

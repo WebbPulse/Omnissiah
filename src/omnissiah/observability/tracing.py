@@ -27,7 +27,8 @@ from opentelemetry.sdk.trace.export import (
     SpanExporter,
 )
 
-from omnissiah.observability.logs import LogContext, log_context
+from omnissiah.observability.logs import LogContext, current_log_context, log_context
+from omnissiah.observability.otlp import OtlpJsonSpanExporter
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
@@ -35,13 +36,13 @@ if TYPE_CHECKING:
     from opentelemetry.context import Context
     from opentelemetry.trace import Span, SpanKind, Tracer
 
-    from omnissiah.core import WakeReason
+    from omnissiah.core import Wake, WakeReason
 
 INSTRUMENTATION_NAME: Final = "omnissiah"
 EXPORTER_ENV: Final = "OMNISSIAH_TRACES_EXPORTER"
 
-type ExporterName = Literal["none", "console"]
-EXPORTER_NAMES: Final[tuple[ExporterName, ...]] = ("none", "console")
+type ExporterName = Literal["none", "console", "otlp"]
+EXPORTER_NAMES: Final[tuple[ExporterName, ...]] = ("none", "console", "otlp")
 
 
 class SpanName(StrEnum):
@@ -132,8 +133,9 @@ def exporter_from_env(environ: Mapping[str, str]) -> SpanExporter | None:
         environ: The process environment, or any mapping standing in for it.
 
     Returns:
-        A `ConsoleSpanExporter` for `console`, and None, meaning no-op tracing, for
-        `none` or when the variable is unset or empty.
+        A `ConsoleSpanExporter` for `console`, an OTLP/HTTP JSON exporter for `otlp`
+        aimed at the standard `OTEL_EXPORTER_OTLP_*` endpoint, and None, meaning no-op
+        tracing, for `none` or when the variable is unset or empty.
 
     Raises:
         ValueError: The variable names an exporter omnissiah does not support.
@@ -143,7 +145,11 @@ def exporter_from_env(environ: Mapping[str, str]) -> SpanExporter | None:
         supported = ", ".join(EXPORTER_NAMES)
         msg = f"{EXPORTER_ENV}={name!r} is not supported; use one of: {supported}"
         raise ValueError(msg)
-    return ConsoleSpanExporter() if name == "console" else None
+    if name == "console":
+        return ConsoleSpanExporter()
+    if name == "otlp":
+        return OtlpJsonSpanExporter.from_env(environ)
+    return None
 
 
 def configure_tracing(
@@ -254,3 +260,54 @@ def extract_context(carrier: Mapping[str, str]) -> Context:
         A context to pass to `traced` so the consumer's span joins the producer's trace.
     """
     return propagate.extract(carrier)
+
+
+@contextmanager
+def api_span(name: SpanName | str) -> Generator[Span]:
+    """Run an outbound API call inside a CLIENT span tagged with the bound ticket and PR.
+
+    Tracker and forge adapters call this around each HTTP request. The ticket key and
+    pull request number come from the log context an enclosing turn or tool call bound,
+    since the adapter's own request does not know which ticket it serves.
+
+    Args:
+        name: The span name, normally `SpanName.TRACKER_API` or `SpanName.FORGE_API`.
+
+    Yields:
+        The started span.
+    """
+    bound = current_log_context()
+    fields = SpanFields()
+    if "ticket_key" in bound:
+        fields["ticket_key"] = bound["ticket_key"]
+    if "pr" in bound:
+        fields["pr"] = bound["pr"]
+    with traced(name, kind=trace.SpanKind.CLIENT, **fields) as span:
+        yield span
+
+
+def wake_fields(wake: Wake) -> SpanFields:
+    """Derive the correlation fields a wake carries.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        The SME, and the event ids joined by commas. The wake reason, ticket key and
+        pull request number are included only when every event agrees on them, so a
+        wake that batches several tickets names none rather than a misleading one.
+    """
+    fields = SpanFields(
+        sme_id=str(wake.agent_id),
+        event_id=",".join(event.event_id for event in wake.events),
+    )
+    reasons = {event.reason for event in wake.events}
+    if len(reasons) == 1:
+        fields["wake_reason"] = reasons.pop()
+    issues = {event.issue for event in wake.events}
+    if len(issues) == 1 and (issue := issues.pop()) is not None:
+        fields["ticket_key"] = str(issue)
+    pulls = {event.pull_request for event in wake.events}
+    if len(pulls) == 1 and (pull := pulls.pop()) is not None:
+        fields["pr"] = pull
+    return fields

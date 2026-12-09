@@ -4,7 +4,10 @@ Each tracker and forge adapter that polls supplies an `EventSource` and a `Class
 function that says which of its errors are pushback worth retrying. `PollLoop` does the
 rest: it polls, hands the events to a sink, saves the cursor only after the sink accepts
 them, and backs off exponentially on pushback, waiting at least as long as an upstream
-`Retry-After` asks. It satisfies the local supervisor's `Poller` Protocol, so the
+`Retry-After` asks. Each poll's read runs in a POLL span, and the sink routes each wake
+outside it in a ROUTE span, so every polled wake is one trace from routing to its turn
+rather than all of a poll's wakes sharing the poll's. Events delivered during a turn
+route inside the turn's trace. It satisfies the local supervisor's `Poller` Protocol, so the
 supervisor drives it by calling `poll_once` and waiting `interval`.
 """
 
@@ -18,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from omnissiah.core.scheduling import coalesce
+from omnissiah.observability import SpanName, traced, wake_fields
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -246,7 +250,8 @@ class PollLoop:
                 and whatever the sink raised.
         """
         try:
-            page = await self._source.poll(self._cursors.load())
+            with traced(SpanName.POLL):
+                page = await self._source.poll(self._cursors.load())
         except Exception as error:
             pushback = self._classify(error)
             if pushback is None:
@@ -321,7 +326,8 @@ def lock_queue_sink(queue: LockQueue) -> EventSink:
             events: The events.
         """
         for wake in coalesce(events):
-            await queue.enqueue(wake)
+            with traced(SpanName.ROUTE, **wake_fields(wake)):
+                await queue.enqueue(wake)
 
     return enqueue
 
@@ -343,6 +349,7 @@ def shaped_sink(shaper: TrafficShaper) -> EventSink:
             events: The events.
         """
         for wake in coalesce(events):
-            await shaper.admit(wake)
+            with traced(SpanName.ROUTE, **wake_fields(wake)):
+                await shaper.admit(wake)
 
     return enqueue

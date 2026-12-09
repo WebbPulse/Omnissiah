@@ -42,6 +42,7 @@ from omnissiah.core.models import (
     Review,
     ReviewState,
 )
+from omnissiah.observability import SpanName, api_span
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -545,17 +546,18 @@ class GitHubForge:
             url = path
         else:
             url = f"{self._base}{path}"
-        return await self._client.request(
-            method,
-            url,
-            params=params,
-            json=json,
-            auth=self._auth,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": GITHUB_API_VERSION,
-            },
-        )
+        with api_span(SpanName.FORGE_API):
+            return await self._client.request(
+                method,
+                url,
+                params=params,
+                json=json,
+                auth=self._auth,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                },
+            )
 
     async def _request(
         self,

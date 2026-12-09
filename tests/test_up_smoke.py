@@ -10,6 +10,7 @@ beside it, the way an operator would run them in a second terminal.
 import asyncio
 import itertools
 import json
+import logging
 import os
 import signal
 from abc import ABC, abstractmethod
@@ -37,6 +38,8 @@ from omnissiah.observability import Redactor
 from tests.fakes import InMemoryKeychain, InMemoryTracker, ManualClock, ScriptedRuntime
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
+
+logger = logging.getLogger(__name__)
 
 CORE: Final = AgentId("project-OMNI")
 NOW: Final = datetime(2026, 12, 8, 12, tzinfo=UTC)
@@ -369,7 +372,9 @@ async def _up_once(  # noqa: PLR0913, PLR0917
         stack: AsyncExitStack,
         _redactor: Redactor,
     ) -> tuple[Tracker, LinearClient | None]:
-        """Hand over the in-memory tracker and the Linear client, if any.
+        """Log the loaded token, then hand over the in-memory tracker and Linear client.
+
+        The token is logged so the shutdown check proves redaction masks it.
 
         Args:
             token: The tracker token's provider.
@@ -378,6 +383,9 @@ async def _up_once(  # noqa: PLR0913, PLR0917
         Returns:
             The tracker, and the Linear client.
         """
+        secret = token.lookup()
+        assert secret is not None
+        logger.info("tracker opened with %s", secret.reveal())
         client = await linear(token, stack)
         return (tracker if client is None else LinearTracker(client)), client
 
@@ -613,6 +621,7 @@ async def _assert_clean_shutdown(
     assert "supervisor stopped" in [line["message"] for line in lines]
     assert [line for line in lines if line["level"] in {"WARNING", "ERROR", "CRITICAL"}] == []
     assert [value for value in environ.values() if value in log] == []
+    assert "tracker opened with [REDACTED]" in [line["message"] for line in lines]
 
 
 async def _assert_nothing_left(config: LocalConfig, before: set[asyncio.Task[object]]) -> None:
