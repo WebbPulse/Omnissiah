@@ -5,17 +5,6 @@ from datetime import timedelta
 
 import pytest
 
-from fakes import (
-    InMemoryBudget,
-    InMemoryEventSource,
-    InMemoryForge,
-    InMemoryLockQueue,
-    InMemorySessionStore,
-    InMemoryTracker,
-    ManualClock,
-    ScriptedRuntime,
-    StaticCredentialProvider,
-)
 from omnissiah.core import (
     ActivityKind,
     Actor,
@@ -49,6 +38,17 @@ from omnissiah.core import (
     TurnResult,
     Wake,
     WakeReason,
+)
+from tests.fakes import (
+    InMemoryBudget,
+    InMemoryEventSource,
+    InMemoryForge,
+    InMemoryLockQueue,
+    InMemorySessionStore,
+    InMemoryTracker,
+    ManualClock,
+    ScriptedRuntime,
+    StaticCredentialProvider,
 )
 
 pytestmark = pytest.mark.anyio

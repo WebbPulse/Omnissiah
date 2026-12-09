@@ -13,7 +13,7 @@ from omnissiah.local.session_store import (
     InvalidSessionKeyError,
     LocalSessionStore,
 )
-from session_store_contract import KEY, SessionStoreContract, entry
+from tests.session_store_contract import KEY, SessionStoreContract, entry
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -15,8 +15,6 @@ from typing import TYPE_CHECKING
 import anyio
 import pytest
 
-from fakes import InMemoryLockQueue, ManualClock
-from lock_queue_contract import TTL, LockQueueContract, must_claim, wake
 from omnissiah.core import (
     Actor,
     ActorKind,
@@ -29,6 +27,8 @@ from omnissiah.core import (
     coalesce,
 )
 from omnissiah.local.lock_queue import DATABASE_NAME, SqliteLockQueue
+from tests.fakes import InMemoryLockQueue, ManualClock
+from tests.lock_queue_contract import TTL, LockQueueContract, must_claim, wake
 
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 

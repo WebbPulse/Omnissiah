@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING
 import anyio
 import pytest
 
-from fakes import ManualClock
 from omnissiah.core import AgentId, Event, Lease, LeaseLostError, Wake, WakeReason
+from tests.fakes import ManualClock
 
 if TYPE_CHECKING:
     from collections.abc import Callable
