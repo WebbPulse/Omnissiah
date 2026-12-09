@@ -1077,6 +1077,73 @@ async def test_up_leaves_an_sme_without_open_work_asleep(tmp_path: Path) -> None
     assert await _pending_after_one_turn(tmp_path, None) == []
 
 
+async def test_up_claims_nothing_once_the_daily_budget_is_exhausted(tmp_path: Path) -> None:
+    """A daily budget too small for one turn leaves the queued wake unclaimed."""
+    (tmp_path / "manifest.yaml").write_text(MANIFEST)
+    path = tmp_path / "config.toml"
+    path.write_text("daily_budget_usd = 1\n" + OFFLINE_CONFIG)
+    config = load_config(path, {})
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    runtimes: list[ScriptedRuntime] = []
+
+    async def opener(
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    def factory(inputs: RuntimeInputs) -> Runtime:
+        """Run turns on a scripted runtime the test can inspect.
+
+        Args:
+            inputs: What the runtime is built from.
+
+        Returns:
+            The runtime.
+        """
+        runtime = ScriptedRuntime(inputs.config, inputs.credentials)
+        runtimes.append(runtime)
+        return runtime
+
+    config.data_dir.mkdir(parents=True)
+    seed = SqliteLockQueue(config.data_dir)
+    await seed.enqueue(Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW),)))
+    seed.close()
+    inputs = UpInputs(
+        config=config,
+        manifest=parse_manifest(MANIFEST),
+        claude=_credentials(),
+        tracker_token=_credentials(),
+        redactor=Redactor(["t"]),
+        runtime_factory=factory,
+        tracker_opener=opener,
+    )
+    async with AsyncExitStack() as stack:
+        supervisor = await assemble(inputs, stack)
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as group:
+                group.start_soon(supervisor.run)
+                for _ in range(1000):
+                    if supervisor.budget_exhausted:
+                        break
+                    await anyio.sleep(0.01)
+                supervisor.stop()
+    assert supervisor.budget_exhausted
+    (runtime,) = runtimes
+    assert runtime.turns == []
+    queue = SqliteLockQueue(config.data_dir)
+    pending = [entry.agent_id for entry in await queue.snapshot() if entry.pending_events]
+    queue.close()
+    assert pending == [CORE]
+
+
 GITHUB_OFFLINE_CONFIG = (
     OFFLINE_CONFIG
     + """
