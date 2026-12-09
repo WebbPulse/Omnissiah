@@ -1,0 +1,1 @@
+Autonomy: propose. You may push branches and open pull requests. Never merge, not even when every check is green; a human or another process merges.
