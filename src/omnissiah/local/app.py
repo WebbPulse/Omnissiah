@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -85,7 +86,7 @@ from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.tools import SmeToolset, ToolContext
-from omnissiah.verification.runner import SubprocessVerifier
+from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
     from omnissiah.local.config import Keychain, LocalConfig
     from omnissiah.local.supervisor import SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
+    from omnissiah.verification import Sandbox
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("omnissiah.audit")
@@ -131,6 +133,30 @@ def log_path(data_dir: Path) -> Path:
         The JSON-lines log file.
     """
     return data_dir / LOG_FILE
+
+
+def check_sandbox(
+    config: LocalConfig, environ: Mapping[str, str], system: str | None = None
+) -> Sandbox:
+    """Choose the sandbox that confines verification checks in local mode.
+
+    Besides the usual credential stores under HOME, checks may never read the GitHub
+    App private key file or the data directory, which holds sessions, logs and state.
+
+    Args:
+        config: The local-mode configuration.
+        environ: The operator's environment.
+        system: The operating system name, as `platform.system()` reports it. Defaults
+            to this host's.
+
+    Returns:
+        This host's sandbox under that policy.
+    """
+    denied = [config.data_dir]
+    if config.github is not None:
+        denied.append(config.github.private_key_file)
+    policy = SandboxPolicy.from_environment(environ, denied_paths=denied)
+    return default_sandbox(policy, system)
 
 
 def local_workdir(data_dir: Path) -> WorkdirResolver:
@@ -920,7 +946,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
     await sync_and_log(tracker, store, manifest)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
-    verifier = SubprocessVerifier(redactor=inputs.redactor)
+    verifier = SubprocessVerifier(
+        redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
+    )
     tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier)
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
