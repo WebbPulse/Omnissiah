@@ -209,6 +209,25 @@ async def test_commit_and_push_as_the_app(setup: Setup) -> None:
     assert _git(setup.origin, "rev-parse", "staging") != sha
 
 
+async def test_head_and_changed_paths_compare_against_the_base(setup: Setup) -> None:
+    """The head is the last commit, and changed paths include both sides of a rename."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/paths")
+    assert await setup.workspace.changed_paths(path) == ()
+    (path / "src").mkdir()
+    (path / "src" / "new.py").write_text("x = 1\n")
+    _git(path, "mv", "README", "README.md")
+    sha = await setup.workspace.commit(path, "OMNI-109: Change paths")
+
+    assert await setup.workspace.head(path) == sha
+    assert sorted(await setup.workspace.changed_paths(path)) == [
+        "README",
+        "README.md",
+        "src/new.py",
+    ]
+    assert "src/new.py" in await setup.workspace.changed_paths(path, "main")
+
+
 async def test_commit_with_no_changes_raises(setup: Setup) -> None:
     """Committing a clean worktree raises `NothingToCommitError`."""
     await setup.workspace.sync()

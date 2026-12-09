@@ -317,6 +317,41 @@ class GitWorkspace:
             network=True,
         )
 
+    async def head(self, worktree: Path) -> str:
+        """Read the commit checked out in a worktree.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The SHA of the worktree's HEAD.
+
+        Raises:
+            GitCommandError: If git fails, such as when the worktree does not exist.
+        """
+        return await self._run(("rev-parse", "HEAD"), cwd=worktree)
+
+    async def changed_paths(self, worktree: Path, base: str | None = None) -> Sequence[str]:
+        """List the files a worktree's HEAD changes since it forked from a base branch.
+
+        Args:
+            worktree: The worktree.
+            base: The branch the changes merge into, or None for `base_branch()`.
+
+        Returns:
+            Repository-relative paths, each once, compared against the merge base with
+            `origin/<base>`. A rename lists both its old and new path.
+
+        Raises:
+            GitCommandError: If git fails, such as when the base branch is unknown.
+        """
+        target = base or await self.base_branch()
+        listed = await self._run(
+            ("diff", "--name-only", "--no-renames", "-z", f"origin/{target}...HEAD", "--"),
+            cwd=worktree,
+        )
+        return tuple(dict.fromkeys(path for path in listed.split("\0") if path))
+
     async def _check_branch(self, branch: str) -> None:
         """Refuse branch names git rejects, and branches agents must never write.
 
