@@ -1,4 +1,4 @@
-"""The omnissiah Typer application and its commands."""
+"""The Omnissiah Typer application and its commands."""
 
 from __future__ import annotations
 
@@ -87,5 +87,5 @@ def logs(agent: str) -> None:
 
 
 def main() -> None:
-    """Run the omnissiah CLI."""
+    """Run the Omnissiah CLI."""
     app()
