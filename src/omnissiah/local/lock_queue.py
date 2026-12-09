@@ -1,0 +1,506 @@
+"""A `LockQueue` kept in one SQLite database, so wakes and leases outlive the process.
+
+The database lives at `<data_dir>/lock_queue.sqlite3` and runs in WAL mode. It has three
+tables:
+
+- `agents`: one row per agent that has ever been enqueued, holding the pending wake's
+  `not_before` and, while the agent is leased, the lease's fence, holder and expiry.
+- `events`: one row per queued event, keyed by agent, by whether it belongs to the live
+  lease, and by its idempotency key. The payload is core's versioned event envelope, so
+  the schema never tracks the shape of the event model. A duplicate key keeps the stored
+  event unless the newcomer's reason is more specific, as `prefer` decides, and the
+  `preference` column holds that rank so SQLite can decide it in one upsert.
+- `fences`: an `AUTOINCREMENT` sequence that issues fencing tokens. SQLite never reuses
+  an `AUTOINCREMENT` value, so every lease gets a larger token than any before it, even
+  across restarts.
+
+Every operation runs in one `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock
+up front, so several queues on the same file, in one process or many, never lease the same
+agent twice. Nothing is held in memory between calls: if the process dies, its leases
+simply expire, and the next claim after expiry returns their wakes to the queue together
+with every event enqueued meanwhile.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, cast
+
+from omnissiah.core import AgentId, Lease, LeaseLostError, coalesce, decode_event, encode_event
+from omnissiah.core.events import PREFERENCE
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from omnissiah.core import Wake
+
+DATABASE_NAME = "lock_queue.sqlite3"
+BUSY_TIMEOUT = timedelta(seconds=30)
+PENDING = 0
+LEASED = 1
+UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+MICROSECOND = timedelta(microseconds=1)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    not_before INTEGER NOT NULL,
+    fence INTEGER,
+    holder TEXT,
+    expires_at INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS events (
+    agent_id TEXT NOT NULL,
+    leased INTEGER NOT NULL CHECK (leased IN (0, 1)),
+    dedup_key TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    preference INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    PRIMARY KEY (agent_id, leased, dedup_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS agents_expiry ON agents (expires_at) WHERE fence IS NOT NULL;
+CREATE TABLE IF NOT EXISTS fences (fence INTEGER PRIMARY KEY AUTOINCREMENT);
+"""
+INSERT_EVENT = """
+INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
+    occurred_at = excluded.occurred_at,
+    preference = excluded.preference,
+    payload = excluded.payload
+WHERE excluded.preference > events.preference
+"""
+RETURN_LEASED_EVENTS = """
+INSERT INTO events
+SELECT agent_id, ?, dedup_key, occurred_at, preference, payload FROM events
+WHERE agent_id = ? AND leased = ?
+ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
+    occurred_at = excluded.occurred_at,
+    preference = excluded.preference,
+    payload = excluded.payload
+WHERE excluded.preference > events.preference
+"""
+
+
+def _system_clock() -> datetime:
+    """Read the system clock.
+
+    Returns:
+        The current time in UTC.
+    """
+    return datetime.now(UTC)
+
+
+def _micros(moment: datetime) -> int:
+    """Turn an aware datetime into whole microseconds since the Unix epoch.
+
+    Args:
+        moment: The time, which must carry a time zone.
+
+    Returns:
+        The time as an integer that orders the same way as the datetime.
+    """
+    return (moment - UNIX_EPOCH) // MICROSECOND
+
+
+def _from_micros(micros: int) -> datetime:
+    """Turn microseconds since the Unix epoch back into an aware datetime.
+
+    Args:
+        micros: The time, as `_micros` produced it.
+
+    Returns:
+        The time in UTC.
+    """
+    return UNIX_EPOCH + micros * MICROSECOND
+
+
+@dataclass(frozen=True, slots=True)
+class _Claimed:
+    """What a claim transaction took from the database.
+
+    Attributes:
+        agent_id: The agent now leased.
+        fence: The lease's fencing token.
+        expires_at: When the lease lapses, in microseconds since the Unix epoch.
+        payloads: The encoded events of the leased wake.
+    """
+
+    agent_id: AgentId
+    fence: int
+    expires_at: int
+    payloads: list[bytes]
+
+
+def _fence_of(lease: Lease) -> int | None:
+    """Read a lease's fencing token as an integer.
+
+    Args:
+        lease: The lease.
+
+    Returns:
+        The fence, or None if the token is not one this queue issued.
+    """
+    try:
+        return int(lease.token)
+    except ValueError:
+        return None
+
+
+class SqliteLockQueue:
+    """A `LockQueue` backed by a SQLite database in the local data directory.
+
+    Safe for concurrent use from many tasks and threads, and from several processes that
+    share the data directory.
+    """
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        clock: Callable[[], datetime] = _system_clock,
+    ) -> None:
+        """Open or create the queue's database under a data directory.
+
+        Args:
+            data_dir: The local-mode data directory, such as `LocalConfig.data_dir`. It is
+                created if it does not exist.
+            clock: Returns the current time, which decides claimability and lease expiry.
+        """
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.path = data_dir / DATABASE_NAME
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._connection = sqlite3.connect(
+            self.path,
+            timeout=BUSY_TIMEOUT.total_seconds(),
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute("PRAGMA synchronous=FULL")
+        self._connection.executescript(SCHEMA)
+
+    def close(self) -> None:
+        """Close the database connection."""
+        with self._lock:
+            self._connection.close()
+
+    def _transact[T](self, operation: Callable[[sqlite3.Connection, int], T]) -> T:
+        """Run an operation in one write transaction, holding this queue's thread lock.
+
+        Args:
+            operation: Called with the connection and the current time in microseconds.
+
+        Returns:
+            What the operation returned.
+        """
+        with self._lock:
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                result = operation(connection, _micros(self._clock()))
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            connection.execute("COMMIT")
+            return result
+
+    async def _run[T](self, operation: Callable[[sqlite3.Connection, int], T]) -> T:
+        """Run an operation in a write transaction on a worker thread.
+
+        Args:
+            operation: Called with the connection and the current time in microseconds.
+
+        Returns:
+            What the operation returned.
+        """
+        return await asyncio.to_thread(self._transact, operation)
+
+    @staticmethod
+    def _requeue(connection: sqlite3.Connection, agent_id: str, not_before: int) -> None:
+        """Return a leased agent's events to its pending wake and clear the lease.
+
+        When a key is both pending and leased, the pending event stays unless the leased
+        one has a more specific reason, as `merge_wakes` decides. The pending wake's
+        `not_before` becomes the later of its own and the given time.
+
+        Args:
+            connection: The connection, inside a transaction.
+            agent_id: The leased agent.
+            not_before: The earliest time the returned wake may be claimed, in
+                microseconds.
+        """
+        SqliteLockQueue._merge_not_before(connection, agent_id, not_before)
+        connection.execute(RETURN_LEASED_EVENTS, (PENDING, agent_id, LEASED))
+        connection.execute(
+            "DELETE FROM events WHERE agent_id = ? AND leased = ?", (agent_id, LEASED)
+        )
+        SqliteLockQueue._clear_lease(connection, agent_id)
+
+    @staticmethod
+    def _merge_not_before(connection: sqlite3.Connection, agent_id: str, not_before: int) -> None:
+        """Set the pending wake's `not_before`, keeping the later time if one is pending.
+
+        Args:
+            connection: The connection, inside a transaction.
+            agent_id: The agent.
+            not_before: The new earliest claim time, in microseconds.
+        """
+        has_pending = connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE agent_id = ? AND leased = ?)",
+            (agent_id, PENDING),
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO agents (agent_id, not_before) VALUES (?, ?) "
+            "ON CONFLICT (agent_id) DO UPDATE SET not_before = "
+            "CASE WHEN ? THEN max(not_before, excluded.not_before) "
+            "ELSE excluded.not_before END",
+            (agent_id, not_before, has_pending),
+        )
+
+    @staticmethod
+    def _clear_lease(connection: sqlite3.Connection, agent_id: str) -> None:
+        """Mark an agent as unleased.
+
+        Args:
+            connection: The connection, inside a transaction.
+            agent_id: The agent.
+        """
+        connection.execute(
+            "UPDATE agents SET fence = NULL, holder = NULL, expires_at = NULL WHERE agent_id = ?",
+            (agent_id,),
+        )
+
+    @staticmethod
+    def _reap_expired(connection: sqlite3.Connection, now: int) -> None:
+        """Return the wakes of every expired lease to the queue.
+
+        Args:
+            connection: The connection, inside a transaction.
+            now: The current time, in microseconds.
+        """
+        expired = connection.execute(
+            "SELECT agent_id FROM agents WHERE fence IS NOT NULL AND expires_at <= ?", (now,)
+        ).fetchall()
+        for (agent_id,) in expired:
+            SqliteLockQueue._requeue(connection, cast("str", agent_id), now)
+
+    @staticmethod
+    def _check_live(connection: sqlite3.Connection, now: int, lease: Lease) -> None:
+        """Check that a lease is still the live one for its agent.
+
+        Args:
+            connection: The connection, inside a transaction.
+            now: The current time, in microseconds.
+            lease: The lease to check.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        SqliteLockQueue._reap_expired(connection, now)
+        row = connection.execute(
+            "SELECT fence FROM agents WHERE agent_id = ?", (lease.agent_id,)
+        ).fetchone()
+        fence = _fence_of(lease)
+        if row is None or fence is None or row[0] != fence:
+            msg = f"lease for {lease.agent_id} was lost"
+            raise LeaseLostError(msg)
+
+    async def enqueue(self, wake: Wake, *, not_before: datetime | None = None) -> None:
+        """Add a wake, merging it into the agent's pending wake.
+
+        Each event is stored under its `event_id` as idempotency key. An event whose key
+        is already pending for the agent replaces the pending one only if its reason is
+        more specific, as `prefer` decides.
+
+        Args:
+            wake: The wake to add.
+            not_before: The earliest time it may be claimed, or None for now. When merging,
+                the later of the two times wins.
+        """
+        rows = [
+            (
+                wake.agent_id,
+                PENDING,
+                event.event_id,
+                _micros(event.occurred_at),
+                PREFERENCE.get(event.reason, 0),
+                encode_event(event).encode(),
+            )
+            for event in wake.events
+        ]
+        earliest = None if not_before is None else _micros(not_before)
+
+        def operation(connection: sqlite3.Connection, now: int) -> None:
+            """Merge the wake's events and time into the pending wake.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+            """
+            self._merge_not_before(connection, wake.agent_id, now if earliest is None else earliest)
+            connection.executemany(INSERT_EVENT, rows)
+
+        await self._run(operation)
+
+    async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
+        """Lease the oldest claimable wake of an unleased agent.
+
+        Wakes are ordered by their earliest event, then by agent ID. Expired leases are
+        returned to the queue first, so their wakes can be claimed straight away.
+
+        Args:
+            holder: Who is claiming.
+            ttl: How long the lease lasts.
+
+        Returns:
+            The lease, whose token is a fence larger than any issued before, or None if
+            nothing is claimable.
+        """
+        lifetime = ttl // MICROSECOND
+
+        def operation(connection: sqlite3.Connection, now: int) -> _Claimed | None:
+            """Pick the next wake and move its events under a new lease.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                What was claimed, or None.
+            """
+            self._reap_expired(connection, now)
+            row = connection.execute(
+                "SELECT a.agent_id FROM agents AS a JOIN events AS e "
+                "ON e.agent_id = a.agent_id AND e.leased = ? "
+                "WHERE a.fence IS NULL AND a.not_before <= ? "
+                "GROUP BY a.agent_id ORDER BY min(e.occurred_at), a.agent_id LIMIT 1",
+                (PENDING, now),
+            ).fetchone()
+            if row is None:
+                return None
+            agent_id = cast("str", row[0])
+            fence = cast("int", connection.execute("INSERT INTO fences DEFAULT VALUES").lastrowid)
+            connection.execute("DELETE FROM fences WHERE fence < ?", (fence,))
+            expires_at = now + lifetime
+            connection.execute(
+                "UPDATE events SET leased = ? WHERE agent_id = ? AND leased = ?",
+                (LEASED, agent_id, PENDING),
+            )
+            connection.execute(
+                "UPDATE agents SET fence = ?, holder = ?, expires_at = ? WHERE agent_id = ?",
+                (fence, holder, expires_at, agent_id),
+            )
+            payloads = connection.execute(
+                "SELECT payload FROM events WHERE agent_id = ? AND leased = ?",
+                (agent_id, LEASED),
+            ).fetchall()
+            return _Claimed(
+                agent_id=AgentId(agent_id),
+                fence=fence,
+                expires_at=expires_at,
+                payloads=[cast("bytes", payload) for (payload,) in payloads],
+            )
+
+        claimed = await self._run(operation)
+        if claimed is None:
+            return None
+        events = [decode_event(payload) for payload in claimed.payloads]
+        return Lease(
+            agent_id=claimed.agent_id,
+            wake=coalesce(events)[0],
+            token=str(claimed.fence),
+            holder=holder,
+            expires_at=_from_micros(claimed.expires_at),
+        )
+
+    async def renew(self, lease: Lease, ttl: timedelta) -> Lease:
+        """Extend a live lease.
+
+        Args:
+            lease: The lease to extend.
+            ttl: How long the lease lasts from now.
+
+        Returns:
+            The extended lease.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        lifetime = ttl // MICROSECOND
+
+        def operation(connection: sqlite3.Connection, now: int) -> int:
+            """Move the live lease's expiry.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                The new expiry, in microseconds.
+            """
+            self._check_live(connection, now, lease)
+            connection.execute(
+                "UPDATE agents SET expires_at = ? WHERE agent_id = ?",
+                (now + lifetime, lease.agent_id),
+            )
+            return now + lifetime
+
+        expires_at = await self._run(operation)
+        return replace(lease, expires_at=_from_micros(expires_at))
+
+    async def complete(self, lease: Lease) -> None:
+        """End a handled lease, dropping its events.
+
+        Events enqueued during the lease stay pending.
+
+        Args:
+            lease: The lease to end.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+
+        def operation(connection: sqlite3.Connection, now: int) -> None:
+            """Drop the lease's events and clear it.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+            """
+            self._check_live(connection, now, lease)
+            connection.execute(
+                "DELETE FROM events WHERE agent_id = ? AND leased = ?", (lease.agent_id, LEASED)
+            )
+            self._clear_lease(connection, lease.agent_id)
+
+        await self._run(operation)
+
+    async def release(self, lease: Lease, *, retry_at: datetime | None = None) -> None:
+        """End a lease without handling it, returning its wake to the queue.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the wake may be claimed again, or None for now.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        retry = None if retry_at is None else _micros(retry_at)
+
+        def operation(connection: sqlite3.Connection, now: int) -> None:
+            """Requeue the lease's events.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+            """
+            self._check_live(connection, now, lease)
+            self._requeue(connection, lease.agent_id, now if retry is None else retry)
+
+        await self._run(operation)
