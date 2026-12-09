@@ -1,0 +1,46 @@
+name: e2e sweep
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  UV_VERSION: 0.12.10
+  UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
+
+concurrency:
+  group: e2e-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: e2e sweep
+    if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: e2e
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --no-sync python -m tests.e2e.sweep
+        env:
+          LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
+          LINEAR_E2E_CLIENT_SECRET: ${{ secrets.LINEAR_E2E_CLIENT_SECRET }}
+          LINEAR_E2E_TEAM_ID: ${{ vars.LINEAR_E2E_TEAM_ID }}
+          STANDUPLESS_E2E_API_URL: ${{ vars.STANDUPLESS_E2E_API_URL }}
+          STANDUPLESS_E2E_WORKSPACE_ID: ${{ vars.STANDUPLESS_E2E_WORKSPACE_ID }}
+          STANDUPLESS_E2E_TEAM_ID: ${{ vars.STANDUPLESS_E2E_TEAM_ID }}
+          STANDUPLESS_E2E_API_KEY: ${{ secrets.STANDUPLESS_E2E_API_KEY }}

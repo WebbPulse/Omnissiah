@@ -1,0 +1,210 @@
+"""Tests for the e2e run namespaces, teardown and orphan sweep."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from tests.e2e.isolation import (
+    Leftover,
+    LeftoverKind,
+    RunNamespace,
+    Teardown,
+    older_than,
+    only,
+    sweep,
+)
+
+pytestmark = pytest.mark.anyio
+
+NOW = datetime(2026, 12, 9, 12, 30, 15, 999, tzinfo=UTC)
+
+
+def test_a_namespace_tags_every_kind_of_object_recoverably() -> None:
+    """Titles, names, branches and data directories all carry the run's tag."""
+    run = RunNamespace.new(NOW)
+    assert run.started_at == NOW.replace(microsecond=0)
+    assert run.tag.startswith("omx-e2e-20261209T123015Z-")
+    for text in (run.title("t"), run.name("p"), run.branch("b"), run.dynamo_prefix):
+        assert RunNamespace.find(text) == run
+        assert run.owns(text)
+    assert run.data_dir(Path("/tmp/e2e")) == Path("/tmp/e2e") / run.tag  # noqa: S108
+    assert run.branch("fix") == f"{run.tag}/fix"
+
+
+def test_two_runs_started_together_never_share_a_tag() -> None:
+    """The nonce keeps runs that start in the same second apart."""
+    first, second = RunNamespace.new(NOW), RunNamespace.new(NOW)
+    assert first != second
+    assert not first.owns(second.title("t"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "no tag here",
+        "omx-e2e-20261209T123015Z-zzzzzzzz",
+        "omx-e2e-20261209T123015Z-abc",
+        "omx-e2e-20261209T123015Z-abcdef0123",
+        "omx-e2e-2026129T123015Z-abcdef01",
+    ],
+)
+def test_text_without_a_well_formed_tag_belongs_to_no_run(text: str) -> None:
+    """Only an exact tag is recognised, so nothing else can be swept."""
+    assert RunNamespace.find(text) is None
+
+
+def test_age_filters_select_old_runs_and_one_run() -> None:
+    """A sweep by age leaves young runs alone, and a run's own teardown selects only it."""
+    old = RunNamespace.new(NOW - timedelta(hours=25))
+    young = RunNamespace.new(NOW - timedelta(hours=23))
+    assert older_than(NOW)(old)
+    assert not older_than(NOW)(young)
+    assert only(young)(young)
+    assert not only(young)(old)
+
+
+@dataclass(slots=True)
+class FakeCleaner:
+    """A tenant holding tagged objects in memory.
+
+    Attributes:
+        objects: The objects still on the tenant.
+        refuse: Idents whose removal fails.
+        broken: Whether listing fails.
+        removed: The idents removed, in order.
+    """
+
+    objects: list[Leftover] = field(default_factory=list[Leftover])
+    refuse: set[str] = field(default_factory=set[str])
+    broken: bool = False
+    removed: list[str] = field(default_factory=list[str])
+
+    @property
+    def system(self) -> str:
+        """The tenant's name."""
+        return "fake"
+
+    async def leftovers(self) -> list[Leftover]:
+        """List the objects.
+
+        Returns:
+            The objects.
+
+        Raises:
+            ConnectionError: If the tenant is broken.
+        """
+        if self.broken:
+            msg = "tenant unreachable"
+            raise ConnectionError(msg)
+        return list(self.objects)
+
+    async def remove(self, leftover: Leftover) -> None:
+        """Remove an object unless refused.
+
+        Args:
+            leftover: The object.
+
+        Raises:
+            PermissionError: If its removal is refused.
+        """
+        if leftover.ident in self.refuse:
+            msg = "forbidden"
+            raise PermissionError(msg)
+        self.objects.remove(leftover)
+        self.removed.append(leftover.ident)
+
+
+def _object(run: RunNamespace, kind: LeftoverKind, ident: str) -> Leftover:
+    """Build a tagged object.
+
+    Args:
+        run: Its run.
+        kind: What it is.
+        ident: Its id.
+
+    Returns:
+        The object.
+    """
+    return Leftover("fake", kind, ident, run.name(ident), run)
+
+
+async def test_sweep_removes_selected_runs_in_dependency_order() -> None:
+    """Pull requests go before branches and issues before projects; other runs stay."""
+    mine, theirs = RunNamespace.new(NOW), RunNamespace.new(NOW)
+    cleaner = FakeCleaner(
+        [
+            _object(mine, LeftoverKind.PROJECT, "p"),
+            _object(mine, LeftoverKind.BRANCH, "b"),
+            _object(theirs, LeftoverKind.ISSUE, "x"),
+            _object(mine, LeftoverKind.ISSUE, "i"),
+            _object(mine, LeftoverKind.PULL_REQUEST, "1"),
+        ]
+    )
+
+    report = await sweep([cleaner], only(mine))
+
+    assert report.ok
+    assert cleaner.removed == ["1", "b", "i", "p"]
+    assert [item.ident for item in report.kept] == ["x"]
+    assert [item.ident for item in cleaner.objects] == ["x"]
+    assert report.summary().startswith("removed 4, kept 1, failed 0")
+
+
+async def test_sweep_keeps_going_past_failures_and_reports_them() -> None:
+    """A refused removal or an unreachable tenant does not stop the rest of the sweep."""
+    run = RunNamespace.new(NOW)
+    healthy = FakeCleaner(
+        [_object(run, LeftoverKind.ISSUE, "a"), _object(run, LeftoverKind.ISSUE, "b")],
+        refuse={"a"},
+    )
+
+    report = await sweep([FakeCleaner(broken=True), healthy], only(run))
+
+    assert not report.ok
+    assert healthy.removed == ["b"]
+    assert report.failed[0] == ("listing fake", "ConnectionError: tenant unreachable")
+    assert report.failed[1][1] == "PermissionError: forbidden"
+    assert "failed fake issue" in report.summary()
+
+
+async def test_teardown_runs_every_cleanup_newest_first_even_after_a_failure() -> None:
+    """Every cleanup runs once, in reverse, and the failures surface together."""
+    calls: list[str] = []
+    teardown = Teardown()
+
+    def step(name: str, *, fail: bool = False) -> None:
+        """Register a cleanup that records its call.
+
+        Args:
+            name: Its name.
+            fail: Whether it raises.
+        """
+
+        async def cleanup() -> None:
+            """Record the call and maybe fail.
+
+            Raises:
+                OSError: If told to fail.
+            """
+            calls.append(name)
+            if fail:
+                raise OSError(name)
+
+        teardown.defer(name, cleanup)
+
+    step("first")
+    step("second", fail=True)
+    step("third")
+
+    with pytest.raises(ExceptionGroup) as raised:
+        await teardown.run()
+
+    assert calls == ["third", "second", "first"]
+    (error,) = raised.value.exceptions
+    assert "cleanup of second failed: OSError: second" in str(error)
+    await teardown.run()
+    assert calls == ["third", "second", "first"]
