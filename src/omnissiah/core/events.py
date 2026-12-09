@@ -16,15 +16,18 @@ The key recipe for each reason, as the parts passed to `event_key`:
 | `comment`, `mention` | comment ID |
 | `delegation` | agent session ID |
 | `pr_review` | repository, review ID |
-| `ci_failed` | repository, check run ID |
+| `ci_failed`, `ci_passed` | repository, check run ID |
 | `merge_conflict` | repository, pull request number, head SHA, base SHA |
+| `pr_merged`, `pr_closed` | repository, pull request number |
 | `signoff_requested` | the request's upstream ID, such as its comment or activity ID |
 | `advice_requested` | the request's upstream ID, such as its comment or activity ID |
 | `timed_rewake` | agent ID, the due time in ISO 8601 UTC |
 
 A comment can be seen once as a comment and once as a mention, for example by an issue
 poller and by a notifications feed, so mentions share the comment key family and
-`coalesce` keeps the mention.
+`coalesce` keeps the mention. A check run concludes once and a pull request closes once
+per number, so `ci_failed` and `ci_passed`, and `pr_merged` and `pr_closed`, stay separate
+families: the reason is part of the key.
 
 Events and wakes cross process boundaries through SQLite rows and SQS messages as a JSON
 envelope, `{"version": 1, "type": "event" | "wake", "body": {...}}`. Decoding is strict:

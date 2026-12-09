@@ -1,7 +1,8 @@
-"""A polling `EventSource` over GitHub pull requests: reviews, comments, CI and conflicts.
+"""A polling `EventSource` over GitHub pull requests: reviews, comments, CI, conflicts, closes.
 
 Each poll walks the open pull requests of the watched repositories and turns what changed
-since the last poll into `Event`s with `omnissiah.adapters.github.normalize`, the same
+since the last poll into `Event`s, including check runs that passed or failed and a pull
+request being merged or closed, with `omnissiah.adapters.github.normalize`, the same
 normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
 Events go to the agents that own the files a pull request changes, as `Router` says.
 
