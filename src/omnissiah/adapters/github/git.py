@@ -18,11 +18,13 @@ import base64
 import os
 import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Self
+
+from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
-    from pathlib import Path
 
     from omnissiah.adapters.github.auth import GitHubAppAuth, RepoRef
     from omnissiah.core.models import Secret
@@ -225,6 +227,53 @@ class GitWorkspace:
             GitCommandError: If git fails.
         """
         await self._run(("worktree", "remove", "--force", str(path)), cwd=self.clone_dir)
+
+    async def list_worktrees(self) -> Sequence[WorktreeEntry]:
+        """List the clone's worktrees, the main checkout included.
+
+        Returns:
+            Each worktree's path, as git resolved it, and its branch.
+
+        Raises:
+            GitCommandError: If git fails.
+        """
+        listing = await self._run(("worktree", "list", "--porcelain", "-z"), cwd=self.clone_dir)
+        entries: list[WorktreeEntry] = []
+        for record in listing.split("\0\0"):
+            fields: dict[str, str] = {}
+            for field in record.split("\0"):
+                key, _, value = field.partition(" ")
+                fields[key] = value
+            if "worktree" in fields:
+                branch = fields.get("branch")
+                entries.append(
+                    WorktreeEntry(
+                        path=Path(fields["worktree"]),
+                        branch=branch.removeprefix("refs/heads/") if branch else None,
+                    )
+                )
+        return entries
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a local branch, merged or not, leaving the remote's copy alone.
+
+        Args:
+            branch: The branch.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+            GitCommandError: If git fails, such as when a worktree has it checked out.
+        """
+        await self._check_branch(branch)
+        await self._run(("branch", "--delete", "--force", "--", branch), cwd=self.clone_dir)
+
+    async def prune_worktrees(self) -> None:
+        """Forget worktrees whose directories no longer exist.
+
+        Raises:
+            GitCommandError: If git fails.
+        """
+        await self._run(("worktree", "prune"), cwd=self.clone_dir)
 
     async def commit(self, worktree: Path, message: str) -> str:
         """Stage every change in a worktree and commit it as the App.

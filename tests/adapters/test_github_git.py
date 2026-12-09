@@ -17,7 +17,8 @@ from omnissiah.adapters.github import (
     GitWorkspace,
     NothingToCommitError,
 )
-from omnissiah.core.models import Secret
+from omnissiah.core.models import AgentId, Secret
+from omnissiah.core.worktrees import WorktreeBackend, WorktreeManager, WorktreeOutcome
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -282,3 +283,77 @@ async def test_token_reaches_only_network_commands_as_a_header(
     without_header = {command for command, value in entries if not value}
     assert with_header == {"clone", "push"}
     assert {"worktree", "status", "add", "-c", "rev-parse"} <= without_header
+
+
+async def test_list_worktrees_names_each_branch(setup: Setup) -> None:
+    """The listing has the main checkout and each worktree with its branch."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/listed")
+    await setup.workspace.create_worktree(setup.tmp_path / "detached", "tw/detach-me")
+    _git(setup.tmp_path / "detached", "switch", "--quiet", "--detach")
+
+    listed = {entry.path: entry.branch for entry in await setup.workspace.list_worktrees()}
+
+    assert listed == {
+        setup.workspace.clone_dir.resolve(): "main",
+        path.resolve(): "tw/listed",
+        (setup.tmp_path / "detached").resolve(): None,
+    }
+
+
+async def test_delete_branch_drops_an_unmerged_local_branch(setup: Setup) -> None:
+    """A branch with commits that never merged is still deleted."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/unmerged")
+    (path / "f").write_text("x")
+    await setup.workspace.commit(path, "unmerged work")
+    await setup.workspace.remove_worktree(path)
+
+    await setup.workspace.delete_branch("tw/unmerged")
+
+    assert not _git(setup.workspace.clone_dir, "branch", "--list", "tw/unmerged")
+
+
+@pytest.mark.parametrize("branch", ["staging", "main"])
+async def test_delete_branch_refuses_protected_branches(setup: Setup, branch: str) -> None:
+    """Agents never delete a protected branch, even locally."""
+    await setup.workspace.sync()
+    with pytest.raises(ValueError, match="protected"):
+        await setup.workspace.delete_branch(branch)
+
+
+async def test_prune_forgets_deleted_worktree_directories(setup: Setup) -> None:
+    """A worktree directory deleted out from under git is pruned from the listing."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/vanished")
+    shutil.rmtree(path)
+
+    await setup.workspace.prune_worktrees()
+
+    listed = {entry.path for entry in await setup.workspace.list_worktrees()}
+    assert listed == {setup.workspace.clone_dir.resolve()}
+
+
+async def test_manager_over_git_sweeps_a_crashed_runs_worktrees(setup: Setup) -> None:
+    """A restarted SME's manager removes the worktrees its crashed run left behind."""
+    await setup.workspace.sync()
+    root = (setup.tmp_path / "worktrees").resolve()
+    backend: WorktreeBackend = setup.workspace
+    crashed = WorktreeManager(backend, root=root, owner=AgentId("project-1"))
+    leftover = await crashed.create("leftover")
+    merged = await crashed.create("merged")
+    (merged.path / "f").write_text("x")
+    await setup.workspace.commit(merged.path, "work")
+    await crashed.release("merged", WorktreeOutcome.MERGED)
+
+    restarted = WorktreeManager(backend, root=root, owner=AgentId("project-1"))
+    live = await restarted.create("live", base="main")
+    swept = await restarted.sweep_orphans()
+
+    assert swept == (leftover.path,)
+    assert not leftover.path.exists()
+    assert live.path.exists()
+    assert _git(live.path, "rev-parse", "HEAD") == _git(setup.origin, "rev-parse", "main")
+    branches = _git(setup.workspace.clone_dir, "branch", "--format=%(refname:short)").split()
+    assert leftover.branch in branches
+    assert merged.branch not in branches
