@@ -1,6 +1,6 @@
 """Immutable domain models passed between core and its adapters."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -59,6 +59,7 @@ class WakeReason(StrEnum):
     ADVICE_REQUESTED = "advice_requested"
     TIMED_REWAKE = "timed_rewake"
     MANUAL = "manual"
+    STOP = "stop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,15 +368,66 @@ class AgentSessionRef:
 class AgentActivity:
     """One unit of progress an agent reports in a tracker agent session.
 
+    An action carries its structure in `action`, `parameter` and `result`, which trackers
+    with native agent sessions publish as such. `body` is the plain-text rendering that
+    trackers without them fall back to; `AgentActivity.of_action` fills both.
+
     Attributes:
         kind: What the activity represents.
         body: The activity's text, as Markdown.
         ephemeral: Whether a later activity may replace this one in the tracker's view.
+        action: For an action, what the agent did, such as `Commented`.
+        parameter: For an action, what it acted on or with, such as an issue key.
+        result: For an action, its outcome as Markdown, if any.
     """
 
     kind: ActivityKind
     body: str
     ephemeral: bool = False
+    action: str | None = None
+    parameter: str | None = None
+    result: str | None = None
+
+    def __post_init__(self) -> None:
+        """Check that only actions carry action fields.
+
+        Raises:
+            ValueError: If a kind other than an action sets `action`, `parameter` or
+                `result`, or an action sets `parameter` or `result` without `action`.
+        """
+        structured = (self.action, self.parameter, self.result)
+        if self.kind is not ActivityKind.ACTION and any(f is not None for f in structured):
+            msg = f"a {self.kind.value} activity cannot carry action fields"
+            raise ValueError(msg)
+        if self.action is None and (self.parameter is not None or self.result is not None):
+            msg = "an action's parameter or result needs its action"
+            raise ValueError(msg)
+
+    @classmethod
+    def of_action(
+        cls, action: str, parameter: str, *, result: str | None = None, ephemeral: bool = False
+    ) -> Self:
+        """Build a structured action, with a plain-text body for trackers without sessions.
+
+        Args:
+            action: What the agent did.
+            parameter: What it acted on or with.
+            result: The action's outcome as Markdown, if any.
+            ephemeral: Whether a later activity may replace this one.
+
+        Returns:
+            The action activity.
+        """
+        line = f"{action}: {parameter}" if parameter else action
+        body = line if result is None else f"{line}\n\n{result}"
+        return cls(
+            ActivityKind.ACTION,
+            body,
+            ephemeral=ephemeral,
+            action=action,
+            parameter=parameter,
+            result=result,
+        )
 
     @property
     def is_final(self) -> bool:
@@ -385,6 +437,59 @@ class AgentActivity:
         drop the rest.
         """
         return self.kind in {ActivityKind.ELICITATION, ActivityKind.RESPONSE, ActivityKind.ERROR}
+
+
+class PlanStepStatus(StrEnum):
+    """Where one step of an agent's plan stands."""
+
+    PENDING = "pending"
+    IN_PROGRESS = "inProgress"
+    COMPLETED = "completed"
+    CANCELED = "canceled"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanStep:
+    """One step of the plan an agent shows on its tracker agent session.
+
+    Attributes:
+        content: What the step does.
+        status: Where the step stands.
+    """
+
+    content: str
+    status: PlanStepStatus = PlanStepStatus.PENDING
+
+
+@dataclass(frozen=True, slots=True)
+class SessionLink:
+    """A link an agent shows on its tracker agent session, such as its pull request.
+
+    Attributes:
+        url: Where the link points.
+        label: The link's display text.
+    """
+
+    url: str
+    label: str
+
+
+def check_session_update(plan: Sequence[PlanStep] | None, summary: str | None) -> None:
+    """Check the plan and summary of an agent session update.
+
+    Args:
+        plan: The new plan, or None to keep the current one.
+        summary: The new one-line title, or None to keep the current one.
+
+    Raises:
+        ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+    """
+    if plan is not None and not plan:
+        msg = "a session plan needs at least one step"
+        raise ValueError(msg)
+    if summary is not None and (not summary.strip() or "\n" in summary or "\r" in summary):
+        msg = "a session summary must be one non-blank line"
+        raise ValueError(msg)
 
 
 class PullRequestState(StrEnum):

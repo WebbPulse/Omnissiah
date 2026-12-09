@@ -7,7 +7,8 @@ events. Agent-session changes go through `normalize`:
   is a `mention` keyed by its comment ID; any other session, such as one started by
   delegating the issue, is a `delegation` keyed by its session ID.
 - A follow-up prompt in a session (`AgentSessionEvent` `prompted`), a `comment` keyed by
-  the prompt activity's ID.
+  the prompt activity's ID, or a `stop` keyed the same way when the prompt carries
+  Linear's `stop` signal because a human pressed stop.
 
 Issue creates and updates (`Issue` `create` and `update`) go through `issue_entered`,
 which needs the agents whose scope held the issue before the change. Each agent whose
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import Actor, AgentId, Comment, Issue, Scope
 
 LINEAR_SOURCE: Final = "linear"
+STOP_SIGNAL: Final = "stop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +89,7 @@ class LinearPrompted:
         created_at: When Linear recorded the prompt.
         author: The user who sent the prompt, if Linear reports one.
         body: The prompt's text.
+        stop: Whether the prompt asks the agent to stop.
     """
 
     activity_id: str
@@ -94,6 +97,7 @@ class LinearPrompted:
     created_at: datetime
     author: Actor | None
     body: str
+    stop: bool = False
 
 
 type LinearChange = LinearSessionCreated | LinearPrompted
@@ -231,6 +235,7 @@ def prompt_from_node(node: Mapping[str, object]) -> LinearPrompted | None:
         created_at=field_datetime(node, "createdAt"),
         author=optional_actor(node, "user"),
         body=body or "",
+        stop=field_optional_str(node, "signal") == STOP_SIGNAL,
     )
 
 
@@ -246,7 +251,7 @@ def change_key(change: LinearChange, source: str = LINEAR_SOURCE) -> tuple[WakeR
     """
     match change:
         case LinearPrompted():
-            reason = WakeReason.COMMENT
+            reason = WakeReason.STOP if change.stop else WakeReason.COMMENT
             return reason, event_key(reason, source, change.activity_id)
         case LinearSessionCreated(comment_id=str() as comment_id):
             reason = WakeReason.MENTION

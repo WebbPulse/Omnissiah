@@ -22,11 +22,14 @@ from omnissiah.core import (
     Actor,
     ActorKind,
     AgentActivity,
+    AgentSessionRef,
     AuthMode,
     Document,
     IssueKey,
+    PlanStep,
     Scope,
     Secret,
+    SessionLink,
     Status,
     StatusCategory,
     Tracker,
@@ -613,6 +616,22 @@ async def test_agent_sessions_are_synthetic_and_post_only_final_activities(
     assert session.issue == "OMNI-1"
     assert route.call_count == 1
     assert route.calls.last.request.read() == b'{"body":"done"}'
+
+
+async def test_update_agent_session_is_a_checked_no_op(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Without native sessions an update sends nothing, but a bad one is still refused."""
+    session = AgentSessionRef("standupless-session:id-OMNI-1", IssueKey("OMNI-1"))
+    await tracker.update_agent_session(
+        session,
+        external_urls=[SessionLink("https://github.com/o/r/pull/7", "PR #7")],
+        plan=[PlanStep("Fix it")],
+        summary="Fixing OMNI-1",
+    )
+    with pytest.raises(ValueError, match="session"):
+        await tracker.update_agent_session(session, plan=[])
+    assert not api.calls
 
 
 async def test_list_projects_classifies_states(

@@ -1,5 +1,6 @@
 """Tests for the SME turn loop."""
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import timedelta
@@ -27,6 +28,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.prompt import build_sme_prompt
 from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
+from omnissiah.core.stop import STOPPED_NOTE, StopBoard
 from omnissiah.core.turn import (
     SmeUnavailableError,
     TurnProfile,
@@ -128,6 +130,52 @@ class PausingRuntime:
             msg = "crashed"
             raise RuntimeError(msg)
         return TurnResult(wake.agent_id, TurnOutcome.COMPLETED, session, cost_micro_usd=0)
+
+
+class HangingRuntime:
+    """A runtime whose turn writes one transcript entry, then runs until cancelled."""
+
+    def __init__(self, store: InMemorySessionStore) -> None:
+        """Create the runtime.
+
+        Args:
+            store: The store the turn writes its transcript into.
+        """
+        self.store = store
+        self.started = asyncio.Event()
+        self.cancelled = False
+
+    async def preflight(self) -> RuntimeStatus:
+        """Report a fixed status.
+
+        Returns:
+            The status.
+        """
+        return RuntimeStatus(auth_mode=AuthMode.SUBSCRIPTION, autocompact_threshold_tokens=1)
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Write a transcript entry, then wait forever.
+
+        Args:
+            wake: The wake.
+            session: The session to resume.
+
+        Returns:
+            Never; the turn only ends by cancellation.
+
+        Raises:
+            asyncio.CancelledError: When the turn is cancelled.
+        """
+        del wake, session
+        await _write(self.store, "hung", "a")
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        msg = "unreachable"
+        raise AssertionError(msg)
 
 
 @pytest.fixture
@@ -459,3 +507,96 @@ async def test_crashed_turn_returns_the_sme_to_dormant() -> None:
         )
     assert registry.smes[OMNI].status is SmeStatus.DORMANT
     assert registry.smes[OMNI].last_wake is None
+
+
+def _stop(event_id: str) -> Event:
+    """Build a stop event for OMNI.
+
+    Args:
+        event_id: The event's ID.
+
+    Returns:
+        The event.
+    """
+    return Event(event_id=event_id, agent_id=OMNI, reason=WakeReason.STOP, occurred_at=EPOCH)
+
+
+async def test_a_stop_wake_runs_nothing_and_completes() -> None:
+    """A wake whose last event is a stop runs no model and completes as stopped."""
+    registry = _registry(_sme())
+    runtime = _runtime()
+    wake = Wake(OMNI, (*_wake("hello").events, _stop("s1")))
+    result = await run_sme_turn(
+        wake,
+        registry=registry,
+        sessions=InMemorySessionStore(),
+        runtime=runtime,
+        project_key=lambda _: PROJECT_KEY,
+        clock=lambda: EPOCH,
+    )
+    assert runtime.turns == []
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.notes == (STOPPED_NOTE,)
+    assert registry.smes[OMNI].status is SmeStatus.DORMANT
+    assert registry.smes[OMNI].last_wake == EPOCH
+
+
+async def test_events_after_a_stop_still_run() -> None:
+    """Only events after the last stop reach the runtime, and the result notes the stop."""
+    runtime = _runtime()
+    later = Event("e9", OMNI, WakeReason.COMMENT, EPOCH, subject="again")
+    wake = Wake(OMNI, (*_wake("before").events, _stop("s1"), later))
+    result = await run_sme_turn(
+        wake,
+        registry=_registry(_sme()),
+        sessions=InMemorySessionStore(),
+        runtime=runtime,
+        project_key=lambda _: PROJECT_KEY,
+        clock=lambda: EPOCH,
+    )
+    assert [event.subject for event in runtime.turns[0][0].events] == ["again"]
+    assert STOPPED_NOTE in result.notes
+
+
+async def test_a_stop_ends_a_running_turn_and_keeps_its_session() -> None:
+    """A stop noticed mid-turn cancels the runtime; the next turn resumes its transcript."""
+    registry = _registry(_sme())
+    store = InMemorySessionStore()
+    runtime = HangingRuntime(store)
+    board = StopBoard()
+    turn = asyncio.create_task(
+        run_sme_turn(
+            _wake("work"),
+            registry=registry,
+            sessions=store,
+            runtime=runtime,
+            project_key=lambda _: PROJECT_KEY,
+            clock=lambda: EPOCH,
+            stop=board,
+        )
+    )
+    await runtime.started.wait()
+    assert board.notice([_stop("s1")]) == [OMNI]
+    result = await asyncio.wait_for(turn, timeout=5)
+    assert runtime.cancelled
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.notes == (STOPPED_NOTE,)
+    assert result.session == SessionRef(OMNI, PROJECT_KEY, "hung")
+    assert registry.smes[OMNI].status is SmeStatus.DORMANT
+    assert registry.smes[OMNI].session == result.session
+
+
+async def test_a_turn_that_finishes_first_is_not_stopped() -> None:
+    """With a stop signal wired but never raised, the runtime's result comes back as is."""
+    runtime = _runtime()
+    result = await run_sme_turn(
+        _wake("hello"),
+        registry=_registry(_sme()),
+        sessions=InMemorySessionStore(),
+        runtime=runtime,
+        project_key=lambda _: PROJECT_KEY,
+        clock=lambda: EPOCH,
+        stop=StopBoard(),
+    )
+    assert result.notes == ()
+    assert len(runtime.turns) == 1

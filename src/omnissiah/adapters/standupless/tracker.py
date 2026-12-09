@@ -42,6 +42,7 @@ from omnissiah.core.models import (
     IssueKey,
     Status,
     StatusCategory,
+    check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
@@ -50,7 +51,13 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from omnissiah.core.interfaces import CredentialProvider
-    from omnissiah.core.models import AgentActivity, Scope, TrackerCapability
+    from omnissiah.core.models import (
+        AgentActivity,
+        PlanStep,
+        Scope,
+        SessionLink,
+        TrackerCapability,
+    )
 
 DEFAULT_API_URL = "https://api.standupless.dev"
 DEFAULT_WEB_URL = "https://standupless.dev"
@@ -393,6 +400,30 @@ class StanduplessTracker:
         """
         if activity.is_final:
             await self.comment(session.issue, activity.body)
+
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Check a session update and drop it: Standupless has no native agent sessions.
+
+        Pull requests reach a Standupless issue through `attach_link` instead.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session.
+            plan: The plan to show, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+        """
+        del session, external_urls
+        check_session_update(plan, summary)
 
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List the workspace's projects, archived ones included.

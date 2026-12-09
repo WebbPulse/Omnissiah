@@ -121,6 +121,7 @@ def test_wake_reasons_are_the_normalized_event_types() -> None:
         "advice_requested",
         "timed_rewake",
         "manual",
+        "stop",
     }
 
 

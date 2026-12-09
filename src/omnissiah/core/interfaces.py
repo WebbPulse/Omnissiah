@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         IssueKey,
         Lease,
         MergeMethod,
+        PlanStep,
         PullRequest,
         PullRequestDraft,
         Reservation,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
         Scope,
         Secret,
         SessionKey,
+        SessionLink,
         SessionListSubkeysKey,
         SessionRef,
         SessionStoreEntry,
@@ -224,6 +226,32 @@ class Tracker(Protocol):
 
         Raises:
             KeyError: If the tracker has no such session.
+        """
+        ...
+
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Show links, a plan or a summary on an agent session.
+
+        A no-op on trackers without `TrackerCapability.AGENT_SESSIONS`; link a pull
+        request to the issue with `attach_link` there instead.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session, such as its pull request. Links
+                it already shows are kept.
+            plan: The plan to show in place of the current one, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            KeyError: If the tracker has no such session.
+            ValueError: If `plan` is empty, or `summary` is blank or spans lines.
         """
         ...
 
@@ -730,6 +758,23 @@ class KillSwitch(Protocol):
 
         Returns:
             The state it was released from, or None if it was not engaged.
+        """
+        ...
+
+
+class StopSignal(Protocol):
+    """Where a human's request to stop an agent reaches the turn it is running.
+
+    A tracker reports the request as a `WakeReason.STOP` event. The turn runner waits on
+    this while the runtime runs and cancels the turn when a stop arrives, so the agent
+    stops mid-turn instead of after it.
+    """
+
+    async def stopped(self, agent_id: AgentId) -> None:
+        """Wait until a stop is requested for an agent after this call begins.
+
+        Args:
+            agent_id: The agent whose turn is running.
         """
         ...
 

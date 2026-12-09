@@ -29,6 +29,7 @@ from omnissiah.core import (
     TrafficState,
     TurnOutcome,
     TurnResult,
+    check_session_update,
     merge_wakes,
     merged_not_before,
     unseen_entries,
@@ -54,12 +55,14 @@ if TYPE_CHECKING:
         Issue,
         IssueKey,
         MergeMethod,
+        PlanStep,
         PullRequestDraft,
         RuntimeConfig,
         Scope,
         SdkEnv,
         Secret,
         SessionKey,
+        SessionLink,
         SessionListSubkeysKey,
         SessionRef,
         SessionStoreEntry,
@@ -175,6 +178,9 @@ class InMemoryTracker:
         self.documents: dict[str, list[Document]] = {}
         self.sessions: dict[IssueKey, AgentSessionRef] = {}
         self.activities: dict[str, list[AgentActivity]] = {}
+        self.session_links: dict[str, list[SessionLink]] = {}
+        self.session_plans: dict[str, tuple[PlanStep, ...]] = {}
+        self.session_summaries: dict[str, str] = {}
         self.projects: dict[str, TrackerProject] = {}
         self.initiatives: dict[str, TrackerInitiative] = {}
         self._ids = itertools.count(1)
@@ -355,6 +361,37 @@ class InMemoryTracker:
         elif activity.is_final:
             log.append(activity)
             await self.comment(session.issue, activity.body)
+
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Record links, a plan and a summary, or drop them without native sessions.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session.
+            plan: The plan to show, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            KeyError: If the tracker has no such session.
+        """
+        check_session_update(plan, summary)
+        if session.session_id not in self.activities:
+            raise KeyError(session.session_id)
+        if TrackerCapability.AGENT_SESSIONS not in self.capabilities:
+            return
+        links = self.session_links.setdefault(session.session_id, [])
+        links.extend(link for link in external_urls if link not in links)
+        if plan is not None:
+            self.session_plans[session.session_id] = tuple(plan)
+        if summary is not None:
+            self.session_summaries[session.session_id] = summary
 
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List every stored project.

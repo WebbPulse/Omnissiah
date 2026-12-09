@@ -22,6 +22,7 @@ from omnissiah.core.interfaces import (
     LockQueue,
     Runtime,
     SessionStore,
+    StopSignal,
     Tracker,
 )
 from omnissiah.core.models import (
@@ -51,6 +52,8 @@ from omnissiah.core.models import (
     IssueKey,
     Lease,
     MergeMethod,
+    PlanStep,
+    PlanStepStatus,
     PullRequest,
     PullRequestDraft,
     PullRequestState,
@@ -65,6 +68,7 @@ from omnissiah.core.models import (
     SdkEnv,
     Secret,
     SessionKey,
+    SessionLink,
     SessionListSubkeysKey,
     SessionRef,
     SessionStoreEntry,
@@ -76,6 +80,7 @@ from omnissiah.core.models import (
     TurnResult,
     Wake,
     WakeReason,
+    check_session_update,
     combine_checks,
 )
 from omnissiah.core.retry import (
@@ -118,6 +123,7 @@ from omnissiah.core.sessions import (
     latest_session,
     unseen_entries,
 )
+from omnissiah.core.stop import STOPPED_NOTE, StopBoard, after_last_stop
 from omnissiah.core.traffic import (
     RATE_WINDOW,
     ShapedLockQueue,
@@ -156,6 +162,7 @@ __all__ = [
     "RATE_WINDOW",
     "REWAKE_GRANULARITY",
     "REWAKE_SOURCE",
+    "STOPPED_NOTE",
     "WORK_ROOT",
     "ActivityKind",
     "Actor",
@@ -190,6 +197,8 @@ __all__ = [
     "LockQueue",
     "MergeMethod",
     "OpenWork",
+    "PlanStep",
+    "PlanStepStatus",
     "PullRequest",
     "PullRequestDraft",
     "PullRequestState",
@@ -207,6 +216,7 @@ __all__ = [
     "SdkEnv",
     "Secret",
     "SessionKey",
+    "SessionLink",
     "SessionListSubkeysKey",
     "SessionRef",
     "SessionStore",
@@ -215,6 +225,8 @@ __all__ = [
     "ShapedLockQueue",
     "Status",
     "StatusCategory",
+    "StopBoard",
+    "StopSignal",
     "Tracker",
     "TrackerCapability",
     "TrafficPolicy",
@@ -226,8 +238,10 @@ __all__ = [
     "Wake",
     "WakeReason",
     "admit",
+    "after_last_stop",
     "agent_workdir",
     "any_open_work",
+    "check_session_update",
     "coalesce",
     "combine_checks",
     "combined_policy",
