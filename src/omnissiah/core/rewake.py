@@ -8,11 +8,14 @@ deduplicated and merged like any other event.
 The SME asks for one with `wake_me_in`. After a turn that left open work and asked for
 none, `default_rewake` schedules one anyway. Due times round up to the whole minute, so
 asking twice for about the same time yields one idempotency key and one wake.
+
+A default re-wake carries its own source, `DEFAULT_REWAKE_SOURCE`, so that the queue's
+merge rule never lets it pull an SME's own, later request earlier.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -20,16 +23,19 @@ from omnissiah.core.events import event_key
 from omnissiah.core.models import AgentId, Event, Wake, WakeReason
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from omnissiah.core.interfaces import LockQueue
 
 REWAKE_SOURCE = "omnissiah:rewake"
+DEFAULT_REWAKE_SOURCE = "omnissiah:rewake:default"
 REWAKE_GRANULARITY = timedelta(minutes=1)
 MIN_REWAKE_DELAY = timedelta(minutes=1)
 MAX_REWAKE_DELAY = timedelta(days=7)
 DEFAULT_REWAKE_DELAY = timedelta(hours=1)
 DEFAULT_REWAKE_NOTE = "default re-wake: the last turn left open work"
+
+type OpenWork = Callable[[AgentId], Awaitable[bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,19 +46,27 @@ class Rewake:
         agent_id: The agent to wake.
         due_at: When to wake it, in UTC, on a whole minute.
         note: Why, in the agent's words; it becomes the event's subject.
+        default: Whether the runtime scheduled it after a turn with open work, rather
+            than the agent asking for it.
     """
 
     agent_id: AgentId
     due_at: datetime
     note: str
+    default: bool = False
+
+    @property
+    def source(self) -> str:
+        """The event source: `DEFAULT_REWAKE_SOURCE` for a default re-wake, else `REWAKE_SOURCE`."""
+        return DEFAULT_REWAKE_SOURCE if self.default else REWAKE_SOURCE
 
     @property
     def event(self) -> Event:
-        """The `timed_rewake` event this re-wake delivers, keyed by agent and due time."""
+        """The `timed_rewake` event this re-wake delivers, keyed by source, agent and due time."""
         return Event(
             event_id=event_key(
                 WakeReason.TIMED_REWAKE,
-                REWAKE_SOURCE,
+                self.source,
                 self.agent_id,
                 self.due_at.isoformat(),
             ),
@@ -60,7 +74,7 @@ class Rewake:
             reason=WakeReason.TIMED_REWAKE,
             occurred_at=self.due_at,
             subject=self.note,
-            source=REWAKE_SOURCE,
+            source=self.source,
         )
 
     @property
@@ -129,8 +143,8 @@ def default_rewake(
         requested: The re-wakes the agent asked for during the turn.
 
     Returns:
-        A re-wake `DEFAULT_REWAKE_DELAY` from now if work is open and the agent asked for
-        no re-wake of its own that is still in the future, otherwise None.
+        A default re-wake `DEFAULT_REWAKE_DELAY` from now if work is open and the agent
+        asked for no re-wake of its own that is still in the future, otherwise None.
 
     Raises:
         ValueError: If `now` is not timezone-aware.
@@ -139,7 +153,8 @@ def default_rewake(
         return None
     if any(r.agent_id == agent_id and r.due_at > now for r in requested):
         return None
-    return wake_me_in(agent_id, DEFAULT_REWAKE_DELAY, DEFAULT_REWAKE_NOTE, now=now)
+    rewake = wake_me_in(agent_id, DEFAULT_REWAKE_DELAY, DEFAULT_REWAKE_NOTE, now=now)
+    return replace(rewake, default=True)
 
 
 async def schedule_rewake(queue: LockQueue, rewake: Rewake) -> None:

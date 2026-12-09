@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from omnissiah.core.events import prefer
 from omnissiah.core.models import AgentId, Event, Wake, WakeReason
+from omnissiah.core.rewake import DEFAULT_REWAKE_SOURCE
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -88,6 +89,18 @@ def is_rewake_only(wake: Wake) -> bool:
     return wake.reasons == frozenset({WakeReason.TIMED_REWAKE})
 
 
+def is_default_rewake_only(wake: Wake) -> bool:
+    """Report whether a wake holds nothing but default re-wakes.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if every event in the wake is a `timed_rewake` from `DEFAULT_REWAKE_SOURCE`.
+    """
+    return is_rewake_only(wake) and wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
+
+
 def merged_not_before(
     pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
 ) -> datetime:
@@ -96,7 +109,9 @@ def merged_not_before(
     A re-wake only guarantees the agent wakes by its due time, so it never holds back
     upstream events: merged with them, it rides along early. Between wakes that carry
     upstream events the later time wins, which lets traffic shaping push a burst back.
-    Between two re-wakes the earlier wins, so the sooner request is honoured.
+    Between a default re-wake and one the agent asked for, the agent's request wins, so a
+    default never pulls it earlier. Between two re-wakes otherwise the earlier wins, so
+    the sooner request is honoured.
 
     Args:
         pending: The agent's pending wake.
@@ -110,6 +125,12 @@ def merged_not_before(
     pending_rewake = is_rewake_only(pending)
     incoming_rewake = is_rewake_only(incoming)
     if pending_rewake and incoming_rewake:
+        pending_default = is_default_rewake_only(pending)
+        incoming_default = is_default_rewake_only(incoming)
+        if pending_default and not incoming_default:
+            return incoming_at
+        if incoming_default and not pending_default:
+            return pending_at
         return min(pending_at, incoming_at)
     if pending_rewake:
         return incoming_at
