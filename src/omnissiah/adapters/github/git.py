@@ -8,7 +8,16 @@ branch, never to a protected one.
 The installation token reaches git only through `GIT_CONFIG_*` environment variables
 that set an HTTP Authorization header for that one command. It is never written to a
 remote URL, a config file or a command line, so it cannot leak through `.git/config`,
-`ps` argument lists or git's own error messages.
+`ps` argument lists or git's own error messages. The header is scoped to the remote's
+host, so no other URL ever receives it.
+
+Agents can write anything inside their worktree, including its `.git` link file and
+nested repositories, so nothing there is trusted. Every command on a worktree names its
+git directory and work tree explicitly, resolved from the shared clone's own worktree
+records, and refuses to run when the worktree's `.git` no longer points back at them.
+Every command disables the config-driven ways git runs programs (fsmonitor, hooks,
+submodule recursion) and every transport but the remote's own, and a push goes to the
+remote URL the workspace was built with, never to a remote named in config.
 """
 
 from __future__ import annotations
@@ -21,6 +30,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
+from urllib.parse import urlsplit
 
 from omnissiah.core.worktrees import WorktreeEntry
 
@@ -36,8 +46,18 @@ PREFERRED_BASES = ("staging",)
 PROTECTED_BRANCHES = frozenset({"main", "master", "staging"})
 
 _SCRUBBED_VARIABLES = frozenset(
-    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_COUNT"}
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    }
 )
+
+_GITDIR_PREFIX = "gitdir: "
 
 
 class GitCommandError(Exception):
@@ -63,6 +83,10 @@ class GitCommandError(Exception):
 
 class NothingToCommitError(ValueError):
     """A commit was asked for in a worktree with no changes."""
+
+
+class UntrustedWorktreeError(PermissionError):
+    """A worktree is not one of the clone's, or its `.git` was redirected."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +146,7 @@ class GitWorkspace:
         self.clone_dir = clone_dir
         self._git = git
         self._remote_url = remote_url
+        self._hardening = _hardening(remote_url)
         self._token = token
         self._identity = identity
 
@@ -227,6 +252,8 @@ class GitWorkspace:
         Raises:
             GitCommandError: If git fails.
         """
+        with contextlib.suppress(GitCommandError):
+            await self._run(("worktree", "repair", str(path)), cwd=self.clone_dir)
         await self._run(("worktree", "remove", "--force", str(path)), cwd=self.clone_dir)
 
     async def list_worktrees(self) -> Sequence[WorktreeEntry]:
@@ -288,20 +315,21 @@ class GitWorkspace:
 
         Raises:
             NothingToCommitError: If the worktree has no changes.
+            UntrustedWorktreeError: If the worktree's `.git` was redirected.
             GitCommandError: If git fails.
         """
-        if not await self._run(("status", "--porcelain"), cwd=worktree):
+        if not await self._run_in(worktree, ("status", "--porcelain", "--ignore-submodules=all")):
             msg = "nothing to commit"
             raise NothingToCommitError(msg)
-        await self._run(("add", "--all"), cwd=worktree)
-        await self._run(
+        await self._run_in(worktree, ("add", "--all"))
+        await self._run_in(
+            worktree,
             ("-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "-m", message),
-            cwd=worktree,
         )
-        return await self._run(("rev-parse", "HEAD"), cwd=worktree)
+        return await self._run_in(worktree, ("rev-parse", "HEAD"))
 
     async def push(self, worktree: Path, branch: str) -> None:
-        """Push a worktree's HEAD to its branch on the remote.
+        """Push a worktree's HEAD to its branch on the workspace's own remote URL.
 
         Args:
             worktree: The worktree.
@@ -309,12 +337,20 @@ class GitWorkspace:
 
         Raises:
             ValueError: If the branch name is invalid or protected.
+            UntrustedWorktreeError: If the worktree's `.git` was redirected.
             GitCommandError: If git fails, such as on a non-fast-forward.
         """
         await self._check_branch(branch)
-        await self._run(
-            ("push", "--porcelain", "origin", f"HEAD:refs/heads/{branch}"),
-            cwd=worktree,
+        await self._run_in(
+            worktree,
+            (
+                "push",
+                "--porcelain",
+                "--no-recurse-submodules",
+                "--",
+                self._remote_url,
+                f"HEAD:refs/heads/{branch}",
+            ),
             network=True,
         )
 
@@ -328,9 +364,11 @@ class GitWorkspace:
             The SHA of the worktree's HEAD.
 
         Raises:
-            GitCommandError: If git fails, such as when the worktree does not exist.
+            UntrustedWorktreeError: If the worktree is not the clone's, or its `.git` was
+                redirected.
+            GitCommandError: If git fails.
         """
-        return await self._run(("rev-parse", "HEAD"), cwd=worktree)
+        return await self._run_in(worktree, ("rev-parse", "HEAD"))
 
     async def snapshot(self, worktree: Path, message: str) -> str:
         """Commit a worktree's uncommitted changes, if any, and read its HEAD.
@@ -343,7 +381,9 @@ class GitWorkspace:
             The SHA of the worktree's HEAD afterward.
 
         Raises:
-            GitCommandError: If git fails, such as when the worktree does not exist.
+            UntrustedWorktreeError: If the worktree is not the clone's, or its `.git` was
+                redirected.
+            GitCommandError: If git fails.
         """
         with contextlib.suppress(NothingToCommitError):
             return await self.commit(worktree, message)
@@ -361,12 +401,21 @@ class GitWorkspace:
             `origin/<base>`. A rename lists both its old and new path.
 
         Raises:
+            UntrustedWorktreeError: If the worktree's `.git` was redirected.
             GitCommandError: If git fails, such as when the base branch is unknown.
         """
         target = base or await self.base_branch()
-        listed = await self._run(
-            ("diff", "--name-only", "--no-renames", "-z", f"origin/{target}...HEAD", "--"),
-            cwd=worktree,
+        listed = await self._run_in(
+            worktree,
+            (
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--ignore-submodules=all",
+                "-z",
+                f"origin/{target}...HEAD",
+                "--",
+            ),
         )
         return tuple(dict.fromkeys(path for path in listed.split("\0") if path))
 
@@ -403,6 +452,57 @@ class GitWorkspace:
             return False
         return True
 
+    def _location(self, worktree: Path) -> tuple[str, str]:
+        """Name a worktree's git directory from the clone's records, not the worktree.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The `--git-dir` and `--work-tree` options for it, the git directory being
+            the worktree's administrative directory inside the shared clone.
+
+        Raises:
+            UntrustedWorktreeError: If the clone has no record of the worktree, or the
+                worktree's `.git` is not a file pointing back at that record.
+        """
+        records = self.clone_dir / ".git" / "worktrees"
+        target = worktree.resolve()
+        git_dir = next(
+            (
+                admin
+                for admin in (records.iterdir() if records.is_dir() else ())
+                if _recorded_worktree(admin) == target
+            ),
+            None,
+        )
+        if git_dir is None:
+            msg = f"{worktree} is not a worktree of {self.clone_dir}"
+            raise UntrustedWorktreeError(msg)
+        link = target / ".git"
+        if link.is_symlink() or not link.is_file() or _linked_git_dir(link) != git_dir.resolve():
+            msg = f"refusing {worktree}: its .git no longer points at {git_dir}"
+            raise UntrustedWorktreeError(msg)
+        return f"--git-dir={git_dir}", f"--work-tree={target}"
+
+    async def _run_in(self, worktree: Path, args: Sequence[str], *, network: bool = False) -> str:
+        """Run git on a worktree with its git directory and work tree named explicitly.
+
+        Args:
+            worktree: The worktree.
+            args: The git arguments.
+            network: Whether the command talks to the remote and needs the token.
+
+        Returns:
+            Standard output, without surrounding whitespace.
+
+        Raises:
+            UntrustedWorktreeError: If the worktree's `.git` was redirected.
+            GitCommandError: If git exits non-zero.
+        """
+        location = self._location(worktree)
+        return await self._run(args, cwd=worktree, network=network, location=location)
+
     async def _environment(self, *, network: bool) -> Mapping[str, str]:
         """Build git's environment: the App identity, and the token for network commands.
 
@@ -425,18 +525,26 @@ class GitWorkspace:
             basic = base64.b64encode(f"x-access-token:{token.reveal()}".encode()).decode()
             env |= {
                 "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "http.extraHeader",
+                "GIT_CONFIG_KEY_0": f"http.{_header_scope(self._remote_url)}.extraHeader",
                 "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
             }
         return env
 
-    async def _run(self, args: Sequence[str], *, cwd: Path, network: bool = False) -> str:
-        """Run git and return its trimmed standard output.
+    async def _run(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: Path,
+        network: bool = False,
+        location: Sequence[str] = (),
+    ) -> str:
+        """Run hardened git and return its trimmed standard output.
 
         Args:
             args: The git arguments.
             cwd: The directory to run in.
             network: Whether the command talks to the remote and needs the token.
+            location: Options naming the git directory and work tree, if any.
 
         Returns:
             Standard output, without surrounding whitespace.
@@ -446,6 +554,8 @@ class GitWorkspace:
         """
         process = await asyncio.create_subprocess_exec(
             self._git,
+            *self._hardening,
+            *location,
             *args,
             cwd=cwd,
             env=await self._environment(network=network),
@@ -457,3 +567,87 @@ class GitWorkspace:
         if process.returncode != 0:
             raise GitCommandError(args, process.returncode or 1, stderr.decode(errors="replace"))
         return stdout.decode().strip()
+
+
+def _transport(remote_url: str) -> str:
+    """Name the git transport a remote URL uses.
+
+    Args:
+        remote_url: The remote's URL or local path.
+
+    Returns:
+        The URL's scheme, or `file` for a local path.
+    """
+    return urlsplit(remote_url).scheme if "://" in remote_url else "file"
+
+
+def _header_scope(remote_url: str) -> str:
+    """Pick the URL prefix git may send the token header to.
+
+    Args:
+        remote_url: The remote's URL or local path.
+
+    Returns:
+        The remote's scheme and host, such as `https://github.com/`, or the path
+        itself for a local remote.
+    """
+    if "://" not in remote_url:
+        return remote_url
+    parts = urlsplit(remote_url)
+    return f"{parts.scheme}://{parts.netloc}/"
+
+
+def _hardening(remote_url: str) -> tuple[str, ...]:
+    """Build the options that stop config from making git run programs or dial out.
+
+    Args:
+        remote_url: The remote's URL, whose transport stays the only one allowed.
+
+    Returns:
+        `-c` options for every git command.
+    """
+    settings = (
+        "core.fsmonitor=false",
+        "core.hooksPath=/dev/null",
+        "submodule.recurse=false",
+        "diff.ignoreSubmodules=all",
+        "protocol.allow=never",
+        f"protocol.{_transport(remote_url)}.allow=always",
+    )
+    return tuple(option for setting in settings for option in ("-c", setting))
+
+
+def _recorded_worktree(admin: Path) -> Path | None:
+    """Read which worktree a clone's worktree record belongs to.
+
+    Args:
+        admin: A directory under the clone's `.git/worktrees`.
+
+    Returns:
+        The worktree's resolved directory, or None if the record is unreadable.
+    """
+    try:
+        recorded = Path((admin / "gitdir").read_text().strip())
+    except OSError:
+        return None
+    if not recorded.is_absolute():
+        recorded = admin / recorded
+    return recorded.parent.resolve()
+
+
+def _linked_git_dir(link: Path) -> Path | None:
+    """Read the git directory a worktree's `.git` file points at.
+
+    Args:
+        link: The worktree's `.git` file.
+
+    Returns:
+        The resolved git directory, or None if the file is not a gitdir link.
+    """
+    content = link.read_text().strip()
+    if not content.startswith(_GITDIR_PREFIX):
+        return None
+    pointed = Path(content.removeprefix(_GITDIR_PREFIX))
+    if not pointed.is_absolute():
+        pointed = link.parent / pointed
+    return pointed.resolve()
