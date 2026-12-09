@@ -132,6 +132,7 @@ class GatedRuntime:
         cancelled: The agents whose turns were cancelled.
         gates: Each running agent's gate.
         raises: Agents whose turns raise.
+        turn_started: Set when any turn starts.
     """
 
     auth_mode: AuthMode = AuthMode.SUBSCRIPTION
@@ -141,6 +142,7 @@ class GatedRuntime:
     cancelled: list[AgentId] = field(default_factory=list[AgentId])
     gates: dict[AgentId, asyncio.Event] = field(default_factory=dict[AgentId, asyncio.Event])
     raises: set[AgentId] = field(default_factory=set[AgentId])
+    turn_started: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def preflight(self) -> RuntimeStatus:
         """Report the configured auth mode.
@@ -173,6 +175,7 @@ class GatedRuntime:
         """
         agent_id = wake.agent_id
         self.started.append(agent_id)
+        self.turn_started.set()
         if self.gated:
             gate = self.gates[agent_id] = asyncio.Event()
             try:
@@ -473,33 +476,31 @@ async def test_runs_pollers_on_their_intervals_and_survives_failures() -> None:
     assert steady.polls == 7
 
 
-async def test_runs_wakes_a_poller_enqueues_on_the_sqlite_queue(tmp_path: Path) -> None:
-    """Wakes a poller puts on the SQLite queue run as turns."""
+async def test_runs_and_completes_wakes_on_the_sqlite_queue(tmp_path: Path) -> None:
+    """A wake on the SQLite queue runs as a turn and its lease is completed."""
     clock = ManualClock()
-    time = VirtualTime(clock)
     queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(ALPHA))
     registry = InMemoryRegistryStore()
     registry.smes[ALPHA] = sme(ALPHA)
     runtime = GatedRuntime()
-    poller = CountingPoller(interval=timedelta(seconds=10), queue=queue, wake=wake(ALPHA))
     supervisor = Supervisor(
         queue=queue,
         registry=registry,
         sessions=InMemorySessionStore(clock),
         runtime=runtime,
         project_key=lambda agent_id: f"work-{agent_id}",
-        pollers=(poller,),
         config=CONFIG,
         clock=clock,
-        sleep=time.sleep,
+        sleep=VirtualTime(clock).sleep,
     )
     task = asyncio.create_task(supervisor.run())
-    await time.advance(CONFIG.idle_interval)
+    await asyncio.wait_for(runtime.turn_started.wait(), timeout=5)
     assert runtime.started == [ALPHA]
-    assert await queue.claim("other", CONFIG.lease_ttl) is None
     supervisor.stop()
-    await time.advance(CONFIG.shutdown_grace)
-    await task
+    await asyncio.wait_for(task, timeout=5)
+    assert await queue.claim("other", CONFIG.lease_ttl) is None
+    assert registry.smes[ALPHA].last_wake == EPOCH
     queue.close()
 
 
