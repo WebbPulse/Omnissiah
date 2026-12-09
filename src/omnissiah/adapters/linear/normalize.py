@@ -17,8 +17,8 @@ project or label change, or reopened, gets an `issue_entered_scope` keyed by the
 key, the agent and the issue's `updatedAt`.
 
 New comments on issues (`Comment` `create`) go through `comment_events`, classified by
-`omnissiah.core.events.comment_reason` as on Standupless: a sign-off or advice request,
-a `mention` of the app, or a plain `comment`, each keyed by comment ID. A comment that
+`omnissiah.core.events.comment_reason` as on Standupless: a `mention` of the app or a
+plain `comment`, never a sign-off or advice request, each keyed by comment ID. A comment that
 belongs to one of the app's own agent sessions, the @mention that opened it or a reply
 in its thread, is left to the session path above, so it yields one event, not two.
 
@@ -386,7 +386,7 @@ def comment_events(
 
     Returns:
         The events, empty for a comment in one of Omnissiah's own agent sessions, for
-        Omnissiah's own comment that is not a request, or for an issue no scope holds.
+        Omnissiah's own comment, or for an issue no scope holds.
     """
     if me.actor_id in change.session_apps:
         return []

@@ -16,7 +16,8 @@ it sends one `issue_entered_scope` event, once. The first poll reads every scope
 who holds what and sends none of these, so a fresh install does not wake every SME.
 
 Every new comment on an open issue inside a scope wakes its agents, classified as on
-Standupless: a sign-off or advice request, a `mention` of the app, or a plain `comment`.
+Standupless: a `mention` of the app or a plain `comment`, never a sign-off or advice
+request, which only the SME tools deliver.
 This works with an API key as well as with an OAuth app actor, which has agent sessions.
 A comment that belongs to one of the app's agent sessions is left to the session and
 prompt streams. The first poll starts the comment stream at the clock rather than
