@@ -334,7 +334,8 @@ class SmeTools:
     """Builds each turn's `SmeToolset` and keeps it until the turn's follow-up is done.
 
     The autonomy overrides are read afresh for every turn, so an operator's override
-    applies to the SME's next turn without a restart.
+    applies to the SME's next turn without a restart. So is the registry, so each turn's
+    tracker tools reach exactly the issues its events are routed by.
     """
 
     def __init__(  # noqa: PLR0913, PLR0917
@@ -375,12 +376,14 @@ class SmeTools:
             The toolset, also kept for `take`.
         """
         sme = await self._registry.get(agent_id)
+        scopes = tracker_scopes(await self._registry.list_smes())
         context = ToolContext(
             agent_id=agent_id,
             autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
             tracker=self._tracker,
             manifest=self._manifest,
             verifier=self._verifier,
+            tracker_scope=scopes.get(agent_id),
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset

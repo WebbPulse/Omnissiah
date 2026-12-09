@@ -47,6 +47,7 @@ from omnissiah.core.registry import (
     Sme,
     SmeChange,
     SmeStatus,
+    TrackerInitiative,
     TrackerProject,
 )
 from omnissiah.core.traffic import TrafficPolicy
@@ -188,7 +189,7 @@ async def _tools(tmp_path: Path) -> tuple[SmeTools, FileAutonomyOverrides, Sqlit
 
 
 async def _call(tools: SmeTools, name: str, **arguments: object) -> str:
-    """Build a turn's toolset and call one tool the way the SDK does.
+    """Build a turn's toolset for the core SME and call one tool the way the SDK does.
 
     Args:
         tools: The toolset factory.
@@ -198,7 +199,22 @@ async def _call(tools: SmeTools, name: str, **arguments: object) -> str:
     Returns:
         The result's text.
     """
-    toolset = await tools(CORE)
+    return await _call_as(tools, CORE, name, **arguments)
+
+
+async def _call_as(tools: SmeTools, agent_id: AgentId, name: str, **arguments: object) -> str:
+    """Build a turn's toolset for an SME and call one tool the way the SDK does.
+
+    Args:
+        tools: The toolset factory.
+        agent_id: The SME whose turn calls it.
+        name: The tool's name.
+        **arguments: The model's arguments.
+
+    Returns:
+        The result's text.
+    """
+    toolset = await tools(agent_id)
     (tool,) = [tool for tool in toolset.tools if tool.name == name]
     result: dict[str, Any] = await tool.handler(dict(arguments))
     (content,) = result["content"]
@@ -386,11 +402,27 @@ def _credentials(value: str = "t") -> KeychainCredentials:
     )
 
 
-async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
-    """`assemble` syncs the registry and hands the runtime the verifier-backed tools."""
+async def _assembled(
+    tmp_path: Path,
+    tracker: InMemoryTracker,
+    stack: AsyncExitStack,
+    *,
+    manifest: str = MANIFEST,
+    redactor: Redactor | None = None,
+) -> tuple["Supervisor", RuntimeInputs]:
+    """Assemble local mode over an in-memory tracker and a scripted runtime.
+
+    Args:
+        tmp_path: The directory to write the config into.
+        tracker: The tracker to open.
+        stack: Closes what assembly opened.
+        manifest: The scope manifest's text.
+        redactor: Masks credential values, or None for one holding the test token.
+
+    Returns:
+        The supervisor and what its runtime was built from.
+    """
     config = _config(tmp_path)
-    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
-    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
     captured: list[RuntimeInputs] = []
 
     async def opener(
@@ -417,21 +449,65 @@ async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
 
     inputs = UpInputs(
         config=config,
-        manifest=parse_manifest(MANIFEST),
+        manifest=parse_manifest(manifest),
         claude=_credentials(),
         tracker_token=_credentials(),
-        redactor=Redactor(["t"]),
+        redactor=redactor if redactor is not None else Redactor(["t"]),
         runtime_factory=factory,
         tracker_opener=opener,
     )
+    supervisor = await assemble(inputs, stack)
+    (runtime_inputs,) = captured
+    return supervisor, runtime_inputs
+
+
+async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
+    """`assemble` syncs the registry and hands the runtime the verifier-backed tools."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
     async with AsyncExitStack() as stack:
-        supervisor = await assemble(inputs, stack)
-        (runtime_inputs,) = captured
+        supervisor, runtime_inputs = await _assembled(tmp_path, tracker, stack)
         profile = await runtime_inputs.profiles(CORE)
         assert profile.model == "claude-opus-5-5"
-        assert runtime_inputs.workdir(CORE) == config.data_dir / "work" / CORE
+        assert runtime_inputs.workdir(CORE) == tmp_path / "data" / "work" / CORE
         assert await _call(runtime_inputs.tools, "wake_me_in", duration="1h", reason="r")
         assert supervisor.paused_until is None
+
+
+ROADMAP = AgentId("initiative-INIT")
+CONFINED_MANIFEST = (
+    MANIFEST
+    + """\
+  - id: roadmap
+    tracker: {kind: initiative, id: INIT}
+    repos: [{repo: WebbPulse/roadmap, paths: ["**"]}]
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
+"""
+)
+
+
+async def test_assembled_tools_confine_an_sme_to_the_projects_it_is_routed(
+    tmp_path: Path,
+) -> None:
+    """An initiative SME reaches its child project's issues and is refused any other's."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_project(TrackerProject(project_id="WEB", name="Site"))
+    tracker.add_initiative(
+        TrackerInitiative(initiative_id="INIT", name="Roadmap", project_ids=frozenset({"OMNI"}))
+    )
+    tracker.add_issue(_issue(1))
+    tracker.add_issue(replace(_issue(1), key=IssueKey("WEB-1"), project_id="WEB"))
+    async with AsyncExitStack() as stack:
+        _, runtime_inputs = await _assembled(tmp_path, tracker, stack, manifest=CONFINED_MANIFEST)
+        tools = runtime_inputs.tools
+        own = await _call_as(tools, ROADMAP, "get_issue", issue="OMNI-1")
+        assert "outside" not in own
+        assert "OMNI-1" in own
+        refusal = await _call_as(tools, ROADMAP, "get_issue", issue="WEB-1")
+        assert "WEB-1 is outside this SME's tracker scope" in refusal
 
 
 def _layout(tmp_path: Path) -> SandboxLayout:
