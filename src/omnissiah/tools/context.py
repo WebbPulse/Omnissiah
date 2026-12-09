@@ -13,11 +13,13 @@ from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.models import Scope
 from omnissiah.core.registry import AUTONOMY_ORDER
+from omnissiah.core.traffic import combined_policy
 from omnissiah.observability.redaction import Redactor
 from omnissiah.tools.ownership import caller_scopes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from datetime import timedelta
     from pathlib import Path
 
     from omnissiah.core.interfaces import Tracker, Verifier
@@ -206,6 +208,16 @@ class ToolContext:
         own = {scope.tracker.id for scope in caller_scopes(self.manifest, self.agent_id)}
         issues = self.issue_scope
         return frozenset(own | (issues.project_ids if issues is not None else set()))
+
+    @property
+    def rewake_floor(self) -> timedelta:
+        """The soonest a re-wake the SME asks for may run, as the traffic shaper holds it.
+
+        The strictest `min_rewake_delay` of the SME's own scopes, or the default policy's
+        when it serves none, matching how the shaper combines them.
+        """
+        scopes = caller_scopes(self.manifest, self.agent_id)
+        return combined_policy(scope.traffic for scope in scopes).min_rewake_delay
 
     @property
     def shadowed(self) -> bool:

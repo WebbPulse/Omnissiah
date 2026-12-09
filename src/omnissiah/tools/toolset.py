@@ -53,8 +53,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
@@ -336,6 +336,23 @@ def _scrub(arguments: Arguments, known: Redactor) -> tuple[Arguments, int]:
     """
     cleaned = {name: _scrub_value(value, known) for name, value in arguments.items()}
     return cleaned, _markers(cleaned) - _markers(dict(arguments))
+
+
+def _duration(delay: timedelta) -> str:
+    """Write a delay the way `wake_me_in` durations are written.
+
+    Args:
+        delay: The delay.
+
+    Returns:
+        Whole hours as `2h`, whole minutes as `10m`, anything else in seconds as `90s`.
+    """
+    seconds = int(delay.total_seconds())
+    if seconds and seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds and seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
 
 
 def _result(output: str) -> ToolResult:
@@ -945,7 +962,9 @@ class SmeToolset:
             _Tool(
                 "wake_me_in",
                 "Ask to be woken again later, such as to check on CI. The duration is "
-                "like 30m, 2h, 1d or 1h30m, from 1 minute to 7 days.",
+                "like 30m, 2h, 1d or 1h30m, up to 7 days. A re-wake runs no sooner than "
+                f"{_duration(self._context.rewake_floor)} from now; a shorter request "
+                "waits until then, and the reply gives the time it will run.",
                 _schema(
                     {
                         "duration": _string("How long from now"),
@@ -1758,13 +1777,17 @@ class SmeToolset:
             arguments: `duration` and `reason`.
 
         Returns:
-            When the SME will be woken.
+            When the SME will be woken, held to its re-wake floor.
         """
+        now = self._clock()
         rewake = wake_me_in(
             self._context.agent_id,
             parse_duration(text(arguments, "duration")),
             text(arguments, "reason"),
-            now=self._clock(),
+            now=now,
         )
+        floor = now + self._context.rewake_floor
+        if rewake.due_at < floor:
+            rewake = replace(rewake, due_at=floor)
         self._rewakes.append(rewake)
         return render({"due_at": rewake.due_at})

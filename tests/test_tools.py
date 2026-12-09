@@ -650,6 +650,54 @@ async def test_wake_me_in_collects_a_rewake() -> None:
     assert str(rewake.due_at) in text
 
 
+def _wake_description(world: World) -> str:
+    """Find the wake_me_in tool's description.
+
+    Args:
+        world: The world.
+
+    Returns:
+        The description.
+    """
+    (tool,) = [tool for tool in world.toolset.tools if tool.name == "wake_me_in"]
+    return tool.description
+
+
+async def test_wake_me_in_holds_a_short_request_to_the_floor() -> None:
+    """A request sooner than the re-wake floor is due at the floor, and says so."""
+    world = World(Autonomy.OBSERVE)
+    text, error = await world.call("wake_me_in", duration="1m", reason="check CI")
+    assert not error
+    (rewake,) = world.toolset.rewakes
+    assert rewake.due_at == EPOCH + timedelta(minutes=10)
+    assert str(EPOCH + timedelta(minutes=10)) in text
+    assert "no sooner than 10m from now" in _wake_description(world)
+
+
+async def test_wake_me_in_uses_the_scopes_own_floor() -> None:
+    """A scope's `min_rewake_seconds` sets the floor the tool names and applies."""
+    manifest = parse_manifest(
+        """
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["**"]}]
+    checks: []
+    model: claude-opus-5-5
+    traffic: {min_rewake_seconds: 7200}
+"""
+    )
+    world = World(Autonomy.OBSERVE, manifest=manifest)
+    assert "no sooner than 2h from now" in _wake_description(world)
+    await world.call("wake_me_in", duration="30m", reason="r")
+    await world.call("wake_me_in", duration="3h", reason="r")
+    assert [rewake.due_at for rewake in world.toolset.rewakes] == [
+        EPOCH + timedelta(hours=2),
+        EPOCH + timedelta(hours=3),
+    ]
+
+
 @pytest.mark.parametrize("duration", ["soon", "0m", "8d", "m"])
 async def test_wake_me_in_rejects_bad_durations(duration: str) -> None:
     """An unparseable or out-of-range duration fails and collects nothing."""
