@@ -85,7 +85,7 @@ class StanduplessServer:
             return self._issues(request.url.params)
         if path == "/projects":
             items = [{"project_id": key, "name": name} for key, name in self.projects.items()]
-            return httpx.Response(200, json={"items": items, "next_cursor": None})
+            return httpx.Response(200, json={"projects": items, "next_cursor": None})
         rows = [{"id": key, "name": name} for key, name in self.labels.items()]
         return httpx.Response(200, json={"labels": rows})
 
@@ -214,7 +214,8 @@ async def test_standupless_server_errors_are_reported_not_raised() -> None:
         if request.method == "DELETE":
             return httpx.Response(403, json={"detail": "forbidden"})
         return httpx.Response(
-            200, json={"issues": [{"id": "i1", "title": OLD.title("a")}], "items": [], "labels": []}
+            200,
+            json={"issues": [{"id": "i1", "title": OLD.title("a")}], "projects": [], "labels": []},
         )
 
     async with httpx.AsyncClient(
