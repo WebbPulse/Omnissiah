@@ -22,6 +22,7 @@ from omnissiah.adapters.linear import (
     linear_poll_loop,
     normalize,
 )
+from omnissiah.adapters.linear.normalize import LinearIssueUpdated, issue_entered
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
 from omnissiah.adapters.polling import CursorFile, PollLoop, PollTiming
 from omnissiah.core.events import event_key
@@ -69,7 +70,13 @@ def _iso(at: datetime) -> str:
     return at.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _issue_node(key: str, labels: Sequence[str] = (), project: str | None = None) -> Json:
+def _issue_node(
+    key: str,
+    labels: Sequence[str] = (),
+    project: str | None = None,
+    *,
+    state: str = "unstarted",
+) -> Json:
     """Build a Linear issue node."""
     return {
         "id": f"uuid-{key}",
@@ -77,7 +84,7 @@ def _issue_node(key: str, labels: Sequence[str] = (), project: str | None = None
         "title": f"Title of {key}",
         "description": None,
         "url": f"https://linear.app/acme/issue/{key}",
-        "state": {"name": "Todo", "type": "unstarted"},
+        "state": {"name": state.title(), "type": state},
         "assignee": None,
         "delegate": None,
         "labels": {"nodes": [{"name": label} for label in labels]},
@@ -149,9 +156,23 @@ class FakeLinear:
             }
         )
 
-    def add_issue(self, key: str, *, project: str | None = None) -> None:
+    def add_issue(
+        self,
+        key: str,
+        *,
+        project: str | None = None,
+        labels: Sequence[str] = (),
+        updated_at: datetime = NOW - timedelta(days=1),
+    ) -> Json:
         """Store an open issue."""
-        self.issues.append(_issue_node(key, project=project))
+        node = {**_issue_node(key, labels, project), "updatedAt": _iso(updated_at)}
+        self.issues.append(node)
+        return node
+
+    def change(self, node: Json, updated_at: datetime, **fields: object) -> None:
+        """Change an issue's fields and stamp its update time."""
+        node.update(fields)
+        node["updatedAt"] = _iso(updated_at)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         """Answer one GraphQL request."""
@@ -171,6 +192,11 @@ class FakeLinear:
             return httpx.Response(200, json={"data": {"agentSessions": page}})
         if operation == "Issues":
             page = _page(self.issues, variables.get("after"))
+            return httpx.Response(200, json={"data": {"issues": page}})
+        if operation == "UpdatedIssues":
+            since = datetime.fromisoformat(field_str(variables, "since"))
+            changed = [i for i in self.issues if _time(i, "updatedAt") >= since]
+            page = _page(changed, variables.get("after"))
             return httpx.Response(200, json={"data": {"issues": page}})
         assert operation == "PromptActivities"
         since = datetime.fromisoformat(field_str(variables, "since"))
@@ -355,8 +381,9 @@ async def test_first_poll_starts_one_lookback_ago(
 
     page = await source.poll(None)
 
+    prompts = linear.variables[linear.operations.index("PromptActivities")]
     assert page.events == ()
-    assert linear.variables[-1]["since"] == (NOW - timedelta(hours=1)).isoformat()
+    assert prompts["since"] == (NOW - timedelta(hours=1)).isoformat()
 
 
 async def test_repolling_with_the_cursor_returns_nothing_twice(
@@ -412,12 +439,13 @@ async def test_updated_session_created_before_the_cursor_is_not_replayed(
 
 
 async def test_viewer_is_fetched_once(linear: FakeLinear, source: LinearEventSource) -> None:
-    """A steady-state poll costs two requests: one per stream."""
+    """A steady-state poll costs three requests: one per stream."""
     first = await source.poll(None)
+    linear.operations.clear()
     await source.poll(first.cursor)
 
-    assert linear.count("Viewer") == 1
-    assert len(linear.operations) == 5
+    assert linear.count("Viewer") == 0
+    assert linear.operations == ["UpdatedAgentSessions", "PromptActivities", "UpdatedIssues"]
 
 
 async def test_webhook_and_poll_of_the_same_change_coalesce_to_one_event(
@@ -447,7 +475,11 @@ async def test_webhook_and_poll_of_the_same_change_coalesce_to_one_event(
     [
         "not json",
         "[]",
-        '{"v": 2}',
+        '{"v": 3}',
+        (
+            '{"v": 2, "sessions": {"at": "2026-01-01T00:00:00+00:00", "ids": []}, '
+            '"prompts": {"at": "2026-01-01T00:00:00+00:00", "ids": []}}'
+        ),
         '{"v": 1, "sessions": {"at": "x", "ids": []}, "prompts": {"at": "x", "ids": []}}',
         '{"v": 1, "sessions": {"at": "2026-01-01T00:00:00+00:00", "ids": [1]}}',
     ],
@@ -660,7 +692,9 @@ async def test_loop_catches_up_a_newly_routed_project_once(
     assert first.subject == "Title of PLAT-1"
     assert first.occurred_at == clock.now
     assert first.source == LINEAR_SOURCE
-    assert linear.count("Issues") == 2
+    scope_reads = len(SCOPES) + 1
+    pages_per_read = 2
+    assert linear.count("Issues") == scope_reads * pages_per_read
 
 
 async def test_grown_scope_catches_up_only_the_issues_it_gained(
@@ -682,14 +716,16 @@ async def test_first_poll_records_scopes_without_a_catch_up(
     linear: FakeLinear, source: LinearEventSource
 ) -> None:
     """A fresh install routes from now on and does not wake every agent on every issue."""
-    linear.add_issue("ENG-1")
+    linear.add_issue("ENG-1", updated_at=NOW - timedelta(minutes=1))
 
     page = await source.poll(None)
 
     assert page.events == ()
-    assert linear.count("Issues") == 0
+    assert linear.count("Issues") == len(SCOPES)
+    assert linear.count("UpdatedIssues") == 0
     assert page.cursor is not None
     assert '"scopes"' in page.cursor
+    assert '"uuid-ENG-1"' in page.cursor
 
 
 async def test_cursor_from_before_scopes_were_recorded_is_upgraded_without_a_catch_up(
@@ -706,4 +742,164 @@ async def test_cursor_from_before_scopes_were_recorded_is_upgraded_without_a_cat
 
     assert upgraded.events == ()
     assert again.events == ()
-    assert linear.count("Issues") == 0
+    assert linear.count("Issues") == len(routing.scopes)
+
+
+def _entered_key(key: str, agent_id: AgentId, at: datetime) -> str:
+    """Build the key an issue entering a scope carries."""
+    return event_key(WakeReason.ISSUE_ENTERED_SCOPE, LINEAR_SOURCE, key, agent_id, at.isoformat())
+
+
+async def _settled(source: LinearEventSource, clock: ManualClock) -> str:
+    """Run the first poll and move the clock on, giving the cursor to poll from."""
+    first = await source.poll(None)
+    assert first.cursor is not None
+    clock.advance(timedelta(minutes=1))
+    return first.cursor
+
+
+async def test_issue_created_in_scope_wakes_its_agent_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A new issue inside a scope sends one `issue_entered_scope`, keyed by its update time."""
+    cursor = await _settled(source, clock)
+    created = NOW + timedelta(seconds=30)
+    linear.add_issue("ENG-9", updated_at=created)
+
+    page = await source.poll(cursor)
+    again = await source.poll(page.cursor)
+
+    assert len(page.events) == 1
+    event = page.events[0]
+    assert event.reason is WakeReason.ISSUE_ENTERED_SCOPE
+    assert event.agent_id == ENG
+    assert event.issue == IssueKey("ENG-9")
+    assert event.event_id == _entered_key("ENG-9", ENG, created)
+    assert event.occurred_at == created
+    assert event.subject == "Title of ENG-9"
+    assert event.source == LINEAR_SOURCE
+    assert again.events == ()
+
+
+async def test_issue_created_outside_every_scope_wakes_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """An issue no scope holds is read but sends nothing."""
+    cursor = await _settled(source, clock)
+    linear.add_issue("WEB-1", updated_at=NOW + timedelta(seconds=30))
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+async def test_issue_moved_into_scope_by_team_wakes_once_and_moving_out_does_not(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A team move that keeps the issue's UUID wakes the new team's agent, not the old one."""
+    node = linear.add_issue("WEB-1")
+    cursor = await _settled(source, clock)
+    moved = NOW + timedelta(seconds=10)
+    linear.change(node, moved, identifier="ENG-7")
+
+    into = await source.poll(cursor)
+    linear.change(node, moved + timedelta(seconds=10), identifier="WEB-2")
+    out = await source.poll(into.cursor)
+
+    assert [(e.agent_id, e.issue, e.event_id) for e in into.events] == [
+        (ENG, IssueKey("ENG-7"), _entered_key("ENG-7", ENG, moved))
+    ]
+    assert out.events == ()
+
+
+async def test_label_added_wakes_only_the_agent_it_brings_the_issue_to(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """An agent already holding the issue is not woken when another agent gains it."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    labelled = NOW + timedelta(seconds=10)
+    linear.change(node, labelled, labels={"nodes": [{"name": "ops"}]})
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.event_id) for e in page.events] == [
+        (OPS, _entered_key("ENG-1", OPS, labelled))
+    ]
+
+
+async def test_issue_moved_into_a_project_scope_wakes_its_agent(
+    linear: FakeLinear, source: LinearEventSource, routing: Routing, clock: ManualClock
+) -> None:
+    """A project change into an agent's project scope wakes it."""
+    routing.scopes[PLATFORM] = PLATFORM_SCOPE
+    node = linear.add_issue("WEB-1", project="project-web")
+    cursor = await _settled(source, clock)
+    linear.change(node, NOW + timedelta(seconds=10), project={"id": "project-platform"})
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.issue) for e in page.events] == [(PLATFORM, IssueKey("WEB-1"))]
+
+
+async def test_reopened_issue_wakes_its_agent_once_and_closing_does_not(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Closing releases an issue, so reopening it counts as entering the scope."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    closed_at = NOW + timedelta(seconds=10)
+    linear.change(node, closed_at, state={"name": "Done", "type": "completed"})
+    closed = await source.poll(cursor)
+    reopened_at = closed_at + timedelta(seconds=10)
+    linear.change(node, reopened_at, state={"name": "Todo", "type": "unstarted"})
+
+    reopened = await source.poll(closed.cursor)
+    again = await source.poll(reopened.cursor)
+
+    assert closed.events == ()
+    assert [e.event_id for e in reopened.events] == [_entered_key("ENG-1", ENG, reopened_at)]
+    assert again.events == ()
+
+
+async def test_edit_to_an_issue_already_in_scope_wakes_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A change that leaves an issue in the same scopes is not an entry."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.change(node, NOW + timedelta(seconds=10), title="Renamed")
+
+    page = await source.poll(cursor)
+
+    assert page.events == ()
+
+
+async def test_upgraded_cursor_wakes_on_issues_created_after_it(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A cursor from before issue tracking learns who holds what, then tracks changes."""
+    mark: Json = {"at": (NOW - timedelta(minutes=5)).isoformat(), "ids": []}
+    legacy = json.dumps({"v": 1, "sessions": mark, "prompts": mark})
+    linear.add_issue("ENG-1")
+    upgraded = await source.poll(legacy)
+    clock.advance(timedelta(minutes=1))
+    linear.add_issue("ENG-2", updated_at=NOW + timedelta(seconds=30))
+
+    page = await source.poll(upgraded.cursor)
+
+    assert upgraded.events == ()
+    assert [e.issue for e in page.events] == [IssueKey("ENG-2")]
+
+
+async def test_issue_update_webhook_and_poll_share_a_key(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Normalizing a webhook-shaped issue create yields the poller's key."""
+    cursor = await _settled(source, clock)
+    created = NOW + timedelta(seconds=30)
+    linear.add_issue("ENG-9", updated_at=created)
+    polled = (await source.poll(cursor)).events
+    hooked = issue_entered(LinearIssueUpdated("uuid-ENG-9", _issue("ENG-9"), created), (), SCOPES)
+
+    assert [e.event_id for e in hooked] == [e.event_id for e in polled]
