@@ -1,9 +1,15 @@
-"""Structured logs, secret redaction and OpenTelemetry tracing for omnissiah.
+"""Structured logs, secret redaction, tracing and the audit mirror for omnissiah.
 
 This package sits outside `core`, which stays free of OpenTelemetry. Ingress, router,
 turn and adapters import it directly.
 """
 
+from omnissiah.observability.audit import (
+    QUIET_TOOLS,
+    TrackerAuditMirror,
+    is_mirrored,
+    render_mirror,
+)
 from omnissiah.observability.logs import (
     LOG_CONTEXT_KEYS,
     JsonFormatter,
@@ -42,6 +48,7 @@ __all__ = [
     "EXPORTER_NAMES",
     "LOG_CONTEXT_KEYS",
     "MIN_REDACTABLE_LENGTH",
+    "QUIET_TOOLS",
     "REDACTED",
     "Attr",
     "ExporterName",
@@ -50,6 +57,7 @@ __all__ = [
     "Redactor",
     "SpanFields",
     "SpanName",
+    "TrackerAuditMirror",
     "configure_logging",
     "configure_tracing",
     "current_log_context",
@@ -57,10 +65,12 @@ __all__ = [
     "extract_context",
     "get_tracer",
     "inject_context",
+    "is_mirrored",
     "is_sensitive_name",
     "log_context",
     "redact",
     "redact_text",
+    "render_mirror",
     "reset_tracing",
     "span_attributes",
     "traced",
