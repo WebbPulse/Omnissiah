@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from omnissiah.core import (
+    MERGEABLE_STATES,
     AgentSessionRef,
     AuthMode,
     Comment,
@@ -557,7 +558,8 @@ class InMemoryForge:
 
         Raises:
             PermissionError: If the pull request comes from a fork.
-            ValueError: If the head moved or the pull request is not open.
+            ValueError: If the head moved, the pull request is not open, or its merge
+                state says the forge would not merge it.
         """
         pull_request = self._pull_request(number)
         if pull_request.is_fork:
@@ -568,6 +570,11 @@ class InMemoryForge:
             raise ValueError(msg)
         if pull_request.head_sha != expected_head_sha:
             msg = "head moved since review"
+            raise ValueError(msg)
+        if pull_request.merge_state is not None and pull_request.merge_state not in (
+            MERGEABLE_STATES
+        ):
+            msg = f"the forge reports {pull_request.merge_state}"
             raise ValueError(msg)
         self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
         self.merges.append((number, method))

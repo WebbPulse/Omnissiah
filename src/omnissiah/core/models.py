@@ -500,6 +500,26 @@ class PullRequestState(StrEnum):
     MERGED = "merged"
 
 
+class MergeState(StrEnum):
+    """Whether the forge would merge a pull request now, as the forge itself reports it.
+
+    The values are GitHub's `mergeable_state`. Only `CLEAN`, `HAS_HOOKS` and `UNSTABLE`
+    are mergeable; `UNSTABLE` means only checks the branch rules do not require failed.
+    """
+
+    CLEAN = "clean"
+    HAS_HOOKS = "has_hooks"
+    UNSTABLE = "unstable"
+    BLOCKED = "blocked"
+    BEHIND = "behind"
+    DIRTY = "dirty"
+    DRAFT = "draft"
+    UNKNOWN = "unknown"
+
+
+MERGEABLE_STATES = frozenset({MergeState.CLEAN, MergeState.HAS_HOOKS, MergeState.UNSTABLE})
+
+
 @dataclass(frozen=True, slots=True)
 class PullRequest:
     """A pull request on a forge.
@@ -516,6 +536,8 @@ class PullRequest:
         author: Who opened the pull request.
         state: The pull request's lifecycle state.
         draft: Whether the pull request is a draft.
+        merge_state: Whether the forge would merge it now, or None when the forge did
+            not say, as in a list of pull requests.
     """
 
     number: int
@@ -529,6 +551,7 @@ class PullRequest:
     author: Actor
     state: PullRequestState = PullRequestState.OPEN
     draft: bool = False
+    merge_state: MergeState | None = None
 
     @property
     def is_fork(self) -> bool:

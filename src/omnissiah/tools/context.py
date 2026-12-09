@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
-from omnissiah.core.models import Scope
+from omnissiah.core.models import MergeMethod, Scope
 from omnissiah.core.registry import AUTONOMY_ORDER
 from omnissiah.core.traffic import combined_policy
 from omnissiah.observability.redaction import Redactor
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import Tracker, Verifier
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import Actor, AgentId, Review
+    from omnissiah.core.models import Actor, AgentId, PullRequest, Review
     from omnissiah.core.subagents import SubagentPool
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
@@ -151,6 +151,10 @@ class RepoAccess:
         required_checks: Check names that must each have passed before a merge, on top of
             every reported check passing.
         subagents: The SME's subagents in this repository, or None if it has none.
+        merge_method: How the repository merges a pull request that is not a release.
+        release_heads: The branches a release pull request comes from, such as
+            `staging` into `main`. A release always merges with a merge commit, so the
+            branches it joins keep a shared history.
     """
 
     forge: ReviewingForge
@@ -159,6 +163,21 @@ class RepoAccess:
     worktrees: Path
     required_checks: frozenset[str] = frozenset()
     subagents: SubagentPool | None = None
+    merge_method: MergeMethod = MergeMethod.SQUASH
+    release_heads: frozenset[str] = frozenset({"staging"})
+
+    def merge_method_for(self, pull_request: PullRequest) -> MergeMethod:
+        """Choose how to merge a pull request by the repository's convention.
+
+        Args:
+            pull_request: The pull request.
+
+        Returns:
+            A merge commit for a release pull request, otherwise `merge_method`.
+        """
+        if pull_request.head_ref in self.release_heads:
+            return MergeMethod.MERGE
+        return self.merge_method
 
 
 @dataclass(frozen=True, slots=True)

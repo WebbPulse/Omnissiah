@@ -21,6 +21,7 @@ from omnissiah.core.models import (
     CheckRun,
     CheckStatus,
     MergeMethod,
+    MergeState,
     PullRequestDraft,
     PullRequestState,
     ReviewState,
@@ -114,6 +115,7 @@ def _pull(
         The payload.
     """
     return {
+        "mergeable_state": "clean",
         "number": number,
         "title": "OMNI-36: Forge",
         "html_url": f"https://github.com/WebbPulse/omnissiah/pull/{number}",
@@ -476,6 +478,43 @@ async def test_merge_refuses_a_moved_or_closed_pull_request(
     with pytest.raises(ValueError, match="pull request 5"):
         await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
     assert not route.called
+
+
+@pytest.mark.parametrize("state", ["blocked", "behind", "dirty", "draft", "unknown", "new"])
+async def test_merge_defers_to_githubs_mergeability(
+    forge: GitHubForge, router: respx.MockRouter, state: str
+) -> None:
+    """A pull request GitHub does not report as mergeable is not merged."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "mergeable_state": state})
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True})
+
+    with pytest.raises(ValueError, match="GitHub reports pull request 5 as"):
+        await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+    assert not route.called
+
+
+@pytest.mark.parametrize("state", ["clean", "has_hooks", "unstable"])
+async def test_merge_proceeds_when_github_reports_it_mergeable(
+    forge: GitHubForge, router: respx.MockRouter, state: str
+) -> None:
+    """GitHub's mergeable states let the merge through to GitHub's own rules."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "mergeable_state": state})
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True})
+
+    await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+
+    assert route.called
+
+
+async def test_a_pull_request_reads_githubs_merge_state(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """The merge state is read when GitHub reports it, and unknown values stay unknown."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "mergeable_state": "blocked"})
+    router.get(f"{PULLS}/6").respond(200, json={**_pull(6), "mergeable_state": "brand_new"})
+
+    assert (await forge.get_pull_request(5)).merge_state is MergeState.BLOCKED
+    assert (await forge.get_pull_request(6)).merge_state is MergeState.UNKNOWN
 
 
 async def test_merge_conflict_from_github_means_the_head_moved(
