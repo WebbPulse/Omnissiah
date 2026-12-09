@@ -19,6 +19,8 @@ from omnissiah.core import (
     PullRequest,
     PullRequestState,
     Reservation,
+    Review,
+    ReviewState,
     RuntimeStatus,
     Status,
     StatusCategory,
@@ -33,11 +35,13 @@ from omnissiah.core.registry import merge_change, with_status, with_wake
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from omnissiah.core import (
         Actor,
         AgentActivity,
         AgentId,
+        AuditEvent,
         CheckRun,
         CredentialProvider,
         Document,
@@ -46,7 +50,6 @@ if TYPE_CHECKING:
         IssueKey,
         MergeMethod,
         PullRequestDraft,
-        Review,
         RuntimeConfig,
         Scope,
         SdkEnv,
@@ -65,6 +68,7 @@ if TYPE_CHECKING:
         TrackerInitiative,
         TrackerProject,
     )
+    from omnissiah.tools import ReviewVerdict
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
@@ -506,6 +510,128 @@ class InMemoryForge:
             raise ValueError(msg)
         self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
         self.merges.append((number, method))
+
+    async def submit_review(
+        self, number: int, body: str, *, event: ReviewVerdict = "COMMENT"
+    ) -> Review:
+        """Record a review by Omnissiah on a pull request's current head.
+
+        Args:
+            number: The pull request number.
+            body: The review's summary.
+            event: Whether to comment, approve or request changes.
+
+        Returns:
+            The submitted review.
+        """
+        pull_request = self._pull_request(number)
+        review = Review(
+            review_id=str(next(self._numbers)),
+            author=self.me,
+            state=_VERDICT_STATES[event],
+            body=body,
+            submitted_at=EPOCH,
+            commit_sha=pull_request.head_sha,
+        )
+        self.reviews.setdefault(number, []).append(review)
+        return review
+
+
+_VERDICT_STATES: dict[ReviewVerdict, ReviewState] = {
+    "COMMENT": ReviewState.COMMENTED,
+    "APPROVE": ReviewState.APPROVED,
+    "REQUEST_CHANGES": ReviewState.CHANGES_REQUESTED,
+}
+
+
+class InMemoryWorkspace:
+    """Local git work simulated in dictionaries, pushing into an `InMemoryForge`."""
+
+    def __init__(self, forge: InMemoryForge) -> None:
+        """Create a workspace for a forge's repository.
+
+        Args:
+            forge: The forge whose branch heads pushes update.
+        """
+        self.forge = forge
+        self.worktrees: dict[Path, str] = {}
+        self.dirty: set[Path] = set()
+        self.commits: dict[Path, str] = {}
+        self._shas = itertools.count(1)
+
+    def edit(self, worktree: Path) -> None:
+        """Mark a worktree as having uncommitted changes.
+
+        Args:
+            worktree: The worktree.
+        """
+        self.dirty.add(worktree)
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Record a new branch's worktree.
+
+        Args:
+            path: Where the worktree would live.
+            branch: The new branch.
+            base: The branch to cut from, or None for the default.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch is protected or already has a worktree.
+        """
+        if branch in {"main", "staging", base} or branch in self.worktrees.values():
+            msg = f"cannot create branch {branch!r}"
+            raise ValueError(msg)
+        self.worktrees[path] = branch
+        return path
+
+    async def commit(self, worktree: Path, message: str) -> str:
+        """Commit a worktree's changes.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message, which must not be empty.
+
+        Returns:
+            The new commit's SHA.
+
+        Raises:
+            ValueError: If the worktree is unknown or has no changes.
+        """
+        if worktree not in self.worktrees or worktree not in self.dirty or not message:
+            msg = "nothing to commit"
+            raise ValueError(msg)
+        self.dirty.discard(worktree)
+        sha = f"{next(self._shas):040x}"
+        self.commits[worktree] = sha
+        return sha
+
+    async def push(self, worktree: Path, branch: str) -> None:
+        """Point the forge's branch at the worktree's last commit.
+
+        Args:
+            worktree: The worktree.
+            branch: The branch to update.
+        """
+        self.forge.heads[branch] = self.commits[worktree]
+
+
+class InMemoryAuditSink:
+    """An audit sink that keeps every event in a list."""
+
+    def __init__(self) -> None:
+        """Create an empty sink."""
+        self.events: list[AuditEvent] = []
+
+    async def record(self, event: AuditEvent) -> None:
+        """Keep one event.
+
+        Args:
+            event: The event.
+        """
+        self.events.append(event)
 
 
 type _StoreKey = tuple[str, str, str | None]

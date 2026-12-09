@@ -13,6 +13,7 @@ from omnissiah.core.events import (
     prefer,
 )
 from omnissiah.core.interfaces import (
+    AuditSink,
     Budget,
     CredentialProvider,
     EventSource,
@@ -34,6 +35,8 @@ from omnissiah.core.models import (
     AgentActivity,
     AgentId,
     AgentSessionRef,
+    AuditEvent,
+    AuditOutcome,
     AuthMode,
     CheckConclusion,
     CheckRun,
@@ -137,6 +140,9 @@ __all__ = [
     "AgentActivity",
     "AgentId",
     "AgentSessionRef",
+    "AuditEvent",
+    "AuditOutcome",
+    "AuditSink",
     "AuthMode",
     "Budget",
     "BudgetExceededError",

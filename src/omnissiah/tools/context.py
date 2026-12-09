@@ -1,0 +1,162 @@
+"""What an SME's tools act through: its tracker, its repositories and its autonomy.
+
+The tool layer holds every credential. The model sees only what the tools render from
+domain models, never a token, a remote URL with credentials or a client object.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, Protocol
+
+from omnissiah.core.interfaces import Forge
+from omnissiah.core.registry import AUTONOMY_ORDER
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    from omnissiah.core.interfaces import Tracker
+    from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.models import Actor, AgentId, Review
+
+type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
+
+
+class ReviewingForge(Forge, Protocol):
+    """A `Forge` that can also submit reviews, as the GitHub forge can."""
+
+    async def submit_review(
+        self, number: int, body: str, *, event: ReviewVerdict = "COMMENT"
+    ) -> Review:
+        """Submit a review on a pull request.
+
+        Args:
+            number: The pull request number.
+            body: The review's summary, as Markdown.
+            event: Whether to comment, approve or request changes.
+
+        Returns:
+            The submitted review.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+
+class BranchWorkspace(Protocol):
+    """Local git work for one repository, holding the push credential itself."""
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Check out a new branch in its own worktree, cut from the base branch.
+
+        Args:
+            path: Where to create the worktree.
+            branch: The new branch's name.
+            base: The branch to cut from, or None for the repository's base.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+        """
+        ...
+
+    async def commit(self, worktree: Path, message: str) -> str:
+        """Stage every change in a worktree and commit it.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message.
+
+        Returns:
+            The new commit's SHA.
+
+        Raises:
+            ValueError: If the worktree has no changes.
+        """
+        ...
+
+    async def push(self, worktree: Path, branch: str) -> None:
+        """Push a worktree's HEAD to its branch on the remote.
+
+        Args:
+            worktree: The worktree.
+            branch: The remote branch to update.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RepoAccess:
+    """One repository an SME may work in.
+
+    Attributes:
+        forge: The repository's forge, acting as Omnissiah.
+        identity: Who the forge acts as, so that merges are limited to the SME's own pull
+            requests.
+        workspace: Local git work for the repository.
+        worktrees: The directory new branches are checked out under, one per branch.
+        required_checks: Check names that must each have passed before a merge, on top of
+            every reported check passing.
+    """
+
+    forge: ReviewingForge
+    identity: Actor
+    workspace: BranchWorkspace
+    worktrees: Path
+    required_checks: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    """Everything one SME's tools act through during a turn.
+
+    Attributes:
+        agent_id: The SME.
+        autonomy: How far the SME may act alone.
+        tracker: The tracker the SME reports into.
+        manifest: The scope manifest, to route sign-off and advice requests.
+        repos: The repositories the SME may work in, by `owner/name`. Empty for an SME
+            that writes no code.
+    """
+
+    agent_id: AgentId
+    autonomy: Autonomy
+    tracker: Tracker
+    manifest: Manifest
+    repos: Mapping[str, RepoAccess] = field(default_factory=dict[str, RepoAccess])
+
+    def allows(self, required: Autonomy) -> bool:
+        """Tell whether the SME's autonomy reaches a level.
+
+        Args:
+            required: The least autonomy an action needs.
+
+        Returns:
+            True if the SME's autonomy is at least `required`.
+        """
+        return AUTONOMY_ORDER.index(self.autonomy) >= AUTONOMY_ORDER.index(required)
+
+    def repo(self, name: str) -> RepoAccess:
+        """Look up a repository the SME may work in.
+
+        Args:
+            name: The repository as `owner/name`, matched case-insensitively.
+
+        Returns:
+            The repository's access.
+
+        Raises:
+            KeyError: If the SME has no access to the repository.
+        """
+        target = name.casefold()
+        for key, access in self.repos.items():
+            if key.casefold() == target:
+                return access
+        raise KeyError(name)

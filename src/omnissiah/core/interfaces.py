@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         AgentActivity,
         AgentId,
         AgentSessionRef,
+        AuditEvent,
         AuthMode,
         CheckRun,
         Comment,
@@ -659,5 +660,17 @@ class RegistryStore(Protocol):
         Raises:
             KeyError: If the registry has no such SME.
             ValueError: If `at` is naive, or `session` belongs to another agent.
+        """
+        ...
+
+
+class AuditSink(Protocol):
+    """Where the tool layer records every action an agent attempts, allowed or not."""
+
+    async def record(self, event: AuditEvent) -> None:
+        """Record one attempted action.
+
+        Args:
+            event: The action and its outcome. Its detail is already redacted.
         """
         ...

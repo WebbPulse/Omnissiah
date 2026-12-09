@@ -958,3 +958,38 @@ class TurnResult:
     cost_micro_usd: int
     rate_limit: RateLimit | None = None
     notes: tuple[str, ...] = field(default=())
+
+
+class AuditOutcome(StrEnum):
+    """What became of an action an agent attempted through a tool.
+
+    Attributes:
+        DONE: The action ran and succeeded.
+        DENIED: The agent's autonomy, or a gate such as required checks, refused it.
+        FAILED: The action ran and raised.
+    """
+
+    DONE = "done"
+    DENIED = "denied"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEvent:
+    """One action an agent attempted through a tool, for the audit trail.
+
+    Attributes:
+        agent_id: The agent that attempted it.
+        tool: The tool's name.
+        outcome: Whether it ran, was refused or failed.
+        at: When it was attempted, timezone-aware.
+        target: What it acted on, such as `OMNI-12` or `owner/repo #4`, or an empty string.
+        detail: Why it was refused or how it failed, redacted, or an empty string.
+    """
+
+    agent_id: AgentId
+    tool: str
+    outcome: AuditOutcome
+    at: datetime
+    target: str = ""
+    detail: str = ""
