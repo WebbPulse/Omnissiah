@@ -10,6 +10,7 @@ env:
   UV_VERSION: 0.12.10
   UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
   INGRESS_FUNCTION: omnissiah-webhook-ingress
+  ROUTER_FUNCTION: omnissiah-router
 
 concurrency:
   group: deploy-${{ github.ref_name }}
@@ -130,3 +131,73 @@ jobs:
             exit 1
           fi
           echo "Unsigned delivery refused with 401"
+      - name: Wait for the router to exist
+        id: router
+        env:
+          WAIT_SECONDS: "480"
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            set +e
+            err="$(aws lambda get-function-configuration --function-name "${ROUTER_FUNCTION}" \
+              --query FunctionName --output text 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "${status}" -eq 0 ]; then
+              aws lambda wait function-active-v2 --function-name "${ROUTER_FUNCTION}"
+              echo "present=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            case "${err}" in
+              *ResourceNotFoundException*|*"Function not found"*) ;;
+              *)
+                echo "${err}"
+                echo "::error::get-function-configuration failed for ${ROUTER_FUNCTION} for a reason other than the function not existing."
+                exit 1
+                ;;
+            esac
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::notice::${ROUTER_FUNCTION} still does not exist after ${WAIT_SECONDS}s; the workspace apply creates it, and the next deploy ships the code."
+              echo "present=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Waiting for the workspace apply to create ${ROUTER_FUNCTION}"
+            sleep 20
+          done
+      - name: Deploy the router
+        if: steps.router.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          aws lambda update-function-code --function-name "${ROUTER_FUNCTION}" \
+            --zip-file fileb://build/ingress.zip --query CodeSha256 --output text
+          aws lambda wait function-updated-v2 --function-name "${ROUTER_FUNCTION}"
+      - name: Smoke-test that the router handles a batch
+        if: steps.router.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          printf '%s' '{"Records":[{"messageId":"smoke","body":"not a change","eventSourceARN":"arn:aws:sqs:smoke"}]}' > build/router-smoke.json
+          aws lambda invoke --function-name "${ROUTER_FUNCTION}" \
+            --cli-binary-format raw-in-base64-out --payload fileb://build/router-smoke.json build/router-smoke-out.json \
+            --query FunctionError --output text > build/router-smoke-error.txt
+          failed="$(jq -r '.batchItemFailures | map(.itemIdentifier) | join(",")' build/router-smoke-out.json)"
+          if [ "$(cat build/router-smoke-error.txt)" != "None" ] || [ "${failed}" != "smoke" ]; then
+            echo "::error::The router did not report the malformed record as a failed item"
+            exit 1
+          fi
+          echo "Router reported the malformed record as failed"
+      - name: Enable the router's queue mappings
+        if: steps.router.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          for uuid in $(aws lambda list-event-source-mappings --function-name "${ROUTER_FUNCTION}" \
+            --query "EventSourceMappings[?State=='Disabled'].UUID" --output text); do
+            aws lambda update-event-source-mapping --uuid "${uuid}" --enabled --query State --output text
+          done
+          count="$(aws lambda list-event-source-mappings --function-name "${ROUTER_FUNCTION}" \
+            --query "length(EventSourceMappings[?State!='Disabled' && State!='Disabling'])" --output text)"
+          if [ "${count}" != "2" ]; then
+            echo "::error::Expected the ingress and wake mappings enabled on ${ROUTER_FUNCTION}, found ${count}"
+            exit 1
+          fi
+          echo "Router reads the ingress and wake queues"

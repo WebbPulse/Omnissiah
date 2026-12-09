@@ -11,6 +11,7 @@ locals {
   deploy_ecr_repository_arn  = "arn:${local.partition}:ecr:${var.aws_region}:${local.account_id}:repository/${var.name_prefix}-*"
   deploy_lambda_function_arn = "arn:${local.partition}:lambda:${var.aws_region}:${local.account_id}:function:${var.name_prefix}-*"
   deploy_pass_role_arn       = "arn:${local.partition}:iam::${local.account_id}:role/${var.name_prefix}-*"
+  deploy_event_source_arn    = "arn:${local.partition}:lambda:${var.aws_region}:${local.account_id}:event-source-mapping:*"
 }
 
 resource "aws_iam_openid_connect_provider" "github_actions" {
@@ -84,6 +85,24 @@ data "aws_iam_policy_document" "github_actions_deploy" {
       "lambda:UpdateFunctionCode",
     ]
     resources = [local.deploy_lambda_function_arn]
+  }
+
+  statement {
+    sid       = "LambdaEventSourceList"
+    actions   = ["lambda:ListEventSourceMappings"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "LambdaEventSourceEnable"
+    actions   = ["lambda:UpdateEventSourceMapping"]
+    resources = [local.deploy_event_source_arn]
+
+    condition {
+      test     = "ArnLike"
+      variable = "lambda:FunctionArn"
+      values   = [local.deploy_lambda_function_arn]
+    }
   }
 
   statement {
