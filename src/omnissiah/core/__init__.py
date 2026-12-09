@@ -85,6 +85,7 @@ from omnissiah.core.models import (
     check_session_update,
     combine_checks,
 )
+from omnissiah.core.progress import LiveSessions, SessionProgress, closing_activity, wake_session
 from omnissiah.core.retry import (
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_BASE_DELAY,
@@ -197,6 +198,7 @@ __all__ = [
     "IssueKey",
     "Lease",
     "LeaseLostError",
+    "LiveSessions",
     "LockQueue",
     "MergeMethod",
     "MergeState",
@@ -222,6 +224,7 @@ __all__ = [
     "SessionKey",
     "SessionLink",
     "SessionListSubkeysKey",
+    "SessionProgress",
     "SessionRef",
     "SessionStore",
     "SessionStoreEntry",
@@ -246,6 +249,7 @@ __all__ = [
     "agent_workdir",
     "any_open_work",
     "check_session_update",
+    "closing_activity",
     "coalesce",
     "combine_checks",
     "combined_policy",
@@ -276,4 +280,5 @@ __all__ = [
     "schedule_rewake",
     "unseen_entries",
     "wake_me_in",
+    "wake_session",
 ]

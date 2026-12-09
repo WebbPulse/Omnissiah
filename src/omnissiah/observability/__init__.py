@@ -8,6 +8,7 @@ from omnissiah.observability.audit import (
     QUIET_TOOLS,
     TrackerAuditMirror,
     is_mirrored,
+    render_action,
     render_mirror,
 )
 from omnissiah.observability.logs import (
@@ -72,6 +73,7 @@ __all__ = [
     "redact",
     "redact_text",
     "redact_tokens",
+    "render_action",
     "render_mirror",
     "reset_tracing",
     "span_attributes",

@@ -371,6 +371,23 @@ async def test_turn_serves_a_fresh_toolset_for_its_sme() -> None:
     assert "mcp__omnissiah__wake_me_in" in options.allowed_tools
 
 
+@pytest.mark.parametrize(
+    ("messages", "summary"),
+    [
+        ([_result(result="  Fixed the bug.\n")], "Fixed the bug."),
+        ([_result(result="   ")], None),
+        ([_result()], None),
+        ([_result(result="partial", is_error=True, subtype="error_during_execution")], None),
+    ],
+)
+async def test_a_completed_turn_carries_the_final_message_as_its_summary(
+    messages: list[Message], summary: str | None
+) -> None:
+    """Only a completed turn's non-blank final message becomes its summary."""
+    result = await Harness(messages).runtime.run_turn(WAKE, None)
+    assert result.summary == summary
+
+
 async def test_resume_passes_the_session_id() -> None:
     """A turn with a session resumes it by ID, with the environment set again."""
     harness = Harness([_result(total_cost_usd=None)])
