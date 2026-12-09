@@ -35,12 +35,20 @@ from claude_agent_sdk import project_key_for_directory
 
 from omnissiah.adapters.github import (
     FilePrivateKey,
+    GitHubApiError,
     GitHubAppAuth,
+    GitHubForge,
     GitHubOpenPullRequests,
     GitHubPoller,
+    GitIdentity,
+    GitWorkspace,
     RepoRef,
+    TokenSource,
     manifest_router,
 )
+from omnissiah.adapters.github._payload import as_object
+from omnissiah.adapters.github.auth import GITHUB_API_URL
+from omnissiah.adapters.github.normalize import user_actor
 from omnissiah.adapters.linear import (
     LinearClient,
     LinearEventSource,
@@ -86,7 +94,8 @@ from omnissiah.local.supervisor import Poller, Supervisor
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
-from omnissiah.tools import SmeToolset, ToolContext
+from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
+from omnissiah.tools.ownership import caller_scopes
 from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
 if TYPE_CHECKING:
@@ -331,6 +340,173 @@ class LogAuditSink:
             )
 
 
+class SyncingWorkspace(GitWorkspace):
+    """A `GitWorkspace` that clones or fetches before it cuts each branch.
+
+    SMEs share one clone per repository, so its syncs run one at a time.
+    """
+
+    def __init__(
+        self,
+        clone_dir: Path,
+        *,
+        remote_url: str,
+        token: TokenSource,
+        identity: GitIdentity,
+    ) -> None:
+        """Configure the workspace.
+
+        Args:
+            clone_dir: Where the shared clone lives, created on the first sync.
+            remote_url: The repository's URL, without credentials.
+            token: Returns a current token for the repository.
+            identity: Who commits.
+        """
+        super().__init__(clone_dir, remote_url=remote_url, token=token, identity=identity)
+        self._sync_lock = asyncio.Lock()
+
+    async def sync(self) -> None:
+        """Clone the repository on first use and fetch from it afterwards, one at a time."""
+        async with self._sync_lock:
+            await super().sync()
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Sync, then check out a new branch in its own worktree.
+
+        Args:
+            path: Where to create the worktree.
+            branch: The new branch's name.
+            base: The branch to cut from, or None for the base branch.
+
+        Returns:
+            The worktree's path.
+        """
+        await self.sync()
+        return await super().create_worktree(path, branch, base=base)
+
+
+type WorkspaceFactory = Callable[[RepoRef, Path, GitHubAppAuth, GitIdentity], SyncingWorkspace]
+type RepoResolver = Callable[[AgentId], Awaitable[Mapping[str, RepoAccess]]]
+
+
+class LocalRepos:
+    """Gives each SME the repositories its manifest scopes name, acting as the GitHub App.
+
+    Every SME shares one clone and one forge per repository. Each SME checks out its
+    branches under its own directory, `worktrees/<owner>/<name>/<agent_id>`.
+    """
+
+    def __init__(  # noqa: PLR0913
+        self,
+        manifest: Manifest,
+        github: GitHubConfig,
+        app: GitHubAppAuth,
+        http: httpx.AsyncClient,
+        workspaces: WorkspaceFactory,
+        *,
+        api_url: str = GITHUB_API_URL,
+    ) -> None:
+        """Configure the repositories.
+
+        Args:
+            manifest: The scope manifest, naming each SME's repositories.
+            github: The App's settings, including where clones and worktrees live.
+            app: The App to act as.
+            http: The HTTP client to call GitHub with.
+            workspaces: Builds the shared clone of each repository.
+            api_url: The GitHub API's base URL.
+        """
+        self._manifest = manifest
+        self._github = github
+        self._app = app
+        self._http = http
+        self._workspaces = workspaces
+        self._api_url = api_url
+        self._identity: Actor | None = None
+        self._clones: dict[str, SyncingWorkspace] = {}
+        self._forges: dict[str, GitHubForge] = {}
+
+    async def __call__(self, agent_id: AgentId) -> Mapping[str, RepoAccess]:
+        """Give an SME its repositories for a turn.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            Its repositories by `owner/name`, or none if the App's bot user cannot be
+            looked up.
+        """
+        names = dict.fromkeys(
+            rule.repo for scope in caller_scopes(self._manifest, agent_id) for rule in scope.repos
+        )
+        if not names:
+            return {}
+        try:
+            identity = await self._bot(RepoRef.parse(next(iter(names))))
+        except (GitHubApiError, httpx.HTTPError, OSError) as error:
+            logger.warning(
+                "cannot look up the GitHub App's bot user (%s); %s has no repositories this turn",
+                error,
+                agent_id,
+            )
+            return {}
+        return {name: self._access(agent_id, RepoRef.parse(name), identity) for name in names}
+
+    async def _bot(self, repo: RepoRef) -> Actor:
+        """Look up the App's bot user once.
+
+        Args:
+            repo: A repository the App is installed on, to authenticate the lookup.
+
+        Returns:
+            The bot user, who commits, opens pull requests and merges.
+
+        Raises:
+            GitHubApiError: If GitHub refuses the lookup.
+        """
+        if self._identity is None:
+            login = f"{self._github.app_slug}[bot]"
+            response = await self._http.get(
+                f"{self._api_url}/users/{login}",
+                auth=self._app.httpx_auth(repo, permissions={"metadata": "read"}),
+            )
+            if response.is_error:
+                msg = f"GitHub GET /users/{login} failed with {response.status_code}"
+                raise GitHubApiError(msg, status_code=response.status_code)
+            self._identity = user_actor(as_object(response.json(), "user"))
+        return self._identity
+
+    def _access(self, agent_id: AgentId, repo: RepoRef, identity: Actor) -> RepoAccess:
+        """Build an SME's access to one repository.
+
+        Args:
+            agent_id: The SME.
+            repo: The repository.
+            identity: The App's bot user.
+
+        Returns:
+            The repository's shared forge and clone, and the SME's worktree directory.
+        """
+        root = self._github.workspace_dir
+        clone = self._clones.get(repo.full_name)
+        if clone is None:
+            author = GitIdentity.for_app(self._github.app_slug, int(identity.actor_id))
+            clone = self._workspaces(
+                repo, root / "clones" / repo.owner / repo.name, self._app, author
+            )
+            self._clones[repo.full_name] = clone
+        forge = self._forges.get(repo.full_name)
+        if forge is None:
+            forge = GitHubForge(repo, self._app, client=self._http, api_url=self._api_url)
+            self._forges[repo.full_name] = forge
+        return RepoAccess(
+            forge=forge,
+            identity=identity,
+            workspace=clone,
+            worktrees=root / "worktrees" / repo.owner / repo.name / agent_id,
+        )
+
+
 class SmeTools:
     """Builds each turn's `SmeToolset` and keeps it until the turn's follow-up is done.
 
@@ -348,6 +524,7 @@ class SmeTools:
         overrides: FileAutonomyOverrides,
         verifier: Verifier | None = None,
         redactor: Redactor | None = None,
+        repos: RepoResolver | None = None,
     ) -> None:
         """Create the factory.
 
@@ -361,7 +538,9 @@ class SmeTools:
                 refuse every push, pull request and merge that needs checks.
             redactor: The process's live secret values, masked from every write, or None
                 to mask only the distinctive token shapes.
+            repos: Gives each SME its repositories for a turn, or None for none.
         """
+        self._repos = repos
         self._redactor = redactor if redactor is not None else Redactor()
         self._verifier = verifier
         self._overrides = overrides
@@ -388,6 +567,7 @@ class SmeTools:
             tracker=self._tracker,
             manifest=self._manifest,
             verifier=self._verifier,
+            repos={} if self._repos is None else await self._repos(agent_id),
             tracker_scope=scopes.get(agent_id),
             redactor=self._redactor,
         )
@@ -972,6 +1152,7 @@ class UpInputs:
         runtime_factory: Builds the runtime turns run on.
         tracker_opener: Opens the tracker.
         supervisor_config: The supervisor's scheduling, or None for the defaults.
+        workspace_factory: Builds each repository's shared clone.
     """
 
     config: LocalConfig
@@ -982,6 +1163,7 @@ class UpInputs:
     runtime_factory: RuntimeFactory = agent_sdk_runtime
     tracker_opener: TrackerOpener = open_tracker
     supervisor_config: SupervisorConfig | None = None
+    workspace_factory: WorkspaceFactory = SyncingWorkspace.for_github
 
 
 async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
@@ -1010,7 +1192,16 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
     )
-    tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier, inputs.redactor)
+    http = await stack.enter_async_context(httpx.AsyncClient())
+    app = None if config.github is None else github_app(config.github, http, inputs.redactor)
+    repos = (
+        None
+        if config.github is None or app is None
+        else LocalRepos(manifest, config.github, app, http, inputs.workspace_factory)
+    )
+    tools = SmeTools(
+        store, tracker, manifest, LogAuditSink(), overrides, verifier, inputs.redactor, repos
+    )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
@@ -1022,8 +1213,6 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
             tools=tools,
         )
     )
-    http = await stack.enter_async_context(httpx.AsyncClient())
-    app = None if config.github is None else github_app(config.github, http, inputs.redactor)
     poller_inputs = PollerInputs(
         config,
         manifest,
