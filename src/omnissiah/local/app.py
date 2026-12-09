@@ -72,6 +72,7 @@ from omnissiah.adapters.polling import (
 from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
+from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
 from omnissiah.core.models import Secret as CoreSecret
@@ -85,6 +86,7 @@ from omnissiah.core.traffic import (
 )
 from omnissiah.core.turn import registry_profiles
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.budget_store import SqliteBudget
 from omnissiah.local.config import (
     API_KEY_VAR,
     LINEAR_CLIENT_ID_ACCOUNT,
@@ -1298,6 +1300,12 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         *await build_pollers(poller_inputs, stack),
     ]
     shaped = ShapedLockQueue(queue, shaper)
+    budget = None
+    if config.daily_budget_usd is not None:
+        budget = SqliteBudget(
+            config.data_dir, usd_to_micro(config.daily_budget_usd), clock=system_clock
+        )
+        stack.callback(budget.close)
     return Supervisor(
         queue=shaped,
         registry=store,
@@ -1309,6 +1317,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         open_work=local_open_work(inputs, tracker, store, app, http),
         on_capped=shaper.note_capped,
         kill_switch=store,
+        budget=budget,
     )
 
 
