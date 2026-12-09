@@ -30,6 +30,25 @@ DEFAULT_BRANCH_PREFIX = "omnissiah/"
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
 
+def validate_name(name: str) -> str:
+    """Check that a name can name a worktree and its branch.
+
+    Args:
+        name: The name.
+
+    Returns:
+        The name, unchanged.
+
+    Raises:
+        ValueError: If it is not lowercase letters, digits and hyphens, at most 63
+            characters, starting with a letter or digit.
+    """
+    if not _NAME.fullmatch(name):
+        msg = f"invalid worktree name {name!r}"
+        raise ValueError(msg)
+    return name
+
+
 class WorktreeOutcome(StrEnum):
     """How a worktree's work ended.
 
@@ -192,9 +211,7 @@ class WorktreeManager:
             ValueError: If the name is malformed.
             WorktreeExistsError: If a tracked worktree already has that name.
         """
-        if not _NAME.fullmatch(name):
-            msg = f"invalid worktree name {name!r}"
-            raise ValueError(msg)
+        validate_name(name)
         async with self._lock:
             if name in self._live:
                 msg = f"worktree {name!r} already exists"
