@@ -412,7 +412,11 @@ class InMemoryTracker:
 
 
 class InMemoryForge:
-    """A single-repository forge held in dictionaries."""
+    """A single-repository forge held in dictionaries.
+
+    Attributes:
+        readied: The numbers of the pull requests taken out of draft, in order.
+    """
 
     def __init__(self, me: Actor, repo_id: int = 1) -> None:
         """Create an empty forge.
@@ -432,6 +436,7 @@ class InMemoryForge:
         self.requested: dict[int, list[str]] = {}
         self.merges: list[tuple[int, MergeMethod]] = []
         self.files: dict[int, tuple[str, ...]] = {}
+        self.readied: list[int] = []
         self._numbers = itertools.count(1)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
@@ -578,6 +583,33 @@ class InMemoryForge:
             raise ValueError(msg)
         self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
         self.merges.append((number, method))
+
+    async def mark_ready_for_review(self, number: int) -> PullRequest:
+        """Take a pull request out of draft.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request afterwards; one already ready is returned as it is.
+
+        Raises:
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        pull_request = self._pull_request(number)
+        if pull_request.is_fork:
+            msg = "refusing to mark a fork pull request ready"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = "pull request is not open"
+            raise ValueError(msg)
+        if not pull_request.draft:
+            return pull_request
+        ready = replace(pull_request, draft=False)
+        self.pull_requests[number] = ready
+        self.readied.append(number)
+        return ready
 
     async def submit_review(
         self, number: int, body: str, *, event: ReviewVerdict = "COMMENT"
