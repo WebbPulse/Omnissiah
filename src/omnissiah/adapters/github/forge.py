@@ -26,11 +26,13 @@ from omnissiah.adapters.github._payload import (
 )
 from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION
 from omnissiah.core.models import (
+    MERGEABLE_STATES,
     Actor,
     ActorKind,
     CheckConclusion,
     CheckRun,
     CheckStatus,
+    MergeState,
     PullRequest,
     PullRequestState,
     Review,
@@ -82,6 +84,7 @@ def _pull_request(payload: Mapping[str, object]) -> PullRequest:
     head = get_object(payload, "head")
     base = get_object(payload, "base")
     head_repo = get_optional_object(head, "repo")
+    reported = get_optional_str(payload, "mergeable_state")
     if get_optional_str(payload, "merged_at") is not None:
         state = PullRequestState.MERGED
     elif get_str(payload, "state") == "closed":
@@ -100,7 +103,23 @@ def _pull_request(payload: Mapping[str, object]) -> PullRequest:
         author=_actor(get_object(payload, "user")),
         state=state,
         draft=get_bool(payload, "draft", default=False),
+        merge_state=None if reported is None else _merge_state(reported),
     )
+
+
+def _merge_state(value: str) -> MergeState:
+    """Read GitHub's `mergeable_state`.
+
+    Args:
+        value: The reported state.
+
+    Returns:
+        The state, or `MergeState.UNKNOWN` for one GitHub added after this was written.
+    """
+    try:
+        return MergeState(value)
+    except ValueError:
+        return MergeState.UNKNOWN
 
 
 def _review(payload: Mapping[str, object]) -> Review | None:
@@ -389,7 +408,10 @@ class GitHubForge:
         """Merge a pull request, but only at the commit that was reviewed.
 
         GitHub receives `expected_head_sha` as the merge's required head, so a push that
-        lands between this check and the merge still fails the merge.
+        lands between this check and the merge still fails the merge. GitHub's own
+        mergeability is authoritative: a pull request it does not report as mergeable,
+        including one whose mergeability it has not computed yet, is not merged. The
+        merge never asks to bypass a ruleset or branch protection.
 
         Args:
             number: The pull request number.
@@ -399,8 +421,8 @@ class GitHubForge:
         Raises:
             KeyError: If the repository has no such pull request.
             PermissionError: If the pull request comes from a fork.
-            ValueError: If the pull request is not open, or its head is no longer
-                `expected_head_sha`.
+            ValueError: If the pull request is not open, its head is no longer
+                `expected_head_sha`, or GitHub does not report it as mergeable.
             GitHubApiError: If GitHub refuses the merge, such as for branch protection.
         """
         pull_request = await self.get_pull_request(number)
@@ -412,6 +434,9 @@ class GitHubForge:
             raise ValueError(msg)
         if pull_request.head_sha != expected_head_sha:
             msg = f"pull request {number} head moved since review"
+            raise ValueError(msg)
+        if pull_request.merge_state not in MERGEABLE_STATES:
+            msg = f"GitHub reports pull request {number} as {pull_request.merge_state}"
             raise ValueError(msg)
         response = await self._send(
             "PUT",

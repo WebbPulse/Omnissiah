@@ -12,7 +12,8 @@ Each call is checked against the SME's autonomy first:
 - propose: also move issues, attach links, create and push branches, spawn, message and
   stop subagents, open pull requests
   and request reviews.
-- act: also merge its own pull requests once every check, and every required one, passed.
+- act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
+  describes.
 
 Pushing a branch, opening a pull request, signing one off and merging one are held to
 scope ownership, as `omnissiah.tools.ownership` describes. A push or pull request may
@@ -26,11 +27,20 @@ one is named. A merge needs a recorded sign-off at the head from every other sco
 owns a changed path, given by that scope's own SME. No model-written forge text may
 contain a sign-off record.
 
+A merge happens only when every gate of Omnissiah's own holds and the forge also allows
+it: the pull request is the SME's own and not a draft, every other owning scope signed
+off its head, every check and every required one passed on the forge, the verification
+gate passes at the head and its evidence is attached to the pull request, and the forge
+reports the pull request as mergeable. The forge's branch rules still decide; nothing
+asks to bypass them. The merge method follows the repository's convention, a merge
+commit for a release, and the issue is told what merged.
+
 Pushing a branch, opening a pull request and merging one also pass a verification gate.
 The tool finds the scopes that own the changed paths, runs their declared checks in the
 branch's worktree through the context's `Verifier`, and refuses the action unless every
 check passed on the commit at stake. An allowed push or pull request carries the
-evidence on the pull request and the ticket, and every gate decision is audited under
+evidence on the pull request and the ticket, an allowed merge carries it on the pull
+request before merging, and every gate decision is audited under
 `GATE_TOOL`.
 
 Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refused or
@@ -68,13 +78,13 @@ from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import (
+    MERGEABLE_STATES,
     AuditEvent,
     AuditOutcome,
     ChecksState,
     Event,
     Issue,
     IssueKey,
-    MergeMethod,
     PullRequestDraft,
     StatusCategory,
     WakeReason,
@@ -958,18 +968,17 @@ class SmeToolset:
             ),
             _Tool(
                 "merge_pull_request",
-                "Merge your own pull request at its current head, once every check has passed "
-                "on the forge, the required checks pass again in its branch's worktree, and "
-                "every other scope that owns a changed path has signed off that head.",
+                "Merge your own ready pull request at its current head, once every check has "
+                "passed on the forge, the required checks pass again in its branch's "
+                "worktree, every other scope that owns a changed path has signed off that "
+                "head, and the forge reports it mergeable. The evidence is attached to the "
+                "pull request, the repository's merge method is used, a merge commit for a "
+                "release, and the merge is posted on the issue.",
                 _schema(
-                    {
-                        "repo": REPO,
-                        "number": NUMBER,
-                        "method": _enum("How to merge", [method.value for method in MergeMethod]),
-                    },
+                    {"repo": REPO, "number": NUMBER, "issue": ISSUE},
                     "repo",
                     "number",
-                    "method",
+                    "issue",
                 ),
                 act,
                 self._merge_pull_request,
@@ -1495,26 +1504,31 @@ class SmeToolset:
         return render({"number": number, "requested": reviewers})
 
     async def _merge_pull_request(self, arguments: Arguments) -> str:
-        """Merge the SME's own pull request once its checks pass.
+        """Merge the SME's own pull request once Omnissiah's gates and the forge allow it.
 
         Args:
-            arguments: `repo`, `number` and `method`.
+            arguments: `repo`, `number` and `issue`.
 
         Returns:
-            The merged pull request's number and the commit merged.
+            The merged pull request's number, the commit merged and the method used.
 
         Raises:
-            ToolDeniedError: If the pull request is not the SME's own, it changes a path no
-                scope owns, another owning scope has not signed off its head, a check has
-                not passed, a required check is missing, or the verification gate is
-                closed for the pull request's head.
+            ToolDeniedError: If the pull request is not the SME's own or is a draft, the
+                issue is outside the SME's tracker scope, it changes a path no scope owns,
+                another owning scope has not signed off its head, a check has not passed,
+                a required check is missing, the verification gate is closed for its
+                head, or the forge does not report it as mergeable.
         """
         access, pull_request = await self._pull_request(arguments)
-        method = choice(arguments, "method", MergeMethod)
+        repo = text(arguments, "repo")
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
             raise ToolDeniedError(msg)
-        await self._require_signoffs(text(arguments, "repo"), access, pull_request)
+        if pull_request.draft:
+            msg = f"pull request #{pull_request.number} is a draft; only a ready one merges"
+            raise ToolDeniedError(msg)
+        issue = await self._issue_key(arguments)
+        await self._require_signoffs(repo, access, pull_request)
         checks = await access.forge.list_checks(pull_request.head_sha)
         state = combine_checks(checks)
         if state is not ChecksState.SUCCESS:
@@ -1524,11 +1538,18 @@ class SmeToolset:
         if missing:
             msg = f"required checks have not run: {', '.join(sorted(missing))}"
             raise ToolDeniedError(msg)
+        merge_state = pull_request.merge_state
+        if merge_state is not None and merge_state not in MERGEABLE_STATES:
+            msg = (
+                f"the forge reports pull request #{pull_request.number} as {merge_state}, "
+                "not mergeable"
+            )
+            raise ToolDeniedError(msg)
         path = self._worktree(access, pull_request.head_ref)
-        await self._verify(
+        verified = await self._verify(
             "merge_pull_request",
             _Change(
-                repo=text(arguments, "repo"),
+                repo=repo,
                 access=access,
                 worktree=path,
                 base=pull_request.base_ref,
@@ -1537,10 +1558,20 @@ class SmeToolset:
             ),
             await access.workspace.changed_paths(path, pull_request.base_ref),
         )
+        if verified.evidence is not None:
+            await access.forge.comment_on_pull_request(pull_request.number, verified.evidence)
+        method = access.merge_method_for(pull_request)
         await access.forge.merge(
             pull_request.number, method=method, expected_head_sha=pull_request.head_sha
         )
-        return render({"merged": pull_request.number, "sha": pull_request.head_sha})
+        await self._context.tracker.comment(
+            issue,
+            f"**Merged** {pull_request.url} into `{pull_request.base_ref}` with {method} at "
+            f"`{pull_request.head_sha}`",
+        )
+        return render(
+            {"merged": pull_request.number, "sha": pull_request.head_sha, "method": method}
+        )
 
     @property
     def _scopes(self) -> tuple[Scope, ...]:
