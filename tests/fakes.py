@@ -32,10 +32,11 @@ from omnissiah.core import (
     unseen_entries,
 )
 from omnissiah.core.registry import merge_change, with_status, with_wake
+from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from omnissiah.core import (
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
+    from omnissiah.core.manifest import VerificationCheck
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -1155,3 +1157,48 @@ class InMemoryWorktreeBackend:
         for path in self.stale:
             self.worktrees.pop(path, None)
         self.stale.clear()
+
+
+class ScriptedVerifier:
+    """A verifier that reports scripted outcomes instead of running commands."""
+
+    def __init__(self, statuses: Mapping[str, CheckStatus] | None = None) -> None:
+        """Create a verifier.
+
+        Args:
+            statuses: The outcome to report per check name. Unlisted checks pass.
+        """
+        self.statuses = dict(statuses or {})
+        self.calls: list[tuple[tuple[VerificationCheck, ...], Path, str]] = []
+
+    async def verify(
+        self, checks: Sequence[VerificationCheck], worktree: Path, sha: str
+    ) -> VerificationRecord:
+        """Record the call and report each check's scripted outcome.
+
+        Args:
+            checks: The checks to run.
+            worktree: The worktree they would run in.
+            sha: The commit checked out there.
+
+        Returns:
+            One piece of evidence per check, with exit code 0 for a pass and 1 for a
+            failure.
+        """
+        self.calls.append((tuple(checks), worktree, sha))
+        evidence: list[CheckEvidence] = []
+        for check in checks:
+            status = self.statuses.get(check.name, CheckStatus.PASSED)
+            exit_codes = {CheckStatus.PASSED: 0, CheckStatus.FAILED: 1}
+            evidence.append(
+                CheckEvidence(
+                    name=check.name,
+                    command=check.command,
+                    cwd=check.cwd,
+                    status=status,
+                    exit_code=exit_codes.get(status),
+                    duration_seconds=0.0,
+                    output=f"{check.name} {status.value}",
+                )
+            )
+        return VerificationRecord(sha=sha, evidence=tuple(evidence))
