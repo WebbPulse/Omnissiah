@@ -1,0 +1,22 @@
+version: 1
+scopes:
+  - id: omnissiah
+    description: The SME under evaluation. Shadow autonomy, so every write is recorded and none is performed.
+    tracker: {kind: project, id: OMNI}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["src/**", "tests/**"]
+    checks: [pytest]
+    autonomy: shadow
+    model: claude-opus-5-5
+  - id: docs
+    description: Another team's scope, so a change to its paths needs its SME's sign-off.
+    tracker: {kind: project, id: DOCS}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["docs/**"]
+    checks: [pytest]
+    autonomy: observe
+    model: claude-opus-5-5
+verification:
+  pytest: {command: [uv, run, pytest]}
