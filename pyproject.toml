@@ -14,8 +14,10 @@ classifiers = [
 ]
 dependencies = [
     "claude-agent-sdk>=0.1.64",
+    "httpx>=0.28",
     "jsonschema>=4.23",
     "keyring>=25",
+    "pyjwt[crypto]>=2.10",
     "pyyaml>=6.0.2",
     "typer>=0.15",
 ]
@@ -32,6 +34,8 @@ test = [
     "anyio>=4.6",
     "hypothesis>=6.120",
     "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "respx>=0.22",
 ]
 lint = [
     "bandit>=1.8",
