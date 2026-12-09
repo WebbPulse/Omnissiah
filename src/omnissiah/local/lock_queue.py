@@ -144,6 +144,35 @@ class _Claimed:
     payloads: list[bytes]
 
 
+@dataclass(frozen=True, slots=True)
+class QueueEntry:
+    """One agent's place in the queue, for `omnissiah status`.
+
+    Attributes:
+        agent_id: The agent.
+        pending_events: Events waiting in the agent's pending wake.
+        leased_events: Events in the wake a live lease is handling.
+        not_before: When the pending wake may be claimed, or None if nothing is pending.
+        holder: Who holds the agent's live lease, or None if it is not leased.
+        expires_at: When the live lease lapses unless renewed, or None if not leased.
+    """
+
+    agent_id: AgentId
+    pending_events: int
+    leased_events: int
+    not_before: datetime | None
+    holder: str | None
+    expires_at: datetime | None
+
+
+SNAPSHOT = """
+SELECT a.agent_id, a.not_before, a.holder, a.expires_at,
+    (SELECT COUNT(*) FROM events e WHERE e.agent_id = a.agent_id AND e.leased = 0),
+    (SELECT COUNT(*) FROM events e WHERE e.agent_id = a.agent_id AND e.leased = 1)
+FROM agents a ORDER BY a.agent_id
+"""
+
+
 def _fence_of(lease: Lease) -> int | None:
     """Read a lease's fencing token as an integer.
 
@@ -541,3 +570,42 @@ class SqliteLockQueue:
             self._requeue(connection, lease.agent_id, now if retry is None else retry)
 
         await self._run(operation)
+
+    async def snapshot(self) -> list[QueueEntry]:
+        """Read every agent's pending wake and live lease without changing anything.
+
+        A lease past its expiry is reported as not held, as the next claim would find it.
+
+        Returns:
+            One entry per agent the queue has seen, sorted by agent ID.
+        """
+
+        def operation(connection: sqlite3.Connection, now: int) -> list[QueueEntry]:
+            """Read the agents and count their events.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                The entries.
+            """
+            entries: list[QueueEntry] = []
+            for row in connection.execute(SNAPSHOT).fetchall():
+                agent_id, not_before, holder, expires_at, pending, leased = cast(
+                    "tuple[str, int, str | None, int | None, int, int]", tuple(row)
+                )
+                live = expires_at is not None and expires_at > now
+                entries.append(
+                    QueueEntry(
+                        agent_id=AgentId(agent_id),
+                        pending_events=pending,
+                        leased_events=leased if live else 0,
+                        not_before=_from_micros(not_before) if pending else None,
+                        holder=holder if live else None,
+                        expires_at=_from_micros(expires_at) if live and expires_at else None,
+                    )
+                )
+            return entries
+
+        return await self._run(operation)
