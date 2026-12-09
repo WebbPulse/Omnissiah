@@ -47,6 +47,20 @@ class ReviewingForge(Forge, Protocol):
         """
         ...
 
+    async def list_files(self, number: int) -> Sequence[str]:
+        """List the files a pull request changes.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            Repository-relative paths, each once. A rename lists both its old and new path.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
 
 class BranchWorkspace(Protocol):
     """Local git work for one repository, holding the push credential itself."""

@@ -329,6 +329,31 @@ class GitHubForge:
         reviews = (_review(as_object(item, "review")) for item in items)
         return tuple(review for review in reviews if review is not None)
 
+    async def list_files(self, number: int) -> Sequence[str]:
+        """List the files a pull request changes.
+
+        GitHub lists at most 3000 files for a pull request.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            Repository-relative paths, each once, in GitHub's order. A rename lists both
+            its old and new path.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+        """
+        items = await self._paginate(f"/pulls/{number}/files", missing=f"pull request {number}")
+        paths: dict[str, None] = {}
+        for item in items:
+            entry = as_object(item, "file")
+            for key in ("previous_filename", "filename"):
+                value = entry.get(key)
+                if isinstance(value, str) and value:
+                    paths[value] = None
+        return tuple(paths)
+
     async def list_checks(self, sha: str) -> Sequence[CheckRun]:
         """List the latest check runs on a commit.
 

@@ -1,0 +1,198 @@
+"""Scope ownership of changed paths, and the sign-off records that enforce it.
+
+The manifest says which scope owns each path. An SME may change only the paths its own
+scopes own, unless it declares the change cross-scope; then every other scope that owns a
+changed path must sign the change off before it merges.
+
+Every SME's reviews carry the same forge identity, so a review's author cannot tell one
+scope's sign-off from another's. Instead `sign_off` writes a `SignoffRecord` into the
+review body as a marker line, naming the signing scopes, the verdict and the commit. The
+tool layer refuses any model-written forge text that contains the marker, so only
+`sign_off` can write one, and a merge reads sign-offs only from these records.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+from omnissiah.core.registry import sme_id
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from omnissiah.core.manifest import Manifest, Scope
+    from omnissiah.core.models import Actor, AgentId, Review
+
+SIGNOFF_TAG = "omnissiah:signoff"
+
+_RECORD = re.compile(r"^<!-- omnissiah:signoff (\{.*\}) -->$", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class Ownership:
+    """How the changed paths of one change divide among the scopes.
+
+    Attributes:
+        own: The caller's scopes that own at least one changed path, by id.
+        others: The other scopes that own at least one changed path, by id.
+        foreign: Changed paths that none of the caller's scopes owns.
+        unowned: Changed paths that no scope owns.
+    """
+
+    own: frozenset[str]
+    others: frozenset[str]
+    foreign: tuple[str, ...]
+    unowned: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SignoffRecord:
+    """One sign-off verdict, as `sign_off` writes it into a review.
+
+    Attributes:
+        scopes: The ids of the scopes that signed.
+        sha: The pull request head the verdict is for.
+        approve: True for a sign-off, False for a change request.
+    """
+
+    scopes: tuple[str, ...]
+    sha: str
+    approve: bool
+
+    def render(self) -> str:
+        """Render the record as the marker line that ends a review body.
+
+        Returns:
+            An HTML comment holding the record as JSON.
+        """
+        payload = json.dumps(
+            {"approve": self.approve, "scopes": list(self.scopes), "sha": self.sha},
+            sort_keys=True,
+        )
+        return f"<!-- {SIGNOFF_TAG} {payload} -->"
+
+
+def caller_scopes(manifest: Manifest, agent_id: AgentId) -> tuple[Scope, ...]:
+    """Find the scopes an SME acts for.
+
+    Args:
+        manifest: The scope manifest.
+        agent_id: The SME.
+
+    Returns:
+        Every scope whose tracker project or initiative is the SME's, in manifest order.
+    """
+    return tuple(scope for scope in manifest.scopes if sme_id(scope.tracker) == agent_id)
+
+
+def ownership(
+    manifest: Manifest, repo: str, paths: Iterable[str], mine: Iterable[Scope]
+) -> Ownership:
+    """Divide a change's paths between the caller's scopes and the others.
+
+    A path belongs to the scopes `Manifest.owners_of` names for it, so a more specific
+    glob of another scope takes a path from the caller's broader one.
+
+    Args:
+        manifest: The scope manifest.
+        repo: The repository as `owner/name`.
+        paths: The changed paths.
+        mine: The caller's scopes.
+
+    Returns:
+        Which scopes own the paths, and which paths the caller does not own.
+    """
+    own_ids = {scope.id for scope in mine}
+    own: set[str] = set()
+    others: set[str] = set()
+    foreign: list[str] = []
+    unowned: list[str] = []
+    for path in paths:
+        owners = {scope.id for scope in manifest.owners_of(repo, path)}
+        if not owners:
+            unowned.append(path)
+        if owners & own_ids:
+            own |= owners & own_ids
+        else:
+            foreign.append(path)
+        others |= owners - own_ids
+    return Ownership(
+        own=frozenset(own),
+        others=frozenset(others),
+        foreign=tuple(foreign),
+        unowned=tuple(unowned),
+    )
+
+
+def parse_record(body: str) -> SignoffRecord | None:
+    """Read the sign-off record from a review body.
+
+    Args:
+        body: The review's body.
+
+    Returns:
+        The last well-formed record in the body, or None if it has none.
+    """
+    found: SignoffRecord | None = None
+    for match in _RECORD.finditer(body):
+        try:
+            payload: object = json.loads(match.group(1))
+        except ValueError:
+            continue
+        record = _record(payload)
+        if record is not None:
+            found = record
+    return found
+
+
+def _record(payload: object) -> SignoffRecord | None:
+    """Build a record from its decoded JSON.
+
+    Args:
+        payload: The decoded marker payload.
+
+    Returns:
+        The record, or None if the payload is not one.
+    """
+    if not isinstance(payload, dict):
+        return None
+    fields = cast("dict[str, object]", payload)
+    approve, scopes, sha = fields.get("approve"), fields.get("scopes"), fields.get("sha")
+    if not isinstance(approve, bool) or not isinstance(sha, str) or not isinstance(scopes, list):
+        return None
+    ids: list[str] = []
+    for scope in cast("list[object]", scopes):
+        if not isinstance(scope, str):
+            return None
+        ids.append(scope)
+    return SignoffRecord(scopes=tuple(ids), sha=sha, approve=approve)
+
+
+def approvals(reviews: Sequence[Review], identity: Actor, sha: str) -> frozenset[str]:
+    """Find the scopes whose latest verdict at a commit is a sign-off.
+
+    Only reviews by the tool layer's own forge identity count, and only records for `sha`
+    on reviews GitHub tied to `sha`, so a sign-off on an older head does not carry over.
+    A later change request from a scope withdraws its earlier sign-off.
+
+    Args:
+        reviews: The pull request's reviews, oldest first.
+        identity: Who the forge acts as.
+        sha: The pull request's head.
+
+    Returns:
+        The ids of the scopes that signed off `sha` and have not since withdrawn.
+    """
+    verdicts: dict[str, bool] = {}
+    for review in reviews:
+        if review.author.actor_id != identity.actor_id or review.commit_sha != sha:
+            continue
+        record = parse_record(review.body)
+        if record is None or record.sha != sha:
+            continue
+        for scope in record.scopes:
+            verdicts[scope] = record.approve
+    return frozenset(scope for scope, approved in verdicts.items() if approved)
