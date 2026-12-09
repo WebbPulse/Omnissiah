@@ -31,6 +31,20 @@ query Issues($filter: IssueFilter, $after: String) {{
 }}
 """
 
+UPDATED_ISSUES: Final = f"""
+query UpdatedIssues($since: DateTimeOrDuration!, $after: String) {{
+  issues(
+    first: {PAGE_SIZE}
+    after: $after
+    orderBy: updatedAt
+    filter: {{ updatedAt: {{ gte: $since }} }}
+  ) {{
+    nodes {{ {_ISSUE_FIELDS} updatedAt }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
 ISSUE_COMMENTS: Final = f"""
 query IssueComments($id: String!, $after: String) {{
   issue(id: $id) {{

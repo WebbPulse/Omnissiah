@@ -20,12 +20,14 @@ Pre-alpha. Nothing here is usable yet.
 
 Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`.
 
+With Linear:
+
 ```toml
 manifest = "manifest.yaml"
 
 [tracker]
-kind = "standupless"
-workspace_id = "<workspace id>"
+kind = "linear"
+linear_auth = "oauth"
 
 [github]
 app_id = "<app id>"
@@ -33,19 +35,46 @@ app_slug = "<app slug>"
 private_key_file = "~/.config/omnissiah/github-app.pem"
 ```
 
+With Standupless, swap the `[tracker]` table:
+
+```toml
+[tracker]
+kind = "standupless"
+workspace_id = "<workspace id>"
+```
+
 Credentials come from the macOS keychain, under service `omnissiah`:
 
 | Account | Holds | Fallback variable |
 |---|---|---|
 | `claude-oauth-token` | The Claude login token from `claude setup-token` | `CLAUDE_CODE_OAUTH_TOKEN` |
-| `standupless-api-token` | The Standupless API token | `STANDUPLESS_API_TOKEN` |
-| `linear-api-token` | The Linear API key, for a Linear tracker | `LINEAR_API_KEY` |
+| `linear-api-token` | The Linear OAuth access token, or a personal API key, for a Linear tracker | `LINEAR_API_KEY` |
+| `standupless-api-token` | The Standupless API token, for a Standupless tracker | `STANDUPLESS_API_TOKEN` |
 
 Add each one without echoing it, and paste the value at the prompt:
 
 ```
+security add-generic-password -s omnissiah -a claude-oauth-token -w
+security add-generic-password -s omnissiah -a linear-api-token -w
 security add-generic-password -s omnissiah -a standupless-api-token -w
 ```
+
+### Setting up the Linear app
+
+SMEs wake on Linear agent sessions, which Linear opens only for an OAuth app acting as itself. A personal API key (`linear_auth = "api_key"`, the default) can read and write issues but receives no agent sessions, so mentions and delegation never wake an SME.
+
+1. In Linear, under Settings, API, create an OAuth application and turn on client credentials.
+2. Mint an app-actor token with the scopes `read`, `write`, `app:assignable`, `app:mentionable` and `initiative:read`. curl prompts for the client secret:
+
+   ```
+   curl -u <client id> https://api.linear.app/oauth/token \
+     -d grant_type=client_credentials \
+     -d scope=read,write,app:assignable,app:mentionable,initiative:read
+   ```
+
+3. Store the response's `access_token` as `linear-api-token`, and set `linear_auth = "oauth"`.
+
+The app then appears in Linear as a user that can be mentioned and delegated issues. A client-credentials token expires after 30 days; mint and store a new one before then.
 
 `tracker.keychain_account` and `auth.keychain_account` change the account names.
 

@@ -18,6 +18,9 @@ from omnissiah.core.models import Actor, ActorKind, Issue, IssueKey, Status, Sta
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from omnissiah.core.models import Scope
+
+CLOSED_STATE_TYPES: Final = ("completed", "canceled")
 LINEAR_STATE_TYPES: Final[Mapping[str, StatusCategory]] = {
     "triage": StatusCategory.TRIAGE,
     "backlog": StatusCategory.BACKLOG,
@@ -103,3 +106,34 @@ def issue_from_node(node: Mapping[str, object]) -> Issue:
         project_id=None if project is None else field_str(project, "id"),
         parent=None if parent is None else IssueKey(field_str(parent, "identifier")),
     )
+
+
+def is_open(issue: Issue) -> bool:
+    """Report whether an issue is neither completed nor canceled.
+
+    Args:
+        issue: The issue.
+
+    Returns:
+        True if the issue is still open.
+    """
+    return issue.status.category not in {StatusCategory.COMPLETED, StatusCategory.CANCELLED}
+
+
+def scope_filter(scope: Scope) -> dict[str, object]:
+    """Build the Linear issue filter for a scope's open issues.
+
+    Args:
+        scope: The scope to filter by.
+
+    Returns:
+        An `IssueFilter` value.
+    """
+    issue_filter: dict[str, object] = {"state": {"type": {"nin": list(CLOSED_STATE_TYPES)}}}
+    if scope.team_keys:
+        issue_filter["team"] = {"key": {"in": sorted(scope.team_keys)}}
+    if scope.project_ids:
+        issue_filter["project"] = {"id": {"in": sorted(scope.project_ids)}}
+    if scope.labels:
+        issue_filter["labels"] = {"some": {"name": {"in": sorted(scope.labels)}}}
+    return issue_filter
