@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 
 CONFIG_PATH_ENV = "OMNISSIAH_CONFIG"
 ENV_PREFIX = "OMNISSIAH_"
+SHARED_MODE_BITS = 0o077
 
 API_KEY_VAR = "ANTHROPIC_API_KEY"
 BEARER_VAR = "ANTHROPIC_AUTH_TOKEN"
@@ -731,7 +733,7 @@ def connection_problems(config: LocalConfig) -> list[str]:
 
     Returns:
         One line per problem. Empty if the tracker and, when configured, GitHub can be
-        reached.
+        reached with a private key file no group or other user can access.
     """
     problems: list[str] = []
     if config.tracker.kind is TrackerKind.STANDUPLESS and not config.tracker.workspace_id:
@@ -739,10 +741,15 @@ def connection_problems(config: LocalConfig) -> list[str]:
             "tracker.workspace_id: required for a Standupless tracker "
             f"(or set {override_variable('tracker.workspace_id')})"
         )
-    if config.github is not None and not config.github.private_key_file.is_file():
-        problems.append(
-            f"github.private_key_file: {config.github.private_key_file} is not a readable file"
-        )
+    if config.github is not None:
+        key_file = config.github.private_key_file
+        if not key_file.is_file():
+            problems.append(f"github.private_key_file: {key_file} is not a readable file")
+        elif (mode := stat.S_IMODE(key_file.stat().st_mode)) & SHARED_MODE_BITS:
+            problems.append(
+                f"github.private_key_file: {key_file} is accessible by group or others "
+                f"(mode {mode:04o}); run `chmod 600 {key_file}`"
+            )
     return problems
 
 

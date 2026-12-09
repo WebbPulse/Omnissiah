@@ -25,6 +25,7 @@ from omnissiah.observability.redaction import (
     is_sensitive_name,
     redact,
     redact_text,
+    redact_tokens,
 )
 from omnissiah.observability.tracing import (
     EXPORTER_ENV,
@@ -70,6 +71,7 @@ __all__ = [
     "log_context",
     "redact",
     "redact_text",
+    "redact_tokens",
     "render_mirror",
     "reset_tracing",
     "span_attributes",
