@@ -299,14 +299,166 @@ async def test_the_agents_own_events_never_reach_the_queue() -> None:
     assert shaped.store.states == {}
 
 
-async def test_a_claimed_rewake_does_not_count_against_the_cap() -> None:
-    """Re-wakes are never shaped, so claiming one leaves the agent's state alone."""
-    shaped = Shaped(TrafficPolicy())
+def _manual(n: int) -> Wake:
+    """Build an operator's manual wake for the agent.
+
+    Args:
+        n: A number that makes the event's ID unique.
+
+    Returns:
+        The wake.
+    """
+    event = Event(f"m{n}", AGENT, WakeReason.MANUAL, EPOCH, actor=HUMAN, source="cli")
+    return Wake(AGENT, (event,))
+
+
+async def test_a_one_minute_rewake_every_turn_is_held_to_the_hourly_cap() -> None:
+    """An agent asking for a 1-minute re-wake after every turn starts at most the cap an hour."""
+    cap = 3
+    shaped = Shaped(TrafficPolicy(max_wakes_per_hour=cap, min_rewake_delay=timedelta(0)))
+    starts: list[timedelta] = []
+    end = EPOCH + 4 * RATE_WINDOW
+    rewake = wake_me_in(AGENT, timedelta(minutes=1), "again", now=shaped.clock())
+    await shaped.queue.enqueue(rewake.wake, not_before=rewake.due_at)
+    while shaped.clock() < end:
+        shaped.clock.advance(timedelta(minutes=1))
+        lease = await shaped.queue.claim("worker", TTL)
+        if lease is None:
+            continue
+        starts.append(shaped.clock() - EPOCH)
+        await shaped.queue.complete(lease)
+        rewake = wake_me_in(AGENT, timedelta(minutes=1), "again", now=shaped.clock())
+        await shaped.queue.enqueue(rewake.wake, not_before=rewake.due_at)
+    assert len(starts) >= cap
+    for start in starts:
+        window = [s for s in starts if start <= s < start + RATE_WINDOW]
+        assert len(window) <= cap
+    assert len(shaped.inner.pending[AGENT].wake.events) == 1
+
+
+async def test_an_over_cap_rewake_is_deferred_not_dropped() -> None:
+    """A re-wake claimed with the cap spent goes back on the queue until the hour rolls."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0), max_wakes_per_hour=1))
+    await shaped.shaper.admit(_event(0))
+    assert await shaped.claim_all() == [1]
+    rewake = wake_me_in(AGENT, timedelta(minutes=10), "check CI", now=shaped.clock())
+    await shaped.queue.enqueue(rewake.wake, not_before=rewake.due_at)
+    shaped.clock.advance(timedelta(minutes=10))
+    assert await shaped.claim_all() == []
+    assert shaped.inner.pending[AGENT].not_before == EPOCH + RATE_WINDOW
+    shaped.clock.now = EPOCH + RATE_WINDOW
+    assert await shaped.claim_all() == [1]
+
+
+async def test_a_manual_wake_skips_the_cap() -> None:
+    """An operator's wake starts even with the hourly cap spent."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0), max_wakes_per_hour=1))
+    await shaped.shaper.admit(_event(0))
+    assert await shaped.claim_all() == [1]
+    await shaped.queue.enqueue(_manual(0))
+    assert await shaped.claim_all() == [1]
+
+
+async def test_a_rewake_below_the_floor_is_clamped_to_it() -> None:
+    """A re-wake asked for sooner than the floor is held until the floor has passed."""
+    floor = timedelta(minutes=10)
+    shaped = Shaped(TrafficPolicy(min_rewake_delay=floor))
     rewake = wake_me_in(AGENT, timedelta(minutes=1), "check", now=shaped.clock())
     await shaped.queue.enqueue(rewake.wake, not_before=rewake.due_at)
-    shaped.clock.advance(timedelta(minutes=2))
+    assert shaped.inner.pending[AGENT].not_before == EPOCH + floor
+    shaped.clock.advance(floor - timedelta(seconds=1))
+    assert await shaped.claim_all() == []
+    shaped.clock.advance(timedelta(seconds=1))
     assert await shaped.claim_all() == [1]
-    assert shaped.store.states == {}
+
+
+async def test_a_rewake_past_the_floor_keeps_its_time() -> None:
+    """A re-wake already later than the floor is not moved, and event wakes are not floored."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0)))
+    rewake = wake_me_in(AGENT, timedelta(hours=2), "later", now=shaped.clock())
+    await shaped.queue.enqueue(rewake.wake, not_before=rewake.due_at)
+    assert shaped.inner.pending[AGENT].not_before == rewake.due_at
+    other = Shaped(TrafficPolicy(debounce=timedelta(0)))
+    await other.queue.enqueue(_event(0))
+    assert await other.claim_all() == [1]
+
+
+def test_the_default_floor_is_ten_minutes() -> None:
+    """Without configuration, a re-wake may not run sooner than 10 minutes out."""
+    assert TrafficPolicy().min_rewake_delay == timedelta(minutes=10)
+    with pytest.raises(ValueError, match="min_rewake_delay"):
+        TrafficPolicy(min_rewake_delay=timedelta(seconds=-1))
+
+
+async def test_a_released_and_reclaimed_wake_uses_one_slot() -> None:
+    """Releasing a claimed wake and claiming it again counts it once, at its first claim."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0), max_wakes_per_hour=2))
+    await shaped.shaper.admit(_event(0))
+    first = shaped.clock()
+    for _ in range(3):
+        lease = await shaped.queue.claim("worker", TTL)
+        assert lease is not None
+        await shaped.queue.release(lease, retry_at=shaped.clock())
+    assert shaped.store.states.get(AGENT, TrafficState()).recent_wakes == ()
+    shaped.clock.advance(timedelta(minutes=1))
+    lease = await shaped.queue.claim("worker", TTL)
+    assert lease is not None
+    await shaped.queue.complete(lease)
+    assert shaped.store.states[AGENT].recent_wakes == (first + timedelta(minutes=1),)
+    await shaped.shaper.admit(_event(1))
+    assert await shaped.claim_all() == [1]
+
+
+async def test_a_completed_wake_counts_at_its_claim_time() -> None:
+    """A long turn's wake is counted in the rolling hour from when it started."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0)))
+    await shaped.shaper.admit(_event(0))
+    claimed_at = shaped.clock()
+    lease = await shaped.queue.claim("worker", TTL)
+    assert lease is not None
+    for _ in range(6):
+        shaped.clock.advance(TTL - timedelta(seconds=1))
+        lease = await shaped.queue.renew(lease, TTL)
+    await shaped.queue.complete(lease)
+    assert shaped.store.states[AGENT].recent_wakes == (claimed_at,)
+
+
+async def test_a_burst_ends_at_claim_so_events_during_the_turn_start_a_new_one() -> None:
+    """Events that arrive while a turn runs wait a fresh debounce, not the old burst's cap."""
+    policy = TrafficPolicy(debounce=timedelta(seconds=30), max_delay=timedelta(minutes=2))
+    shaped = Shaped(policy)
+    await shaped.shaper.admit(_event(0))
+    shaped.clock.advance(timedelta(seconds=30))
+    lease = await shaped.queue.claim("worker", TTL)
+    assert lease is not None
+    assert shaped.store.states[AGENT].burst_started_at is None
+    shaped.clock.advance(timedelta(seconds=100))
+    await shaped.shaper.admit(_event(1))
+    assert shaped.store.states[AGENT].burst_started_at == shaped.clock()
+    await shaped.queue.complete(lease)
+    assert shaped.inner.pending[AGENT].not_before == shaped.clock() + policy.debounce
+
+
+async def test_a_wake_deferred_by_the_cap_lets_the_next_agent_run() -> None:
+    """A capped agent's wake is skipped over, and another agent's wake is claimed instead."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0), max_wakes_per_hour=1))
+    await shaped.shaper.admit(_event(0))
+    assert await shaped.claim_all() == [1]
+    await shaped.shaper.admit(_event(1))
+    other = AgentId("sme-car")
+    event = Event("o1", other, WakeReason.COMMENT, EPOCH, actor=HUMAN, source="s")
+    await shaped.shaper.admit(Wake(other, (event,)))
+    lease = await shaped.queue.claim("worker", TTL)
+    assert lease is not None
+    assert lease.agent_id == other
+    assert AGENT in shaped.inner.pending
+
+
+async def test_a_capped_turn_is_recorded_on_the_agents_state() -> None:
+    """Noting a capped turn stores when it happened for `omnissiah status`."""
+    shaped = Shaped(TrafficPolicy())
+    await shaped.shaper.note_capped(AGENT)
+    assert shaped.store.states[AGENT].last_capped_at == shaped.clock()
 
 
 async def test_the_shaped_queue_releases_and_renews_through_the_inner_queue() -> None:

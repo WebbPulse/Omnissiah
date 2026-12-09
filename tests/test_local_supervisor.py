@@ -7,6 +7,7 @@ import asyncio
 import heapq
 import inspect
 import itertools
+import logging
 import os
 import signal
 from dataclasses import dataclass, field, replace
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from omnissiah.core import Lease, LockQueue, OpenWork, SessionRef
+    from omnissiah.local.supervisor import CappedHook
 
 pytestmark = pytest.mark.anyio
 
@@ -394,6 +396,7 @@ def harness(
     pollers: tuple[CountingPoller, ...] = (),
     config: SupervisorConfig = CONFIG,
     open_work: OpenWork | None = None,
+    on_capped: CappedHook | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -403,6 +406,7 @@ def harness(
         pollers: The pollers.
         config: The supervisor configuration.
         open_work: The open-work check, if any.
+        on_capped: Records a capped turn, if anything should.
 
     Returns:
         The harness.
@@ -423,6 +427,7 @@ def harness(
         pollers=pollers,
         config=config,
         open_work=open_work,
+        on_capped=on_capped,
         clock=clock,
         sleep=time.sleep,
     )
@@ -730,6 +735,62 @@ async def test_a_turn_that_leaves_open_work_gets_a_default_rewake() -> None:
     pending = h.queue.pending[ALPHA]
     assert pending.not_before == EPOCH + DEFAULT_REWAKE_DELAY
     assert pending.wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
+    await h.shutdown()
+
+
+@pytest.mark.parametrize("subtype", ["error_max_budget_usd", "error_max_turns"])
+async def test_a_capped_turn_is_recorded_completed_and_not_retried(
+    subtype: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A turn stopped at its limits is audited, recorded, and completed rather than retried."""
+    capped: list[AgentId] = []
+
+    async def record(agent_id: AgentId) -> None:
+        """Record the capped SME."""
+        capped.append(agent_id)
+
+    async def open_work(agent_id: AgentId) -> bool:
+        """Report open work for every SME."""
+        del agent_id
+        return True
+
+    notes = (f"result: {subtype}", "sdk error: ResultError")
+    runtime = GatedRuntime(
+        outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.FAILED, None, 0, notes=notes)}
+    )
+    h = harness(ALPHA, runtime=runtime, open_work=open_work, on_capped=record)
+    await h.queue.enqueue(wake(ALPHA))
+    with caplog.at_level(logging.WARNING):
+        await h.start()
+    assert capped == [ALPHA]
+    assert ALPHA not in h.queue.leases
+    pending = h.queue.pending[ALPHA]
+    assert pending.not_before == EPOCH + DEFAULT_REWAKE_DELAY
+    assert pending.wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "turn capped"
+    ]
+    await h.time.advance(CONFIG.failure_retry)
+    assert h.runtime.started == [ALPHA]
+    await h.shutdown()
+
+
+async def test_a_failing_capped_hook_is_logged_not_raised() -> None:
+    """A capped turn whose record fails still completes its lease."""
+
+    async def broken(agent_id: AgentId) -> None:
+        """Fail to record."""
+        raise RuntimeError(agent_id)
+
+    notes = ("result: error_max_turns",)
+    runtime = GatedRuntime(
+        outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.FAILED, None, 0, notes=notes)}
+    )
+    h = harness(ALPHA, runtime=runtime, on_capped=broken)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert ALPHA not in h.queue.leases
+    assert ALPHA not in h.queue.pending
     await h.shutdown()
 
 

@@ -1,7 +1,7 @@
 """Immutable domain models passed between core and its adapters."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import NewType, NoReturn, NotRequired, Required, Self, TypedDict
@@ -12,6 +12,8 @@ IssueKey = NewType("IssueKey", str)
 MIN_AUTOCOMPACT_WINDOW_TOKENS = 100_000
 DEFAULT_AUTOCOMPACT_WINDOW_TOKENS = 218_000
 DEFAULT_RATE_LIMIT_BACKOFF = timedelta(minutes=5)
+DEFAULT_MAX_BUDGET_USD = 5.0
+CAPPED_RESULT_SUBTYPES = frozenset({"error_max_budget_usd", "error_max_turns"})
 
 
 class ActorKind(StrEnum):
@@ -847,12 +849,60 @@ class RateLimit:
 
 
 class TurnOutcome(StrEnum):
-    """How an agent turn ended."""
+    """How an agent turn ended.
+
+    Attributes:
+        COMPLETED: The turn ran to its end.
+        RATE_LIMITED: The account's usage limit stopped it.
+        AUTH_FAILED: The runtime could not authenticate.
+        FAILED: The turn or the runtime failed.
+        CAPPED: The turn stopped at its `TurnLimits`.
+    """
 
     COMPLETED = "completed"
     RATE_LIMITED = "rate_limited"
     AUTH_FAILED = "auth_failed"
     FAILED = "failed"
+    CAPPED = "capped"
+
+
+@dataclass(frozen=True, slots=True)
+class TurnLimits:
+    """Hard ceilings on one SME turn, which the runtime stops it at.
+
+    The runtime also stops a turn at its own `max_turns` circuit breaker; both report as
+    a CAPPED outcome.
+
+    Attributes:
+        max_budget_usd: The most the turn may spend, in US dollars.
+    """
+
+    max_budget_usd: float = DEFAULT_MAX_BUDGET_USD
+
+    def __post_init__(self) -> None:
+        """Validate the limits.
+
+        Raises:
+            ValueError: If the budget is not positive.
+        """
+        if self.max_budget_usd <= 0:
+            msg = "max_budget_usd must be positive"
+            raise ValueError(msg)
+
+
+def strictest_limits(limits: Iterable[TurnLimits]) -> TurnLimits:
+    """Combine the limits of every scope an agent serves into the strictest.
+
+    Args:
+        limits: The limits to combine.
+
+    Returns:
+        The lowest budget, or the default limits if there are none.
+    """
+    chosen = list(limits)
+    if not chosen:
+        return TurnLimits()
+    return TurnLimits(max_budget_usd=min(limit.max_budget_usd for limit in chosen))
 
 
 @dataclass(frozen=True, slots=True)
@@ -962,6 +1012,27 @@ class TurnResult:
     cost_micro_usd: int
     rate_limit: RateLimit | None = None
     notes: tuple[str, ...] = field(default=())
+
+
+def capped(result: TurnResult) -> TurnResult:
+    """Classify a failed turn that stopped at its limits as capped.
+
+    The runtime reports a turn that hit `TurnLimits` as failed, with the SDK's result
+    subtype in its notes as `result: <subtype>`.
+
+    Args:
+        result: The turn's result.
+
+    Returns:
+        The result with outcome CAPPED if it failed on a budget or turn limit, otherwise
+        the result unchanged.
+    """
+    if result.outcome is not TurnOutcome.FAILED:
+        return result
+    notes = set(result.notes)
+    if any(f"result: {subtype}" in notes for subtype in CAPPED_RESULT_SUBTYPES):
+        return replace(result, outcome=TurnOutcome.CAPPED)
+    return result
 
 
 class AuditOutcome(StrEnum):

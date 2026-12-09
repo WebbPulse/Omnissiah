@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Any, cast
 import yaml
 from jsonschema import Draft202012Validator
 
+from omnissiah.core.models import TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 if TYPE_CHECKING:
@@ -75,6 +76,7 @@ WILDCARDS = frozenset("*?")
 RECURSIVE = "**"
 DEFAULT_CHECK_TIMEOUT_SECONDS = 600
 DEFAULT_TRAFFIC = TrafficPolicy()
+DEFAULT_TURN_LIMITS = TurnLimits()
 SECOND = timedelta(seconds=1)
 
 
@@ -193,6 +195,8 @@ class Scope:
         description: A human-readable summary, or an empty string.
         traffic: How upstream events wake the scope's SME. `DEFAULT_TRAFFIC` when the
             manifest leaves it out.
+        turn_limits: The hard ceilings on each of the scope's SME turns.
+            `DEFAULT_TURN_LIMITS` when the manifest leaves them out.
     """
 
     id: str
@@ -203,6 +207,7 @@ class Scope:
     model: Model
     description: str = ""
     traffic: TrafficPolicy = DEFAULT_TRAFFIC
+    turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,6 +578,25 @@ def _traffic(settings: dict[str, Any]) -> TrafficPolicy:
             seconds=settings.get("max_delay_seconds", DEFAULT_TRAFFIC.max_delay.total_seconds())
         ),
         max_wakes_per_hour=settings.get("max_wakes_per_hour", DEFAULT_TRAFFIC.max_wakes_per_hour),
+        min_rewake_delay=timedelta(
+            seconds=settings.get(
+                "min_rewake_seconds", DEFAULT_TRAFFIC.min_rewake_delay.total_seconds()
+            )
+        ),
+    )
+
+
+def _turn_limits(settings: dict[str, Any]) -> TurnLimits:
+    """Build a scope's per-turn limits from its validated `turn_limits` mapping.
+
+    Args:
+        settings: The mapping, empty if the scope left it out.
+
+    Returns:
+        The limits, with the defaults for every setting left out.
+    """
+    return TurnLimits(
+        max_budget_usd=float(settings.get("max_budget_usd", DEFAULT_TURN_LIMITS.max_budget_usd))
     )
 
 
@@ -638,6 +662,7 @@ def _build(document: dict[str, Any]) -> Manifest:
                 model=Model(scope["model"]),
                 description=scope.get("description", ""),
                 traffic=_traffic(scope.get("traffic", {})),
+                turn_limits=_turn_limits(scope.get("turn_limits", {})),
             )
             for scope in document["scopes"]
         ),

@@ -1,6 +1,7 @@
 """Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
 
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 
@@ -37,6 +38,7 @@ from omnissiah.core.models import (
     RuntimeConfig,
     Secret,
     SessionRef,
+    TurnLimits,
     TurnOutcome,
     Wake,
     WakeReason,
@@ -172,6 +174,7 @@ class Harness:
         failure: Exception | None = None,
         fail_on: str = "",
         tools: ToolsetFactory | None = None,
+        profile: TurnProfile = PROFILE,
     ) -> None:
         """Create the runtime.
 
@@ -182,8 +185,10 @@ class Harness:
             failure: An SDK error the client raises.
             fail_on: The client method that raises it.
             tools: Builds each turn's toolset, if any.
+            profile: The profile every turn runs.
         """
         self.messages = messages
+        self.turn_profile = profile
         self.failure = failure
         self.fail_on = fail_on
         self.clients: list[FakeClient] = []
@@ -210,7 +215,7 @@ class Harness:
             The profile.
         """
         assert agent_id == OMNI
-        return PROFILE
+        return self.turn_profile
 
     def client(self, options: ClaudeAgentOptions) -> FakeClient:
         """Create and record a stand-in client.
@@ -309,6 +314,16 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert result.cost_micro_usd == 12_300
     assert result.rate_limit is None
     assert result.notes == ()
+
+
+async def test_turn_options_carry_the_profiles_budget_and_the_turn_limit() -> None:
+    """The SDK stops the turn at the profile's spend cap and the runtime's turn count."""
+    limits = TurnLimits(max_budget_usd=1.25)
+    harness = Harness([_result()], profile=replace(PROFILE, limits=limits))
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    assert options.max_budget_usd == limits.max_budget_usd
+    assert options.max_turns == DEFAULT_MAX_TURNS
 
 
 async def test_turn_without_a_toolset_factory_serves_no_tools() -> None:

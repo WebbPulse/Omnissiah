@@ -36,6 +36,7 @@ from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import CloudRuntimeError
+from omnissiah.local.traffic_store import SqliteTrafficStore
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -148,8 +149,12 @@ def status(config: ConfigOption = None) -> None:
     loaded = _load(config)
     manifest = _manifest(loaded)
     levels = asyncio.run(_overrides(loaded).levels())
-    with _stores(loaded) as (store, queue):
-        rows = asyncio.run(control.status_rows(store, queue, manifest, levels))
+    traffic = SqliteTrafficStore(loaded.data_dir)
+    try:
+        with _stores(loaded) as (store, queue):
+            rows = asyncio.run(control.status_rows(store, queue, manifest, levels, traffic))
+    finally:
+        traffic.close()
     if not rows:
         typer.echo("No SMEs yet: `omnissiah up` creates them from the manifest.")
         return
