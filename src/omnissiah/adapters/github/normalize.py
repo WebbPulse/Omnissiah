@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 from omnissiah.adapters.github._payload import (
     get_datetime,
+    get_id,
     get_int,
     get_object,
     get_optional_object,
@@ -124,7 +125,7 @@ def user_actor(payload: Mapping[str, object]) -> Actor:
         The actor, an app when GitHub marks it as a bot.
     """
     kind = ActorKind.APP if payload.get("type") == "Bot" else ActorKind.HUMAN
-    return Actor(str(get_int(payload, "id")), get_str(payload, "login"), kind)
+    return Actor(str(get_int(payload, "id")), get_id(payload, "login"), kind)
 
 
 def review_change(repo: RepoRef, number: int, review: Mapping[str, object]) -> GitHubChange | None:
@@ -236,7 +237,7 @@ def check_run_change(
         subject=f"check {get_str(check_run, 'name')} {raw} on {repo.full_name}#{number}",
         actor=None
         if app is None
-        else Actor(str(get_int(app, "id")), get_str(app, "slug"), ActorKind.APP),
+        else Actor(str(get_int(app, "id")), get_id(app, "slug"), ActorKind.APP),
     )
 
 

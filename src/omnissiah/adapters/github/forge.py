@@ -21,6 +21,7 @@ from omnissiah.adapters.github._payload import (
     as_object,
     get_bool,
     get_datetime,
+    get_id,
     get_int,
     get_object,
     get_optional_object,
@@ -83,7 +84,7 @@ def _actor(payload: Mapping[str, object]) -> Actor:
         The actor, an app when GitHub marks it as a bot.
     """
     kind = ActorKind.APP if payload.get("type") == "Bot" else ActorKind.HUMAN
-    return Actor(str(get_int(payload, "id")), get_str(payload, "login"), kind)
+    return Actor(str(get_int(payload, "id")), get_id(payload, "login"), kind)
 
 
 def _pull_request(payload: Mapping[str, object]) -> PullRequest:
@@ -453,7 +454,7 @@ class GitHubForge:
             f"{self._api_root}graphql",
             json={
                 "query": _MARK_READY_MUTATION,
-                "variables": {"id": get_str(payload, "node_id")},
+                "variables": {"id": get_id(payload, "node_id")},
             },
         )
         _raise_for_graphql_errors(result, f"marking pull request {number} ready")

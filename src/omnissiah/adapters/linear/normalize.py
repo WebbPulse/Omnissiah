@@ -40,10 +40,10 @@ from omnissiah.adapters.linear.nodes import (
 )
 from omnissiah.adapters.linear.parse import (
     field_datetime,
+    field_id,
     field_object,
     field_optional_object,
     field_optional_str,
-    field_str,
 )
 from omnissiah.core.events import comment_reason, event_key
 from omnissiah.core.models import Event, WakeReason
@@ -131,7 +131,7 @@ def issue_update_from_node(node: Mapping[str, object]) -> LinearIssueUpdated:
         LinearResponseError: If the node is malformed.
     """
     return LinearIssueUpdated(
-        issue_id=field_str(node, "id"),
+        issue_id=field_id(node, "id"),
         issue=issue_from_node(node),
         updated_at=field_datetime(node, "updatedAt"),
     )
@@ -203,12 +203,12 @@ def session_from_node(node: Mapping[str, object]) -> LinearSessionCreated | None
         return None
     comment = field_optional_object(node, "comment")
     return LinearSessionCreated(
-        session_id=field_str(node, "id"),
-        app_user_id=field_str(field_object(node, "appUser"), "id"),
+        session_id=field_id(node, "id"),
+        app_user_id=field_id(field_object(node, "appUser"), "id"),
         created_at=field_datetime(node, "createdAt"),
         issue=issue_from_node(issue),
         creator=optional_actor(node, "creator"),
-        comment_id=None if comment is None else field_str(comment, "id"),
+        comment_id=None if comment is None else field_id(comment, "id"),
     )
 
 
@@ -230,7 +230,7 @@ def prompt_from_node(node: Mapping[str, object]) -> LinearPrompted | None:
     content = field_optional_object(node, "content")
     body = None if content is None else field_optional_str(content, "body")
     return LinearPrompted(
-        activity_id=field_str(node, "id"),
+        activity_id=field_id(node, "id"),
         session=session,
         created_at=field_datetime(node, "createdAt"),
         author=optional_actor(node, "user"),
@@ -339,7 +339,7 @@ def _session_app(node: Mapping[str, object]) -> set[str]:
     session = field_optional_object(node, "agentSession")
     if session is None:
         return set()
-    return {field_str(field_object(session, "appUser"), "id")}
+    return {field_id(field_object(session, "appUser"), "id")}
 
 
 def comment_from_stream_node(node: Mapping[str, object]) -> LinearCommented | None:

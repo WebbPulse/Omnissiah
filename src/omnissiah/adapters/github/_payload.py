@@ -134,6 +134,26 @@ def get_optional_str(payload: Mapping[str, object], key: str) -> str | None:
     return None if payload.get(key) is None else get_str(payload, key)
 
 
+def get_id(payload: Mapping[str, object], key: str) -> str:
+    """Read a required string identifier, which must hold more than whitespace.
+
+    Args:
+        payload: The object to read from.
+        key: The field name.
+
+    Returns:
+        The identifier.
+
+    Raises:
+        GitHubApiError: If the field is missing, not a string, or blank.
+    """
+    value = get_str(payload, key)
+    if not value.strip():
+        msg = f"expected {key} to be a non-empty identifier"
+        raise GitHubApiError(msg)
+    return value
+
+
 def get_int(payload: Mapping[str, object], key: str) -> int:
     """Read a required integer field.
 

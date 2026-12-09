@@ -19,6 +19,7 @@ from omnissiah.adapters.github._payload import (
     GitHubApiError,
     as_list,
     as_object,
+    get_id,
     get_int,
     get_object,
     get_optional_object,
@@ -115,7 +116,7 @@ class GitHubOpenPullRequests:
         Returns:
             True if the App is its author and its head is not a fork.
         """
-        if get_str(get_object(pull, "user"), "login") != self._login:
+        if get_id(get_object(pull, "user"), "login") != self._login:
             return False
         head_repo = get_optional_object(get_object(pull, "head"), "repo")
         base_repo = get_object(get_object(pull, "base"), "repo")

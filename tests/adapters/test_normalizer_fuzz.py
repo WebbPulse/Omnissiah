@@ -98,6 +98,7 @@ HOSTILE_TEXT: Final = (
     "a" * 200_000,
     "\n" * 10_000,
 )
+BLANK_IDS: Final = ("", " ", "\t", "\n", " \t\r\n", "\u00a0", "\u2028", "\u3000")
 TIMESTAMPS: Final = (
     "2026-01-01T00:00:00Z",
     "2026-01-01T00:00:00.123+00:00",
@@ -113,7 +114,12 @@ TIMESTAMPS: Final = (
     "not a time",
 )
 
-texts: Final = st.text(max_size=40) | st.sampled_from(HOSTILE_TEXT) | st.sampled_from(TIMESTAMPS)
+texts: Final = (
+    st.text(max_size=40)
+    | st.sampled_from(HOSTILE_TEXT)
+    | st.sampled_from(BLANK_IDS)
+    | st.sampled_from(TIMESTAMPS)
+)
 scalars: Final[st.SearchStrategy[Json]] = (
     st.none()
     | st.booleans()
@@ -392,6 +398,7 @@ def test_github_actors_reject_or_normalize(payload: dict[str, object]) -> None:
         return
 
     assert actor.actor_id.lstrip("-").isdigit()
+    assert actor.name.strip()
 
 
 @FUZZ
@@ -406,6 +413,9 @@ def test_linear_issue_nodes_reject_or_normalize(node: dict[str, object]) -> None
 
     assert update.updated_at.tzinfo is not None
     assert set(linear_normalize.route(issue, SCOPES)) <= set(SCOPES)
+    assert issue.key.strip()
+    assert issue.project_id is None or issue.project_id.strip()
+    assert issue.parent is None or issue.parent.strip()
 
 
 @pytest.mark.parametrize(
@@ -456,6 +466,9 @@ def test_standupless_comments_reject_or_normalize(raw: dict[str, object]) -> Non
 
     assert comment.issue == IssueKey("OMNI-1")
     assert utc(comment.created_at).tzinfo is UTC
+    assert comment.comment_id.strip()
+    assert comment.author.actor_id.strip()
+    assert comment.parent_id is None or comment.parent_id.strip()
 
 
 @pytest.mark.parametrize("name", sorted(CURSOR_DECODERS))
@@ -545,3 +558,171 @@ def test_a_standupless_cursor_time_utc_cannot_hold_is_refused(moment: str) -> No
     with pytest.raises(CursorError):
         decode_standupless_cursor(json.dumps(cursor))
     assert decode_cursor(json.dumps(cursor)) is None
+
+
+def with_field(seed: dict[str, Json], path: tuple[str, ...], value: str) -> dict[str, Json]:
+    """Copy a seed with the field at a path replaced.
+
+    Args:
+        seed: The payload to copy.
+        path: The keys leading to the field, outermost first.
+        value: The field's new value.
+
+    Returns:
+        The copy, which shares nothing mutable with the seed.
+    """
+    head, *rest = path
+    inner = seed[head]
+    if rest:
+        assert isinstance(inner, dict)
+        return {**seed, head: with_field(inner, tuple(rest), value)}
+    return {**seed, head: value}
+
+
+def parse_standupless_comment(raw: Mapping[str, object]) -> object:
+    """Convert a Standupless comment for an issue the tests share.
+
+    Args:
+        raw: The comment as the API returns it.
+
+    Returns:
+        The comment.
+    """
+    return STANDUPLESS.comment_from_wire(IssueKey("OMNI-1"), dict(raw))
+
+
+ID_CASES: Final[
+    dict[
+        str,
+        tuple[
+            dict[str, Json],
+            tuple[str, ...],
+            Callable[[Mapping[str, object]], object],
+            type[Exception],
+        ],
+    ]
+] = {
+    "github review author": (
+        GITHUB_CASES["review"][0],
+        ("user", "login"),
+        GITHUB_CASES["review"][1],
+        GitHubApiError,
+    ),
+    "github comment author": (
+        GITHUB_CASES["issue_comment"][0],
+        ("user", "login"),
+        GITHUB_CASES["issue_comment"][1],
+        GitHubApiError,
+    ),
+    "github check app": (
+        GITHUB_CASES["check_run"][0],
+        ("app", "slug"),
+        GITHUB_CASES["check_run"][1],
+        GitHubApiError,
+    ),
+    "github actor": (HUMAN_USER, ("login",), user_actor, GitHubApiError),
+    "linear issue": (LINEAR_ISSUE, ("identifier",), issue_from_node, LinearResponseError),
+    "linear issue uuid": (
+        LINEAR_ISSUE,
+        ("id",),
+        linear_normalize.issue_update_from_node,
+        LinearResponseError,
+    ),
+    "linear project": (LINEAR_ISSUE, ("project", "id"), issue_from_node, LinearResponseError),
+    "linear parent issue": (
+        LINEAR_ISSUE,
+        ("parent", "identifier"),
+        issue_from_node,
+        LinearResponseError,
+    ),
+    "linear session": (
+        LINEAR_SESSION,
+        ("id",),
+        linear_normalize.session_from_node,
+        LinearResponseError,
+    ),
+    "linear session app": (
+        LINEAR_SESSION,
+        ("appUser", "id"),
+        linear_normalize.session_from_node,
+        LinearResponseError,
+    ),
+    "linear session comment": (
+        LINEAR_SESSION,
+        ("comment", "id"),
+        linear_normalize.session_from_node,
+        LinearResponseError,
+    ),
+    "linear session issue": (
+        LINEAR_SESSION,
+        ("issue", "identifier"),
+        linear_normalize.session_from_node,
+        LinearResponseError,
+    ),
+    "linear prompt": (
+        LINEAR_PROMPT,
+        ("id",),
+        linear_normalize.prompt_from_node,
+        LinearResponseError,
+    ),
+    "linear prompt actor": (
+        LINEAR_PROMPT,
+        ("user", "id"),
+        linear_normalize.prompt_from_node,
+        LinearResponseError,
+    ),
+    "linear comment": (
+        LINEAR_COMMENT,
+        ("id",),
+        linear_normalize.comment_from_stream_node,
+        LinearResponseError,
+    ),
+    "linear comment parent": (
+        LINEAR_COMMENT,
+        ("parent", "id"),
+        linear_normalize.comment_from_stream_node,
+        LinearResponseError,
+    ),
+    "linear comment actor": (
+        LINEAR_COMMENT,
+        ("user", "id"),
+        linear_normalize.comment_from_stream_node,
+        LinearResponseError,
+    ),
+    "standupless comment": (
+        STANDUPLESS_COMMENT,
+        ("comment_id",),
+        parse_standupless_comment,
+        StanduplessProtocolError,
+    ),
+    "standupless author": (
+        STANDUPLESS_COMMENT,
+        ("author", "user_id"),
+        parse_standupless_comment,
+        StanduplessProtocolError,
+    ),
+    "standupless parent": (
+        STANDUPLESS_COMMENT,
+        ("parent_comment_id",),
+        parse_standupless_comment,
+        StanduplessProtocolError,
+    ),
+}
+
+
+@pytest.mark.parametrize("blank", BLANK_IDS)
+@pytest.mark.parametrize("name", sorted(ID_CASES))
+def test_a_blank_identifier_is_refused(name: str, blank: str) -> None:
+    """An empty or whitespace-only ID is refused with the adapter's typed error."""
+    seed, path, parse, error = ID_CASES[name]
+
+    with pytest.raises(error):
+        parse(with_field(seed, path, blank))
+
+
+@pytest.mark.parametrize("name", sorted(ID_CASES))
+def test_the_identifier_seeds_parse(name: str) -> None:
+    """Each seed parses before its ID is blanked, so a refusal is the ID's doing."""
+    seed, _, parse, _ = ID_CASES[name]
+
+    assert parse(seed) is not None
