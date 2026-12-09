@@ -1,0 +1,354 @@
+"""Normalize GitHub pull request activity into `Event`s, for the poller and webhooks alike.
+
+Each `*_change` function reads one GitHub object, in the shape both the REST API and the
+matching webhook payload carry it, and returns a `GitHubChange`, or None when the object is
+not a change that wakes anyone. `change_events` then routes a change to the agents that own
+the pull request. The idempotency key comes only from GitHub identifiers, following the
+recipe in `omnissiah.core.events`, so the poller and a webhook that see the same change
+produce the same `event_id`:
+
+| Change | Reason | Key parts |
+|---|---|---|
+| review, review comment | `pr_review` | repository, review ID |
+| conversation comment | `comment` | comment ID |
+| failed check run | `ci_failed` | repository, check run ID |
+| merge conflict | `merge_conflict` | repository, pull request number, head SHA, base SHA |
+| passed check run | none yet | repository, check run ID |
+| merged, closed | none yet | repository, pull request number |
+
+A review comment always belongs to a review, so it shares the review's key and the two
+coalesce into one event. Changes whose kind core has no `WakeReason` for are recognized but
+yield no events until core gains the reasons. Changes the App made itself yield no events,
+so the App never wakes an agent with its own work.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from omnissiah.adapters.github._payload import (
+    get_datetime,
+    get_int,
+    get_object,
+    get_optional_object,
+    get_optional_str,
+    get_str,
+)
+from omnissiah.core.events import event_key
+from omnissiah.core.models import (
+    PASSING_CONCLUSIONS,
+    Actor,
+    ActorKind,
+    CheckConclusion,
+    Event,
+    WakeReason,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+    from datetime import datetime
+
+    from omnissiah.adapters.github.auth import RepoRef
+    from omnissiah.core.models import AgentId
+
+
+class ChangeKind(StrEnum):
+    """What happened on a pull request."""
+
+    REVIEW = "review"
+    COMMENT = "comment"
+    CI_FAILED = "ci_failed"
+    CI_PASSED = "ci_passed"
+    MERGE_CONFLICT = "merge_conflict"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
+    ChangeKind.REVIEW: WakeReason.PR_REVIEW,
+    ChangeKind.COMMENT: WakeReason.COMMENT,
+    ChangeKind.CI_FAILED: WakeReason.CI_FAILED,
+    ChangeKind.MERGE_CONFLICT: WakeReason.MERGE_CONFLICT,
+}
+
+_IGNORED_CONCLUSIONS = frozenset({CheckConclusion.STALE})
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubChange:
+    """One normalized change to a pull request.
+
+    Attributes:
+        kind: What happened.
+        repo: The repository the pull request belongs to.
+        pull_request: The pull request number.
+        key_parts: The GitHub identifiers the idempotency key is derived from.
+        occurred_at: When GitHub says the change happened.
+        subject: A one-line description of the change.
+        actor: Who made the change, if GitHub says.
+    """
+
+    kind: ChangeKind
+    repo: RepoRef
+    pull_request: int
+    key_parts: tuple[str | int, ...]
+    occurred_at: datetime
+    subject: str
+    actor: Actor | None = None
+
+
+def source_of(repo: RepoRef) -> str:
+    """Name the event source for a repository.
+
+    Args:
+        repo: The repository.
+
+    Returns:
+        `github:<owner>/<name>`, as `Event.source` names it.
+    """
+    return f"github:{repo.full_name}"
+
+
+def user_actor(payload: Mapping[str, object]) -> Actor:
+    """Read a GitHub user or bot.
+
+    Args:
+        payload: The user object.
+
+    Returns:
+        The actor, an app when GitHub marks it as a bot.
+    """
+    kind = ActorKind.APP if payload.get("type") == "Bot" else ActorKind.HUMAN
+    return Actor(str(get_int(payload, "id")), get_str(payload, "login"), kind)
+
+
+def review_change(repo: RepoRef, number: int, review: Mapping[str, object]) -> GitHubChange | None:
+    """Normalize a pull request review.
+
+    Args:
+        repo: The repository.
+        number: The pull request number.
+        review: The review object.
+
+    Returns:
+        The change, or None for a pending review that was never submitted.
+    """
+    state = get_str(review, "state")
+    if state == "PENDING":
+        return None
+    return GitHubChange(
+        kind=ChangeKind.REVIEW,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, get_int(review, "id")),
+        occurred_at=get_datetime(review, "submitted_at"),
+        subject=f"{state.lower()} review on {repo.full_name}#{number}",
+        actor=_optional_actor(review, "user"),
+    )
+
+
+def review_comment_change(
+    repo: RepoRef, number: int, comment: Mapping[str, object]
+) -> GitHubChange | None:
+    """Normalize an inline review comment, keyed by the review it belongs to.
+
+    Args:
+        repo: The repository.
+        number: The pull request number.
+        comment: The review comment object.
+
+    Returns:
+        The change, or None when the comment names no review.
+    """
+    if comment.get("pull_request_review_id") is None:
+        return None
+    return GitHubChange(
+        kind=ChangeKind.REVIEW,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, get_int(comment, "pull_request_review_id")),
+        occurred_at=get_datetime(comment, "created_at"),
+        subject=f"review comment on {repo.full_name}#{number}",
+        actor=_optional_actor(comment, "user"),
+    )
+
+
+def issue_comment_change(repo: RepoRef, number: int, comment: Mapping[str, object]) -> GitHubChange:
+    """Normalize a conversation comment on a pull request.
+
+    Args:
+        repo: The repository.
+        number: The pull request number.
+        comment: The issue comment object.
+
+    Returns:
+        The change.
+    """
+    return GitHubChange(
+        kind=ChangeKind.COMMENT,
+        repo=repo,
+        pull_request=number,
+        key_parts=(get_int(comment, "id"),),
+        occurred_at=get_datetime(comment, "created_at"),
+        subject=f"comment on {repo.full_name}#{number}",
+        actor=_optional_actor(comment, "user"),
+    )
+
+
+def check_run_change(
+    repo: RepoRef, number: int, check_run: Mapping[str, object]
+) -> GitHubChange | None:
+    """Normalize a check run's completion.
+
+    Args:
+        repo: The repository.
+        number: The pull request number whose head the run checked.
+        check_run: The check run object.
+
+    Returns:
+        A passed or failed change, or None while the run is unfinished or when it went
+        stale.
+    """
+    if get_str(check_run, "status") != "completed":
+        return None
+    raw = get_optional_str(check_run, "conclusion")
+    if raw is None:
+        return None
+    try:
+        conclusion = CheckConclusion(raw)
+    except ValueError:
+        conclusion = CheckConclusion.FAILURE
+    if conclusion in _IGNORED_CONCLUSIONS:
+        return None
+    passed = conclusion in PASSING_CONCLUSIONS
+    app = get_optional_object(check_run, "app")
+    return GitHubChange(
+        kind=ChangeKind.CI_PASSED if passed else ChangeKind.CI_FAILED,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, get_int(check_run, "id")),
+        occurred_at=get_datetime(check_run, "completed_at"),
+        subject=f"check {get_str(check_run, 'name')} {raw} on {repo.full_name}#{number}",
+        actor=None
+        if app is None
+        else Actor(str(get_int(app, "id")), get_str(app, "slug"), ActorKind.APP),
+    )
+
+
+def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
+    """Normalize a pull request's mergeability into a conflict, if it has one.
+
+    Args:
+        repo: The repository.
+        pull: The full pull request object, which carries `mergeable`.
+
+    Returns:
+        The change when GitHub reports the open pull request cannot merge cleanly, or None
+        when it can, is closed, or GitHub has not finished computing mergeability.
+    """
+    if get_str(pull, "state") != "open":
+        return None
+    if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty":
+        return None
+    number = get_int(pull, "number")
+    head_sha = get_str(get_object(pull, "head"), "sha")
+    base_sha = get_str(get_object(pull, "base"), "sha")
+    return GitHubChange(
+        kind=ChangeKind.MERGE_CONFLICT,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, number, head_sha, base_sha),
+        occurred_at=get_datetime(pull, "updated_at"),
+        subject=f"merge conflict on {repo.full_name}#{number}",
+    )
+
+
+def closed_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
+    """Normalize a pull request being merged or closed.
+
+    Args:
+        repo: The repository.
+        pull: The pull request object.
+
+    Returns:
+        A merged or closed change, or None while the pull request is open.
+    """
+    if get_str(pull, "state") != "closed":
+        return None
+    number = get_int(pull, "number")
+    merged = get_optional_str(pull, "merged_at") is not None
+    return GitHubChange(
+        kind=ChangeKind.MERGED if merged else ChangeKind.CLOSED,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, number),
+        occurred_at=get_datetime(pull, "merged_at" if merged else "closed_at"),
+        subject=f"{'merged' if merged else 'closed'} {repo.full_name}#{number}",
+        actor=_optional_actor(pull, "merged_by") if merged else None,
+    )
+
+
+def authored_by_app(change: GitHubChange, app_slug: str) -> bool:
+    """Report whether the App itself made a change.
+
+    Args:
+        change: The change.
+        app_slug: The App's slug, whose bot user is `<slug>[bot]`.
+
+    Returns:
+        True when the actor is the App or its bot user.
+    """
+    actor = change.actor
+    if actor is None or actor.kind is not ActorKind.APP:
+        return False
+    return actor.name.casefold() in {app_slug.casefold(), f"{app_slug}[bot]".casefold()}
+
+
+def change_events(
+    change: GitHubChange, agents: Iterable[AgentId], *, app_slug: str
+) -> tuple[Event, ...]:
+    """Route a change to the agents that own its pull request.
+
+    Args:
+        change: The change.
+        agents: The agents that own the pull request.
+        app_slug: The App's slug, so its own changes are dropped.
+
+    Returns:
+        One event per agent, in sorted agent order, or none when core has no reason for
+        the change's kind or the App made it.
+    """
+    reason = CHANGE_REASONS.get(change.kind)
+    if reason is None or authored_by_app(change, app_slug):
+        return ()
+    source = source_of(change.repo)
+    key = event_key(reason, source, *change.key_parts)
+    return tuple(
+        Event(
+            event_id=key,
+            agent_id=agent,
+            reason=reason,
+            occurred_at=change.occurred_at,
+            subject=change.subject,
+            actor=change.actor,
+            pull_request=change.pull_request,
+            source=source,
+        )
+        for agent in sorted(set(agents))
+    )
+
+
+def _optional_actor(payload: Mapping[str, object], key: str) -> Actor | None:
+    """Read a user field that may be null, as for a deleted account.
+
+    Args:
+        payload: The object holding the user.
+        key: The user field.
+
+    Returns:
+        The actor, or None.
+    """
+    user = get_optional_object(payload, key)
+    return None if user is None else user_actor(user)
