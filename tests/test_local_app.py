@@ -1110,6 +1110,14 @@ async def test_open_tracker_reports_a_refused_linear_grant_without_the_secret(
     assert LINEAR_CLIENT_SECRET not in str(raised.value)
 
 
+async def test_run_up_refuses_an_unsupported_traces_exporter(tmp_path: Path) -> None:
+    """`run_up` fails before opening anything when the traces exporter is unknown."""
+    config = _config(tmp_path)
+    with pytest.raises(UpError, match="'jaeger' is not supported"):
+        await run_up(config, {"OMNISSIAH_TRACES_EXPORTER": "jaeger"}, InMemoryKeychain(), echo=None)
+    assert not (config.data_dir / "logs").exists()
+
+
 async def test_run_up_refuses_without_a_claude_credential(tmp_path: Path) -> None:
     """`run_up` fails before opening anything when no Claude credential is found."""
     config = _config(tmp_path)

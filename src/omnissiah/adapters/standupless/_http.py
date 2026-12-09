@@ -24,6 +24,7 @@ from omnissiah.adapters.standupless._wire import (
     objects,
     optional_string,
 )
+from omnissiah.observability import SpanName, api_span
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -154,13 +155,14 @@ class StanduplessHttp:
         if secret is None:
             msg = "the credential provider returned no Standupless API key"
             raise MissingCredentialError(msg)
-        response = await self._client.request(
-            method,
-            path,
-            params=encode_query(params) if params else None,
-            json=json,
-            headers={"Authorization": f"Bearer {secret.reveal()}"},
-        )
+        with api_span(SpanName.TRACKER_API):
+            response = await self._client.request(
+                method,
+                path,
+                params=encode_query(params) if params else None,
+                json=json,
+                headers={"Authorization": f"Bearer {secret.reveal()}"},
+            )
         if response.status_code == HTTPStatus.NOT_FOUND:
             raise KeyError(missing)
         if response.is_error:

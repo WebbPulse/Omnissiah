@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 
 from omnissiah.adapters.linear.parse import LinearResponseError, as_list, as_object
+from omnissiah.observability import SpanName, api_span
 
 if TYPE_CHECKING:
     from omnissiah.core.models import Secret
@@ -131,9 +132,10 @@ class LinearClient:
         attempt = 0
         while True:
             try:
-                response = await self._http.post(
-                    self._endpoint, json=payload, headers=self._headers()
-                )
+                with api_span(SpanName.TRACKER_API):
+                    response = await self._http.post(
+                        self._endpoint, json=payload, headers=self._headers()
+                    )
             except httpx.HTTPError as error:
                 msg = f"Linear {operation} request failed: {type(error).__name__}"
                 raise LinearError(msg) from error

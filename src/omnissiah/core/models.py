@@ -177,6 +177,9 @@ class Lease:
             complete or renew a lease that has since been reclaimed.
         holder: Who holds the lease, such as a worker or task identifier.
         expires_at: When the lease lapses unless it is renewed.
+        trace_context: The W3C trace headers (`traceparent`, `tracestate`) the wake was
+            enqueued under, so the turn joins the trace of the event that caused it.
+            Empty when the queue carries none.
     """
 
     agent_id: AgentId
@@ -184,6 +187,7 @@ class Lease:
     token: str
     holder: str
     expires_at: datetime
+    trace_context: Mapping[str, str] = field(default_factory=dict[str, str], compare=False)
 
     def is_expired(self, now: datetime) -> bool:
         """Report whether the lease has lapsed.

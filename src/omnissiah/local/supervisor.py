@@ -71,6 +71,9 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
+
+from opentelemetry.trace import SpanKind
 
 from omnissiah.core import (
     DEFAULT_MAX_ATTEMPTS,
@@ -87,7 +90,7 @@ from omnissiah.core import (
 from omnissiah.core.budget import next_budget_reset, usd_to_micro
 from omnissiah.core.models import DEFAULT_MAX_BUDGET_USD
 from omnissiah.core.turn import SmeUnavailableError, run_sme_turn
-from omnissiah.observability import log_context
+from omnissiah.observability import SpanName, extract_context, traced, wake_fields
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -639,7 +642,12 @@ class Supervisor:
                 for the kill switch. The lease was released first.
         """
         held = _Held(lease)
-        with log_context(sme_id=lease.agent_id):
+        with traced(
+            SpanName.DEQUEUE,
+            kind=SpanKind.CONSUMER,
+            context=extract_context(lease.trace_context),
+            **wake_fields(lease.wake),
+        ):
             turn = asyncio.create_task(self._turn(lease.wake))
             keeper = asyncio.create_task(self._keep_alive(held, turn))
             try:
@@ -667,7 +675,7 @@ class Supervisor:
             return result.cost_micro_usd
 
     async def _turn(self, wake: Wake) -> TurnResult:
-        """Run one wake's turn inside its turn scope.
+        """Run one wake's turn inside its turn scope and a TURN span with a fresh turn id.
 
         Args:
             wake: The claimed wake.
@@ -676,17 +684,20 @@ class Supervisor:
             The turn's result.
         """
         scope = nullcontext() if self._turn_scope is None else self._turn_scope(wake)
-        async with scope:
-            return await run_sme_turn(
-                wake,
-                registry=self._registry,
-                sessions=self._sessions,
-                runtime=self._runtime,
-                project_key=self._project_key,
-                clock=self._clock,
-                stop=self._stop,
-                progress=self._progress,
-            )
+        fields = wake_fields(wake)
+        fields["turn_id"] = uuid4().hex
+        with traced(SpanName.TURN, **fields):
+            async with scope:
+                return await run_sme_turn(
+                    wake,
+                    registry=self._registry,
+                    sessions=self._sessions,
+                    runtime=self._runtime,
+                    project_key=self._project_key,
+                    clock=self._clock,
+                    stop=self._stop,
+                    progress=self._progress,
+                )
 
     async def _keep_alive(self, held: _Held, turn: asyncio.Task[TurnResult]) -> None:
         """Renew a running turn's lease, and cancel the turn if the lease is lost.

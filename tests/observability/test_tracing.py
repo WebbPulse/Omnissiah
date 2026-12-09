@@ -3,17 +3,20 @@
 import io
 from collections.abc import Generator
 from contextlib import redirect_stdout
+from datetime import UTC, datetime
 
 import pytest
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 
-from omnissiah.core import WakeReason
+from omnissiah.core import AgentId, Event, Wake, WakeReason
+from omnissiah.core.models import IssueKey
 from omnissiah.observability import (
     EXPORTER_ENV,
     Attr,
     SpanName,
+    api_span,
     configure_tracing,
     current_log_context,
     exporter_from_env,
@@ -23,6 +26,7 @@ from omnissiah.observability import (
     reset_tracing,
     span_attributes,
     traced,
+    wake_fields,
 )
 
 
@@ -188,7 +192,9 @@ def test_exporter_from_env_builds_a_console_exporter() -> None:
 
 def test_exporter_from_env_rejects_unknown_names() -> None:
     """An unsupported exporter name fails loudly instead of silently dropping spans."""
-    with pytest.raises(ValueError, match="'jaeger' is not supported; use one of: none, console"):
+    with pytest.raises(
+        ValueError, match="'jaeger' is not supported; use one of: none, console, otlp"
+    ):
         exporter_from_env({EXPORTER_ENV: "jaeger"})
 
 
@@ -203,3 +209,61 @@ def test_console_exporter_writes_spans_as_json() -> None:
         reset_tracing()
 
     assert '"omnissiah.forge.api"' in out.getvalue()
+
+
+def event(event_id: str, reason: WakeReason, issue: str | None, pr: int | None) -> Event:
+    """Build an event for `project-OMNI`.
+
+    Args:
+        event_id: Its ID.
+        reason: Why it wakes the SME.
+        issue: The ticket it concerns, if any.
+        pr: The pull request it concerns, if any.
+
+    Returns:
+        The event.
+    """
+    return Event(
+        event_id,
+        AgentId("project-OMNI"),
+        reason,
+        datetime(2026, 1, 1, tzinfo=UTC),
+        issue=None if issue is None else IssueKey(issue),
+        pull_request=pr,
+    )
+
+
+def test_wake_fields_name_what_every_event_shares() -> None:
+    """A wake's SME and events are always named; reason, ticket and PR only when shared."""
+    alone = Wake(AgentId("project-OMNI"), (event("e1", WakeReason.COMMENT, "OMNI-1", 4),))
+    mixed = Wake(
+        AgentId("project-OMNI"),
+        (
+            event("e1", WakeReason.COMMENT, "OMNI-1", 4),
+            event("e2", WakeReason.MENTION, "OMNI-2", 4),
+        ),
+    )
+
+    assert wake_fields(alone) == {
+        "sme_id": "project-OMNI",
+        "event_id": "e1",
+        "wake_reason": WakeReason.COMMENT,
+        "ticket_key": "OMNI-1",
+        "pr": 4,
+    }
+    assert wake_fields(mixed) == {"sme_id": "project-OMNI", "event_id": "e1,e2", "pr": 4}
+
+
+def test_api_span_is_a_client_span_naming_the_bound_ticket_and_pr(
+    spans: InMemorySpanExporter,
+) -> None:
+    """An API call made inside a tool call is tagged with that call's ticket and PR."""
+    with traced(SpanName.TOOL_CALL, ticket_key="OMNI-1", pr=4), api_span(SpanName.TRACKER_API):
+        pass
+    with api_span(SpanName.FORGE_API):
+        pass
+
+    tracker, _, forge = spans.get_finished_spans()
+    assert tracker.kind is SpanKind.CLIENT
+    assert tracker.attributes == {Attr.TICKET_KEY: "OMNI-1", Attr.PR: 4}
+    assert forge.attributes == {}
