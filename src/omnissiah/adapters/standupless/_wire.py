@@ -149,6 +149,42 @@ def optional_string(body: JsonObject, field: str) -> str | None:
     return value
 
 
+def identifier(body: JsonObject, field: str) -> str:
+    """Read a required identifier, which must hold more than whitespace.
+
+    Args:
+        body: The object to read from.
+        field: The field's name.
+
+    Returns:
+        The identifier.
+
+    Raises:
+        StanduplessProtocolError: If the field is missing, not a string, or blank.
+    """
+    value = string(body, field)
+    if not value.strip():
+        msg = f"expected {field!r} to be a non-empty identifier"
+        raise StanduplessProtocolError(msg)
+    return value
+
+
+def optional_identifier(body: JsonObject, field: str) -> str | None:
+    """Read an identifier that may be missing or null, but never blank.
+
+    Args:
+        body: The object to read from.
+        field: The field's name.
+
+    Returns:
+        The identifier, or None when it is missing or null.
+
+    Raises:
+        StanduplessProtocolError: If the field holds something other than a string, or is blank.
+    """
+    return None if body.get(field) is None else identifier(body, field)
+
+
 def strings(body: JsonObject, field: str) -> tuple[str, ...]:
     """Read a field holding an array of strings, treating a missing field as empty.
 

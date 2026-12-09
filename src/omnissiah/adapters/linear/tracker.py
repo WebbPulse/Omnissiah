@@ -18,6 +18,7 @@ from omnissiah.adapters.linear.parse import (
     connection_nodes,
     field_bool,
     field_float,
+    field_id,
     field_object,
     field_optional_object,
     field_optional_str,
@@ -188,7 +189,7 @@ class LinearTracker:
         updated = await self._client.execute(
             "IssueUpdate",
             queries.ISSUE_UPDATE,
-            {"id": field_str(issue, "id"), "input": {"stateId": field_str(state, "id")}},
+            {"id": field_id(issue, "id"), "input": {"stateId": field_id(state, "id")}},
         )
         return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
@@ -214,7 +215,7 @@ class LinearTracker:
         linked = await self._client.execute(
             "AttachmentLinkUrl",
             queries.ATTACHMENT_LINK_URL,
-            {"issueId": field_str(issue, "id"), "url": url, "title": title},
+            {"issueId": field_id(issue, "id"), "url": url, "title": title},
         )
         _succeeded("attachmentLinkURL", linked)
 
@@ -248,7 +249,7 @@ class LinearTracker:
             )
         return [
             Document(
-                document_id=field_str(node, "id"),
+                document_id=field_id(node, "id"),
                 title=field_str(node, "title"),
                 content=field_optional_str(node, "content") or "",
             )
@@ -264,7 +265,7 @@ class LinearTracker:
         nodes = await self._paginate("Projects", queries.PROJECTS, {}, _root, "projects")
         return [
             TrackerProject(
-                project_id=field_str(node, "id"),
+                project_id=field_id(node, "id"),
                 name=field_str(node, "name"),
                 state=_scope_state(
                     node,
@@ -284,7 +285,7 @@ class LinearTracker:
         nodes = await self._paginate("Initiatives", queries.INITIATIVES, {}, _root, "initiatives")
         initiatives: list[TrackerInitiative] = []
         for node in nodes:
-            initiative_id = field_str(node, "id")
+            initiative_id = field_id(node, "id")
             projects = connection_nodes(node, "projects")
             after = connection_next_cursor(node, "projects")
             if after is not None:
@@ -303,7 +304,7 @@ class LinearTracker:
                     state=_scope_state(
                         node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES
                     ),
-                    project_ids=frozenset(field_str(project, "id") for project in projects),
+                    project_ids=frozenset(field_id(project, "id") for project in projects),
                 )
             )
         return initiatives
@@ -418,11 +419,11 @@ class LinearTracker:
             issue = field_optional_object(node, "issue")
             if (
                 issue is not None
-                and field_str(issue, "identifier") == key
-                and field_str(field_object(node, "appUser"), "id") == me.actor_id
+                and field_id(issue, "identifier") == key
+                and field_id(field_object(node, "appUser"), "id") == me.actor_id
                 and field_str(node, "status") in OPEN_SESSION_STATUSES
             ):
-                return AgentSessionRef(session_id=field_str(node, "id"), issue=key)
+                return AgentSessionRef(session_id=field_id(node, "id"), issue=key)
         return None
 
     async def _create_session(self, key: IssueKey, issue_id: str) -> AgentSessionRef:
@@ -442,7 +443,7 @@ class LinearTracker:
         )
         payload = _succeeded("agentSessionCreateOnIssue", data)
         return AgentSessionRef(
-            session_id=field_str(field_object(payload, "agentSession"), "id"), issue=key
+            session_id=field_id(field_object(payload, "agentSession"), "id"), issue=key
         )
 
     async def _issue_id(self, key: IssueKey) -> str:
@@ -464,7 +465,7 @@ class LinearTracker:
         issue = field_optional_object(data, "issue")
         if issue is None:
             raise LinearNotFoundError(key)
-        issue_id = field_str(issue, "id")
+        issue_id = field_id(issue, "id")
         self._issue_ids[key] = issue_id
         return issue_id
 
@@ -478,7 +479,7 @@ class LinearTracker:
             The issue.
         """
         issue = issue_from_node(node)
-        self._issue_ids[issue.key] = field_str(node, "id")
+        self._issue_ids[issue.key] = field_id(node, "id")
         return issue
 
     async def _paginate(  # noqa: PLR0913

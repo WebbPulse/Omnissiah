@@ -69,10 +69,10 @@ from omnissiah.adapters.linear.parse import (
     connection_next_cursor,
     connection_nodes,
     field_datetime,
+    field_id,
     field_object,
     field_optional_object,
     field_optional_str,
-    field_str,
 )
 from omnissiah.adapters.polling import PollLoop, PollSchedule, Pushback
 from omnissiah.core.events import event_key
@@ -319,7 +319,7 @@ def _held_from(body: Mapping[str, object]) -> dict[str, Held]:
     for issue_id, raw in field_object(body, "held").items():
         entry = as_object(raw, "cursor held issue")
         held[issue_id] = Held(
-            key=IssueKey(field_str(entry, "key")),
+            key=IssueKey(field_id(entry, "key")),
             agents=tuple(AgentId(agent_id) for agent_id in sorted(_strings(entry, "agents"))),
         )
     return held
@@ -611,7 +611,7 @@ class LinearEventSource:
             for node in connection_nodes(data, "issues"):
                 issue = issue_from_node(node)
                 if is_open(issue) and scope.contains(issue):
-                    found.append((field_str(node, "id"), issue))
+                    found.append((field_id(node, "id"), issue))
             after = connection_next_cursor(data, "issues")
             if after is None:
                 return found

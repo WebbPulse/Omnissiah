@@ -45,6 +45,7 @@ from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
     flag,
+    identifier,
     objects,
     optional_string,
     string,
@@ -208,7 +209,7 @@ class StanduplessPoller:
 
         events: list[_Pending | None] = []
         for row in rows:
-            issue_id = string(row, "id")
+            issue_id = identifier(row, "id")
             issue = await self._tracker.issue_from_wire(row)
             agents = _agents_holding(issue, scopes)
             if not agents:

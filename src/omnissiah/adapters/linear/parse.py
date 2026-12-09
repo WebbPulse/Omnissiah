@@ -121,6 +121,42 @@ def field_optional_str(parent: Mapping[str, object], key: str) -> str | None:
     return value
 
 
+def field_id(parent: Mapping[str, object], key: str) -> str:
+    """Read a required identifier, which must hold more than whitespace.
+
+    Args:
+        parent: The object to read from.
+        key: The field's name.
+
+    Returns:
+        The identifier.
+
+    Raises:
+        LinearResponseError: If the field is missing, not a string, or blank.
+    """
+    value = field_str(parent, key)
+    if not value.strip():
+        msg = f"expected {key} to be a non-empty identifier"
+        raise LinearResponseError(msg)
+    return value
+
+
+def field_optional_id(parent: Mapping[str, object], key: str) -> str | None:
+    """Read a nullable identifier, which must hold more than whitespace when present.
+
+    Args:
+        parent: The object to read from.
+        key: The field's name.
+
+    Returns:
+        The identifier, or None if it is null or missing.
+
+    Raises:
+        LinearResponseError: If the field is present but not a string, or blank.
+    """
+    return None if parent.get(key) is None else field_id(parent, key)
+
+
 def field_bool(parent: Mapping[str, object], key: str) -> bool:
     """Read a boolean field, treating null or missing as false.
 
