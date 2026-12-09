@@ -76,8 +76,10 @@ from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
 from omnissiah.core.models import Secret as CoreSecret
+from omnissiah.core.progress import LiveSessions, SessionProgress
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
 from omnissiah.core.rewake import any_open_work, schedule_rewake
+from omnissiah.core.stop import StopBoard
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -103,7 +105,13 @@ from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import Poller, Supervisor
 from omnissiah.local.traffic_store import SqliteTrafficStore
-from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
+from omnissiah.observability import (
+    JsonFormatter,
+    Redactor,
+    TrackerAuditMirror,
+    configure_logging,
+    log_context,
+)
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
 from omnissiah.tools.ownership import caller_scopes
@@ -112,6 +120,7 @@ from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sa
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from omnissiah.adapters.polling import EventSink
     from omnissiah.core import (
         CredentialProvider,
         LockQueue,
@@ -123,7 +132,15 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
-    from omnissiah.core.models import Actor, AgentId, AuditEvent, Issue, SessionRef, Wake
+    from omnissiah.core.models import (
+        Actor,
+        AgentId,
+        AuditEvent,
+        Event,
+        Issue,
+        SessionRef,
+        Wake,
+    )
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.traffic import PolicyResolver
@@ -952,6 +969,8 @@ class PollerInputs:
         redactor: Where the GitHub App registers its key and every token it mints, or
             None to register them nowhere. Unused when `github_app` is given.
         github_app: The GitHub App to poll as, or None to build one from the config.
+        stop: Told of every polled event before it is enqueued, so a human's stop
+            cancels the running turn it is for, or None to stop only between turns.
     """
 
     config: LocalConfig
@@ -964,6 +983,30 @@ class PollerInputs:
     shaper: TrafficShaper | None = None
     redactor: Redactor | None = None
     github_app: GitHubAppAuth | None = None
+    stop: StopBoard | None = None
+
+
+def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
+    """Show every page of events to a stop board before delivering it.
+
+    Args:
+        sink: Where the events are delivered.
+        board: Cancels the running turn of each agent a stop event is for.
+
+    Returns:
+        The sink, noticing stops first.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Signal the stops among the events, then deliver them.
+
+        Args:
+            events: One polled page of events.
+        """
+        board.notice(events)
+        await sink(events)
+
+    return deliver
 
 
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
@@ -979,6 +1022,8 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     config = inputs.config
     cursors = config.data_dir / "cursors"
     sink = lock_queue_sink(inputs.queue) if inputs.shaper is None else shaped_sink(inputs.shaper)
+    if inputs.stop is not None:
+        sink = noticing_sink(sink, inputs.stop)
     scopes = registry_scopes(inputs.registry)
     pollers: list[Poller] = []
     if inputs.linear is not None:
@@ -1269,9 +1314,10 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         if config.github is None or app is None
         else LocalRepos(manifest, config.github, app, http, inputs.workspace_factory)
     )
-    tools = SmeTools(
-        store, tracker, manifest, LogAuditSink(), overrides, verifier, inputs.redactor, repos
-    )
+    live = LiveSessions()
+    mirror = TrackerAuditMirror(LogAuditSink(), tracker, live=live)
+    stop = StopBoard()
+    tools = SmeTools(store, tracker, manifest, mirror, overrides, verifier, inputs.redactor, repos)
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
@@ -1294,6 +1340,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         shaper,
         inputs.redactor,
         app,
+        stop,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
@@ -1318,6 +1365,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         on_capped=shaper.note_capped,
         kill_switch=store,
         budget=budget,
+        stop=stop,
+        progress=SessionProgress(tracker, live),
+        turn_scope=mirror.turn,
     )
 
 
