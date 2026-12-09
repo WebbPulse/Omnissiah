@@ -204,7 +204,13 @@ class LinearTracker:
         if not matching:
             msg = f"the team of {key} has no {category.value} state"
             raise ValueError(msg)
-        state = min(matching, key=lambda candidate: field_float(candidate, "position"))
+        state = min(
+            matching,
+            key=lambda candidate: (
+                field_str(candidate, "type") == "duplicate",
+                field_float(candidate, "position"),
+            ),
+        )
         updated = await self._client.execute(
             "IssueUpdate",
             queries.ISSUE_UPDATE,
