@@ -111,7 +111,10 @@ def test_wake_reasons_are_the_normalized_event_types() -> None:
         "delegation",
         "pr_review",
         "ci_failed",
+        "ci_passed",
         "merge_conflict",
+        "pr_merged",
+        "pr_closed",
         "signoff_requested",
         "advice_requested",
         "timed_rewake",
@@ -134,6 +137,29 @@ def test_mentions_share_the_comment_key_family() -> None:
     assert event_key(WakeReason.MENTION, SOURCES[1], "c-1") == event_key(
         WakeReason.COMMENT, SOURCES[1], "c-1"
     )
+
+
+def test_ci_and_close_outcomes_are_separate_key_families() -> None:
+    """A passed and a failed run, or a merge and a close, never share a key."""
+    repo = "WebbPulse/omnissiah"
+    assert key_family(WakeReason.CI_PASSED) is WakeReason.CI_PASSED
+    assert key_family(WakeReason.PR_MERGED) is WakeReason.PR_MERGED
+    assert key_family(WakeReason.PR_CLOSED) is WakeReason.PR_CLOSED
+    passed = event_key(WakeReason.CI_PASSED, SOURCES[0], repo, 991)
+    assert passed.startswith("ci_passed:")
+    assert passed != event_key(WakeReason.CI_FAILED, SOURCES[0], repo, 991)
+    assert event_key(WakeReason.PR_MERGED, SOURCES[0], repo, 5) != event_key(
+        WakeReason.PR_CLOSED, SOURCES[0], repo, 5
+    )
+
+
+@pytest.mark.parametrize(
+    "reason", [WakeReason.CI_PASSED, WakeReason.PR_MERGED, WakeReason.PR_CLOSED]
+)
+def test_new_reasons_round_trip_through_the_envelope(reason: WakeReason) -> None:
+    """Events with the CI-passed and close reasons survive encoding unchanged."""
+    event = _event(reason)
+    assert decode_event(encode_event(event)) == event
 
 
 changes = st.tuples(

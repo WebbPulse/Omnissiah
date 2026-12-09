@@ -25,6 +25,7 @@ from omnissiah.adapters.github import (
     manifest_router,
 )
 from omnissiah.adapters.github.normalize import (
+    check_run_change,
     closed_change,
     issue_comment_change,
     review_change,
@@ -65,6 +66,20 @@ scopes:
     autonomy: act
     model: claude-opus-5-5
 """
+SHARED_MANIFEST = (
+    MANIFEST
+    + """\
+  - id: web
+    tracker: {kind: project, id: WEB}
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["web/**"]
+    checks: []
+    autonomy: act
+    model: claude-opus-5-5
+"""
+)
+CO_OWNER = AgentId("project-WEB")
 
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
@@ -322,10 +337,10 @@ async def test_poller_satisfies_the_protocol(poller: GitHubPoller) -> None:
     assert as_protocol is poller
 
 
-async def test_first_poll_reports_reviews_comments_failures_and_conflicts(
+async def test_first_poll_reports_reviews_comments_checks_and_conflicts(
     poller: GitHubPoller, github: respx.MockRouter
 ) -> None:
-    """Human reviews, comments, failed checks and conflicts wake the owner, oldest first."""
+    """Human reviews, comments, finished checks and conflicts wake the owner, oldest first."""
     _serve(
         github,
         Served(
@@ -342,6 +357,7 @@ async def test_first_poll_reports_reviews_comments_failures_and_conflicts(
     assert reasons == [
         WakeReason.PR_REVIEW,
         WakeReason.CI_FAILED,
+        WakeReason.CI_PASSED,
         WakeReason.COMMENT,
         WakeReason.MERGE_CONFLICT,
     ]
@@ -354,7 +370,9 @@ async def test_first_poll_reports_reviews_comments_failures_and_conflicts(
     assert review.actor.name == "T-Webb1"
     failed = page.events[1]
     assert failed.event_id == event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 31)
-    conflict = page.events[3]
+    passed = page.events[2]
+    assert passed.event_id == event_key(WakeReason.CI_PASSED, SOURCE, "WebbPulse/omnissiah", 32)
+    conflict = page.events[4]
     assert conflict.event_id == event_key(
         WakeReason.MERGE_CONFLICT, SOURCE, "WebbPulse/omnissiah", 5, HEAD, BASE_SHA
     )
@@ -420,10 +438,10 @@ async def test_a_new_head_commit_reports_its_checks_afresh(
     ]
 
 
-async def test_a_merged_pull_request_is_dropped_from_the_cursor(
+async def test_a_merged_pull_request_wakes_the_owner_and_is_dropped_from_the_cursor(
     poller: GitHubPoller, github: respx.MockRouter
 ) -> None:
-    """A merge is recognized and the pull request stops being polled."""
+    """A merge wakes the owner once and the pull request stops being polled."""
     _serve(github)
     first = await poller.poll(None)
     merged = _pull(state="closed", merged_at="2026-01-01T01:00:00Z")
@@ -432,7 +450,12 @@ async def test_a_merged_pull_request_is_dropped_from_the_cursor(
 
     second = await poller.poll(first.cursor)
 
-    assert second.events == ()
+    (event,) = second.events
+    assert event.reason is WakeReason.PR_MERGED
+    assert event.agent_id == OWNER
+    assert event.pull_request == 5
+    assert event.event_id == event_key(WakeReason.PR_MERGED, SOURCE, "WebbPulse/omnissiah", 5)
+    assert event.occurred_at == datetime(2026, 1, 1, 1, tzinfo=UTC)
     assert second.cursor is not None
     assert json.loads(second.cursor)["repos"]["WebbPulse/omnissiah"]["pulls"] == {}
 
@@ -606,10 +629,77 @@ def test_the_apps_own_changes_wake_no_one() -> None:
     assert change_events(change, [OWNER], app_slug=SLUG) == ()
 
 
-def test_merges_are_recognized_but_have_no_wake_reason_yet() -> None:
-    """A merge normalizes to `MERGED`, which yields no events until core has a reason."""
+def test_merges_wake_their_owners() -> None:
+    """A merge normalizes to `MERGED` and yields a `pr_merged` event keyed by its number."""
     change = closed_change(REPO, _pull(state="closed", merged_at="2026-01-01T01:00:00Z"))
 
     assert change is not None
     assert change.kind is ChangeKind.MERGED
+    (event,) = change_events(change, [OWNER], app_slug=SLUG)
+    assert event.reason is WakeReason.PR_MERGED
+    assert event.event_id == event_key(WakeReason.PR_MERGED, SOURCE, "WebbPulse/omnissiah", 5)
+
+
+def test_closes_without_a_merge_wake_their_owners() -> None:
+    """A pull request closed unmerged yields a `pr_closed` event, distinct from a merge."""
+    closed = {**_pull(state="closed"), "closed_at": "2026-01-01T02:00:00Z"}
+    change = closed_change(REPO, closed)
+
+    assert change is not None
+    assert change.kind is ChangeKind.CLOSED
+    (event,) = change_events(change, [OWNER], app_slug=SLUG)
+    assert event.reason is WakeReason.PR_CLOSED
+    assert event.event_id == event_key(WakeReason.PR_CLOSED, SOURCE, "WebbPulse/omnissiah", 5)
+    assert event.event_id != event_key(WakeReason.PR_MERGED, SOURCE, "WebbPulse/omnissiah", 5)
+    assert event.occurred_at == datetime(2026, 1, 1, 2, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("closed", "reason"),
+    [
+        (None, WakeReason.CI_PASSED),
+        (_pull(state="closed", merged_at="2026-01-01T01:00:00Z"), WakeReason.PR_MERGED),
+        ({**_pull(state="closed"), "closed_at": "2026-01-01T02:00:00Z"}, WakeReason.PR_CLOSED),
+    ],
+)
+async def test_passes_merges_and_closes_reach_every_owning_sme(
+    private_pem: str,
+    github: respx.MockRouter,
+    closed: dict[str, object] | None,
+    reason: WakeReason,
+) -> None:
+    """Each new reason reaches every SME owning one of the pull request's files, once each."""
+    checks = [_check(32, "success")] if closed is None else []
+    _serve(github, Served(checks=checks, files=("src/omnissiah/x.py", "web/index.ts")))
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        shared = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(parse_manifest(SHARED_MANIFEST)),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+        )
+        page = await shared.poll(None)
+        if closed is not None:
+            assert page.events == ()
+            github.routes["list"].respond(200, json=[], headers={"ETag": '"list-2"'})
+            github.routes["pull"].respond(200, json=closed)
+            page = await shared.poll(page.cursor)
+
+    assert [(event.agent_id, event.reason) for event in page.events] == [
+        (OWNER, reason),
+        (CO_OWNER, reason),
+    ]
+    assert len({event.event_id for event in page.events}) == 1
+
+
+def test_the_apps_own_passing_checks_wake_no_one() -> None:
+    """A check run the App itself completed produces no `ci_passed` event."""
+    change = check_run_change(REPO, 5, _check(34, "success", APP))
+
+    assert change is not None
+    assert change.kind is ChangeKind.CI_PASSED
     assert change_events(change, [OWNER], app_slug=SLUG) == ()

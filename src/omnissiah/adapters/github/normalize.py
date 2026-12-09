@@ -12,14 +12,14 @@ produce the same `event_id`:
 | review, review comment | `pr_review` | repository, review ID |
 | conversation comment | `comment` | comment ID |
 | failed check run | `ci_failed` | repository, check run ID |
+| passed check run | `ci_passed` | repository, check run ID |
 | merge conflict | `merge_conflict` | repository, pull request number, head SHA, base SHA |
-| passed check run | none yet | repository, check run ID |
-| merged, closed | none yet | repository, pull request number |
+| merged | `pr_merged` | repository, pull request number |
+| closed unmerged | `pr_closed` | repository, pull request number |
 
 A review comment always belongs to a review, so it shares the review's key and the two
-coalesce into one event. Changes whose kind core has no `WakeReason` for are recognized but
-yield no events until core gains the reasons. Changes the App made itself yield no events,
-so the App never wakes an agent with its own work.
+coalesce into one event. Changes the App made itself yield no events, so the App never
+wakes an agent with its own work.
 """
 
 from __future__ import annotations
@@ -70,7 +70,10 @@ CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
     ChangeKind.REVIEW: WakeReason.PR_REVIEW,
     ChangeKind.COMMENT: WakeReason.COMMENT,
     ChangeKind.CI_FAILED: WakeReason.CI_FAILED,
+    ChangeKind.CI_PASSED: WakeReason.CI_PASSED,
     ChangeKind.MERGE_CONFLICT: WakeReason.MERGE_CONFLICT,
+    ChangeKind.MERGED: WakeReason.PR_MERGED,
+    ChangeKind.CLOSED: WakeReason.PR_CLOSED,
 }
 
 _IGNORED_CONCLUSIONS = frozenset({CheckConclusion.STALE})
