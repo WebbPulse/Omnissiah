@@ -636,6 +636,20 @@ async def test_a_turn_asking_for_bash_or_webfetch_is_denied_and_audited(
     assert isinstance(allowed, PermissionResultAllow)
 
 
+async def test_a_grep_is_allowed_with_git_excluded() -> None:
+    """The permission check hands the CLI a Grep input that excludes `.git`."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    check = harness.clients[0].options.can_use_tool
+    assert check is not None
+    grep = await check("Grep", {"pattern": "token"}, ToolPermissionContext())
+    assert isinstance(grep, PermissionResultAllow)
+    assert grep.updated_input == {"pattern": "token", "glob": "!.[gG][iI][tT]"}
+    read = await check("Read", {"file_path": str(WORKDIR / "a.txt")}, ToolPermissionContext())
+    assert isinstance(read, PermissionResultAllow)
+    assert read.updated_input is None
+
+
 async def test_runtime_max_turns_is_configurable() -> None:
     """The per-turn circuit breaker reaches the SDK options."""
     harness = Harness([_result()])
