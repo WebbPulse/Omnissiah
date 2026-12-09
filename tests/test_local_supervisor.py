@@ -100,6 +100,8 @@ CONFIG = SupervisorConfig(
     kill_switch_interval=timedelta(seconds=2),
     holder="test",
 )
+MINUTE = timedelta(minutes=1)
+MINUTE_POLLS = replace(CONFIG, idle_interval=MINUTE, kill_switch_interval=MINUTE)
 
 
 class VirtualTime:
@@ -567,7 +569,7 @@ async def test_runs_pollers_on_their_intervals_and_survives_failures() -> None:
     """Each poller runs every interval, and one that raises keeps being polled."""
     steady = CountingPoller(interval=timedelta(seconds=10))
     broken = CountingPoller(interval=timedelta(seconds=30), fail=True)
-    h = harness(pollers=(steady, broken))
+    h = harness(pollers=(steady, broken), config=replace(CONFIG, idle_interval=steady.interval))
     await h.start()
     await h.time.advance(timedelta(seconds=65))
     assert steady.polls == 7
@@ -607,7 +609,8 @@ async def test_runs_and_completes_wakes_on_the_sqlite_queue(tmp_path: Path) -> N
 
 async def test_renews_the_lease_of_a_long_turn() -> None:
     """A turn that outlives the lease TTL keeps its lease."""
-    h = harness(ALPHA, runtime=GatedRuntime(gated=True))
+    config = replace(CONFIG, idle_interval=CONFIG.renew_interval)
+    h = harness(ALPHA, runtime=GatedRuntime(gated=True), config=config)
     h.queue.renew_failures = 1
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
@@ -733,7 +736,8 @@ async def test_a_failed_turn_retries_after_the_failure_backoff() -> None:
     runtime = GatedRuntime(
         outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.FAILED, None, 0, notes=("sdk error",))}
     )
-    h = harness(ALPHA, runtime=runtime)
+    config = replace(CONFIG, idle_interval=CONFIG.failure_retry)
+    h = harness(ALPHA, runtime=runtime, config=config)
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
     assert h.queue.pending[ALPHA].not_before == EPOCH + CONFIG.failure_retry
@@ -777,20 +781,25 @@ async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() 
 
 async def test_the_failure_backoff_stops_doubling_at_its_ceiling() -> None:
     """The wait between attempts never exceeds max_failure_retry."""
-    config = replace(CONFIG, max_failed_attempts=10, max_failure_retry=timedelta(minutes=12))
+    config = replace(
+        CONFIG,
+        max_failed_attempts=10,
+        max_failure_retry=CONFIG.failure_retry * 3,
+        idle_interval=CONFIG.failure_retry,
+    )
     h = harness(ALPHA, runtime=GatedRuntime(raises={ALPHA}), config=config)
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
-    for wait in (timedelta(minutes=5), timedelta(minutes=10), timedelta(minutes=12)):
+    for wait in (config.failure_retry, config.failure_retry * 2, config.max_failure_retry):
         assert h.queue.pending[ALPHA].not_before == h.clock.now + wait
         await h.time.advance(wait)
-    assert h.queue.pending[ALPHA].not_before == h.clock.now + timedelta(minutes=12)
+    assert h.queue.pending[ALPHA].not_before == h.clock.now + config.max_failure_retry
     await h.shutdown()
 
 
 async def test_a_completed_turn_resets_the_failure_count() -> None:
     """After a turn completes, the SME's next failure starts the backoff afresh."""
-    config = replace(CONFIG, max_failed_attempts=2)
+    config = replace(CONFIG, max_failed_attempts=2, idle_interval=CONFIG.failure_retry)
     runtime = GatedRuntime(raises={ALPHA})
     h = harness(ALPHA, runtime=runtime, config=config)
     await h.queue.enqueue(wake(ALPHA))
@@ -801,7 +810,7 @@ async def test_a_completed_turn_resets_the_failure_count() -> None:
     assert ALPHA not in h.queue.pending
     runtime.raises.add(ALPHA)
     await h.queue.enqueue(wake(ALPHA, "e2"))
-    await h.time.advance(CONFIG.idle_interval)
+    await h.time.advance(config.idle_interval)
     assert len(runtime.started) == 3
     assert h.queue.pending[ALPHA].not_before == h.clock.now + CONFIG.failure_retry
     await h.shutdown()
@@ -846,7 +855,8 @@ async def test_a_capped_turn_is_recorded_completed_and_not_retried(
     runtime = GatedRuntime(
         outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.FAILED, None, 0, notes=notes)}
     )
-    h = harness(ALPHA, runtime=runtime, open_work=open_work, on_capped=record)
+    config = replace(CONFIG, idle_interval=CONFIG.failure_retry)
+    h = harness(ALPHA, runtime=runtime, open_work=open_work, on_capped=record, config=config)
     await h.queue.enqueue(wake(ALPHA))
     with caplog.at_level(logging.WARNING):
         await h.start()
@@ -935,8 +945,8 @@ async def test_an_engaged_kill_switch_claims_nothing_until_released() -> None:
     """A supervisor that starts with the switch engaged claims nothing, but keeps polling."""
     switch = InMemoryKillSwitch()
     await switch.engage_kill_switch("incident", EPOCH)
-    poller = CountingPoller(interval=timedelta(seconds=10), wake=wake(ALPHA))
-    h = harness(ALPHA, pollers=(poller,), kill_switch=switch)
+    poller = CountingPoller(interval=MINUTE, wake=wake(ALPHA))
+    h = harness(ALPHA, pollers=(poller,), config=MINUTE_POLLS, kill_switch=switch)
     poller.queue = h.queue
     await h.start()
     await h.time.advance(timedelta(minutes=5))
@@ -945,7 +955,7 @@ async def test_an_engaged_kill_switch_claims_nothing_until_released() -> None:
     assert ALPHA in h.queue.pending
     assert h.supervisor.killed == switch.state
     await switch.release_kill_switch()
-    await h.time.advance(CONFIG.kill_switch_interval)
+    await h.time.advance(MINUTE_POLLS.kill_switch_interval)
     assert h.runtime.started == [ALPHA]
     assert h.supervisor.killed is None
     await h.shutdown()
@@ -956,14 +966,15 @@ async def test_engaging_the_kill_switch_cancels_running_turns_and_requeues_them(
 ) -> None:
     """Running turns are cancelled within the switch's interval and replay on release."""
     switch = InMemoryKillSwitch()
-    h = harness(ALPHA, BETA, runtime=GatedRuntime(gated=True), kill_switch=switch)
+    runtime = GatedRuntime(gated=True)
+    h = harness(ALPHA, BETA, runtime=runtime, config=MINUTE_POLLS, kill_switch=switch)
     await h.queue.enqueue(wake(ALPHA))
     await h.queue.enqueue(wake(BETA))
     await h.start()
     assert h.runtime.started == [ALPHA, BETA]
     caplog.set_level(logging.WARNING, logger=supervisor_module.__name__)
     await switch.engage_kill_switch("runaway", h.clock.now)
-    await h.time.advance(CONFIG.kill_switch_interval)
+    await h.time.advance(MINUTE_POLLS.kill_switch_interval)
     assert sorted(h.runtime.cancelled) == [ALPHA, BETA]
     assert not h.queue.leases
     assert h.queue.pending[ALPHA].not_before <= h.clock.now
@@ -972,7 +983,7 @@ async def test_engaging_the_kill_switch_cancels_running_turns_and_requeues_them(
     await h.time.advance(timedelta(minutes=5))
     assert h.runtime.started == [ALPHA, BETA]
     await switch.release_kill_switch()
-    await h.time.advance(CONFIG.kill_switch_interval)
+    await h.time.advance(MINUTE_POLLS.kill_switch_interval)
     assert h.runtime.started == [ALPHA, BETA, ALPHA, BETA]
     h.runtime.open(ALPHA)
     h.runtime.open(BETA)
@@ -1079,8 +1090,9 @@ async def test_an_exhausted_budget_claims_nothing_until_it_frees(
     budget = InMemoryBudget(TURN)
     held = await budget.reserve(ALPHA, TURN)
     assert held is not None
-    poller = CountingPoller(interval=timedelta(seconds=10), wake=wake(ALPHA))
-    h = harness(ALPHA, pollers=(poller,), config=BUDGETED, budget=budget)
+    config = replace(BUDGETED, idle_interval=MINUTE)
+    poller = CountingPoller(interval=MINUTE, wake=wake(ALPHA))
+    h = harness(ALPHA, pollers=(poller,), config=config, budget=budget)
     poller.queue = h.queue
     caplog.set_level(logging.INFO, logger=supervisor_module.__name__)
     await h.start()
@@ -1091,7 +1103,7 @@ async def test_an_exhausted_budget_claims_nothing_until_it_frees(
     assert h.supervisor.budget_exhausted
     assert caplog.text.count("daily budget exhausted") == 1
     await budget.settle(held, 0)
-    await h.time.advance(BUDGETED.idle_interval)
+    await h.time.advance(config.idle_interval)
     assert h.runtime.started == [ALPHA]
     assert "daily budget has room; claims resumed" in caplog.text
     await h.shutdown()

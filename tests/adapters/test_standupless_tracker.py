@@ -485,6 +485,32 @@ async def test_set_status_picks_the_first_visible_status_in_the_category(
     assert route.calls.last.request.read() == b'{"status_id":"st-progress"}'
 
 
+async def test_move_to_project_patches_the_project(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Moving an issue patches only its project and returns the moved issue."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/issues/id-OMNI-1").respond(json=issue_json(project_id="p-docs"))
+
+    moved = await tracker.move_to_project(IssueKey("OMNI-1"), "p-docs")
+
+    assert moved.project_id == "p-docs"
+    assert route.calls.last.request.read() == b'{"project_id":"p-docs"}'
+
+
+async def test_move_to_project_raises_key_error_for_a_missing_issue(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An unknown issue is a KeyError, and nothing is patched."""
+    api.get(f"{BASE}/issues/by-key/OMNI-9").respond(404, json={"detail": "not found"})
+    route = api.patch(f"{BASE}/issues/id-OMNI-9")
+
+    with pytest.raises(KeyError):
+        await tracker.move_to_project(IssueKey("OMNI-9"), "p-docs")
+
+    assert not route.called
+
+
 async def test_set_status_sends_an_issue_to_triage(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:

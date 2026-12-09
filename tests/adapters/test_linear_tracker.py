@@ -227,13 +227,17 @@ class FakeLinear:
         return {"data": {"issue": {"id": issue["id"], "team": team}}}
 
     def _op_IssueUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issueUpdate` for a state change."""
+        """Answer `issueUpdate` for a state or project change."""
         issue = self._issue_for(variables)
         if issue is None:
             return _not_found("Issue")
-        state_id = field_str(field_object(variables, "input"), "stateId")
-        state = next(state for state in self.states if state["id"] == state_id)
-        issue["state"] = {"name": state["name"], "type": state["type"]}
+        update = field_object(variables, "input")
+        if "projectId" in update:
+            issue["project"] = {"id": field_str(update, "projectId")}
+        else:
+            state_id = field_str(update, "stateId")
+            state = next(state for state in self.states if state["id"] == state_id)
+            issue["state"] = {"name": state["name"], "type": state["type"]}
         return {"data": {"issueUpdate": {"success": True, "issue": self._public(issue)}}}
 
     def _op_IssueAttachments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
@@ -524,7 +528,7 @@ async def test_list_scope_filters_open_issues_across_pages(
     assert [issue.key for issue in issues] == ["ENG-1", "ENG-2", "ENG-3"]
     assert linear.operations == ["Issues", "Issues"]
     sent = field_object(linear.variables[0], "filter")
-    assert sent["state"] == {"type": {"nin": ["completed", "canceled"]}}
+    assert sent["state"] == {"type": {"nin": ["completed", "canceled", "duplicate"]}}
     assert sent["labels"] == {"some": {"name": {"in": ["Agent"]}}}
 
 
@@ -607,6 +611,22 @@ async def test_set_status_moves_to_the_first_state_of_the_category(
     assert cancelled.status.category is StatusCategory.CANCELLED
 
 
+async def test_set_status_works_in_a_team_with_a_duplicate_state(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A duplicate-typed state counts as cancelled, and a canceled one is preferred."""
+    linear.add_issue("ENG-1")
+    linear.states = [
+        {"id": "s-dup", "name": "Duplicate", "type": "duplicate", "position": 1.0},
+        {"id": "s-done", "name": "Done", "type": "completed", "position": 2.0},
+        {"id": "s-cancel", "name": "Canceled", "type": "canceled", "position": 3.0},
+    ]
+    done = await tracker.set_status(IssueKey("ENG-1"), StatusCategory.COMPLETED)
+    assert done.status.name == "Done"
+    cancelled = await tracker.set_status(IssueKey("ENG-1"), StatusCategory.CANCELLED)
+    assert cancelled.status.name == "Canceled"
+
+
 async def test_set_status_rejects_a_category_the_team_lacks(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:
@@ -615,6 +635,25 @@ async def test_set_status_rejects_a_category_the_team_lacks(
     linear.states = [{"id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0}]
     with pytest.raises(ValueError, match="triage"):
         await tracker.set_status(IssueKey("ENG-1"), StatusCategory.TRIAGE)
+
+
+async def test_move_to_project_updates_the_issue_by_uuid(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Moving an issue sends its UUID and the project, and returns the moved issue."""
+    linear.add_issue("ENG-1")
+    moved = await tracker.move_to_project(IssueKey("ENG-1"), "proj-2")
+    assert moved.project_id == "proj-2"
+    assert linear.variables[-1] == {"id": "uuid-ENG-1", "input": {"projectId": "proj-2"}}
+
+
+async def test_move_to_project_raises_key_error_for_a_missing_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A missing issue becomes a KeyError before anything is written."""
+    with pytest.raises(KeyError):
+        await tracker.move_to_project(IssueKey("ENG-404"), "proj-2")
+    assert "IssueUpdate" not in linear.operations
 
 
 async def test_attach_link_skips_a_link_the_issue_holds(

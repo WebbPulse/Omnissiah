@@ -231,10 +231,10 @@ def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinP
 
     Returns:
         Read tools over its working directory and worktrees, plus Edit and Write inside
-        its worktrees when it may push branches and is not in shadow.
+        its worktrees when it writes code, may push branches and is not in shadow.
     """
     worktrees = tuple(access.worktrees for access in context.repos.values())
-    edits = context.allows(EDIT_AUTONOMY) and not context.shadowed
+    edits = context.writes_code and context.allows(EDIT_AUTONOMY) and not context.shadowed
     return BuiltinPolicy(
         tools=READ_TOOLS + (EDIT_TOOLS if edits else ()),
         read_roots=(workdir, *worktrees),

@@ -32,6 +32,7 @@ from omnissiah.core.registry import (
     merge_change,
     plan_sync,
     sme_id,
+    sme_tracker,
     sync_registry,
     with_status,
     with_wake,
@@ -152,6 +153,19 @@ def test_sme_id_is_unique_per_kind_and_id() -> None:
     initiative = sme_id(TrackerScope(TrackerScopeKind.INITIATIVE, "OMNI"))
     assert project == AgentId("project-OMNI")
     assert initiative == AgentId("initiative-OMNI")
+
+
+@pytest.mark.parametrize("kind", list(TrackerScopeKind))
+def test_sme_tracker_inverts_sme_id(kind: TrackerScopeKind) -> None:
+    """An SME's agent ID gives back its tracker scope, even when the id has dashes."""
+    tracker = TrackerScope(kind, "web-site")
+    assert sme_tracker(sme_id(tracker)) == tracker
+
+
+@pytest.mark.parametrize("agent_id", ["OMNI", "team-OMNI", "project-", "subagent-x-1"])
+def test_sme_tracker_rejects_ids_sme_id_never_makes(agent_id: str) -> None:
+    """An ID that does not start with a tracker scope kind names no tracker scope."""
+    assert sme_tracker(AgentId(agent_id)) is None
 
 
 def test_every_open_project_and_initiative_gets_one_sme_with_safe_defaults() -> None:

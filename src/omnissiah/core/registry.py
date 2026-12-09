@@ -293,6 +293,21 @@ def sme_id(tracker: TrackerScope) -> AgentId:
     return AgentId(f"{tracker.kind.value}-{tracker.id}")
 
 
+def sme_tracker(agent_id: AgentId) -> TrackerScope | None:
+    """Recover the tracker scope an SME's agent ID was derived from, inverting `sme_id`.
+
+    Args:
+        agent_id: The agent ID.
+
+    Returns:
+        The tracker project or initiative, or None if the ID was not made by `sme_id`.
+    """
+    kind, _, tracker_id = agent_id.partition("-")
+    if not tracker_id or kind not in {member.value for member in TrackerScopeKind}:
+        return None
+    return TrackerScope(TrackerScopeKind(kind), tracker_id)
+
+
 def combined_autonomy(
     scopes: Iterable[Scope], overrides: Mapping[str, Autonomy] | None = None
 ) -> Autonomy:

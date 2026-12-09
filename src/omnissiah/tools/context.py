@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.models import MergeMethod, Scope
-from omnissiah.core.registry import AUTONOMY_ORDER
+from omnissiah.core.registry import AUTONOMY_ORDER, sme_tracker
 from omnissiah.core.traffic import combined_policy
 from omnissiah.observability.redaction import Redactor
 from omnissiah.tools.ownership import caller_scopes
@@ -214,6 +214,10 @@ class ToolContext:
             project scopes in the manifest; an initiative SME then reaches no issue.
         redactor: The secret values the process holds. They are masked, with the secret
             shapes, from every write's arguments and every refusal or failure message.
+        code_tools: Whether the SME gets the tools that write code or change a pull
+            request's state: branches, pushes, subagents, opening, readying, review
+            requests and merges. With None, a project SME gets them and an initiative SME,
+            which coordinates rather than writes code, does not.
     """
 
     agent_id: AgentId
@@ -224,6 +228,18 @@ class ToolContext:
     verifier: Verifier | None = None
     tracker_scope: Scope | None = None
     redactor: Redactor = field(default_factory=Redactor)
+    code_tools: bool | None = None
+
+    @property
+    def coordinates(self) -> bool:
+        """Whether the SME stands for a tracker initiative and coordinates its projects."""
+        tracker = sme_tracker(self.agent_id)
+        return tracker is not None and tracker.kind is TrackerScopeKind.INITIATIVE
+
+    @property
+    def writes_code(self) -> bool:
+        """Whether the SME gets the code-writing and pull-request-changing tools."""
+        return not self.coordinates if self.code_tools is None else self.code_tools
 
     @property
     def issue_scope(self) -> Scope | None:

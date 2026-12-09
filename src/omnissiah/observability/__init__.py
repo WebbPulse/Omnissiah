@@ -35,6 +35,7 @@ from omnissiah.observability.tracing import (
     ExporterName,
     SpanFields,
     SpanName,
+    api_span,
     configure_tracing,
     exporter_from_env,
     extract_context,
@@ -43,6 +44,7 @@ from omnissiah.observability.tracing import (
     reset_tracing,
     span_attributes,
     traced,
+    wake_fields,
 )
 
 __all__ = [
@@ -60,6 +62,7 @@ __all__ = [
     "SpanFields",
     "SpanName",
     "TrackerAuditMirror",
+    "api_span",
     "configure_logging",
     "configure_tracing",
     "current_log_context",
@@ -78,4 +81,5 @@ __all__ = [
     "reset_tracing",
     "span_attributes",
     "traced",
+    "wake_fields",
 ]

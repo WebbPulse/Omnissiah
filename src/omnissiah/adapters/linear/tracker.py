@@ -204,11 +204,38 @@ class LinearTracker:
         if not matching:
             msg = f"the team of {key} has no {category.value} state"
             raise ValueError(msg)
-        state = min(matching, key=lambda candidate: field_float(candidate, "position"))
+        state = min(
+            matching,
+            key=lambda candidate: (
+                field_str(candidate, "type") == "duplicate",
+                field_float(candidate, "position"),
+            ),
+        )
         updated = await self._client.execute(
             "IssueUpdate",
             queries.ISSUE_UPDATE,
             {"id": field_id(issue, "id"), "input": {"stateId": field_id(state, "id")}},
+        )
+        return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+
+    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
+        """Move an issue into another project.
+
+        Args:
+            key: The issue to move.
+            project_id: The project's UUID.
+
+        Returns:
+            The issue after the move.
+
+        Raises:
+            KeyError: If Linear has no such issue.
+            LinearError: If Linear refuses the move.
+        """
+        updated = await self._client.execute(
+            "IssueUpdate",
+            queries.ISSUE_UPDATE,
+            {"id": await self._issue_id(key), "input": {"projectId": project_id}},
         )
         return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 

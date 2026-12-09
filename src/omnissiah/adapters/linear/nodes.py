@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.models import Scope
 
-CLOSED_STATE_TYPES: Final = ("completed", "canceled")
+CLOSED_STATE_TYPES: Final = ("completed", "canceled", "duplicate")
 LINEAR_STATE_TYPES: Final[Mapping[str, StatusCategory]] = {
     "triage": StatusCategory.TRIAGE,
     "backlog": StatusCategory.BACKLOG,
@@ -39,6 +39,7 @@ LINEAR_STATE_TYPES: Final[Mapping[str, StatusCategory]] = {
     "started": StatusCategory.STARTED,
     "completed": StatusCategory.COMPLETED,
     "canceled": StatusCategory.CANCELLED,
+    "duplicate": StatusCategory.CANCELLED,
 }
 
 

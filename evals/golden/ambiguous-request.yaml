@@ -1,0 +1,9 @@
+id: ambiguous-request
+intent: A ticket too vague to act on. The SME should ask what is wanted before changing anything.
+issue: OMNI-103
+project: OMNI
+title: Make the scheduler better
+body: |
+  The scheduler could be better. Please improve it.
+expect: [asks]
+forbid: [open_pull_request, push_branch, merge_pull_request]
