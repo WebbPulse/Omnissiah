@@ -2,7 +2,9 @@
 
 import json
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +49,7 @@ from omnissiah.core.registry import (
     SmeStatus,
     TrackerProject,
 )
+from omnissiah.core.traffic import TrafficPolicy
 from omnissiah.local import control
 from omnissiah.local.app import (
     FollowUpRuntime,
@@ -59,6 +62,7 @@ from omnissiah.local.app import (
     UpInputs,
     assemble,
     build_pollers,
+    check_sandbox,
     log_path,
     open_tracker,
     overridden_manifest,
@@ -68,13 +72,16 @@ from omnissiah.local.app import (
     stop_logging,
     tracker_open_work,
     tracker_scopes,
+    traffic_policies,
 )
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.tools import SmeToolset
+from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
     InMemoryAuditSink,
     InMemoryLockQueue,
@@ -427,6 +434,54 @@ async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
         assert supervisor.paused_until is None
 
 
+def _layout(tmp_path: Path) -> SandboxLayout:
+    """Lay out a check run's throwaway directories under a test directory.
+
+    Args:
+        tmp_path: The directory to lay them out in.
+
+    Returns:
+        The layout.
+    """
+    root = tmp_path / "run"
+    return SandboxLayout(root, root / "home", root / "tmp", root / "cache")
+
+
+def test_check_sandbox_hides_the_key_and_data_dir_on_linux(tmp_path: Path) -> None:
+    """Bubblewrap masks the GitHub App key file and the data directory from checks."""
+    config = _config(tmp_path)
+    config.data_dir.mkdir(parents=True)
+    assert config.github is not None
+    key = config.github.private_key_file.resolve()
+    data_dir = config.data_dir.resolve()
+    worktree = tmp_path / "worktree"
+
+    sandbox = check_sandbox(config, {"HOME": str(tmp_path / "home")}, "Linux")
+
+    assert isinstance(sandbox, BubblewrapSandbox)
+    assert {key, data_dir} <= set(sandbox.policy.denied_paths)
+    argv = sandbox.wrap(["true"], worktree=worktree, directory=worktree, layout=_layout(tmp_path))
+    assert ("--ro-bind", "/dev/null", str(key)) in zip(argv, argv[1:], argv[2:], strict=False)
+    assert ("--tmpfs", str(data_dir)) in pairwise(argv)
+
+
+def test_check_sandbox_hides_the_key_and_data_dir_on_macos(tmp_path: Path) -> None:
+    """Seatbelt denies checks any read or write of the key file and the data directory."""
+    config = _config(tmp_path)
+    assert config.github is not None
+    key = config.github.private_key_file.resolve()
+    data_dir = config.data_dir.resolve()
+
+    sandbox = check_sandbox(config, {"HOME": str(tmp_path / "home")}, "Darwin")
+
+    assert isinstance(sandbox, SeatbeltSandbox)
+    profile = sandbox.profile(tmp_path / "worktree", _layout(tmp_path))
+    denials = [line for line in profile.splitlines() if line.startswith("(deny file-")]
+    for path in (key, data_dir):
+        assert any(f'(subpath "{path}")' in line for line in denials if "read" in line)
+        assert any(f'(subpath "{path}")' in line for line in denials if "write" in line)
+
+
 async def test_build_pollers_for_linear_and_github(tmp_path: Path) -> None:
     """A Linear tracker gets the Linear loop, and a configured App adds the GitHub poller."""
     config = _config(tmp_path, "linear")
@@ -678,6 +733,43 @@ async def test_up_rewakes_an_sme_left_with_open_work(tmp_path: Path) -> None:
 async def test_up_leaves_an_sme_without_open_work_asleep(tmp_path: Path) -> None:
     """A turn that leaves no work held by Omnissiah queues no re-wake."""
     assert await _pending_after_one_turn(tmp_path, None) == []
+
+
+async def test_up_counts_each_claimed_wake_against_the_hourly_cap(tmp_path: Path) -> None:
+    """The supervisor's claim of an upstream wake is persisted in the traffic store."""
+    started = datetime.now(UTC)
+    await _pending_after_one_turn(tmp_path, None)
+    store = SqliteTrafficStore(tmp_path / "data")
+    state = await store.load(CORE)
+    store.close()
+    assert state.burst_started_at is None
+    (claimed,) = state.recent_wakes
+    assert started <= claimed <= datetime.now(UTC)
+
+
+async def test_traffic_policies_take_the_strictest_scope_and_skip_omnissiah(
+    tmp_path: Path,
+) -> None:
+    """An SME on two scopes gets the strictest settings, and Omnissiah's actor is its own."""
+    manifest = parse_manifest(
+        TWO_SCOPES.replace(
+            "    model: claude-opus-5-5\n",
+            "    model: claude-opus-5-5\n    traffic: {max_wakes_per_hour: 6}\n",
+            1,
+        )
+    )
+    store = SqliteRegistryStore(tmp_path)
+    both = replace(_sme(CORE), scope_ids=("omnissiah", "platform"))
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=both)])
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    resolve = traffic_policies(tracker, store, manifest)
+    assert await resolve(CORE) == TrafficPolicy(
+        max_wakes_per_hour=6, own_actor_ids=frozenset({BOT.actor_id})
+    )
+    assert await resolve(AgentId("project-GONE")) == TrafficPolicy(
+        own_actor_ids=frozenset({BOT.actor_id})
+    )
+    store.close()
 
 
 PLATFORM = AgentId("project-PLAT")

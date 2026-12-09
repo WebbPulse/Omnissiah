@@ -31,9 +31,10 @@ class PromptVersion(StrEnum):
     """The published prompt versions. Each names a directory of templates."""
 
     V1 = "v1"
+    V2 = "v2"
 
 
-LATEST_PROMPT_VERSION = PromptVersion.V1
+LATEST_PROMPT_VERSION = PromptVersion.V2
 
 
 class PromptRole(StrEnum):

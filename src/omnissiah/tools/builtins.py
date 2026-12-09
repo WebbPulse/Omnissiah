@@ -1,0 +1,242 @@
+"""The Claude CLI's built-in tools an agent may use, and where it may use them.
+
+An SME acts on the tracker and forge only through Omnissiah's MCP tools, which check
+autonomy and audit every call. The CLI also ships built-in tools that bypass that layer,
+so every agent gets an explicit list of them and a permission check over each call:
+
+- An SME may read files with Read, Glob and Grep, in its working directory and its
+  repositories' worktrees. With propose autonomy or more, and not in shadow, it may also
+  change files with Edit and Write, but only inside its repositories' worktrees.
+- A subagent may read and change files with Read, Glob, Grep, Edit and Write, only inside
+  its own worktree. Its SME commits and verifies the work.
+- No agent gets Bash, the web tools, notebook edits or the CLI's own subagents.
+
+Every refused call is audited as denied.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path, PurePath
+from typing import TYPE_CHECKING
+
+from omnissiah.core.manifest import Autonomy
+from omnissiah.core.models import AuditEvent, AuditOutcome
+from omnissiah.observability.redaction import redact_text
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from omnissiah.core.interfaces import AuditSink
+    from omnissiah.core.models import AgentId
+    from omnissiah.tools.context import ToolContext
+
+READ_TOOLS = ("Read", "Glob", "Grep")
+EDIT_TOOLS = ("Edit", "Write")
+DENIED_TOOLS = ("Agent", "Bash", "NotebookEdit", "Task", "WebFetch", "WebSearch")
+PATH_ARGUMENTS = ("file_path", "path")
+EDIT_AUTONOMY = Autonomy.PROPOSE
+GLOB_CHARACTERS = frozenset("*?[{")
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltinPolicy:
+    """Which built-in tools an agent may use, and the directories it may use them in.
+
+    Attributes:
+        tools: The built-in tools the agent is given. Every other one is withheld.
+        read_roots: The directories Read, Glob and Grep may reach. The first is the
+            agent's working directory, which a relative path or a missing path means.
+        write_roots: The directories Edit and Write may reach.
+        mcp_prefix: The prefix of the MCP tools the agent's own server serves, which gate
+            themselves, or an empty string for none.
+    """
+
+    tools: tuple[str, ...]
+    read_roots: tuple[Path, ...]
+    write_roots: tuple[Path, ...] = ()
+    mcp_prefix: str = ""
+
+    @property
+    def disallowed(self) -> tuple[str, ...]:
+        """The built-in tools removed from the agent's context entirely."""
+        withheld = tuple(name for name in EDIT_TOOLS if name not in self.tools)
+        return DENIED_TOOLS + withheld
+
+    def refusal(self, tool: str, arguments: Mapping[str, object]) -> str | None:
+        """Decide whether the agent may make one tool call.
+
+        Args:
+            tool: The tool's name as the CLI reports it.
+            arguments: The call's input.
+
+        Returns:
+            Why the call is refused, or None if it may run.
+        """
+        if self.mcp_prefix and tool.startswith(self.mcp_prefix):
+            return None
+        if tool not in self.tools:
+            return f"{tool} is not available to this agent"
+        roots = self.write_roots if tool in EDIT_TOOLS else self.read_roots
+        for target in self.targets(tool, arguments):
+            if not any(_within(target, root) for root in roots):
+                return f"{tool} may not reach {target}"
+        return None
+
+    def targets(self, tool: str, arguments: Mapping[str, object]) -> tuple[Path, ...]:
+        """Find every path a file tool's call reaches.
+
+        Args:
+            tool: The tool's name.
+            arguments: The call's input.
+
+        Returns:
+            The paths, resolved against the working directory and through any symlinks.
+            A call without a path reaches the working directory, and a Glob pattern also
+            reaches the directory its fixed leading part names.
+        """
+        workdir = self.read_roots[0]
+        found = [
+            (workdir / value).resolve()
+            for key in PATH_ARGUMENTS
+            if isinstance(value := arguments.get(key), str) and value
+        ] or [workdir.resolve()]
+        pattern = arguments.get("pattern")
+        if tool == "Glob" and isinstance(pattern, str):
+            found.append((found[0] / _fixed_prefix(pattern)).resolve())
+        return tuple(found)
+
+
+def _fixed_prefix(pattern: str) -> PurePath:
+    """Take the leading components of a glob pattern that hold no wildcard.
+
+    Args:
+        pattern: The pattern.
+
+    Returns:
+        Those components, absolute if the pattern is, or `.` if there are none.
+    """
+    fixed: list[str] = []
+    for part in PurePath(pattern).parts:
+        if GLOB_CHARACTERS.intersection(part):
+            break
+        fixed.append(part)
+    return PurePath(*fixed) if fixed else PurePath()
+
+
+def _within(path: Path, root: Path) -> bool:
+    """Tell whether a resolved path lies inside a directory.
+
+    Args:
+        path: The resolved path.
+        root: The directory.
+
+    Returns:
+        True if `path` is `root` or below it.
+    """
+    return path.is_relative_to(root.resolve())
+
+
+def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinPolicy:
+    """Build an SME's built-in tool policy from its autonomy and repositories.
+
+    Args:
+        context: The SME, its autonomy and its repositories.
+        workdir: The directory its turns run in.
+        mcp_prefix: The prefix of its own MCP tools.
+
+    Returns:
+        Read tools over its working directory and worktrees, plus Edit and Write inside
+        its worktrees when it may push branches and is not in shadow.
+    """
+    worktrees = tuple(access.worktrees for access in context.repos.values())
+    edits = context.allows(EDIT_AUTONOMY) and not context.shadowed
+    return BuiltinPolicy(
+        tools=READ_TOOLS + (EDIT_TOOLS if edits else ()),
+        read_roots=(workdir, *worktrees),
+        write_roots=worktrees if edits else (),
+        mcp_prefix=mcp_prefix,
+    )
+
+
+def subagent_policy(worktree: Path) -> BuiltinPolicy:
+    """Build a subagent's built-in tool policy.
+
+    Args:
+        worktree: The subagent's worktree, its working directory.
+
+    Returns:
+        Read and edit tools, confined to the worktree.
+    """
+    return BuiltinPolicy(
+        tools=READ_TOOLS + EDIT_TOOLS, read_roots=(worktree,), write_roots=(worktree,)
+    )
+
+
+def no_builtins(workdir: Path) -> BuiltinPolicy:
+    """Build a policy that gives an agent no built-in tools at all.
+
+    Args:
+        workdir: The agent's working directory.
+
+    Returns:
+        The policy.
+    """
+    return BuiltinPolicy(tools=(), read_roots=(workdir,))
+
+
+def _utc_now() -> datetime:
+    """Read the current time.
+
+    Returns:
+        The current time in UTC.
+    """
+    return datetime.now(UTC)
+
+
+class BuiltinGuard:
+    """Checks each built-in tool call against a policy and audits every refusal."""
+
+    def __init__(
+        self,
+        policy: BuiltinPolicy,
+        agent_id: AgentId,
+        audit: AuditSink | None,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        """Create the guard.
+
+        Args:
+            policy: What the agent may use, and where.
+            agent_id: The agent, for the audit trail.
+            audit: Where refusals are recorded, or None to record nothing.
+            clock: The current time, for audit events.
+        """
+        self.policy = policy
+        self._agent_id = agent_id
+        self._audit = audit
+        self._clock = clock
+
+    async def check(self, tool: str, arguments: Mapping[str, object]) -> str | None:
+        """Decide one call, auditing it if refused.
+
+        Args:
+            tool: The tool's name as the CLI reports it.
+            arguments: The call's input.
+
+        Returns:
+            Why the call is refused, or None if it may run.
+        """
+        reason = self.policy.refusal(tool, arguments)
+        if reason is not None and self._audit is not None:
+            await self._audit.record(
+                AuditEvent(
+                    agent_id=self._agent_id,
+                    tool=tool,
+                    outcome=AuditOutcome.DENIED,
+                    at=self._clock(),
+                    detail=redact_text(reason),
+                )
+            )
+        return reason

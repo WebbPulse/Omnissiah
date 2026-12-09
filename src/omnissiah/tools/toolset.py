@@ -74,6 +74,7 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
+from omnissiah.tools.builtins import BuiltinGuard, sme_policy
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -374,6 +375,19 @@ class SmeToolset:
         """Every tool's name as `allowed_tools` refers to it, so none needs a prompt."""
         return [tool_name(spec.name) for spec in self._tools]
 
+    def builtin_guard(self, workdir: Path) -> BuiltinGuard:
+        """Build the check over the CLI's built-in tools for this SME's turn.
+
+        Args:
+            workdir: The directory the turn runs in.
+
+        Returns:
+            A guard over the SME's built-in tools that audits each refusal to this
+            toolset's sink.
+        """
+        policy = sme_policy(self._context, workdir, tool_name(""))
+        return BuiltinGuard(policy, self._context.agent_id, self._audit, self._clock)
+
     def server(self) -> McpSdkServerConfig:
         """Build the in-process MCP server for the SDK's `mcp_servers` option.
 
@@ -410,23 +424,29 @@ class SmeToolset:
             handler=handler,
         )
 
-    async def _record(self, spec: _Tool, outcome: AuditOutcome, target: str, detail: str) -> None:
+    async def _record(
+        self, spec: _Tool, outcome: AuditOutcome, arguments: Arguments, detail: str
+    ) -> None:
         """Write one audit event.
 
         Args:
             spec: The tool called.
             outcome: What became of the call.
-            target: What it acted on.
+            arguments: The model's arguments, naming what the call acted on.
             detail: Why it was refused or how it failed.
         """
+        issue = arguments.get("issue")
         await self._audit.record(
             AuditEvent(
                 agent_id=self._context.agent_id,
                 tool=spec.name,
                 outcome=outcome,
                 at=self._clock(),
-                target=target,
+                target=_target(arguments),
                 detail=detail,
+                writes=spec.writes,
+                shadow=self._context.shadowed,
+                issue=IssueKey(issue) if isinstance(issue, str) and issue else None,
             )
         )
 
@@ -440,15 +460,14 @@ class SmeToolset:
         Returns:
             The rendered result, or an error result if refused or failed.
         """
-        target = _target(arguments)
         if not self._context.allows(spec.autonomy):
             detail = (
                 f"{spec.name} needs {spec.autonomy} autonomy; this SME has {self._context.autonomy}"
             )
-            await self._record(spec, AuditOutcome.DENIED, target, detail)
+            await self._record(spec, AuditOutcome.DENIED, arguments, detail)
             return _error(f"denied: {detail}")
         if spec.writes and self._context.shadowed:
-            await self._record(spec, AuditOutcome.SHADOWED, target, _shadow_detail(arguments))
+            await self._record(spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments))
             return _result(
                 f"shadow: {spec.name} was recorded, not performed. This SME runs in shadow "
                 "autonomy, so nothing reaches the tracker, forge or repository."
@@ -457,13 +476,13 @@ class SmeToolset:
             output = await spec.run(arguments)
         except ToolDeniedError as denial:
             detail = redact_text(str(denial))
-            await self._record(spec, AuditOutcome.DENIED, target, detail)
+            await self._record(spec, AuditOutcome.DENIED, arguments, detail)
             return _error(f"denied: {detail}")
         except Exception as error:  # noqa: BLE001
             detail = redact_text(f"{type(error).__name__}: {error}")
-            await self._record(spec, AuditOutcome.FAILED, target, detail)
+            await self._record(spec, AuditOutcome.FAILED, arguments, detail)
             return _error(f"failed: {detail}")
-        await self._record(spec, AuditOutcome.DONE, target, "")
+        await self._record(spec, AuditOutcome.DONE, arguments, "")
         return _result(output)
 
     def _define(self) -> tuple[_Tool, ...]:
@@ -1172,6 +1191,7 @@ class SmeToolset:
                 at=self._clock(),
                 target=f"{repo} {head_sha}",
                 detail=redact_text(detail),
+                shadow=self._context.shadowed,
             )
         )
         if not decision.allowed:

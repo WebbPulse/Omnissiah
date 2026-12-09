@@ -991,6 +991,12 @@ class AuditEvent:
         at: When it was attempted, timezone-aware.
         target: What it acted on, such as `OMNI-12` or `owner/repo #4`, or an empty string.
         detail: Why it was refused or how it failed, redacted, or an empty string.
+        writes: Whether the action changes the tracker, the forge or a repository, rather
+            than only reading or checking.
+        shadow: Whether the agent ran in shadow, so that nothing about the action may
+            reach the tracker.
+        issue: The tracker issue the action named, if any.
+        cause: The IDs of the events whose wake led to the action, or empty if unknown.
     """
 
     agent_id: AgentId
@@ -999,3 +1005,7 @@ class AuditEvent:
     at: datetime
     target: str = ""
     detail: str = ""
+    writes: bool = False
+    shadow: bool = False
+    issue: IssueKey | None = None
+    cause: tuple[str, ...] = ()

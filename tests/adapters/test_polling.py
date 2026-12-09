@@ -15,9 +15,17 @@ from omnissiah.adapters.polling import (
     PollTiming,
     Pushback,
     exponential_backoff,
+    shaped_sink,
 )
 from omnissiah.core.models import AgentId, Event, EventPage, WakeReason
-from tests.fakes import EPOCH, InMemoryEventSource, ManualClock
+from omnissiah.core.traffic import TrafficPolicy, TrafficShaper
+from tests.fakes import (
+    EPOCH,
+    InMemoryEventSource,
+    InMemoryLockQueue,
+    InMemoryTrafficStore,
+    ManualClock,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -214,3 +222,28 @@ def test_exponential_backoff_doubles_to_its_cap_without_overflowing() -> None:
     ]
 
     assert waits == [60, 120, 240, 480, 900, 900]
+
+
+async def test_the_shaped_sink_holds_a_poll_page_for_the_debounce(tmp_path: Path) -> None:
+    """A page of events reaches the queue as one wake, claimable after the debounce."""
+    clock = ManualClock()
+    queue = InMemoryLockQueue(clock)
+
+    async def policy(_agent_id: AgentId) -> TrafficPolicy:
+        """Give the default policy.
+
+        Returns:
+            The policy.
+        """
+        return TrafficPolicy()
+
+    shaper = TrafficShaper(queue, InMemoryTrafficStore(), policy, clock)
+    source = InMemoryEventSource()
+    source.publish(event("1"), event("2"))
+    loop = PollLoop(source, CursorFile(tmp_path / "c"), shaped_sink(shaper))
+    await loop.poll_once()
+    assert await queue.claim("w", timedelta(minutes=1)) is None
+    clock.advance(TrafficPolicy().debounce)
+    lease = await queue.claim("w", timedelta(minutes=1))
+    assert lease is not None
+    assert [e.event_id for e in lease.wake.events] == ["1", "2"]

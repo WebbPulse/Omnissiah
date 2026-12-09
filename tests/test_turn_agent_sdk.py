@@ -12,12 +12,15 @@ from claude_agent_sdk import (
     CLIConnectionError,
     ContextUsageResponse,
     Message,
+    PermissionResultAllow,
+    PermissionResultDeny,
     ProcessError,
     RateLimitEvent,
     RateLimitInfo,
     ResultMessage,
     SessionKey,
     SystemMessage,
+    ToolPermissionContext,
     project_key_for_directory,
 )
 
@@ -26,6 +29,7 @@ from omnissiah.core.models import (
     Actor,
     ActorKind,
     AgentId,
+    AuditOutcome,
     AuthMode,
     Event,
     RateLimit,
@@ -39,6 +43,8 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.turn import TurnProfile, render_wake
 from omnissiah.runtime.agent_sdk import (
+    DEFAULT_MAX_TURNS,
+    ENV_ALLOWLIST,
     AgentSdkRuntime,
     ToolsetFactory,
     default_client,
@@ -511,3 +517,153 @@ def test_default_client_is_the_sdk_client() -> None:
     """The default factory builds a real, unconnected SDK client."""
     options = ClaudeAgentOptions(model="claude-opus-5-5")
     assert isinstance(default_client(options), ClaudeSDKClient)
+
+
+def _observe_toolset(audit: InMemoryAuditSink) -> ToolsetFactory:
+    """Build a factory for observe-level toolsets that audit to one sink.
+
+    Args:
+        audit: The sink.
+
+    Returns:
+        The factory.
+    """
+
+    async def toolset(agent_id: AgentId) -> SmeToolset:
+        """Build the toolset.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The toolset.
+        """
+        context = ToolContext(
+            agent_id=agent_id,
+            autonomy=Autonomy.OBSERVE,
+            tracker=InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP)),
+            manifest=Manifest(version=1, scopes=()),
+        )
+        return SmeToolset(context, audit)
+
+    return toolset
+
+
+async def test_turn_pins_the_built_in_tool_surface() -> None:
+    """A turn names its exact built-ins, withholds the rest and checks each call."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    assert options.tools == ["Read", "Glob", "Grep"]
+    assert set(options.disallowed_tools) == {
+        "Agent",
+        "Bash",
+        "Edit",
+        "NotebookEdit",
+        "Task",
+        "WebFetch",
+        "WebSearch",
+        "Write",
+    }
+    assert options.can_use_tool is not None
+    assert options.permission_mode == "default"
+    assert options.max_turns == DEFAULT_MAX_TURNS
+    assert not any(name in options.allowed_tools for name in ("Bash", "Read", "Edit"))
+
+
+async def test_turn_without_a_toolset_gets_no_built_ins() -> None:
+    """Without a toolset a turn gets no built-in tools, and every call is refused."""
+    harness = Harness([_result()])
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    assert options.tools == []
+    assert options.can_use_tool is not None
+    decision = await options.can_use_tool("Read", {"file_path": "a"}, ToolPermissionContext())
+    assert isinstance(decision, PermissionResultDeny)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [("Bash", {"command": "cat ~/.aws/credentials"}), ("WebFetch", {"url": "https://x.test"})],
+)
+async def test_a_turn_asking_for_bash_or_webfetch_is_denied_and_audited(
+    tool: str, arguments: dict[str, str]
+) -> None:
+    """The permission check denies Bash and WebFetch and audits the denial."""
+    audit = InMemoryAuditSink()
+    harness = Harness([_result()], tools=_observe_toolset(audit))
+    await harness.runtime.run_turn(WAKE, None)
+    check = harness.clients[0].options.can_use_tool
+    assert check is not None
+    decision = await check(tool, arguments, ToolPermissionContext())
+    assert isinstance(decision, PermissionResultDeny)
+    assert decision.message == f"denied: {tool} is not available to this agent"
+    [event] = audit.events
+    assert (event.agent_id, event.tool, event.outcome) == (OMNI, tool, AuditOutcome.DENIED)
+    allowed = await check("Read", {"file_path": str(WORKDIR / "a.txt")}, ToolPermissionContext())
+    assert isinstance(allowed, PermissionResultAllow)
+
+
+async def test_runtime_max_turns_is_configurable() -> None:
+    """The per-turn circuit breaker reaches the SDK options."""
+    harness = Harness([_result()])
+    harness.runtime = AgentSdkRuntime(
+        CONFIG,
+        StaticCredentialProvider(CONFIG.auth_mode, Secret(TOKEN)),
+        harness.store,
+        harness.profile,
+        workdir=lambda _: WORKDIR,
+        client_factory=harness.client,
+        environ={},
+        max_turns=7,
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    assert harness.clients[0].options.max_turns == 7
+
+
+PARENT_ENV = {
+    "PATH": "/usr/bin",
+    "HOME": "/home/omni",
+    "LANG": "en_US.UTF-8",
+    "TERM": "xterm",
+    "TMPDIR": "/var/folders/omni",
+    "STANDUPLESS_API_TOKEN": "tracker-secret",
+    "GH_TOKEN": "gh-secret",
+    "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
+    "AWS_SECRET_ACCESS_KEY": "aws-secret",
+    "AWS_PROFILE": "operator",
+    "ANTHROPIC_API_KEY": "stale",
+    "CLAUDE_CODE_ENTRYPOINT": "cli",
+}
+
+
+async def test_child_environment_holds_only_allowlisted_variables() -> None:
+    """The CLI child sees no inherited variable outside the allowlist, tracker token included."""
+    harness = Harness([_result()], environ=PARENT_ENV)
+    await harness.runtime.run_turn(WAKE, None)
+    env = harness.clients[0].options.env
+    visible = {name for name, value in env.items() if value}
+    assert visible <= ENV_ALLOWLIST | {
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    }
+    assert {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"} <= visible
+    for name in ("STANDUPLESS_API_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_PROFILE"):
+        assert env[name] == ""
+    assert "CLAUDE_CODE_ENTRYPOINT" not in env
+    secrets = {"tracker-secret", "gh-secret", "AKIAEXAMPLE", "aws-secret", "operator"}
+    assert secrets.isdisjoint(env.values())
+
+
+def test_bedrock_environment_keeps_the_aws_chain() -> None:
+    """Under Bedrock the AWS credential chain passes through, and nothing else new does."""
+    config = RuntimeConfig(
+        model="claude-opus-5-5", auth_mode=AuthMode.BEDROCK, aws_region="us-east-1"
+    )
+    env = sdk_environment(config.sdk_env(None), PARENT_ENV)
+    assert env["AWS_PROFILE"] == "operator"
+    assert env["AWS_ACCESS_KEY_ID"] == "AKIAEXAMPLE"
+    assert env["STANDUPLESS_API_TOKEN"] == ""
+    assert env["GH_TOKEN"] == ""
+    assert env["ANTHROPIC_API_KEY"] == ""

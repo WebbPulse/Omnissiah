@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import os
 import shutil
 from dataclasses import dataclass
@@ -330,6 +331,23 @@ class GitWorkspace:
             GitCommandError: If git fails, such as when the worktree does not exist.
         """
         return await self._run(("rev-parse", "HEAD"), cwd=worktree)
+
+    async def snapshot(self, worktree: Path, message: str) -> str:
+        """Commit a worktree's uncommitted changes, if any, and read its HEAD.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message, used only if there is something to commit.
+
+        Returns:
+            The SHA of the worktree's HEAD afterward.
+
+        Raises:
+            GitCommandError: If git fails, such as when the worktree does not exist.
+        """
+        with contextlib.suppress(NothingToCommitError):
+            return await self.commit(worktree, message)
+        return await self.head(worktree)
 
     async def changed_paths(self, worktree: Path, base: str | None = None) -> Sequence[str]:
         """List the files a worktree's HEAD changes since it forked from a base branch.

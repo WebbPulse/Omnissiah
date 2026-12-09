@@ -19,13 +19,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
 
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ClaudeSDKError,
+    PermissionResultAllow,
+    PermissionResultDeny,
     RateLimitEvent,
     ResultMessage,
     project_key_for_directory,
@@ -42,19 +45,22 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.sessions import agent_workdir
 from omnissiah.core.turn import render_wake
-from omnissiah.tools import SERVER_NAME
+from omnissiah.tools import SERVER_NAME, BuiltinGuard, no_builtins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import PurePath
 
     from claude_agent_sdk import (
+        CanUseTool,
         ContextUsageResponse,
         Message,
+        PermissionResult,
         SessionKey,
         SessionListSubkeysKey,
         SessionStoreEntry,
         SessionStoreListEntry,
+        ToolPermissionContext,
     )
 
     from omnissiah.core.interfaces import CredentialProvider, SessionStore
@@ -67,6 +73,52 @@ AUTH_ERRORS = frozenset({"authentication_failed", "billing_error"})
 AUTH_STATUSES = frozenset({401, 403})
 RATE_LIMIT_STATUS = 429
 AGENT_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+DEFAULT_MAX_TURNS = 100
+ENV_ALLOWLIST = frozenset(
+    {
+        "HOME",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "NODE_EXTRA_CA_CERTS",
+        "NO_PROXY",
+        "PATH",
+        "SSL_CERT_FILE",
+        "TERM",
+        "TMPDIR",
+    }
+)
+BEDROCK_FLAG = "CLAUDE_CODE_USE_BEDROCK"
+BEDROCK_ENV = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_CONFIG_FILE",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_ROLE_ARN",
+        "AWS_ROLE_SESSION_NAME",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    }
+)
+SDK_MANAGED_ENV = frozenset(
+    {
+        "CLAUDECODE",
+        "CLAUDE_AGENT_SDK_CLIENT_APP",
+        "CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP",
+        "CLAUDE_AGENT_SDK_VERSION",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+    }
+)
 
 
 class SdkClient(Protocol):
@@ -123,11 +175,13 @@ def default_client(options: ClaudeAgentOptions) -> SdkClient:
 
 
 def sdk_environment(env: SdkEnv, inherited: Mapping[str, str]) -> dict[str, str]:
-    """Build the `env` option for the SDK.
+    """Build the `env` option for the SDK from an allowlist of inherited variables.
 
-    The SDK lays its `env` option over the process environment and cannot remove an
-    inherited variable, so each conflicting auth variable the process has is overridden
-    with an empty value, which the CLI treats as unset.
+    The CLI child, and any tool it runs, sees only `ENV_ALLOWLIST`, the AWS credential
+    chain under Bedrock, and what the configuration sets. The SDK lays its `env` option
+    over the process environment and cannot remove an inherited variable, so every other
+    inherited variable, such as the tracker token, is overridden with an empty value,
+    which the CLI treats as unset. Variables the SDK manages itself are left to it.
 
     Args:
         env: The environment the configuration asks for.
@@ -136,8 +190,78 @@ def sdk_environment(env: SdkEnv, inherited: Mapping[str, str]) -> dict[str, str]
     Returns:
         The plaintext environment. Never log it.
     """
-    blanked = dict.fromkeys(env.unset & inherited.keys(), "")
-    return blanked | env.materialize(inherited)
+    allowed = ENV_ALLOWLIST | (BEDROCK_ENV if BEDROCK_FLAG in env.public else frozenset[str]())
+    kept = {name: value for name, value in inherited.items() if name in allowed}
+    blanked = dict.fromkeys(inherited.keys() - allowed - SDK_MANAGED_ENV, "")
+    return blanked | env.materialize(kept)
+
+
+async def query_environment(
+    config: RuntimeConfig, credentials: CredentialProvider, inherited: Mapping[str, str]
+) -> dict[str, str]:
+    """Resolve the credential and build the `env` option for one SDK client.
+
+    Args:
+        config: The auth mode and autocompact window.
+        credentials: Resolves the OAuth token or API key.
+        inherited: The environment the SDK will inherit, normally `os.environ`.
+
+    Returns:
+        The plaintext environment, with the CLI's auto-memory off so durable facts go to
+        the tracker rather than memory files. Never log it.
+    """
+    credential = await credentials.resolve()
+    return sdk_environment(config.sdk_env(credential), inherited) | AGENT_ENV
+
+
+def permission_check(guard: BuiltinGuard) -> CanUseTool:
+    """Adapt a built-in tool guard to the SDK's `can_use_tool` callback.
+
+    Args:
+        guard: The guard that decides and audits each call.
+
+    Returns:
+        A callback that allows what the guard allows and denies the rest with its reason.
+    """
+
+    async def can_use_tool(
+        tool: str, arguments: dict[str, Any], _context: ToolPermissionContext
+    ) -> PermissionResult:
+        """Decide one tool call the CLI asks about.
+
+        Args:
+            tool: The tool's name.
+            arguments: The call's input.
+            _context: The CLI's suggestions, unused.
+
+        Returns:
+            Allow, or deny with the reason.
+        """
+        reason = await guard.check(tool, arguments)
+        if reason is None:
+            return PermissionResultAllow()
+        return PermissionResultDeny(message=f"denied: {reason}")
+
+    return can_use_tool
+
+
+def guarded_options(guard: BuiltinGuard, max_turns: int | None) -> dict[str, Any]:
+    """Build the `ClaudeAgentOptions` fields that pin an agent's built-in tools.
+
+    Args:
+        guard: The guard over the agent's built-in tools.
+        max_turns: The most agentic turns per query, as a circuit breaker.
+
+    Returns:
+        `tools`, `disallowed_tools`, `can_use_tool`, `permission_mode` and `max_turns`.
+    """
+    return {
+        "tools": list(guard.policy.tools),
+        "disallowed_tools": list(guard.policy.disallowed),
+        "can_use_tool": permission_check(guard),
+        "permission_mode": "default",
+        "max_turns": max_turns,
+    }
 
 
 class _MirroredSessionStore(SdkSessionStore):
@@ -328,6 +452,7 @@ class AgentSdkRuntime:
         client_factory: ClientFactory = default_client,
         environ: Mapping[str, str] | None = None,
         tools: ToolsetFactory | None = None,
+        max_turns: int | None = DEFAULT_MAX_TURNS,
     ) -> None:
         """Create the runtime.
 
@@ -341,6 +466,7 @@ class AgentSdkRuntime:
             environ: The environment the SDK inherits. Defaults to `os.environ`.
             tools: Builds the toolset for each turn of an SME, or None to run turns
                 without Omnissiah's tools.
+            max_turns: The most agentic turns in one SME turn, or None for no limit.
         """
         self._config = config
         self._credentials = credentials
@@ -350,6 +476,7 @@ class AgentSdkRuntime:
         self._client_factory = client_factory
         self._environ = os.environ if environ is None else environ
         self._tools = tools
+        self._max_turns = max_turns
 
     def project_key(self, agent_id: AgentId) -> str:
         """Name the store scope an agent's sessions live under.
@@ -369,12 +496,9 @@ class AgentSdkRuntime:
         """Resolve the credential and build the SDK environment.
 
         Returns:
-            The plaintext environment for one query, with the CLI's auto-memory off so
-            durable facts go to the tracker rather than memory files.
+            The plaintext environment for one query.
         """
-        credential = await self._credentials.resolve()
-        env = sdk_environment(self._config.sdk_env(credential), self._environ)
-        return env | AGENT_ENV
+        return await query_environment(self._config, self._credentials, self._environ)
 
     async def preflight(self) -> RuntimeStatus:
         """Start the CLI with the configured environment and read its context window.
@@ -416,6 +540,11 @@ class AgentSdkRuntime:
         profile = await self._profiles(agent_id)
         workdir = str(self._workdir(agent_id))
         toolset = None if self._tools is None else await self._tools(agent_id)
+        guard = (
+            BuiltinGuard(no_builtins(Path(workdir)), agent_id, None)
+            if toolset is None
+            else toolset.builtin_guard(Path(workdir))
+        )
         options = ClaudeAgentOptions(
             model=profile.model,
             system_prompt=profile.system_prompt,
@@ -427,6 +556,7 @@ class AgentSdkRuntime:
             setting_sources=[],
             mcp_servers={} if toolset is None else {SERVER_NAME: toolset.server()},
             allowed_tools=[] if toolset is None else toolset.allowed_tools,
+            **guarded_options(guard, self._max_turns),
         )
         state = _TurnState()
         client = self._client_factory(options)

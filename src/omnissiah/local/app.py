@@ -8,6 +8,8 @@ Everything lives in the data directory:
 
 - `registry.sqlite3`, `lock_queue.sqlite3` and `sessions/`: the registry, the queue of
   pending wakes and the mirrored session transcripts.
+- `traffic.sqlite3`: each SME's traffic-shaping state, so debounce and the hourly wake
+  cap hold across restarts.
 - `cursors/`: each poller's cursor.
 - `work/<agent_id>/`: each SME's working directory, which names its session scope.
 - `logs/omnissiah.jsonl`: the structured log, tool audit events included.
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -44,7 +47,13 @@ from omnissiah.adapters.linear import (
     LinearTracker,
     linear_poll_loop,
 )
-from omnissiah.adapters.polling import CursorFile, PollLoop, lock_queue_sink
+from omnissiah.adapters.polling import (
+    CursorFile,
+    PollLoop,
+    lock_queue_sink,
+    shaped_sink,
+    system_clock,
+)
 from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
@@ -53,6 +62,12 @@ from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
 from omnissiah.core.rewake import schedule_rewake
+from omnissiah.core.traffic import (
+    ShapedLockQueue,
+    TrafficPolicy,
+    TrafficShaper,
+    combined_policy,
+)
 from omnissiah.core.turn import registry_profiles
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import (
@@ -67,10 +82,11 @@ from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import Poller, Supervisor
+from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.tools import SmeToolset, ToolContext
-from omnissiah.verification.runner import SubprocessVerifier
+from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -89,10 +105,12 @@ if TYPE_CHECKING:
     from omnissiah.core.models import Actor, AgentId, AuditEvent, Issue, SessionRef, Wake
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
+    from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import Keychain, LocalConfig
     from omnissiah.local.supervisor import SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
+    from omnissiah.verification import Sandbox
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("omnissiah.audit")
@@ -115,6 +133,30 @@ def log_path(data_dir: Path) -> Path:
         The JSON-lines log file.
     """
     return data_dir / LOG_FILE
+
+
+def check_sandbox(
+    config: LocalConfig, environ: Mapping[str, str], system: str | None = None
+) -> Sandbox:
+    """Choose the sandbox that confines verification checks in local mode.
+
+    Besides the usual credential stores under HOME, checks may never read the GitHub
+    App private key file or the data directory, which holds sessions, logs and state.
+
+    Args:
+        config: The local-mode configuration.
+        environ: The operator's environment.
+        system: The operating system name, as `platform.system()` reports it. Defaults
+            to this host's.
+
+    Returns:
+        This host's sandbox under that policy.
+    """
+    denied = [config.data_dir]
+    if config.github is not None:
+        denied.append(config.github.private_key_file)
+    policy = SandboxPolicy.from_environment(environ, denied_paths=denied)
+    return default_sandbox(policy, system)
 
 
 def local_workdir(data_dir: Path) -> WorkdirResolver:
@@ -652,6 +694,47 @@ def tracker_open_work(tracker: Tracker, registry: RegistryStore) -> OpenWork:
     return open_work
 
 
+def traffic_policies(
+    tracker: Tracker, registry: RegistryStore, manifest: Manifest
+) -> PolicyResolver:
+    """Resolve each SME's traffic policy from the manifest scopes it serves.
+
+    An SME serving several scopes gets the strictest of their policies, and one serving
+    none gets the default. Omnissiah's own tracker actor is always one of its own
+    actors, so its comments and edits never wake an SME. The GitHub poller already drops
+    changes the App made, by its slug.
+
+    Args:
+        tracker: The tracker, asked once for the actor Omnissiah acts as.
+        registry: The SME registry, read afresh at every wake.
+        manifest: The scope manifest.
+
+    Returns:
+        The resolver.
+    """
+    known = {scope.id: scope for scope in manifest.scopes}
+    own: list[frozenset[str]] = []
+
+    async def resolve(agent_id: AgentId) -> TrafficPolicy:
+        """Resolve one SME's policy.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            Its policy, with Omnissiah's own tracker actor among its own actors.
+        """
+        if not own:
+            own.append(frozenset({(await tracker.whoami()).actor_id}))
+        smes = {sme.agent_id: sme for sme in await registry.list_smes()}
+        sme = smes.get(agent_id)
+        scope_ids = sme.scope_ids if sme is not None else ()
+        policy = combined_policy(known[i].traffic for i in scope_ids if i in known)
+        return replace(policy, own_actor_ids=policy.own_actor_ids | own[0])
+
+    return resolve
+
+
 @dataclass(frozen=True, slots=True)
 class PollerInputs:
     """What `build_pollers` wires the configured pollers to.
@@ -660,10 +743,12 @@ class PollerInputs:
         config: The local configuration.
         manifest: The scope manifest.
         registry: The SME registry, read for routing scopes.
-        queue: The queue events are delivered to.
+        queue: The queue events are delivered to, unshaped when `shaper` is None.
         tracker_credentials: The tracker token's provider.
         linear: The Linear client, when the tracker is Linear.
         http: The HTTP client for GitHub.
+        shaper: Shapes each SME's wakes onto the queue, or None to enqueue them as they
+            come.
     """
 
     config: LocalConfig
@@ -673,6 +758,7 @@ class PollerInputs:
     tracker_credentials: CredentialProvider
     linear: LinearClient | None
     http: httpx.AsyncClient
+    shaper: TrafficShaper | None = None
 
 
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
@@ -683,15 +769,15 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         stack: Closes each poller's connections when `up` exits.
 
     Returns:
-        The pollers, each delivering its events to the queue.
+        The pollers, each delivering its events to the queue through the shaper.
     """
     config = inputs.config
     cursors = config.data_dir / "cursors"
-    sink = lock_queue_sink(inputs.queue)
+    sink = lock_queue_sink(inputs.queue) if inputs.shaper is None else shaped_sink(inputs.shaper)
     scopes = registry_scopes(inputs.registry)
     pollers: list[Poller] = []
     if inputs.linear is not None:
-        source = LinearEventSource(inputs.linear, await scopes())
+        source = LinearEventSource(inputs.linear, scopes)
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
@@ -853,11 +939,16 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     stack.callback(store.close)
     queue = SqliteLockQueue(config.data_dir)
     stack.callback(queue.close)
+    traffic = SqliteTrafficStore(config.data_dir)
+    stack.callback(traffic.close)
     sessions = LocalSessionStore(config.data_dir)
     tracker, linear = await inputs.tracker_opener(config, inputs.tracker_token, stack)
+    shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
     await sync_and_log(tracker, store, manifest)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
-    verifier = SubprocessVerifier(redactor=inputs.redactor)
+    verifier = SubprocessVerifier(
+        redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
+    )
     tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier)
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
@@ -871,13 +962,15 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         )
     )
     http = await stack.enter_async_context(httpx.AsyncClient())
-    poller_inputs = PollerInputs(config, manifest, store, queue, inputs.tracker_token, linear, http)
+    poller_inputs = PollerInputs(
+        config, manifest, store, queue, inputs.tracker_token, linear, http, shaper
+    )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
         *await build_pollers(poller_inputs, stack),
     ]
     return Supervisor(
-        queue=queue,
+        queue=ShapedLockQueue(queue, shaper),
         registry=store,
         sessions=sessions,
         runtime=FollowUpRuntime(inner, tools, queue),

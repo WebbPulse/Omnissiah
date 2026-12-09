@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import itertools
 from dataclasses import dataclass, replace
@@ -25,6 +26,7 @@ from omnissiah.core import (
     Status,
     StatusCategory,
     TrackerCapability,
+    TrafficState,
     TurnOutcome,
     TurnResult,
     merge_wakes,
@@ -32,6 +34,7 @@ from omnissiah.core import (
     unseen_entries,
 )
 from omnissiah.core.registry import merge_change, with_status, with_wake
+from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.core.worktrees import WorktreeEntry
 
@@ -71,6 +74,8 @@ if TYPE_CHECKING:
         TrackerInitiative,
         TrackerProject,
     )
+    from omnissiah.core.subagents import SubagentSpec
+    from omnissiah.core.worktrees import Worktree
     from omnissiah.tools import ReviewVerdict
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
@@ -1271,3 +1276,186 @@ class ScriptedVerifier:
                 )
             )
         return VerificationRecord(sha=sha, evidence=tuple(evidence))
+
+
+class InMemoryTrafficStore:
+    """A traffic store held in a dictionary."""
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.states: dict[AgentId, TrafficState] = {}
+
+    async def load(self, agent_id: AgentId) -> TrafficState:
+        """Read an agent's state.
+
+        Args:
+            agent_id: The agent.
+
+        Returns:
+            The stored state, or a fresh one.
+        """
+        return self.states.get(agent_id, TrafficState())
+
+    async def save(self, agent_id: AgentId, state: TrafficState) -> None:
+        """Store an agent's state.
+
+        Args:
+            agent_id: The agent.
+            state: The state.
+        """
+        self.states[agent_id] = state
+
+
+type ScriptedReply = SubagentReply | Exception
+
+
+class ScriptedSubagentSession:
+    """A subagent session that answers from a script, optionally one wait at a time.
+
+    Attributes:
+        name: The subagent's name.
+        messages: Every message it was sent, the prompt first.
+        replies: The replies still to give, in order. An exception is raised instead.
+        stopped: Whether it was stopped.
+        waits: How many waits have returned or raised.
+    """
+
+    def __init__(self, name: str, replies: Sequence[ScriptedReply], *, hold: bool) -> None:
+        """Create a session.
+
+        Args:
+            name: The subagent's name.
+            replies: The replies to give, in order. Once they run out, it answers
+                `done: <last message>`.
+            hold: Whether each wait blocks until `proceed` lets it through.
+        """
+        self.name = name
+        self.messages: list[str] = []
+        self.replies = list(replies)
+        self.stopped = False
+        self.waits = 0
+        self._hold = hold
+        self._turn = asyncio.Event()
+        if not hold:
+            self._turn.set()
+
+    def proceed(self) -> None:
+        """Let the next held wait return."""
+        self._turn.set()
+
+    async def send(self, message: str) -> None:
+        """Record a message.
+
+        Args:
+            message: The message text.
+        """
+        self.messages.append(message)
+
+    async def wait(self) -> SubagentReply:
+        """Answer with the next scripted reply, once allowed to.
+
+        Returns:
+            The reply.
+
+        Raises:
+            Exception: A scripted exception in place of a reply.
+        """
+        await self._turn.wait()
+        if self._hold:
+            self._turn.clear()
+        self.waits += 1
+        reply = self.replies.pop(0) if self.replies else SubagentReply(f"done: {self.messages[-1]}")
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    async def stop(self) -> None:
+        """Record the stop."""
+        self.stopped = True
+
+
+class ScriptedSubagentLauncher:
+    """A launcher whose subagents answer from scripts, tracking how many run at once.
+
+    Attributes:
+        sessions: Each launched subagent's session, by name.
+        launched: Each launch's spec and worktree, in order.
+        peak: The most subagents that were running at once.
+    """
+
+    def __init__(
+        self,
+        replies: Mapping[str, Sequence[ScriptedReply]] | None = None,
+        *,
+        hold: bool = False,
+        failures: Mapping[str, Exception] | None = None,
+    ) -> None:
+        """Create a launcher.
+
+        Args:
+            replies: The replies each subagent gives, by name.
+            hold: Whether each subagent's waits block until its session proceeds.
+            failures: The exception launching a subagent raises, by name.
+        """
+        self.replies = dict(replies or {})
+        self.hold = hold
+        self.failures = dict(failures or {})
+        self.sessions: dict[str, ScriptedSubagentSession] = {}
+        self.launched: list[tuple[SubagentSpec, Worktree]] = []
+        self.peak = 0
+
+    @property
+    def running(self) -> int:
+        """How many launched subagents have not been stopped."""
+        return sum(not session.stopped for session in self.sessions.values())
+
+    async def launch(self, spec: SubagentSpec, worktree: Worktree) -> ScriptedSubagentSession:
+        """Start a scripted subagent and send it its prompt.
+
+        Args:
+            spec: Its task.
+            worktree: Its worktree.
+
+        Returns:
+            Its session.
+
+        Raises:
+            Exception: The scripted launch failure for its name.
+        """
+        if spec.name in self.failures:
+            raise self.failures[spec.name]
+        session = ScriptedSubagentSession(
+            spec.name, self.replies.get(spec.name, ()), hold=self.hold
+        )
+        await session.send(spec.prompt)
+        self.sessions[spec.name] = session
+        self.launched.append((spec, worktree))
+        self.peak = max(self.peak, self.running)
+        return session
+
+
+class StaticSnapshots:
+    """Worktree snapshots over a dictionary of worktree commits.
+
+    Attributes:
+        shas: Each worktree's commit. Unlisted worktrees are at `BASE_SHA`.
+        messages: Each snapshot's worktree and commit message, in order.
+    """
+
+    def __init__(self) -> None:
+        """Start with every worktree at `BASE_SHA`."""
+        self.shas: dict[Path, str] = {}
+        self.messages: list[tuple[Path, str]] = []
+
+    async def snapshot(self, worktree: Path, message: str) -> str:
+        """Record a snapshot and report the worktree's commit.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message.
+
+        Returns:
+            Its commit.
+        """
+        self.messages.append((worktree, message))
+        return self.shas.get(worktree, BASE_SHA)
