@@ -12,12 +12,15 @@ from omnissiah.tools.ownership import (
     caller_scopes,
     ownership,
     parse_record,
+    signers,
 )
 from tests.fakes import EPOCH
 
 REPO = "WebbPulse/omnissiah"
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HEAD = "a" * 40
+OMNI = "project-OMNI"
+ADAPT = "project-ADAPT"
 MANIFEST = parse_manifest(
     """
 version: 1
@@ -78,7 +81,7 @@ def test_a_more_specific_glob_takes_a_path_from_the_caller() -> None:
 
 def test_a_record_round_trips_through_a_review_body() -> None:
     """The marker `render` writes is what `parse_record` reads back."""
-    record = SignoffRecord(scopes=("core",), sha=HEAD, approve=True)
+    record = SignoffRecord(scopes=("core",), sha=HEAD, approve=True, agent=OMNI)
     assert parse_record(f"Looks good.\n\n{record.render()}") == record
 
 
@@ -87,10 +90,12 @@ def test_a_record_round_trips_through_a_review_body() -> None:
     [
         "no record here",
         "<!-- omnissiah:signoff not json -->",
-        '<!-- omnissiah:signoff {"approve": "yes", "scopes": ["core"], "sha": "a"} -->',
-        '<!-- omnissiah:signoff {"approve": true, "scopes": [1], "sha": "a"} -->',
+        '<!-- omnissiah:signoff {"agent": "a", "approve": "yes", "scopes": ["c"], "sha": "a"} -->',
+        '<!-- omnissiah:signoff {"agent": "a", "approve": true, "scopes": [1], "sha": "a"} -->',
+        '<!-- omnissiah:signoff {"approve": true, "scopes": ["core"], "sha": "a"} -->',
+        '<!-- omnissiah:signoff {"agent": 7, "approve": true, "scopes": ["core"], "sha": "a"} -->',
         '<!-- omnissiah:signoff ["core"] -->',
-        'inline <!-- omnissiah:signoff {"approve": true, "scopes": [], "sha": "a"} -->',
+        'in <!-- omnissiah:signoff {"agent": "a", "approve": true, "scopes": [], "sha": "a"} -->',
     ],
 )
 def test_malformed_records_are_ignored(body: str) -> None:
@@ -100,16 +105,39 @@ def test_malformed_records_are_ignored(body: str) -> None:
 
 def test_approvals_count_only_own_records_at_the_head() -> None:
     """Records by another identity, at another commit or since withdrawn do not count."""
-    approve = SignoffRecord(("core",), HEAD, approve=True).render()
-    withdraw = SignoffRecord(("adapters",), HEAD, approve=False).render()
-    stale = SignoffRecord(("core-tests",), "b" * 40, approve=True).render()
-    other = SignoffRecord(("adapters",), HEAD, approve=True).render()
+    approve = SignoffRecord(("core",), HEAD, approve=True, agent=OMNI).render()
+    withdraw = SignoffRecord(("adapters",), HEAD, approve=False, agent=ADAPT).render()
+    stale = SignoffRecord(("core-tests",), "b" * 40, approve=True, agent=OMNI).render()
+    other = SignoffRecord(("adapters",), HEAD, approve=True, agent=ADAPT).render()
+    moved = SignoffRecord(("core-tests",), HEAD, approve=True, agent=OMNI).render()
+    person = SignoffRecord(("x",), HEAD, approve=True, agent=OMNI).render()
     reviews = [
         _review(approve),
         _review(other),
         _review(withdraw),
         _review(stale),
-        _review(SignoffRecord(("core-tests",), HEAD, approve=True).render(), sha="b" * 40),
-        _review(SignoffRecord(("x",), HEAD, approve=True).render(), author=Actor("u", "tyler")),
+        _review(moved, sha="b" * 40),
+        _review(person, author=Actor("u", "tyler")),
     ]
-    assert approvals(reviews, BOT, HEAD) == {"core"}
+    assert approvals(reviews, BOT, HEAD, MANIFEST) == {"core"}
+
+
+def test_a_record_counts_only_for_scopes_its_sme_speaks_for() -> None:
+    """One SME naming another's scope, or a scope the manifest lacks, signs nothing."""
+    forged = SignoffRecord(("adapters", "core", "ghost"), HEAD, approve=True, agent=OMNI)
+    assert approvals([_review(forged.render())], BOT, HEAD, MANIFEST) == {"core"}
+
+
+def test_a_forged_withdrawal_does_not_cancel_a_signoff() -> None:
+    """Another SME cannot withdraw a scope's sign-off by naming that scope."""
+    given = SignoffRecord(("adapters",), HEAD, approve=True, agent=ADAPT).render()
+    withdrawn = SignoffRecord(("adapters",), HEAD, approve=False, agent=OMNI).render()
+    assert approvals([_review(given), _review(withdrawn)], BOT, HEAD, MANIFEST) == {"adapters"}
+
+
+def test_signers_group_scopes_by_their_sme() -> None:
+    """Scopes that report to the same tracker project are asked of one SME."""
+    assert signers(MANIFEST, {"core-tests", "adapters", "core"}) == {
+        AgentId(ADAPT): ("adapters",),
+        AgentId(OMNI): ("core", "core-tests"),
+    }

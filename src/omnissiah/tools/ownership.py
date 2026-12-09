@@ -6,9 +6,11 @@ changed path must sign the change off before it merges.
 
 Every SME's reviews carry the same forge identity, so a review's author cannot tell one
 scope's sign-off from another's. Instead `sign_off` writes a `SignoffRecord` into the
-review body as a marker line, naming the signing scopes, the verdict and the commit. The
-tool layer refuses any model-written forge text that contains the marker, so only
-`sign_off` can write one, and a merge reads sign-offs only from these records.
+review body as a marker line, naming the signing SME, its scopes, the verdict and the
+commit. The tool layer refuses any model-written forge text that contains the marker, so
+only `sign_off` can write one, and a merge reads sign-offs only from these records. A
+record counts for a scope only when the SME it names is the one the manifest gives that
+scope, so neither another SME nor a person can sign for it.
 """
 
 from __future__ import annotations
@@ -56,11 +58,13 @@ class SignoffRecord:
         scopes: The ids of the scopes that signed.
         sha: The pull request head the verdict is for.
         approve: True for a sign-off, False for a change request.
+        agent: The SME that signed.
     """
 
     scopes: tuple[str, ...]
     sha: str
     approve: bool
+    agent: str
 
     def render(self) -> str:
         """Render the record as the marker line that ends a review body.
@@ -69,7 +73,12 @@ class SignoffRecord:
             An HTML comment holding the record as JSON.
         """
         payload = json.dumps(
-            {"approve": self.approve, "scopes": list(self.scopes), "sha": self.sha},
+            {
+                "agent": self.agent,
+                "approve": self.approve,
+                "scopes": list(self.scopes),
+                "sha": self.sha,
+            },
             sort_keys=True,
         )
         return f"<!-- {SIGNOFF_TAG} {payload} -->"
@@ -161,27 +170,34 @@ def _record(payload: object) -> SignoffRecord | None:
         return None
     fields = cast("dict[str, object]", payload)
     approve, scopes, sha = fields.get("approve"), fields.get("scopes"), fields.get("sha")
+    agent = fields.get("agent")
     if not isinstance(approve, bool) or not isinstance(sha, str) or not isinstance(scopes, list):
+        return None
+    if not isinstance(agent, str):
         return None
     ids: list[str] = []
     for scope in cast("list[object]", scopes):
         if not isinstance(scope, str):
             return None
         ids.append(scope)
-    return SignoffRecord(scopes=tuple(ids), sha=sha, approve=approve)
+    return SignoffRecord(scopes=tuple(ids), sha=sha, approve=approve, agent=agent)
 
 
-def approvals(reviews: Sequence[Review], identity: Actor, sha: str) -> frozenset[str]:
+def approvals(
+    reviews: Sequence[Review], identity: Actor, sha: str, manifest: Manifest
+) -> frozenset[str]:
     """Find the scopes whose latest verdict at a commit is a sign-off.
 
     Only reviews by the tool layer's own forge identity count, and only records for `sha`
     on reviews GitHub tied to `sha`, so a sign-off on an older head does not carry over.
-    A later change request from a scope withdraws its earlier sign-off.
+    A record speaks for a scope only if the SME it names is that scope's SME in the
+    manifest. A later change request from a scope withdraws its earlier sign-off.
 
     Args:
         reviews: The pull request's reviews, oldest first.
         identity: Who the forge acts as.
         sha: The pull request's head.
+        manifest: The scope manifest, which says which SME speaks for each scope.
 
     Returns:
         The ids of the scopes that signed off `sha` and have not since withdrawn.
@@ -194,5 +210,40 @@ def approvals(reviews: Sequence[Review], identity: Actor, sha: str) -> frozenset
         if record is None or record.sha != sha:
             continue
         for scope in record.scopes:
-            verdicts[scope] = record.approve
+            if _speaks_for(manifest, record.agent, scope):
+                verdicts[scope] = record.approve
     return frozenset(scope for scope, approved in verdicts.items() if approved)
+
+
+def _speaks_for(manifest: Manifest, agent: str, scope_id: str) -> bool:
+    """Tell whether an SME is the one a scope's sign-off must come from.
+
+    Args:
+        manifest: The scope manifest.
+        agent: The SME a record names.
+        scope_id: The scope the record signs for.
+
+    Returns:
+        True if the manifest has the scope and `agent` is its SME.
+    """
+    try:
+        scope = manifest.scope(scope_id)
+    except KeyError:
+        return False
+    return sme_id(scope.tracker) == agent
+
+
+def signers(manifest: Manifest, scope_ids: Iterable[str]) -> dict[AgentId, tuple[str, ...]]:
+    """Group the scopes whose sign-off a change needs by the SME that gives it.
+
+    Args:
+        manifest: The scope manifest.
+        scope_ids: The scopes, by id.
+
+    Returns:
+        Each SME's scopes among `scope_ids`, sorted, keyed by SME in order of first scope.
+    """
+    grouped: dict[AgentId, list[str]] = {}
+    for scope_id in sorted(scope_ids):
+        grouped.setdefault(sme_id(manifest.scope(scope_id).tracker), []).append(scope_id)
+    return {agent: tuple(ids) for agent, ids in grouped.items()}
