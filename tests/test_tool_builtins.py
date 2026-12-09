@@ -39,12 +39,20 @@ BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
 TOP_LEVEL_COMMA = re.compile(r"\\.|\[[!^]?\]?[^\]]*\]|[{},]")
 
 
-def _context(autonomy: Autonomy, worktrees: Path) -> ToolContext:
+def _context(
+    autonomy: Autonomy,
+    worktrees: Path,
+    agent_id: AgentId = SME,
+    *,
+    code_tools: bool | None = None,
+) -> ToolContext:
     """Build an SME's tool context with one repository.
 
     Args:
         autonomy: The SME's autonomy.
         worktrees: The repository's worktree root.
+        agent_id: The SME.
+        code_tools: Whether the SME writes code, or None for its kind's default.
 
     Returns:
         The context.
@@ -54,11 +62,12 @@ def _context(autonomy: Autonomy, worktrees: Path) -> ToolContext:
         forge=forge, identity=BOT, workspace=InMemoryWorkspace(forge), worktrees=worktrees
     )
     return ToolContext(
-        agent_id=SME,
+        agent_id=agent_id,
         autonomy=autonomy,
         tracker=InMemoryTracker(BOT),
         manifest=Manifest(version=1, scopes=()),
         repos={"WebbPulse/omnissiah": access},
+        code_tools=code_tools,
     )
 
 
@@ -104,6 +113,27 @@ def test_sme_that_pushes_edits_only_inside_its_worktrees(
     assert policy.refusal("Edit", {"file_path": str(worktrees / "b" / "x.py")}) is None
     assert policy.refusal("Write", {"file_path": str(workdir / "notes.md")}) is not None
     assert policy.refusal("Write", {"file_path": "/etc/hosts"}) is not None
+
+
+@pytest.mark.parametrize("autonomy", [Autonomy.PROPOSE, Autonomy.ACT])
+def test_initiative_sme_reads_but_never_edits_by_default(
+    autonomy: Autonomy, dirs: tuple[Path, Path]
+) -> None:
+    """An initiative SME coordinates, so even at propose or act it only reads files."""
+    workdir, worktrees = dirs
+    context = _context(autonomy, worktrees, AgentId("initiative-PLAT"))
+    policy = sme_policy(context, workdir, tool_name(""))
+    assert policy.tools == ("Read", "Glob", "Grep")
+    assert policy.write_roots == ()
+    assert policy.refusal("Edit", {"file_path": str(worktrees / "b" / "x.py")}) is not None
+
+
+def test_initiative_sme_edits_when_given_code_tools(dirs: tuple[Path, Path]) -> None:
+    """Opting an initiative SME into code tools gives it the edit tools too."""
+    workdir, worktrees = dirs
+    context = _context(Autonomy.PROPOSE, worktrees, AgentId("initiative-PLAT"), code_tools=True)
+    policy = sme_policy(context, workdir, tool_name(""))
+    assert policy.tools == ("Read", "Glob", "Grep", "Edit", "Write")
 
 
 @pytest.mark.parametrize("tool", DANGEROUS)

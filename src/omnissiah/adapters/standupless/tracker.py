@@ -318,6 +318,28 @@ class StanduplessTracker:
         moved = await self._http.request("PATCH", path, json={"status_id": status_id}, missing=key)
         return await self.issue_from_wire(moved)
 
+    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
+        """Move an issue into another project its team is on.
+
+        Args:
+            key: The issue to move.
+            project_id: The project to move it into.
+
+        Returns:
+            The issue after the move.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses the move, such as for a project the
+                issue's team is not on.
+        """
+        raw = await self._read_issue(key)
+        path = f"{self._workspace_path}/issues/{quote(identifier(raw, 'id'), safe='')}"
+        moved = await self._http.request(
+            "PATCH", path, json={"project_id": project_id}, missing=key
+        )
+        return await self.issue_from_wire(moved)
+
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a URL to an issue unless the issue already carries it.
 

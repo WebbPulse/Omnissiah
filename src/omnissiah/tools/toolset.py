@@ -9,10 +9,16 @@ Each call is checked against the SME's autonomy first:
 - observe: read issues, comments, documents, pull requests, reviews and checks; comment on
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
-- propose: also move issues, attach links, create and push branches, spawn, message and
-  stop subagents, open pull requests, mark its own ready for review and request reviews.
+- propose: also move issues, route them to child projects, attach links, create and push
+  branches, spawn, message and stop subagents, open pull requests, mark its own ready for
+  review and request reviews.
 - act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
   describes.
+
+An initiative SME coordinates its project SMEs rather than writing code. It gets
+`route_issue`, which moves an issue between its child projects so the child project's SME
+owns it, and by default none of the tools in `CODE_TOOLS`; `ToolContext.code_tools`
+overrides that either way. A project SME gets every code tool and no `route_issue`.
 
 Pushing a branch, opening a pull request, marking one ready, signing one off and merging
 one are held to scope ownership, as `omnissiah.tools.ownership` describes. A push or pull
@@ -77,7 +83,7 @@ from typing import TYPE_CHECKING, Any, cast
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.events import event_key
-from omnissiah.core.manifest import Autonomy
+from omnissiah.core.manifest import Autonomy, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import (
     MERGEABLE_STATES,
     AuditEvent,
@@ -156,6 +162,21 @@ SHADOW_DETAIL_LIMIT = 4000
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
 
+CODE_TOOLS = frozenset(
+    {
+        "create_branch",
+        "push_branch",
+        "spawn_subagent",
+        "message_subagent",
+        "list_subagents",
+        "stop_subagent",
+        "open_pull_request",
+        "request_review",
+        "mark_ready_for_review",
+        "merge_pull_request",
+    }
+)
+COORDINATION_TOOLS = frozenset({"route_issue"})
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -691,8 +712,32 @@ class SmeToolset:
         await self._record(spec, AuditOutcome.DONE, arguments, detail)
         return _result(output)
 
+    def _offers(self, name: str) -> bool:
+        """Tell whether this SME gets a tool at all.
+
+        Args:
+            name: The tool's name.
+
+        Returns:
+            False for a code tool when the SME writes no code, and for a coordination
+            tool when the SME coordinates no projects; otherwise True.
+        """
+        if name in CODE_TOOLS:
+            return self._context.writes_code
+        if name in COORDINATION_TOOLS:
+            return self._context.coordinates
+        return True
+
     def _define(self) -> tuple[_Tool, ...]:
-        """List every tool.
+        """List the tools this SME gets.
+
+        Returns:
+            The tools, tracker first, then forge, sign-off and advice, then re-wakes.
+        """
+        return tuple(spec for spec in self._catalog() if self._offers(spec.name))
+
+    def _catalog(self) -> tuple[_Tool, ...]:
+        """List every tool any SME may get.
 
         Returns:
             The tools, tracker first, then forge, sign-off and advice, then re-wakes.
@@ -742,6 +787,24 @@ class SmeToolset:
                 ),
                 propose,
                 self._set_issue_status,
+            ),
+            _Tool(
+                "route_issue",
+                "Move an issue into another of your child projects so that project's SME "
+                "owns it, and post why on the issue. That SME is woken when the issue "
+                "enters its scope.",
+                _schema(
+                    {
+                        "issue": ISSUE,
+                        "project_id": _string("The child project to move it into"),
+                        "reason": _string("Why that project's SME should own it"),
+                    },
+                    "issue",
+                    "project_id",
+                    "reason",
+                ),
+                propose,
+                self._route_issue,
             ),
             _Tool(
                 "attach_link",
@@ -1136,6 +1199,38 @@ class SmeToolset:
             await self._issue_key(arguments), choice(arguments, "category", StatusCategory)
         )
         return render(issue)
+
+    async def _route_issue(self, arguments: Arguments) -> str:
+        """Move an issue to a child project and say why on the issue.
+
+        Args:
+            arguments: `issue`, `project_id` and `reason`.
+
+        Returns:
+            The moved issue, the posted note and the SME that now owns the issue.
+
+        Raises:
+            ToolDeniedError: If the issue or the project is outside the SME's tracker
+                scope, or the issue is already in the project.
+        """
+        issue = await self._issue(IssueKey(text(arguments, "issue")))
+        project_id = text(arguments, "project_id")
+        scope = self._context.issue_scope
+        if scope is None or project_id not in scope.project_ids:
+            msg = f"project {project_id} is not one of this SME's child projects"
+            raise ToolDeniedError(msg)
+        if issue.project_id == project_id:
+            msg = f"issue {issue.key} is already in project {project_id}"
+            raise ToolDeniedError(msg)
+        owner = sme_id(TrackerScope(TrackerScopeKind.PROJECT, project_id))
+        moved = await self._context.tracker.move_to_project(issue.key, project_id)
+        origin = f"project `{issue.project_id}`" if issue.project_id else "no project"
+        note = (
+            f"**Routed** by `{self._context.agent_id}` from {origin} to project "
+            f"`{project_id}`, owned by `{owner}`\n\n{text(arguments, 'reason')}"
+        )
+        comment = await self._context.tracker.comment(issue.key, note)
+        return render({"issue": moved, "comment": comment, "owner": owner})
 
     async def _attach_link(self, arguments: Arguments) -> str:
         """Attach a link to an issue.

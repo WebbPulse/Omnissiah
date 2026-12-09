@@ -212,6 +212,27 @@ class LinearTracker:
         )
         return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
+    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
+        """Move an issue into another project.
+
+        Args:
+            key: The issue to move.
+            project_id: The project's UUID.
+
+        Returns:
+            The issue after the move.
+
+        Raises:
+            KeyError: If Linear has no such issue.
+            LinearError: If Linear refuses the move.
+        """
+        updated = await self._client.execute(
+            "IssueUpdate",
+            queries.ISSUE_UPDATE,
+            {"id": await self._issue_id(key), "input": {"projectId": project_id}},
+        )
+        return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link to an issue unless the issue already holds it.
 
