@@ -17,7 +17,7 @@ from omnissiah.adapters.linear.app_token import (
 )
 from omnissiah.core.models import Secret
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 CLIENT_ID = "client-id-1"
 CLIENT_SECRET = "client-secret-value"  # noqa: S105

@@ -16,7 +16,7 @@ from omnissiah.core.worktrees import (
 )
 from tests.fakes import InMemoryWorktreeBackend
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 ROOT = Path("/work/worktrees")
 SME = AgentId("project-1")

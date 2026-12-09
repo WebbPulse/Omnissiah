@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from omnissiah.core.registry import KillSwitchState
     from omnissiah.local.supervisor import CappedHook
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 ALPHA = AgentId("alpha")
 BETA = AgentId("beta")

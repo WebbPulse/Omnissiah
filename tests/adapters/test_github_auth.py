@@ -24,6 +24,7 @@ from omnissiah.adapters.github import (
 )
 from omnissiah.core.models import AuthMode, Secret
 from omnissiah.observability.redaction import Redactor
+from tests.fakes import ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import CredentialProvider
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 API = "https://api.github.com"
 APP_ID = "123456"
@@ -40,46 +41,6 @@ OTHER = RepoRef("WebbPulse", "sandbox")
 START = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
 MINTED = "ghs_installationtoken0001"
 REMINTED = "ghs_installationtoken0002"
-
-
-@dataclass(slots=True)
-class Clock:
-    """A clock that moves only when told to.
-
-    Attributes:
-        now: The current time.
-    """
-
-    now: datetime = START
-
-    def __call__(self) -> datetime:
-        """Return the current time.
-
-        Returns:
-            The current time.
-        """
-        return self.now
-
-
-@dataclass(frozen=True, slots=True)
-class StaticKey:
-    """A credential provider that always returns the same App key, as a keychain would.
-
-    Attributes:
-        key: The key, or None.
-        auth_mode: Unused by the App auth; present so this is a `CredentialProvider`.
-    """
-
-    key: Secret | None
-    auth_mode: AuthMode = AuthMode.API_KEY
-
-    async def resolve(self) -> Secret | None:
-        """Return the key.
-
-        Returns:
-            The configured key.
-        """
-        return self.key
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,13 +77,13 @@ def key_pair() -> KeyPair:
 
 
 @pytest.fixture
-def clock() -> Clock:
+def clock() -> ManualClock:
     """Make a clock at the test start time.
 
     Returns:
         The clock.
     """
-    return Clock()
+    return ManualClock(START)
 
 
 @pytest.fixture
@@ -148,7 +109,7 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-def auth(key_pair: KeyPair, client: httpx.AsyncClient, clock: Clock) -> GitHubAppAuth:
+def auth(key_pair: KeyPair, client: httpx.AsyncClient, clock: ManualClock) -> GitHubAppAuth:
     """Make an App auth over the generated key.
 
     Args:
@@ -159,7 +120,9 @@ def auth(key_pair: KeyPair, client: httpx.AsyncClient, clock: Clock) -> GitHubAp
     Returns:
         The App auth.
     """
-    provider: CredentialProvider = StaticKey(Secret(key_pair.private_pem))
+    provider: CredentialProvider = StaticCredentialProvider(
+        AuthMode.API_KEY, Secret(key_pair.private_pem)
+    )
     return GitHubAppAuth(APP_ID, provider, client=client, clock=clock)
 
 
@@ -267,7 +230,7 @@ async def test_installation_token_is_scoped_to_one_repo(
 
 
 async def test_installation_token_is_cached_until_near_expiry(
-    auth: GitHubAppAuth, router: respx.MockRouter, clock: Clock
+    auth: GitHubAppAuth, router: respx.MockRouter, clock: ManualClock
 ) -> None:
     """A token is reused while fresh and minted again five minutes before it expires."""
     lookup = _install(router, REPO)
@@ -324,7 +287,7 @@ async def test_refused_mint_raises_with_status(
 
 async def test_missing_private_key_raises(client: httpx.AsyncClient) -> None:
     """With no private key configured, signing raises `GitHubAuthError`."""
-    auth = GitHubAppAuth(APP_ID, StaticKey(None), client=client)
+    auth = GitHubAppAuth(APP_ID, StaticCredentialProvider(AuthMode.API_KEY), client=client)
     with pytest.raises(GitHubAuthError, match="no GitHub App private key"):
         await auth.app_jwt()
 
@@ -332,7 +295,9 @@ async def test_missing_private_key_raises(client: httpx.AsyncClient) -> None:
 async def test_invalid_private_key_raises_without_echoing_it(client: httpx.AsyncClient) -> None:
     """A malformed key raises `GitHubAuthError` whose message and cause omit the key."""
     bogus = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key-material\n-----END PRIVATE KEY-----"
-    auth = GitHubAppAuth(APP_ID, StaticKey(Secret(bogus)), client=client)
+    auth = GitHubAppAuth(
+        APP_ID, StaticCredentialProvider(AuthMode.API_KEY, Secret(bogus)), client=client
+    )
     with pytest.raises(GitHubAuthError) as raised:
         await auth.app_jwt()
     assert "not-a-real-key-material" not in str(raised.value)
@@ -364,7 +329,7 @@ async def test_file_private_key_empty_or_missing(tmp_path: Path) -> None:
 
 
 async def test_app_signs_with_a_key_from_a_file(
-    key_pair: KeyPair, tmp_path: Path, client: httpx.AsyncClient, clock: Clock
+    key_pair: KeyPair, tmp_path: Path, client: httpx.AsyncClient, clock: ManualClock
 ) -> None:
     """A file-backed key signs a JWT the public key verifies."""
     path = _key_file(tmp_path / "app.pem", key_pair.private_pem)
@@ -386,11 +351,13 @@ async def test_file_private_key_shared_with_others_is_refused(
 
 
 async def test_the_key_and_every_minted_token_are_registered_for_redaction(
-    key_pair: KeyPair, router: respx.MockRouter, client: httpx.AsyncClient, clock: Clock
+    key_pair: KeyPair, router: respx.MockRouter, client: httpx.AsyncClient, clock: ManualClock
 ) -> None:
     """The PEM, each of its lines, the App JWT and each minted token are masked once used."""
     redactor = Redactor()
-    provider: CredentialProvider = StaticKey(Secret(key_pair.private_pem))
+    provider: CredentialProvider = StaticCredentialProvider(
+        AuthMode.API_KEY, Secret(key_pair.private_pem)
+    )
     auth = GitHubAppAuth(APP_ID, provider, client=client, clock=clock, redactor=redactor)
     _install(router, REPO)
     _mint(router, MINTED)

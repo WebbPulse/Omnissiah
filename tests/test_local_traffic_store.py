@@ -9,7 +9,7 @@ import pytest
 from omnissiah.core import AgentId, TrafficState, TrafficStore
 from omnissiah.local.traffic_store import DATABASE_NAME, SqliteTrafficStore
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 AGENT = AgentId("project-OMNI")
 NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)

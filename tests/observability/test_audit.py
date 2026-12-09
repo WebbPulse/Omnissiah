@@ -25,7 +25,7 @@ from omnissiah.observability import TrackerAuditMirror, is_mirrored, render_mirr
 from omnissiah.observability.audit import DETAIL_LIMIT, HEADING
 from tests.fakes import EPOCH, InMemoryAuditSink, InMemoryTracker
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HUMAN = Actor("u-1", "tyler")

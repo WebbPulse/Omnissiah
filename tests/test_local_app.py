@@ -84,6 +84,7 @@ from omnissiah.tools import SmeToolset
 from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
     InMemoryAuditSink,
+    InMemoryKeychain,
     InMemoryLockQueue,
     InMemoryTracker,
     ManualClock,
@@ -94,7 +95,7 @@ from tests.fakes import (
 if TYPE_CHECKING:
     from omnissiah.local.supervisor import Supervisor
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 CORE = AgentId("project-OMNI")
 NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)
@@ -111,30 +112,6 @@ scopes:
     autonomy: observe
     model: claude-opus-5-5
 """
-
-
-class DictKeychain:
-    """An in-memory keychain."""
-
-    def __init__(self, entries: dict[tuple[str, str], str]) -> None:
-        """Create the keychain.
-
-        Args:
-            entries: Stored values keyed by service and account.
-        """
-        self.entries = entries
-
-    def get_password(self, service: str, username: str) -> str | None:
-        """Look up a stored value.
-
-        Args:
-            service: The service name.
-            username: The account name.
-
-        Returns:
-            The stored value, or None.
-        """
-        return self.entries.get((service, username))
 
 
 def _sme(
@@ -242,14 +219,14 @@ async def test_follow_up_runtime_schedules_rewakes(tmp_path: Path) -> None:
 def test_keychain_credentials_prefer_the_keychain() -> None:
     """The keychain entry wins over the variable, which is the fallback."""
     environ = {"TOKEN": "from-env"}
-    keychain = DictKeychain({("omnissiah", "acct"): "from-keychain"})
+    keychain = InMemoryKeychain({("omnissiah", "acct"): "from-keychain"})
     found = KeychainCredentials(
         AuthMode.SUBSCRIPTION, keychain, "omnissiah", "acct", "TOKEN", environ
     ).lookup()
     assert found is not None
     assert found.reveal() == "from-keychain"
     fallback = KeychainCredentials(
-        AuthMode.SUBSCRIPTION, DictKeychain({}), "omnissiah", "acct", "TOKEN", environ
+        AuthMode.SUBSCRIPTION, InMemoryKeychain(), "omnissiah", "acct", "TOKEN", environ
     ).lookup()
     assert fallback is not None
     assert fallback.reveal() == "from-env"
@@ -382,7 +359,7 @@ def _credentials(value: str = "t") -> KeychainCredentials:
     """
     environ = {"TOKEN": value} if value else {}
     return KeychainCredentials(
-        AuthMode.SUBSCRIPTION, DictKeychain({}), "omnissiah", None, "TOKEN", environ
+        AuthMode.SUBSCRIPTION, InMemoryKeychain(), "omnissiah", None, "TOKEN", environ
     )
 
 
@@ -521,7 +498,7 @@ async def test_run_up_refuses_without_a_claude_credential(tmp_path: Path) -> Non
     """`run_up` fails before opening anything when no Claude credential is found."""
     config = _config(tmp_path)
     with pytest.raises(UpError, match="no Claude credential"):
-        await run_up(config, {}, DictKeychain({}), echo=None)
+        await run_up(config, {}, InMemoryKeychain(), echo=None)
     assert not config.data_dir.exists()
 
 

@@ -328,7 +328,7 @@ def reasons(events: Sequence[Event]) -> list[tuple[WakeReason, str, AgentId]]:
     return [(event.reason, event.event_id, event.agent_id) for event in events]
 
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 
 def test_satisfies_the_event_source_protocol(scopes: Scopes) -> None:

@@ -60,7 +60,7 @@ jobs:
         with:
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync pytest --cov
+      - run: uv run --no-sync pytest -m "unit or component or functional" --cov
 
   smoke:
     name: smoke

@@ -33,14 +33,15 @@ from omnissiah.adapters.github.normalize import (
 )
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import parse_manifest
-from omnissiah.core.models import ActorKind, AgentId, Secret, WakeReason
+from omnissiah.core.models import ActorKind, AgentId, AuthMode, Secret, WakeReason
+from tests.fakes import EPOCH, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
 
     from omnissiah.core.interfaces import EventSource
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 API = "https://api.github.com"
 REPO = RepoRef("WebbPulse", "omnissiah")
@@ -80,56 +81,6 @@ SHARED_MANIFEST = (
 """
 )
 CO_OWNER = AgentId("project-WEB")
-
-
-EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-@dataclass(slots=True)
-class ManualClock:
-    """A clock that moves only when a test says.
-
-    Attributes:
-        now: The current time.
-    """
-
-    now: datetime = EPOCH
-
-    def __call__(self) -> datetime:
-        """Return the current time.
-
-        Returns:
-            The current time.
-        """
-        return self.now
-
-    def advance(self, delta: timedelta) -> None:
-        """Move the clock forward.
-
-        Args:
-            delta: How far to move it.
-        """
-        self.now += delta
-
-
-class StaticKey:
-    """A private key source that always returns the same key."""
-
-    def __init__(self, pem: str) -> None:
-        """Hold the key.
-
-        Args:
-            pem: The PEM-encoded private key.
-        """
-        self._key = Secret(pem)
-
-    async def resolve(self) -> Secret | None:
-        """Return the key.
-
-        Returns:
-            The key.
-        """
-        return self._key
 
 
 @pytest.fixture(scope="module")
@@ -184,7 +135,9 @@ async def poller(private_pem: str, clock: ManualClock) -> AsyncIterator[GitHubPo
         The poller.
     """
     async with httpx.AsyncClient() as client:
-        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
         yield GitHubPoller(
             [REPO],
             app,
@@ -672,7 +625,9 @@ async def test_passes_merges_and_closes_reach_every_owning_sme(
     checks = [_check(32, "success")] if closed is None else []
     _serve(github, Served(checks=checks, files=("src/omnissiah/x.py", "web/index.ts")))
     async with httpx.AsyncClient() as client:
-        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
         shared = GitHubPoller(
             [REPO],
             app,

@@ -36,7 +36,7 @@ from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerSc
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 API = "https://api.example.test"
 WEB = "https://app.example.test"

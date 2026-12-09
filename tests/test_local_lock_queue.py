@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core import LockQueue
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 
 class TestInMemoryLockQueueContract(LockQueueContract):

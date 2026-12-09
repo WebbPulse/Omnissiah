@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import itertools
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -971,6 +971,29 @@ class InMemoryLockQueue:
         self._live(lease)
         del self.leases[lease.agent_id]
         self._requeue(lease.wake, retry_at or self.clock())
+
+
+@dataclass(slots=True)
+class InMemoryKeychain:
+    """An OS keychain held in memory, empty unless given entries.
+
+    Attributes:
+        entries: Stored values keyed by service and account.
+    """
+
+    entries: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
+
+    def get_password(self, service: str, username: str) -> str | None:
+        """Look up a stored value.
+
+        Args:
+            service: The service name.
+            username: The account name.
+
+        Returns:
+            The stored value, or None.
+        """
+        return self.entries.get((service, username))
 
 
 @dataclass(slots=True)

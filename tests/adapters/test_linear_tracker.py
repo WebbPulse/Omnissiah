@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import Tracker
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 TOKEN = "lin_oauth_test_token_value"  # noqa: S105
 APP_ID = "app-user-1"

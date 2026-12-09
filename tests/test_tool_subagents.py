@@ -27,7 +27,7 @@ from tests.fakes import (
     StaticSnapshots,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 SME = AgentId("project-OMNI")

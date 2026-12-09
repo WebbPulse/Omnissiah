@@ -62,7 +62,7 @@ from tests.fakes import (
     StaticCredentialProvider,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 OMNI = AgentId("omni")
 WORKDIR = PurePosixPath("/work/omni")
