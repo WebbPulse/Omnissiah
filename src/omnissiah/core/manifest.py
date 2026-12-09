@@ -44,6 +44,8 @@ or paths.
 work in a worktree before it opens a pull request. A repository rule may override a
 definition for its own repository. A required check with no definition anywhere is
 verified on the forge only.
+
+`qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
 """
 
 from __future__ import annotations
@@ -61,6 +63,18 @@ from typing import TYPE_CHECKING, Any, cast
 import yaml
 from jsonschema import Draft202012Validator
 
+from omnissiah.core.charter import (
+    ForbiddenAction,
+    QaAccount,
+    QaAction,
+    QaBudget,
+    QaCharter,
+    SecretRef,
+    SecretStore,
+    host_matches,
+    merge_forbidden,
+    web_host,
+)
 from omnissiah.core.models import TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
@@ -197,6 +211,7 @@ class Scope:
             manifest leaves it out.
         turn_limits: The hard ceilings on each of the scope's SME turns.
             `DEFAULT_TURN_LIMITS` when the manifest leaves them out.
+        qa_charter: The scope's exploratory QA charter, or None if it has none.
     """
 
     id: str
@@ -208,6 +223,7 @@ class Scope:
     description: str = ""
     traffic: TrafficPolicy = DEFAULT_TRAFFIC
     turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
+    qa_charter: QaCharter | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,6 +554,7 @@ def validate(document: Any) -> list[str]:  # noqa: ANN401
         *(_message(error) for error in sorted(errors, key=_sort_key)),
         *_duplicate_problems(document),
         *_traffic_problems(document),
+        *_charter_problems(document),
     ]
 
 
@@ -632,6 +649,183 @@ def _traffic_problems(document: object) -> list[str]:
     return problems
 
 
+def _target_problem(target: object, hosts: list[str]) -> str | None:
+    """Check a charter's target URL against its allow list.
+
+    Args:
+        target: The `target_url` value, of any type.
+        hosts: The `allowed_hosts` entries that are strings.
+
+    Returns:
+        The problem, or None if the target is an http or https URL without credentials
+        on an allowed host, or is not a string, which the schema reports.
+    """
+    if not isinstance(target, str):
+        return None
+    try:
+        host = web_host(target)
+    except ValueError as error:
+        return f"target_url {error}"
+    if not any(host_matches(entry, host) for entry in hosts):
+        return f"target_url host {host!r} is not in allowed_hosts"
+    return None
+
+
+def _duplicates(entries: list[object], key: str) -> list[str]:
+    """Find entries of a list of mappings that repeat an earlier entry's key.
+
+    Args:
+        entries: The list, of any shape.
+        key: The field that must be unique.
+
+    Returns:
+        One line per repeat, naming both indexes.
+    """
+    seen: dict[str, int] = {}
+    problems: list[str] = []
+    for index, entry in enumerate(entries):
+        mapping = _mapping(entry)
+        value = mapping.get(key) if mapping is not None else None
+        if not isinstance(value, str):
+            continue
+        if value in seen:
+            problems.append(f"[{index}].{key}: {value!r} is already used by [{seen[value]}]")
+        else:
+            seen[value] = index
+    return problems
+
+
+def _charter_problems(document: object) -> list[str]:
+    """Find QA charter problems the schema cannot express.
+
+    A charter's target must be on its allow list, its account names and forbidden ids
+    must be unique, and its spend may not exceed the scope's per-turn limit.
+
+    Args:
+        document: The parsed document, of any shape.
+
+    Returns:
+        One line per problem.
+    """
+    root = _mapping(document)
+    if root is None:
+        return []
+    problems: list[str] = []
+    for index, item in enumerate(_items(root.get("scopes"))):
+        scope = _mapping(item)
+        charter = _mapping(scope.get("qa_charter")) if scope is not None else None
+        if scope is None or charter is None:
+            continue
+        where = f"scopes[{index}].qa_charter"
+        hosts = [host for host in _items(charter.get("allowed_hosts")) if isinstance(host, str)]
+        target = _target_problem(charter.get("target_url"), hosts)
+        if target is not None:
+            problems.append(f"{where}: {target}")
+        problems.extend(
+            f"{where}.accounts{problem}"
+            for problem in _duplicates(_items(charter.get("accounts")), "name")
+        )
+        problems.extend(
+            f"{where}.forbidden{problem}"
+            for problem in _duplicates(_items(charter.get("forbidden")), "id")
+        )
+        budget = _mapping(charter.get("budget"))
+        limits = _mapping(scope.get("turn_limits")) or {}
+        spend = budget.get("max_budget_usd") if budget is not None else None
+        cap = limits.get("max_budget_usd", DEFAULT_TURN_LIMITS.max_budget_usd)
+        if (
+            isinstance(spend, int | float)
+            and isinstance(cap, int | float)
+            and not isinstance(spend, bool)
+            and spend > cap
+        ):
+            problems.append(
+                f"{where}.budget: max_budget_usd {spend} exceeds the scope's "
+                f"turn_limits.max_budget_usd {cap}"
+            )
+    return problems
+
+
+def _charter(settings: dict[str, Any] | None, limits: TurnLimits) -> QaCharter | None:
+    """Build a scope's QA charter from its validated `qa_charter` mapping.
+
+    Args:
+        settings: The mapping, or None if the scope has no charter.
+        limits: The scope's per-turn limits, whose budget is the charter's default spend.
+
+    Returns:
+        The charter, or None.
+    """
+    if settings is None:
+        return None
+    budget = settings["budget"]
+    return QaCharter(
+        target_url=settings["target_url"],
+        allowed_hosts=tuple(settings["allowed_hosts"]),
+        accounts=tuple(
+            QaAccount(
+                name=account["name"],
+                secret=SecretRef(
+                    store=SecretStore(account["secret"]["store"]), id=account["secret"]["id"]
+                ),
+                description=account.get("description", ""),
+            )
+            for account in settings.get("accounts", [])
+        ),
+        allowed_actions=tuple(QaAction(action) for action in settings["allowed_actions"]),
+        forbidden=merge_forbidden(
+            tuple(
+                ForbiddenAction(
+                    id=action["id"],
+                    description=action["description"],
+                    paths=tuple(action.get("paths", [])),
+                )
+                for action in settings.get("forbidden", [])
+            )
+        ),
+        focus=tuple(settings.get("focus", [])),
+        budget=QaBudget(
+            max_tokens=budget["max_tokens"],
+            max_minutes=budget["max_minutes"],
+            max_pages=budget["max_pages"],
+            max_budget_usd=float(budget.get("max_budget_usd", limits.max_budget_usd)),
+        ),
+    )
+
+
+def _scope(scope: dict[str, Any]) -> Scope:
+    """Build one scope from its validated mapping.
+
+    Args:
+        scope: The validated scope mapping.
+
+    Returns:
+        The scope.
+    """
+    limits = _turn_limits(scope.get("turn_limits", {}))
+    return Scope(
+        id=scope["id"],
+        tracker=TrackerScope(
+            kind=TrackerScopeKind(scope["tracker"]["kind"]), id=scope["tracker"]["id"]
+        ),
+        repos=tuple(
+            RepoRule(
+                repo=rule["repo"],
+                paths=tuple(rule["paths"]),
+                verification=_verification(rule.get("verification")),
+            )
+            for rule in scope["repos"]
+        ),
+        checks=tuple(scope["checks"]),
+        autonomy=Autonomy(scope.get("autonomy", DEFAULT_AUTONOMY)),
+        model=Model(scope["model"]),
+        description=scope.get("description", ""),
+        traffic=_traffic(scope.get("traffic", {})),
+        turn_limits=limits,
+        qa_charter=_charter(scope.get("qa_charter"), limits),
+    )
+
+
 def _build(document: dict[str, Any]) -> Manifest:
     """Build a manifest from a document that has passed `validate`.
 
@@ -643,29 +837,7 @@ def _build(document: dict[str, Any]) -> Manifest:
     """
     return Manifest(
         version=document["version"],
-        scopes=tuple(
-            Scope(
-                id=scope["id"],
-                tracker=TrackerScope(
-                    kind=TrackerScopeKind(scope["tracker"]["kind"]), id=scope["tracker"]["id"]
-                ),
-                repos=tuple(
-                    RepoRule(
-                        repo=rule["repo"],
-                        paths=tuple(rule["paths"]),
-                        verification=_verification(rule.get("verification")),
-                    )
-                    for rule in scope["repos"]
-                ),
-                checks=tuple(scope["checks"]),
-                autonomy=Autonomy(scope.get("autonomy", DEFAULT_AUTONOMY)),
-                model=Model(scope["model"]),
-                description=scope.get("description", ""),
-                traffic=_traffic(scope.get("traffic", {})),
-                turn_limits=_turn_limits(scope.get("turn_limits", {})),
-            )
-            for scope in document["scopes"]
-        ),
+        scopes=tuple(_scope(scope) for scope in document["scopes"]),
         verification=_verification(document.get("verification")),
     )
 
