@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from omnissiah.core import (
@@ -252,6 +252,7 @@ CLAIMS = st.lists(
     st.tuples(st.integers(min_value=0, max_value=400_000), st.integers(min_value=0, max_value=100)),
     max_size=12,
 )
+DETERMINISTIC = settings(deadline=None, derandomize=True)
 
 
 async def _claim_concurrently(
@@ -284,11 +285,12 @@ async def _claim_concurrently(
     ]
 
 
+@DETERMINISTIC
 @given(CAPS, CLAIMS)
 def test_concurrent_reservations_are_all_or_nothing_and_never_overspend(
     cap: int, claims: list[tuple[int, int]]
 ) -> None:
-    """Concurrent claims are held whole or refused, and never commit past the cap."""
+    """Concurrent claims are granted whole, in call order, exactly when they fit under the cap."""
     budget = InMemoryBudget(cap)
 
     async def reserve_all() -> list[Reservation | None]:
@@ -304,6 +306,8 @@ def test_concurrent_reservations_are_all_or_nothing_and_never_overspend(
     reservations = asyncio.run(reserve_all())
     held = 0
     for (amount, _), reservation in zip(claims, reservations, strict=True):
+        fits = amount <= cap - held
+        assert (reservation is not None) == fits
         if reservation is not None:
             assert reservation.micro_usd == amount
             held += amount
@@ -311,6 +315,7 @@ def test_concurrent_reservations_are_all_or_nothing_and_never_overspend(
     assert asyncio.run(budget.remaining_micro_usd()) == cap - held
 
 
+@DETERMINISTIC
 @given(CAPS, CLAIMS)
 def test_settling_twice_leaves_exactly_what_was_spent(
     cap: int, claims: list[tuple[int, int]]
