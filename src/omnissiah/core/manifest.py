@@ -52,6 +52,7 @@ import glob
 import json
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import StrEnum
 from functools import cache
 from importlib import resources
@@ -59,6 +60,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from jsonschema import Draft202012Validator
+
+from omnissiah.core.traffic import TrafficPolicy
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -71,6 +74,8 @@ SCHEMA_RESOURCE = "manifest.schema.json"
 WILDCARDS = frozenset("*?")
 RECURSIVE = "**"
 DEFAULT_CHECK_TIMEOUT_SECONDS = 600
+DEFAULT_TRAFFIC = TrafficPolicy()
+SECOND = timedelta(seconds=1)
 
 
 class Autonomy(StrEnum):
@@ -186,6 +191,8 @@ class Scope:
             manifest leaves it out.
         model: The model the scope's SME runs on.
         description: A human-readable summary, or an empty string.
+        traffic: How upstream events wake the scope's SME. `DEFAULT_TRAFFIC` when the
+            manifest leaves it out.
     """
 
     id: str
@@ -195,6 +202,7 @@ class Scope:
     autonomy: Autonomy
     model: Model
     description: str = ""
+    traffic: TrafficPolicy = DEFAULT_TRAFFIC
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,6 +532,7 @@ def validate(document: Any) -> list[str]:  # noqa: ANN401
     return [
         *(_message(error) for error in sorted(errors, key=_sort_key)),
         *_duplicate_problems(document),
+        *_traffic_problems(document),
     ]
 
 
@@ -545,6 +554,58 @@ def _verification(definitions: dict[str, Any] | None) -> tuple[VerificationCheck
         )
         for name, definition in sorted((definitions or {}).items())
     )
+
+
+def _traffic(settings: dict[str, Any]) -> TrafficPolicy:
+    """Build a scope's traffic policy from its validated `traffic` mapping.
+
+    Args:
+        settings: The mapping, empty if the scope left it out.
+
+    Returns:
+        The policy, with the defaults for every setting left out.
+    """
+    return TrafficPolicy(
+        debounce=timedelta(
+            seconds=settings.get("debounce_seconds", DEFAULT_TRAFFIC.debounce.total_seconds())
+        ),
+        max_delay=timedelta(
+            seconds=settings.get("max_delay_seconds", DEFAULT_TRAFFIC.max_delay.total_seconds())
+        ),
+        max_wakes_per_hour=settings.get("max_wakes_per_hour", DEFAULT_TRAFFIC.max_wakes_per_hour),
+    )
+
+
+def _traffic_problems(document: object) -> list[str]:
+    """Find traffic settings the schema cannot reject: a debounce past the max delay.
+
+    Args:
+        document: The parsed document, of any shape.
+
+    Returns:
+        One line per scope whose debounce exceeds its max delay.
+    """
+    root = _mapping(document)
+    if root is None:
+        return []
+    problems: list[str] = []
+    for index, item in enumerate(_items(root.get("scopes"))):
+        scope = _mapping(item)
+        traffic = _mapping(scope.get("traffic")) if scope is not None else None
+        if traffic is None:
+            continue
+        debounce = traffic.get("debounce_seconds", DEFAULT_TRAFFIC.debounce // SECOND)
+        max_delay = traffic.get("max_delay_seconds", DEFAULT_TRAFFIC.max_delay // SECOND)
+        if (
+            isinstance(debounce, int | float)
+            and isinstance(max_delay, int | float)
+            and debounce > max_delay
+        ):
+            problems.append(
+                f"scopes[{index}].traffic: debounce_seconds {debounce} exceeds "
+                f"max_delay_seconds {max_delay}"
+            )
+    return problems
 
 
 def _build(document: dict[str, Any]) -> Manifest:
@@ -576,6 +637,7 @@ def _build(document: dict[str, Any]) -> Manifest:
                 autonomy=Autonomy(scope.get("autonomy", DEFAULT_AUTONOMY)),
                 model=Model(scope["model"]),
                 description=scope.get("description", ""),
+                traffic=_traffic(scope.get("traffic", {})),
             )
             for scope in document["scopes"]
         ),

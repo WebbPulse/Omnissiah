@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import EventSource, LockQueue
     from omnissiah.core.models import Event
+    from omnissiah.core.traffic import TrafficShaper
 
 type EventSink = Callable[[Sequence[Event]], Awaitable[None]]
 type Clock = Callable[[], datetime]
@@ -321,5 +322,27 @@ def lock_queue_sink(queue: LockQueue) -> EventSink:
         """
         for wake in coalesce(events):
             await queue.enqueue(wake)
+
+    return enqueue
+
+
+def shaped_sink(shaper: TrafficShaper) -> EventSink:
+    """Build a sink that batches events into wakes and shapes each onto the queue.
+
+    Args:
+        shaper: Debounces and rate-limits each agent's wakes before they are enqueued.
+
+    Returns:
+        The sink.
+    """
+
+    async def enqueue(events: Sequence[Event]) -> None:
+        """Shape one wake for each agent the events are for.
+
+        Args:
+            events: The events.
+        """
+        for wake in coalesce(events):
+            await shaper.admit(wake)
 
     return enqueue

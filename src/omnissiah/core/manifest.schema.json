@@ -45,7 +45,8 @@
           "items": { "$ref": "#/$defs/check" }
         },
         "autonomy": { "$ref": "#/$defs/autonomy" },
-        "model": { "$ref": "#/$defs/model" }
+        "model": { "$ref": "#/$defs/model" },
+        "traffic": { "$ref": "#/$defs/traffic" }
       }
     },
     "scopeId": {
@@ -146,6 +147,35 @@
       "title": "model",
       "description": "The Claude model the scope's SME runs on.",
       "enum": ["claude-opus-5-5", "claude-fable-5-2"]
+    },
+    "traffic": {
+      "title": "traffic shaping",
+      "description": "How the scope's SME is woken by upstream events. An SME serving several scopes takes the longest waits and the lowest cap among them.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "debounce_seconds": {
+          "description": "How long after the latest event to wait for more before waking. Must not exceed max_delay_seconds.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600,
+          "default": 30
+        },
+        "max_delay_seconds": {
+          "description": "The longest the first event of a burst waits because of debounce.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "default": 300
+        },
+        "max_wakes_per_hour": {
+          "description": "The most wakes that may start in any rolling hour. Events beyond it wait on the queue; none are dropped.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 12
+        }
+      }
     }
   }
 }
