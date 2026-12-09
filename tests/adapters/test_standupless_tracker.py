@@ -1,0 +1,698 @@
+"""Tests for the Standupless tracker adapter against a mocked Standupless API."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+import respx
+
+from omnissiah.adapters.standupless import (
+    MissingCredentialError,
+    StanduplessAPIError,
+    StanduplessConfig,
+    StanduplessProtocolError,
+    StanduplessTracker,
+)
+from omnissiah.core import (
+    ActivityKind,
+    Actor,
+    ActorKind,
+    AgentActivity,
+    AuthMode,
+    Document,
+    IssueKey,
+    Scope,
+    Secret,
+    Status,
+    StatusCategory,
+    Tracker,
+)
+from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator
+
+pytestmark = pytest.mark.anyio
+
+API = "https://api.example.test"
+WEB = "https://app.example.test"
+WS = "ws1"
+BASE = f"/api/workspaces/{WS}"
+TOKEN = "sk-standupless-very-secret"  # noqa: S105
+
+type Json = dict[str, object]
+
+
+@dataclass(slots=True)
+class FixedCredentials:
+    """A credential provider that returns one Standupless API key, or none."""
+
+    secret: Secret | None
+
+    @property
+    def auth_mode(self) -> AuthMode:
+        """The auth mode, which the tracker does not read."""
+        return AuthMode.API_KEY
+
+    async def resolve(self) -> Secret | None:
+        """Return the configured key.
+
+        Returns:
+            The key, or None.
+        """
+        return self.secret
+
+
+def issue_json(key: str = "OMNI-1", **overrides: object) -> Json:
+    """Build an issue as the Standupless API returns it.
+
+    Args:
+        key: The issue's key.
+        **overrides: Fields to replace.
+
+    Returns:
+        The issue body.
+    """
+    body: Json = {
+        "id": f"id-{key}",
+        "key": key,
+        "title": f"Title of {key}",
+        "team_id": "team-omni",
+        "status_id": "st-todo",
+        "body": "Body",
+        "label_ids": [],
+        "assignee_id": None,
+        "project_id": None,
+        "parent_key": None,
+        "in_triage": False,
+    }
+    body.update(overrides)
+    return body
+
+
+def statuses_json() -> Json:
+    """Build the OMNI team's statuses.
+
+    Returns:
+        The status listing body.
+    """
+    return {
+        "statuses": [
+            {"id": "st-backlog", "name": "Backlog", "category": "backlog", "position": 0},
+            {"id": "st-todo", "name": "Todo", "category": "unstarted", "position": 1},
+            {"id": "st-review", "name": "In Review", "category": "started", "position": 3},
+            {"id": "st-progress", "name": "In Progress", "category": "started", "position": 2},
+            {
+                "id": "st-hidden",
+                "name": "Hidden",
+                "category": "started",
+                "position": 0,
+                "hidden": True,
+            },
+            {"id": "st-done", "name": "Done", "category": "completed", "position": 4},
+        ]
+    }
+
+
+@pytest.fixture
+def api() -> Iterator[respx.MockRouter]:
+    """Mock the Standupless API, with the workspace, team statuses and labels in place."""
+    with respx.mock(base_url=API, assert_all_called=False) as router:
+        router.get(BASE).respond(json={"id": WS, "slug": "acme", "name": "Acme"})
+        router.get(f"{BASE}/teams/team-omni/statuses", name="statuses").respond(
+            json=statuses_json()
+        )
+        router.get(f"{BASE}/teams/team-omni/labels").respond(
+            json={"labels": [{"id": "lb-bug", "name": "bug"}, {"id": "lb-ui", "name": "ui"}]}
+        )
+        router.get(f"{BASE}/members").respond(
+            json={"members": [{"user_id": "u-ada", "display_name": "ada"}]}
+        )
+        router.get(f"{BASE}/teams").respond(
+            json={
+                "teams": [
+                    {"id": "team-omni", "key_prefix": "OMNI"},
+                    {"id": "team-car", "key_prefix": "CAR"},
+                ]
+            }
+        )
+        yield router
+
+
+@pytest.fixture
+async def tracker() -> AsyncIterator[StanduplessTracker]:
+    """A tracker for the mocked workspace, holding a valid key."""
+    config = StanduplessConfig(workspace_id=WS, api_url=API, web_url=WEB)
+    async with StanduplessTracker(config, FixedCredentials(Secret(TOKEN))) as subject:
+        yield subject
+
+
+def test_satisfies_the_tracker_protocol() -> None:
+    """The adapter is a Tracker and advertises no native capabilities."""
+    subject: Tracker = StanduplessTracker(
+        StanduplessConfig(workspace_id=WS), FixedCredentials(Secret(TOKEN))
+    )
+    assert subject.capabilities == frozenset()
+
+
+async def test_whoami_returns_the_person_behind_a_personal_key(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A personal key acts as its person, and the key travels as a bearer token."""
+    route = api.get("/api/users/me").respond(json={"id": "u-ada", "display_name": "ada"})
+
+    assert await tracker.whoami() == Actor("u-ada", "ada", ActorKind.HUMAN)
+    assert await tracker.whoami() == Actor("u-ada", "ada", ActorKind.HUMAN)
+    assert route.call_count == 1
+    assert route.calls.last.request.headers["Authorization"] == f"Bearer {TOKEN}"
+
+
+async def test_whoami_returns_the_service_principal_for_a_workspace_key(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A workspace key acts as the workspace's app actor."""
+    api.get("/api/users/me").respond(
+        403, json={"detail": {"error_code": "WORKSPACE_KEY_HAS_NO_USER", "message": "no"}}
+    )
+
+    assert await tracker.whoami() == Actor(f"svc#{WS}", "Acme", ActorKind.APP)
+
+
+async def test_whoami_raises_other_refusals(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A refusal that is not the workspace-key one surfaces without leaking the key."""
+    api.get("/api/users/me").respond(401, json={"detail": "bad token"})
+
+    with pytest.raises(StanduplessAPIError) as caught:
+        await tracker.whoami()
+
+    assert caught.value.status_code == 401
+    assert caught.value.error_code is None
+    assert TOKEN not in str(caught.value)
+
+
+async def test_a_missing_credential_is_refused_before_any_request(
+    api: respx.MockRouter,
+) -> None:
+    """Without a key the tracker sends nothing."""
+    route = api.get("/api/users/me")
+    config = StanduplessConfig(workspace_id=WS, api_url=API)
+    async with StanduplessTracker(config, FixedCredentials(None)) as subject:
+        with pytest.raises(MissingCredentialError):
+            await subject.whoami()
+
+    assert not route.called
+
+
+async def test_get_issue_maps_every_field(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An issue arrives with its status, labels, assignee, parent and web URL."""
+    api.get(f"{BASE}/issues/by-key/OMNI-7").respond(
+        json=issue_json(
+            "OMNI-7",
+            status_id="st-review",
+            label_ids=["lb-bug", "lb-gone"],
+            assignee_id="u-ada",
+            project_id="pr-1",
+            parent_key="OMNI-1",
+            body=None,
+        )
+    )
+
+    issue = await tracker.get_issue(IssueKey("OMNI-7"))
+
+    assert issue.key == "OMNI-7"
+    assert issue.status == Status("In Review", StatusCategory.STARTED)
+    assert issue.labels == ("bug",)
+    assert issue.assignee == Actor("u-ada", "ada")
+    assert issue.parent == "OMNI-1"
+    assert issue.project_id == "pr-1"
+    assert issue.body == ""
+    assert issue.url == f"{WEB}/w/acme/issues/OMNI-7"
+
+
+async def test_get_issue_names_an_unlisted_assignee_by_id(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An assignee the workspace no longer lists keeps their id as their name."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json(assignee_id="u-gone"))
+
+    issue = await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert issue.assignee == Actor("u-gone", "u-gone")
+
+
+async def test_get_issue_reports_triage(api: respx.MockRouter, tracker: StanduplessTracker) -> None:
+    """An issue waiting in triage is in the triage category."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json(status_id="triage"))
+
+    issue = await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert issue.status == Status("Triage", StatusCategory.TRIAGE)
+
+
+async def test_get_issue_rereads_statuses_for_an_unknown_status(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A status the team does not have, even after a refresh, is a protocol error."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json(status_id="st-new"))
+
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert api.routes["statuses"].call_count == 2
+
+
+async def test_get_issue_raises_key_error_when_missing(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A 404 becomes a KeyError."""
+    api.get(f"{BASE}/issues/by-key/OMNI-404").respond(404, json={"detail": "nope"})
+
+    with pytest.raises(KeyError):
+        await tracker.get_issue(IssueKey("OMNI-404"))
+
+
+async def test_a_malformed_body_is_a_protocol_error(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A body missing a required field fails at the boundary."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json={"key": "OMNI-1"})
+
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.get_issue(IssueKey("OMNI-1"))
+
+
+async def test_a_non_json_error_still_raises(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An error page that is not JSON raises with its status."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(502, text="<html>bad gateway</html>")
+
+    with pytest.raises(StanduplessAPIError) as caught:
+        await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert caught.value.status_code == 502
+
+
+async def test_list_scope_filters_by_team_and_project_and_pages(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """The scope's teams and projects go to the API, closed issues stay out, and pages join."""
+    pages = [
+        httpx.Response(
+            200, json={"issues": [issue_json("OMNI-1", project_id="pr-1")], "next_cursor": "c2"}
+        ),
+        httpx.Response(
+            200,
+            json={
+                "issues": [
+                    issue_json("OMNI-2", project_id="pr-1", status_id="triage"),
+                    issue_json("OMNI-3", project_id="pr-1", status_id="st-done"),
+                ],
+                "next_cursor": None,
+            },
+        ),
+    ]
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        """Record the request and answer with the next page.
+
+        Args:
+            request: The request the tracker sent.
+
+        Returns:
+            The next page.
+        """
+        seen.append(request)
+        return pages[len(seen) - 1]
+
+    api.get(f"{BASE}/issues").mock(side_effect=answer)
+
+    issues = await tracker.list_scope(
+        Scope(team_keys=frozenset({"OMNI", "NOPE"}), project_ids=frozenset({"pr-1"}))
+    )
+
+    assert [issue.key for issue in issues] == ["OMNI-1", "OMNI-2"]
+    first, second = (request.url.params for request in seen)
+    assert first.get_list("team_id_in") == ["team-omni"]
+    assert first.get_list("project_id") == ["pr-1"]
+    assert first.get_list("status_category_not") == ["completed", "cancelled"]
+    assert first["include_triage"] == "true"
+    assert "cursor" not in first
+    assert second["cursor"] == "c2"
+
+
+async def test_list_scope_matches_labels_by_name(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Only issues carrying one of the scope's labels are returned."""
+    api.get(f"{BASE}/issues").respond(
+        json={
+            "issues": [issue_json("OMNI-1", label_ids=["lb-bug"]), issue_json("OMNI-2")],
+        }
+    )
+
+    issues = await tracker.list_scope(Scope(labels=frozenset({"bug"})))
+
+    assert [issue.key for issue in issues] == ["OMNI-1"]
+
+
+async def test_list_scope_with_only_unknown_teams_is_empty(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A scope naming no existing team lists nothing and reads no issues."""
+    route = api.get(f"{BASE}/issues")
+
+    assert await tracker.list_scope(Scope(team_keys=frozenset({"NOPE"}))) == ()
+    assert not route.called
+
+
+async def test_list_comments_pages_and_maps_authors(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Comments arrive oldest first, with replies and app authors recognised."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/issues/id-OMNI-1/comments").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "comments": [
+                        {
+                            "comment_id": "c1",
+                            "author": {"user_id": "u-ada", "display_name": "ada"},
+                            "body": "first",
+                            "created_at": "2026-12-08T10:00:00+00:00",
+                        }
+                    ],
+                    "next_cursor": "n",
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "comments": [
+                        {
+                            "comment_id": "c2",
+                            "author": {"user_id": f"svc#{WS}"},
+                            "body": "reply",
+                            "created_at": "2026-12-08T11:00:00Z",
+                            "parent_comment_id": "c1",
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+
+    first, second = await tracker.list_comments(IssueKey("OMNI-1"))
+
+    assert first.author == Actor("u-ada", "ada", ActorKind.HUMAN)
+    assert first.created_at == datetime(2026, 12, 8, 10, tzinfo=UTC)
+    assert first.parent_id is None
+    assert second.author == Actor(f"svc#{WS}", f"svc#{WS}", ActorKind.APP)
+    assert second.parent_id == "c1"
+
+
+async def test_a_bad_timestamp_is_a_protocol_error(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A comment whose timestamp is not ISO 8601 fails at the boundary."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/issues/id-OMNI-1/comments").respond(
+        json={
+            "comments": [
+                {
+                    "comment_id": "c1",
+                    "author": {"user_id": "u-ada"},
+                    "body": "x",
+                    "created_at": "yesterday",
+                }
+            ]
+        }
+    )
+
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.list_comments(IssueKey("OMNI-1"))
+
+
+async def test_comment_posts_a_reply(api: respx.MockRouter, tracker: StanduplessTracker) -> None:
+    """A reply carries its parent comment id."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.post(f"{BASE}/issues/id-OMNI-1/comments").respond(
+        201,
+        json={
+            "comment_id": "c9",
+            "author": {"user_id": "u-ada", "display_name": "ada"},
+            "body": "hello",
+            "created_at": "2026-12-08T10:00:00+00:00",
+            "parent_comment_id": "c1",
+        },
+    )
+
+    posted = await tracker.comment(IssueKey("OMNI-1"), "hello", parent_id="c1")
+
+    assert posted.comment_id == "c9"
+    assert posted.parent_id == "c1"
+    assert route.calls.last.request.read() == b'{"body":"hello","parent_comment_id":"c1"}'
+
+
+async def test_set_status_picks_the_first_visible_status_in_the_category(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Started means the lowest-positioned visible started status."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/issues/id-OMNI-1").respond(json=issue_json(status_id="st-progress"))
+
+    moved = await tracker.set_status(IssueKey("OMNI-1"), StatusCategory.STARTED)
+
+    assert moved.status == Status("In Progress", StatusCategory.STARTED)
+    assert route.calls.last.request.read() == b'{"status_id":"st-progress"}'
+
+
+async def test_set_status_sends_an_issue_to_triage(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Triage is the synthetic triage status."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/issues/id-OMNI-1").respond(json=issue_json(in_triage=True))
+
+    moved = await tracker.set_status(IssueKey("OMNI-1"), StatusCategory.TRIAGE)
+
+    assert moved.status.category is StatusCategory.TRIAGE
+    assert route.calls.last.request.read() == b'{"status_id":"triage"}'
+
+
+async def test_set_status_refuses_a_category_the_team_lacks(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A team with no cancelled status cannot cancel."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+
+    with pytest.raises(ValueError, match="cancelled"):
+        await tracker.set_status(IssueKey("OMNI-1"), StatusCategory.CANCELLED)
+
+
+async def test_set_status_rejects_an_unknown_category(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A status category Standupless might add later fails at the boundary."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/teams/team-omni/statuses").respond(
+        json={"statuses": [{"id": "x", "name": "X", "category": "someday", "position": 0}]}
+    )
+
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.set_status(IssueKey("OMNI-1"), StatusCategory.STARTED)
+
+
+async def test_attach_link_posts_a_new_url(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A URL the issue lacks is attached."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/attachments").respond(
+        json={"attachments": [{"url": "https://other"}, {"url": None}]}
+    )
+    route = api.post(f"{BASE}/attachments/url").respond(201, json={"attachment_id": "a1"})
+
+    await tracker.attach_link(IssueKey("OMNI-1"), "https://pr/1", "PR #1")
+
+    assert route.calls.last.request.read() == (
+        b'{"issue_id":"id-OMNI-1","url":"https://pr/1","title":"PR #1"}'
+    )
+
+
+async def test_attach_link_skips_a_url_already_attached(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Repeating an attachment sends nothing new."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/attachments").respond(json={"attachments": [{"url": "https://pr/1"}]})
+    route = api.post(f"{BASE}/attachments/url")
+
+    await tracker.attach_link(IssueKey("OMNI-1"), "https://pr/1", "PR #1")
+
+    assert not route.called
+
+
+async def test_list_documents_reads_a_projects_documents(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Each listed document is read in full."""
+    api.get(f"{BASE}/projects/pr-1/documents").respond(
+        json={"documents": [{"document_id": "d1", "title": "Design"}]}
+    )
+    api.get(f"{BASE}/documents/d1").respond(
+        json={"document_id": "d1", "title": "Design", "body": "# Design"}
+    )
+
+    assert await tracker.list_documents("pr-1") == [Document("d1", "Design", "# Design")]
+
+
+async def test_list_documents_falls_back_to_an_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An id that is not a project is tried as an initiative."""
+    api.get(f"{BASE}/projects/in-1/documents").respond(404)
+    api.get(f"{BASE}/initiatives/in-1/documents").respond(json={"documents": []})
+
+    assert await tracker.list_documents("in-1") == []
+
+
+async def test_list_documents_raises_key_error_for_an_unknown_id(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An id that is neither project nor initiative is a KeyError."""
+    api.get(f"{BASE}/projects/x/documents").respond(404)
+    api.get(f"{BASE}/initiatives/x/documents").respond(404)
+
+    with pytest.raises(KeyError):
+        await tracker.list_documents("x")
+
+
+async def test_list_documents_rejects_a_listing_that_is_not_an_array(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A documents field that is not an array fails at the boundary."""
+    api.get(f"{BASE}/projects/pr-1/documents").respond(json={"documents": "nope"})
+
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.list_documents("pr-1")
+
+
+async def test_agent_sessions_are_synthetic_and_post_only_final_activities(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A session is stable per issue; thoughts are dropped and responses become comments."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.post(f"{BASE}/issues/id-OMNI-1/comments").respond(
+        201,
+        json={
+            "comment_id": "c1",
+            "author": {"user_id": "u-ada"},
+            "body": "done",
+            "created_at": "2026-12-08T10:00:00+00:00",
+        },
+    )
+
+    session = await tracker.open_agent_session(IssueKey("OMNI-1"))
+    again = await tracker.open_agent_session(IssueKey("OMNI-1"))
+    await tracker.post_activity(session, AgentActivity(ActivityKind.THOUGHT, "hmm"))
+    await tracker.post_activity(session, AgentActivity(ActivityKind.RESPONSE, "done"))
+
+    assert session == again
+    assert session.issue == "OMNI-1"
+    assert route.call_count == 1
+    assert route.calls.last.request.read() == b'{"body":"done"}'
+
+
+async def test_list_projects_classifies_states(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Archived, completed, cancelled and live projects map to their states."""
+    route = api.get(f"{BASE}/projects").respond(
+        json={
+            "projects": [
+                {"project_id": "p1", "name": "Live", "status": "in_progress"},
+                {"project_id": "p2", "name": "Done", "status": "completed"},
+                {"project_id": "p3", "name": "Dropped", "status": "canceled"},
+                {
+                    "project_id": "p4",
+                    "name": "Old",
+                    "status": "in_progress",
+                    "archived_at": "2026-01-01T00:00:00+00:00",
+                },
+            ]
+        }
+    )
+
+    projects = await tracker.list_projects()
+
+    assert projects == [
+        TrackerProject("p1", "Live", TrackerScopeState.OPEN),
+        TrackerProject("p2", "Done", TrackerScopeState.CLOSED),
+        TrackerProject("p3", "Dropped", TrackerScopeState.CLOSED),
+        TrackerProject("p4", "Old", TrackerScopeState.ARCHIVED),
+    ]
+    assert route.calls.last.request.url.params["include_archived"] == "true"
+
+
+async def test_list_initiatives_carries_direct_projects(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Initiatives carry the projects they hold directly, and completed ones are closed."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={
+            "initiatives": [
+                {
+                    "initiative_id": "i1",
+                    "name": "Ship",
+                    "status": "active",
+                    "project_ids": ["p1"],
+                    "rollup_project_ids": ["p1", "p9"],
+                },
+                {"initiative_id": "i2", "name": "Past", "status": "completed"},
+            ]
+        }
+    )
+
+    assert await tracker.list_initiatives() == [
+        TrackerInitiative("i1", "Ship", TrackerScopeState.OPEN, frozenset({"p1"})),
+        TrackerInitiative("i2", "Past", TrackerScopeState.CLOSED),
+    ]
+
+
+async def test_malformed_fields_are_protocol_errors(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Wrongly typed optional, list, flag and integer fields each fail at the boundary."""
+    bad_bodies: list[Json] = [
+        issue_json(body=7),
+        issue_json(label_ids="lb-bug"),
+        issue_json(label_ids=[7]),
+        issue_json(in_triage="yes"),
+    ]
+    for body in bad_bodies:
+        api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=body)
+        with pytest.raises(StanduplessProtocolError):
+            await tracker.get_issue(IssueKey("OMNI-1"))
+
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/teams/team-omni/statuses").respond(
+        json={"statuses": [{"id": "x", "name": "X", "category": "started", "position": "1"}]}
+    )
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.set_status(IssueKey("OMNI-1"), StatusCategory.STARTED)
+
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=["not", "an", "object"])
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.get_issue(IssueKey("OMNI-1"))
