@@ -8,20 +8,18 @@ change carries one idempotency key however it was seen.
 The cursor is an opaque JSON string holding, for each stream, the newest creation time
 seen and the IDs created at exactly that time, so a later poll can ask for everything at
 or after it and still skip what it already returned. The caller keeps it as local
-operational state, in a `FileCursorStore`, and saves it only after the events are
+operational state, in a `CursorFile`, and saves it only after the events are
 delivered.
 
 At the default 30 second interval a steady-state poll costs two requests, about 240 an
 hour, well inside the 2,500 an hour a personal API key gets and the 5,000 an OAuth app
-gets. `PollLoop` backs off exponentially on errors and waits at least as long as Linear's
+gets. `linear_poll_loop` backs off exponentially on errors and waits at least as long as Linear's
 Retry-After when rate limited.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
@@ -45,27 +43,23 @@ from omnissiah.adapters.linear.parse import (
     field_object,
     field_str,
 )
+from omnissiah.adapters.polling import PollLoop, PollSchedule, Pushback
 from omnissiah.core.models import EventPage
 from omnissiah.core.scheduling import drop_own_events, event_order
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
-    from pathlib import Path
+    from collections.abc import Callable, Mapping, Sequence
 
     from omnissiah.adapters.linear.client import LinearClient
+    from omnissiah.adapters.polling import CursorFile, EventSink, PollTiming
     from omnissiah.core.interfaces import EventSource
-    from omnissiah.core.models import AgentId, Event, Scope
-
-    type Deliver = Callable[[Sequence[Event]], Awaitable[None]]
-    type Sleep = Callable[[float], Awaitable[None]]
+    from omnissiah.core.models import AgentId, Scope
 
 CURSOR_VERSION: Final = 1
 DEFAULT_LOOKBACK: Final = timedelta(hours=1)
 DEFAULT_INTERVAL_SECONDS: Final = 30.0
 MIN_INTERVAL_SECONDS: Final = 10.0
 MAX_BACKOFF_SECONDS: Final = 900.0
-
-_log = logging.getLogger(__name__)
 
 
 class LinearCursorError(ValueError):
@@ -358,120 +352,60 @@ class LinearEventSource:
                 return found
 
 
-class FileCursorStore:
-    """Keeps a poll cursor in a local file, replaced atomically on each save."""
+def linear_pushback(error: Exception) -> Pushback | None:
+    """Say which errors from a Linear poll are worth retrying.
 
-    def __init__(self, path: Path) -> None:
-        """Create a store.
+    Args:
+        error: The error the poll raised.
 
-        Args:
-            path: The file that holds the cursor.
-        """
-        self._path = path
-
-    def load(self) -> str | None:
-        """Read the saved cursor.
-
-        Returns:
-            The cursor, or None if none has been saved.
-        """
-        if not self._path.exists():
-            return None
-        return self._path.read_text(encoding="utf-8").strip() or None
-
-    def save(self, cursor: str | None) -> None:
-        """Save a cursor, replacing the previous one.
-
-        Args:
-            cursor: The cursor, or None to forget it.
-        """
-        if cursor is None:
-            self._path.unlink(missing_ok=True)
-            return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        staging = self._path.with_name(f"{self._path.name}.tmp")
-        staging.write_text(cursor, encoding="utf-8")
-        staging.replace(self._path)
-
-
-class PollLoop:
-    """Polls an event source on an interval, delivering events and saving the cursor.
-
-    The cursor is saved only after `deliver` returns, so a crash replays events rather
-    than losing them. Errors from Linear back off exponentially from the interval up to
-    `max_backoff`, and a rate limit waits at least as long as Linear asks.
+    Returns:
+        Pushback carrying Linear's Retry-After for a rate limit, plain pushback for any
+        other Linear failure, or None for an error retrying cannot fix.
     """
+    if isinstance(error, LinearRateLimitedError):
+        return Pushback(cause=str(error), retry_after=timedelta(seconds=error.retry_after))
+    if isinstance(error, (LinearError, LinearResponseError)):
+        return Pushback(cause=str(error))
+    return None
 
-    def __init__(  # noqa: PLR0913
-        self,
-        source: EventSource,
-        store: FileCursorStore,
-        deliver: Deliver,
-        *,
-        interval: float = DEFAULT_INTERVAL_SECONDS,
-        max_backoff: float = MAX_BACKOFF_SECONDS,
-        sleep: Sleep = asyncio.sleep,
-    ) -> None:
-        """Create a loop.
 
-        Args:
-            source: The event source to poll.
-            store: Where the cursor is kept between polls and restarts.
-            deliver: Enqueues a page's events; the cursor advances only once it returns.
-            interval: The seconds between polls when nothing is wrong.
-            max_backoff: The most seconds to wait after repeated errors.
-            sleep: Waits the given number of seconds.
+def linear_poll_loop(  # noqa: PLR0913
+    source: EventSource,
+    cursors: CursorFile,
+    sink: EventSink,
+    *,
+    interval: float = DEFAULT_INTERVAL_SECONDS,
+    max_backoff: float = MAX_BACKOFF_SECONDS,
+    timing: PollTiming | None = None,
+) -> PollLoop:
+    """Build the poll loop for a Linear event source.
 
-        Raises:
-            ValueError: If the interval is under `MIN_INTERVAL_SECONDS`, which keeps the
-                poller inside Linear's free-tier rate limits.
-        """
-        if interval < MIN_INTERVAL_SECONDS:
-            msg = f"the poll interval must be at least {MIN_INTERVAL_SECONDS:.0f}s"
-            raise ValueError(msg)
-        self._source = source
-        self._store = store
-        self._deliver = deliver
-        self._interval = interval
-        self._max_backoff = max(max_backoff, interval)
-        self._sleep = sleep
-        self._failures = 0
+    Errors from Linear back off exponentially from the interval up to `max_backoff`,
+    and a rate limit waits at least as long as Linear asks.
 
-    async def run(self) -> None:
-        """Poll until cancelled."""
-        while True:
-            await self._sleep(await self.run_once())
+    Args:
+        source: The event source to poll.
+        cursors: Where the cursor is kept between polls and restarts.
+        sink: Enqueues a page's events; the cursor advances only once it returns.
+        interval: The seconds between polls when nothing is wrong.
+        max_backoff: The most seconds to wait after repeated errors.
+        timing: The clock and sleep to use, or None for the system's.
 
-    async def run_once(self) -> float:
-        """Poll once, deliver what it returns and save the cursor.
+    Returns:
+        The loop.
 
-        Returns:
-            The seconds to wait before the next poll.
-
-        Raises:
-            LinearCursorError: If the saved cursor is corrupt.
-        """
-        try:
-            page = await self._source.poll(self._store.load())
-        except LinearRateLimitedError as error:
-            delay = max(error.retry_after, self._backoff())
-            _log.warning("Linear rate limited the poller; waiting %.0fs", delay)
-            return delay
-        except (LinearError, LinearResponseError) as error:
-            delay = self._backoff()
-            _log.warning("Linear poll failed (%s); waiting %.0fs", error, delay)
-            return delay
-        if page.events:
-            await self._deliver(page.events)
-        self._store.save(page.cursor)
-        self._failures = 0
-        return 0.0 if page.has_more else self._interval
-
-    def _backoff(self) -> float:
-        """Count a failure and work out how long to wait after it.
-
-        Returns:
-            The interval doubled per consecutive failure, capped at `max_backoff`.
-        """
-        self._failures += 1
-        return min(self._interval * 2.0 ** (self._failures - 1), self._max_backoff)
+    Raises:
+        ValueError: If the interval is under `MIN_INTERVAL_SECONDS`, which keeps the
+            poller inside Linear's free-tier rate limits.
+    """
+    if interval < MIN_INTERVAL_SECONDS:
+        msg = f"the poll interval must be at least {MIN_INTERVAL_SECONDS:.0f}s"
+        raise ValueError(msg)
+    schedule = PollSchedule(
+        interval=timedelta(seconds=interval),
+        min_backoff=timedelta(seconds=interval),
+        max_backoff=timedelta(seconds=max(max_backoff, interval)),
+    )
+    return PollLoop(
+        source, cursors, sink, classify=linear_pushback, schedule=schedule, timing=timing
+    )

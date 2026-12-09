@@ -14,16 +14,16 @@ import respx
 from omnissiah.adapters.linear import (
     LINEAR_API_URL,
     LINEAR_SOURCE,
-    FileCursorStore,
     LinearClient,
     LinearCursorError,
     LinearEventSource,
     LinearPrompted,
     LinearSessionCreated,
-    PollLoop,
+    linear_poll_loop,
     normalize,
 )
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
+from omnissiah.adapters.polling import CursorFile, PollLoop, PollTiming
 from omnissiah.core.events import event_key
 from omnissiah.core.models import (
     Actor,
@@ -431,9 +431,9 @@ async def test_poll_rejects_a_foreign_cursor(source: LinearEventSource, cursor: 
         await source.poll(cursor)
 
 
-def test_file_cursor_store_round_trips(tmp_path: Path) -> None:
+def test_cursor_file_round_trips(tmp_path: Path) -> None:
     """A saved cursor loads back, and saving None forgets it."""
-    store = FileCursorStore(tmp_path / "state" / "linear.cursor")
+    store = CursorFile(tmp_path / "state" / "linear.cursor")
     assert store.load() is None
 
     store.save("abc")
@@ -459,17 +459,30 @@ class Recorder:
         self.delivered.extend(events)
 
 
+async def wait_after(loop: PollLoop) -> float:
+    """Poll once and give the seconds the loop chose to wait before the next poll.
+
+    Args:
+        loop: The loop.
+
+    Returns:
+        The wait, in seconds.
+    """
+    await loop.poll_once()
+    return loop.interval.total_seconds()
+
+
 async def test_loop_delivers_then_saves_the_cursor(
     linear: FakeLinear, source: LinearEventSource, tmp_path: Path
 ) -> None:
     """A successful poll delivers its events and then persists the cursor."""
     linear.add_session("session-1", "ENG-1", NOW - timedelta(minutes=1))
-    store = FileCursorStore(tmp_path / "linear.cursor")
+    store = CursorFile(tmp_path / "linear.cursor")
     recorder = Recorder()
-    loop = PollLoop(source, store, recorder, interval=30)
+    loop = linear_poll_loop(source, store, recorder, interval=30)
 
-    delay = await loop.run_once()
-    second = await loop.run_once()
+    delay = await wait_after(loop)
+    second = await wait_after(loop)
 
     assert delay == 30
     assert second == 30
@@ -482,14 +495,14 @@ async def test_loop_keeps_the_cursor_when_delivery_fails(
 ) -> None:
     """Events that were not delivered are polled again rather than lost."""
     linear.add_session("session-1", "ENG-1", NOW - timedelta(minutes=1))
-    store = FileCursorStore(tmp_path / "linear.cursor")
+    store = CursorFile(tmp_path / "linear.cursor")
     recorder = Recorder(fail=True)
-    loop = PollLoop(source, store, recorder)
+    loop = linear_poll_loop(source, store, recorder)
 
     with pytest.raises(RuntimeError):
-        await loop.run_once()
+        await loop.poll_once()
     recorder.fail = False
-    await loop.run_once()
+    await loop.poll_once()
 
     assert store.load() is not None
     assert len(recorder.delivered) == 1
@@ -506,9 +519,9 @@ async def test_loop_backs_off_on_errors_and_honors_retry_after(
         limited,
         httpx.Response(200, json={"errors": [{"message": "boom"}]}),
     ]
-    loop = PollLoop(source, FileCursorStore(tmp_path / "c"), Recorder(), interval=20)
+    loop = linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=20)
 
-    delays = [await loop.run_once() for _ in range(5)]
+    delays = [await wait_after(loop) for _ in range(5)]
 
     assert delays == [20, 40, 80, 160, 20]
 
@@ -518,15 +531,15 @@ async def test_loop_waits_a_full_minute_for_a_long_retry_after(
 ) -> None:
     """A Retry-After longer than the backoff is honored."""
     linear.queued = [httpx.Response(429, headers={"Retry-After": "55"}, json={"errors": []})]
-    loop = PollLoop(source, FileCursorStore(tmp_path / "c"), Recorder(), interval=10)
+    loop = linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=10)
 
-    assert await loop.run_once() == 55
+    assert await wait_after(loop) == 55
 
 
 async def test_loop_run_sleeps_between_polls(
     linear: FakeLinear, source: LinearEventSource, tmp_path: Path
 ) -> None:
-    """`run` polls, then sleeps for the delay `run_once` chose."""
+    """`run` polls, then sleeps for the delay `poll_once` chose."""
     slept: list[float] = []
 
     class StopLoopError(Exception):
@@ -538,7 +551,13 @@ async def test_loop_run_sleeps_between_polls(
         if len(slept) == 2:
             raise StopLoopError
 
-    loop = PollLoop(source, FileCursorStore(tmp_path / "c"), Recorder(), interval=15, sleep=sleep)
+    loop = linear_poll_loop(
+        source,
+        CursorFile(tmp_path / "c"),
+        Recorder(),
+        interval=15,
+        timing=PollTiming(sleep=sleep),
+    )
 
     with pytest.raises(StopLoopError):
         await loop.run()
@@ -552,4 +571,4 @@ def test_loop_refuses_an_interval_that_would_exhaust_the_rate_limit(
 ) -> None:
     """Polling faster than every ten seconds is refused."""
     with pytest.raises(ValueError, match="at least 10s"):
-        PollLoop(source, FileCursorStore(tmp_path / "c"), Recorder(), interval=5)
+        linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=5)
