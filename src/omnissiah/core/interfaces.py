@@ -39,6 +39,13 @@ if TYPE_CHECKING:
         TurnResult,
         Wake,
     )
+    from omnissiah.core.registry import (
+        Sme,
+        SmeChange,
+        SmeStatus,
+        TrackerInitiative,
+        TrackerProject,
+    )
 
 
 class EventSource(Protocol):
@@ -212,6 +219,28 @@ class Tracker(Protocol):
 
         Raises:
             KeyError: If the tracker has no such session.
+        """
+        ...
+
+    async def list_projects(self) -> Sequence[TrackerProject]:
+        """List the tracker's projects, open and closed.
+
+        Archived projects may be left out. The registry retires the SME of a project that
+        is closed, archived or missing alike.
+
+        Returns:
+            The projects, in any order.
+        """
+        ...
+
+    async def list_initiatives(self) -> Sequence[TrackerInitiative]:
+        """List the tracker's initiatives, open and closed, with their projects.
+
+        Archived initiatives may be left out. The registry retires the SME of an
+        initiative that is closed, archived or missing alike.
+
+        Returns:
+            The initiatives, in any order.
         """
         ...
 
@@ -557,5 +586,78 @@ class Budget(Protocol):
 
         Returns:
             The amount still available, in millionths of a US dollar, never below zero.
+        """
+        ...
+
+
+class RegistryStore(Protocol):
+    """Durable storage for the SME registry.
+
+    A registry sync owns each SME's definition and its creation, retirement and revival;
+    the runner owns its session pointer, last wake and live status. Each method is
+    atomic, and `apply` keeps the runner's fields as stored, so the two never clobber one
+    another. `merge_change`, `with_status` and `with_wake` implement the rules.
+    """
+
+    async def list_smes(self) -> list[Sme]:
+        """List every SME, retired ones included.
+
+        Returns:
+            The SMEs, sorted by agent ID.
+        """
+        ...
+
+    async def get(self, agent_id: AgentId) -> Sme:
+        """Fetch one SME.
+
+        Args:
+            agent_id: The SME's agent ID.
+
+        Returns:
+            The SME.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+        """
+        ...
+
+    async def apply(self, changes: Sequence[SmeChange]) -> None:
+        """Apply a sync's changes in one transaction, each merged by `merge_change`.
+
+        Args:
+            changes: The changes to apply. An empty sequence is a no-op.
+        """
+        ...
+
+    async def set_status(self, agent_id: AgentId, status: SmeStatus) -> Sme:
+        """Move a live SME between dormant, running and paused, as `with_status` does.
+
+        Args:
+            agent_id: The SME's agent ID.
+            status: The status to move it to.
+
+        Returns:
+            The SME after the move.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+            ValueError: If the SME is retired, or `status` is `RETIRED`.
+        """
+        ...
+
+    async def record_wake(self, agent_id: AgentId, at: datetime, session: SessionRef | None) -> Sme:
+        """Record a wake and the session to resume next, as `with_wake` does.
+
+        Args:
+            agent_id: The SME's agent ID.
+            at: When it woke. Must be timezone-aware.
+            session: The session to resume next time, or None to keep the current one.
+
+        Returns:
+            The SME after the update.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+            ValueError: If `at` is naive, or `session` belongs to another agent.
         """
         ...
