@@ -16,6 +16,11 @@ A turn's outcome decides what happens to its lease:
 - Completed: the lease is completed. If the account's usage limit warned during the
   turn, no new turns start until the limit resets. If the supervisor was given an
   `OpenWork` check and the SME still has open work, a default re-wake is scheduled.
+- Capped: the turn stopped at its per-turn spend or turn limit. It is logged as a
+  warning, the `on_capped` hook records it for `omnissiah status`, and the lease is
+  completed rather than retried, since a retry would spend the same budget again. A
+  default re-wake is scheduled as for a completed turn, so open work resumes later
+  within the hourly wake cap.
 - Rate limited: the wake is released to retry once the limit resets, and no new turns
   start until then, because the limit belongs to the whole account.
 - Auth failed: the wake is released, and no new turns start for `auth_retry`.
@@ -84,6 +89,7 @@ SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 type Sleep = Callable[[timedelta], Awaitable[None]]
 type Clock = Callable[[], datetime]
+type CappedHook = Callable[[AgentId], Awaitable[None]]
 
 
 class Poller(Protocol):
@@ -258,6 +264,7 @@ class Supervisor:
         pollers: Sequence[Poller] = (),
         config: SupervisorConfig | None = None,
         open_work: OpenWork | None = None,
+        on_capped: CappedHook | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -274,6 +281,8 @@ class Supervisor:
             open_work: Reports whether an SME still has open work after a completed
                 turn, which earns it a default re-wake. None schedules no default
                 re-wakes.
+            on_capped: Records that an SME's turn stopped at its per-turn limits, or
+                None to only log it.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -286,6 +295,7 @@ class Supervisor:
         self._config = SupervisorConfig() if config is None else config
         self._retry = self._config.retry_policy
         self._open_work = open_work
+        self._on_capped = on_capped
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -531,6 +541,13 @@ class Supervisor:
                 if rate_limit is not None and not rate_limit.accepts_new_work:
                     self._pause_claims(self._resume_time(rate_limit, now), "usage limit warned")
                 await self._schedule_default_rewake(held.lease.agent_id)
+            case TurnOutcome.CAPPED:
+                agent_id = held.lease.agent_id
+                logger.warning("turn capped", extra={"notes": list(result.notes)})
+                self._failures.pop(agent_id, None)
+                await self._complete(held)
+                await self._record_capped(agent_id)
+                await self._schedule_default_rewake(agent_id)
             case TurnOutcome.RATE_LIMITED:
                 resume = self._resume_time(rate_limit, now)
                 await self._release(held, resume)
@@ -565,6 +582,19 @@ class Supervisor:
             return
         self._failures[agent_id] = failures
         await self._release(held, self._clock() + delay)
+
+    async def _record_capped(self, agent_id: AgentId) -> None:
+        """Record a capped turn through the hook, logging rather than raising if it fails.
+
+        Args:
+            agent_id: The SME whose turn was capped.
+        """
+        if self._on_capped is None:
+            return
+        try:
+            await self._on_capped(agent_id)
+        except Exception:
+            logger.exception("recording a capped turn failed")
 
     async def _schedule_default_rewake(self, agent_id: AgentId) -> None:
         """Schedule a default re-wake for an SME whose completed turn left open work.

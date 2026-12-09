@@ -17,12 +17,14 @@ from omnissiah.core.manifest import (
 )
 from omnissiah.core.models import AgentId, SessionRef, Wake, WakeReason
 from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
+from omnissiah.core.traffic import TrafficState
 from omnissiah.local import control
 from omnissiah.local.app import local_workdir
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.traffic_store import SqliteTrafficStore
 from tests.fakes import ManualClock
 
 pytestmark = pytest.mark.anyio
@@ -222,6 +224,25 @@ async def test_format_rows_marks_overrides(
     table = control.format_rows(rows, NOW)
     assert len(table) == len(rows) + 1
     assert any(CORE in line and "act*" in line for line in table)
+
+
+async def test_status_shows_when_an_smes_turn_was_last_capped(
+    tmp_path: Path, store: SqliteRegistryStore, queue: SqliteLockQueue, manifest: Manifest
+) -> None:
+    """A capped turn recorded in the traffic store shows in its own status column."""
+    traffic = SqliteTrafficStore(tmp_path / "traffic")
+    await traffic.save(CORE, TrafficState(last_capped_at=NOW - timedelta(minutes=3)))
+    rows = {
+        row.agent_id: row for row in await control.status_rows(store, queue, manifest, {}, traffic)
+    }
+    assert rows[CORE].last_capped == NOW - timedelta(minutes=3)
+    assert rows[WEB].last_capped is None
+    table = control.format_rows(list(rows.values()), NOW)
+    assert "LAST CAPPED" in table[0]
+    assert any(CORE in line and "3m ago" in line for line in table)
+    without = await control.status_rows(store, queue, manifest, {})
+    assert all(row.last_capped is None for row in without)
+    traffic.close()
 
 
 async def test_snapshot_reports_pending_and_held(

@@ -19,6 +19,7 @@ from omnissiah.core.models import (
     Secret,
     SessionKey,
     SessionRef,
+    TurnLimits,
     TurnOutcome,
     TurnResult,
     Wake,
@@ -325,6 +326,45 @@ def test_profile_prefixes_the_model(manifest: Manifest) -> None:
     assert sme_profile(sme, manifest, model_prefix="us.anthropic.") == TurnProfile(
         model="us.anthropic.claude-fable-5-2", system_prompt=sme_system_prompt(sme, manifest)
     )
+
+
+def test_profile_takes_the_strictest_turn_limits_of_the_smes_scopes() -> None:
+    """An SME serving several scopes gets the lowest budget among them."""
+    text = MANIFEST.replace(
+        "    autonomy: propose\n",
+        "    autonomy: propose\n    turn_limits: {max_budget_usd: 2.5}\n",
+    ).replace(
+        "    autonomy: act\n",
+        "    autonomy: act\n    turn_limits: {max_budget_usd: 4}\n",
+    )
+    manifest = parse_manifest(text)
+    sme = _sme("omnissiah", "omnissiah-ci")
+    assert sme_profile(sme, manifest).limits == TurnLimits(max_budget_usd=2.5)
+    assert sme_profile(_sme("site"), manifest).limits == TurnLimits()
+    assert sme_profile(_sme(), manifest).limits == TurnLimits()
+
+
+@pytest.mark.parametrize("subtype", ["error_max_budget_usd", "error_max_turns"])
+async def test_a_turn_stopped_at_its_limits_is_capped(subtype: str) -> None:
+    """A failed turn whose result says it hit the budget or turn limit comes back CAPPED."""
+    stopped = TurnResult(OMNI, TurnOutcome.FAILED, None, 0, notes=(f"result: {subtype}",))
+    result = await _turn(_registry(_sme()), InMemorySessionStore(), _runtime(stopped))
+    assert result.outcome is TurnOutcome.CAPPED
+    assert result.notes == stopped.notes
+
+
+async def test_other_failures_are_not_capped() -> None:
+    """A turn that failed for another reason stays FAILED."""
+    failed = TurnResult(OMNI, TurnOutcome.FAILED, None, 0, notes=("result: error",))
+    result = await _turn(_registry(_sme()), InMemorySessionStore(), _runtime(failed))
+    assert result.outcome is TurnOutcome.FAILED
+
+
+def test_turn_limits_must_be_positive() -> None:
+    """A zero budget is rejected, and the default is a conservative 5 dollars a turn."""
+    assert TurnLimits().max_budget_usd == 5.0
+    with pytest.raises(ValueError, match="max_budget_usd"):
+        TurnLimits(max_budget_usd=0)
 
 
 async def test_registry_profiles_reads_the_current_sme(manifest: Manifest) -> None:

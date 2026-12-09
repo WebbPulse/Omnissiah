@@ -8,25 +8,33 @@ wake by computing the `not_before` they are enqueued with:
   burst collapses into one wake. `max_delay` after the burst's first event the hold stops
   growing, so a steady stream still wakes the agent.
 - Rate limit: at most `max_wakes_per_hour` wakes start in any rolling hour. Events beyond
-  that wait on the queue until a slot frees; none are dropped.
+  that wait on the queue until a slot frees; none are dropped. The cap covers every wake,
+  re-wakes included, so an agent that keeps asking to be woken in a minute is held to it
+  too. Only a wake an operator asked for by hand skips it.
+- Re-wake floor: a re-wake is never claimable sooner than `min_rewake_delay` after it is
+  enqueued.
 - Events the agent's own actors caused are dropped before shaping, so an SME's own
   comments and pushes never wake it.
 
+A wake counts against the cap once its turn completes, at the time it was claimed, so a
+wake that is released and claimed again counts once. Claiming it ends the burst, so
+events that arrive while the turn runs start a new one.
+
 The functions are pure: callers pass the time and keep each agent's `TrafficState`
 wherever their deployment mode keeps state. `TrafficShaper` binds them to a queue, a
-`TrafficStore` and each agent's policy, and `ShapedLockQueue` notes each wake as it is
-claimed. Re-wakes are the agent's own deliberate requests and are scheduled directly, not
-shaped.
+`TrafficStore` and each agent's policy, and `ShapedLockQueue` asks it before handing out
+each wake: a wake over the cap goes back on the queue until a slot frees.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Protocol
 
-from omnissiah.core.models import Wake
+from omnissiah.core.models import Wake, WakeReason
 from omnissiah.core.scheduling import drop_own_events, is_rewake_only
 
 if TYPE_CHECKING:
@@ -40,6 +48,9 @@ type PolicyResolver = Callable[[AgentId], Awaitable[TrafficPolicy]]
 type Clock = Callable[[], datetime]
 
 RATE_WINDOW = timedelta(hours=1)
+DEFAULT_MIN_REWAKE_DELAY = timedelta(minutes=10)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,22 +64,27 @@ class TrafficPolicy:
             for no cap.
         own_actor_ids: The actor IDs the agent acts as on each tracker and forge, whose
             events never wake it.
+        min_rewake_delay: The soonest after it is enqueued that a re-wake may be claimed.
     """
 
     debounce: timedelta = timedelta(seconds=30)
     max_delay: timedelta = timedelta(minutes=5)
     max_wakes_per_hour: int | None = 12
     own_actor_ids: frozenset[str] = frozenset()
+    min_rewake_delay: timedelta = DEFAULT_MIN_REWAKE_DELAY
 
     def __post_init__(self) -> None:
         """Validate the policy.
 
         Raises:
-            ValueError: If debounce is negative, max_delay is shorter than debounce, or
-                the hourly cap is below one.
+            ValueError: If debounce or the re-wake floor is negative, max_delay is
+                shorter than debounce, or the hourly cap is below one.
         """
         if self.debounce < timedelta(0):
             msg = "debounce must be non-negative"
+            raise ValueError(msg)
+        if self.min_rewake_delay < timedelta(0):
+            msg = "min_rewake_delay must be non-negative"
             raise ValueError(msg)
         if self.max_delay < self.debounce:
             msg = "max_delay must be at least debounce"
@@ -87,10 +103,13 @@ class TrafficState:
             None if none has.
         recent_wakes: When the agent's wakes within the last `RATE_WINDOW` started,
             oldest first.
+        last_capped_at: When a turn of the agent last stopped at its per-turn spend or
+            turn limit, or None if none has.
     """
 
     burst_started_at: datetime | None = None
     recent_wakes: tuple[datetime, ...] = ()
+    last_capped_at: datetime | None = None
 
 
 def rate_limited_until(policy: TrafficPolicy, state: TrafficState, now: datetime) -> datetime:
@@ -159,8 +178,87 @@ def note_wake(state: TrafficState, started_at: datetime) -> TrafficState:
         The state with no burst, and with the wake added to the starts still inside the
         rolling hour.
     """
+    return replace(count_wake(state, started_at), burst_started_at=None)
+
+
+def count_wake(state: TrafficState, started_at: datetime) -> TrafficState:
+    """Count a wake against the agent's hourly cap, leaving its burst alone.
+
+    Args:
+        state: The agent's shaping state.
+        started_at: When the wake started, such as when its lease was claimed.
+
+    Returns:
+        The state with the wake added to the starts still inside the rolling hour.
+    """
     recent = tuple(sorted(t for t in state.recent_wakes if t > started_at - RATE_WINDOW))
-    return TrafficState(burst_started_at=None, recent_wakes=(*recent, started_at))
+    return replace(state, recent_wakes=(*recent, started_at))
+
+
+def end_burst(state: TrafficState) -> TrafficState:
+    """End the agent's burst, so the next event starts a new one.
+
+    Args:
+        state: The agent's shaping state.
+
+    Returns:
+        The state with no burst.
+    """
+    return replace(state, burst_started_at=None)
+
+
+def is_manual(wake: Wake) -> bool:
+    """Report whether an operator asked for a wake by hand.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if any of its events is a manual wake.
+    """
+    return WakeReason.MANUAL in wake.reasons
+
+
+def deferred_until(
+    policy: TrafficPolicy, state: TrafficState, wake: Wake, now: datetime
+) -> datetime | None:
+    """Decide whether a claimed wake must wait for the hourly cap.
+
+    Args:
+        policy: The agent's policy.
+        state: The agent's shaping state.
+        wake: The claimed wake.
+        now: The current time.
+
+    Returns:
+        When the cap next has room, or None if the wake may start now. A manual wake
+        never waits.
+    """
+    if is_manual(wake):
+        return None
+    until = rate_limited_until(policy, state, now)
+    return until if until > now else None
+
+
+def rewake_not_before(
+    policy: TrafficPolicy, wake: Wake, not_before: datetime | None, now: datetime
+) -> datetime | None:
+    """Hold a re-wake to the agent's re-wake floor.
+
+    Args:
+        policy: The agent's policy.
+        wake: The wake being enqueued.
+        not_before: When the caller asked for it to become claimable, or None for now.
+        now: The current time.
+
+    Returns:
+        For a wake of re-wakes alone, the later of `not_before` and `min_rewake_delay`
+        from now. Any other wake's `not_before`, unchanged.
+    """
+    if not is_rewake_only(wake):
+        return not_before
+    floor = now + policy.min_rewake_delay
+    return floor if not_before is None else max(not_before, floor)
 
 
 async def admit(
@@ -200,8 +298,8 @@ def combined_policy(policies: Iterable[TrafficPolicy]) -> TrafficPolicy:
         policies: The policies to combine.
 
     Returns:
-        The longest debounce and max delay, the lowest hourly cap, and every own actor
-        ID. The default policy if there are none.
+        The longest debounce, max delay and re-wake floor, the lowest hourly cap, and
+        every own actor ID. The default policy if there are none.
     """
     chosen = list(policies)
     if not chosen:
@@ -212,6 +310,7 @@ def combined_policy(policies: Iterable[TrafficPolicy]) -> TrafficPolicy:
         max_delay=max(policy.max_delay for policy in chosen),
         max_wakes_per_hour=min(caps) if caps else None,
         own_actor_ids=frozenset(actor for policy in chosen for actor in policy.own_actor_ids),
+        min_rewake_delay=max(policy.min_rewake_delay for policy in chosen),
     )
 
 
@@ -242,8 +341,9 @@ class TrafficStore(Protocol):
 class TrafficShaper:
     """Shapes each agent's upstream wakes onto a queue, keeping its state in a store.
 
-    One shaper serves every poller of a process, so it serializes reads and writes of
-    the stored state.
+    One shaper serves every poller and the supervisor of a process, so it serializes
+    reads and writes of the stored state. It remembers when each agent's live lease was
+    claimed, so the wake counts at that time once its turn completes.
     """
 
     def __init__(
@@ -266,6 +366,7 @@ class TrafficShaper:
         self._policies = policies
         self._clock = clock
         self._lock = asyncio.Lock()
+        self._claimed: dict[AgentId, tuple[str, datetime]] = {}
 
     async def admit(self, wake: Wake) -> None:
         """Shape a wake of upstream events and enqueue what is left of it.
@@ -280,26 +381,98 @@ class TrafficShaper:
             if shaped != state:
                 await self._store.save(wake.agent_id, shaped)
 
-    async def note_claim(self, lease: Lease) -> None:
-        """Count a claimed wake against its agent's hourly cap and end its burst.
+    async def rewake_not_before(self, wake: Wake, not_before: datetime | None) -> datetime | None:
+        """Hold a re-wake to its agent's re-wake floor.
 
-        A wake of re-wakes alone was never shaped, so it counts for nothing.
+        Args:
+            wake: The wake being enqueued.
+            not_before: When the caller asked for it to become claimable, or None for now.
+
+        Returns:
+            When the wake may become claimable, as `rewake_not_before` decides.
+        """
+        if not is_rewake_only(wake):
+            return not_before
+        policy = await self._policies(wake.agent_id)
+        return rewake_not_before(policy, wake, not_before, self._clock())
+
+    async def start(self, lease: Lease) -> datetime | None:
+        """Decide whether a claimed wake may start, and note it if so.
+
+        A wake that may start ends its agent's burst, unless it is re-wakes alone, and
+        its claim time is kept until `finish` counts it or `forget` drops it.
 
         Args:
             lease: The lease just claimed.
+
+        Returns:
+            None if the wake may start now, otherwise when the hourly cap next has room.
         """
-        if is_rewake_only(lease.wake):
-            return
+        policy = await self._policies(lease.agent_id)
         async with self._lock:
+            now = self._clock()
             state = await self._store.load(lease.agent_id)
-            await self._store.save(lease.agent_id, note_wake(state, self._clock()))
+            until = deferred_until(policy, state, lease.wake, now)
+            if until is not None:
+                logger.warning(
+                    "wake deferred by the hourly wake cap",
+                    extra={
+                        "agent_id": lease.agent_id,
+                        "until": until.isoformat(),
+                        "rewake_only": is_rewake_only(lease.wake),
+                    },
+                )
+                return until
+            self._claimed[lease.agent_id] = (lease.token, now)
+            if not is_rewake_only(lease.wake) and state.burst_started_at is not None:
+                await self._store.save(lease.agent_id, end_burst(state))
+            return None
+
+    async def finish(self, lease: Lease) -> None:
+        """Count a wake whose turn completed against its agent's hourly cap.
+
+        The wake counts at the time it was claimed. A lease this shaper did not start,
+        such as one claimed before a restart, counts at the current time.
+
+        Args:
+            lease: The lease being completed.
+        """
+        async with self._lock:
+            claimed = self._claimed.pop(lease.agent_id, None)
+            started_at = self._clock()
+            if claimed is not None and claimed[0] == lease.token:
+                started_at = claimed[1]
+            state = await self._store.load(lease.agent_id)
+            await self._store.save(lease.agent_id, count_wake(state, started_at))
+
+    def forget(self, lease: Lease) -> None:
+        """Drop a released lease's claim time, so its wake counts only when it completes.
+
+        Args:
+            lease: The lease being released.
+        """
+        claimed = self._claimed.get(lease.agent_id)
+        if claimed is not None and claimed[0] == lease.token:
+            del self._claimed[lease.agent_id]
+
+    async def note_capped(self, agent_id: AgentId) -> None:
+        """Record that an agent's turn stopped at its per-turn spend or turn limit.
+
+        Args:
+            agent_id: The agent.
+        """
+        async with self._lock:
+            state = await self._store.load(agent_id)
+            await self._store.save(agent_id, replace(state, last_capped_at=self._clock()))
 
 
 class ShapedLockQueue:
-    """A `LockQueue` that tells a `TrafficShaper` about every wake it hands out.
+    """A `LockQueue` that holds every wake it hands out to its agent's hourly cap.
 
-    Enqueueing passes straight through: upstream events are shaped before they reach
-    it, and re-wakes and follow-ups are scheduled as asked.
+    Upstream events are shaped before they reach it. Re-wakes are held to the re-wake
+    floor as they are enqueued, and other wakes pass straight through. A claimed wake over
+    the cap goes back on the queue until the cap has room, and the next claimable wake is
+    tried instead. A completed wake counts against the cap at the time it was claimed.
     """
 
     def __init__(self, inner: LockQueue, shaper: TrafficShaper) -> None:
@@ -307,22 +480,23 @@ class ShapedLockQueue:
 
         Args:
             inner: The queue that holds the wakes.
-            shaper: Notes each claimed wake.
+            shaper: Decides when each claimed wake may start, and counts it.
         """
         self._inner = inner
         self._shaper = shaper
 
     async def enqueue(self, wake: Wake, *, not_before: datetime | None = None) -> None:
-        """Add a wake to the inner queue.
+        """Add a wake to the inner queue, holding a re-wake to the re-wake floor.
 
         Args:
             wake: The wake to add.
             not_before: The earliest time the wake may be claimed, or None for now.
         """
-        await self._inner.enqueue(wake, not_before=not_before)
+        held = await self._shaper.rewake_not_before(wake, not_before)
+        await self._inner.enqueue(wake, not_before=held)
 
     async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
-        """Lease the next claimable wake and note it with the shaper.
+        """Lease the next claimable wake that its agent's hourly cap lets start.
 
         Args:
             holder: Who is claiming.
@@ -331,10 +505,16 @@ class ShapedLockQueue:
         Returns:
             The lease, or None if nothing is claimable.
         """
-        lease = await self._inner.claim(holder, ttl)
-        if lease is not None:
-            await self._shaper.note_claim(lease)
-        return lease
+        while (lease := await self._inner.claim(holder, ttl)) is not None:
+            try:
+                until = await self._shaper.start(lease)
+            except BaseException:
+                await self._inner.release(lease)
+                raise
+            if until is None:
+                return lease
+            await self._inner.release(lease, retry_at=until)
+        return None
 
     async def renew(self, lease: Lease, ttl: timedelta) -> Lease:
         """Extend a live lease.
@@ -349,18 +529,20 @@ class ShapedLockQueue:
         return await self._inner.renew(lease, ttl)
 
     async def complete(self, lease: Lease) -> None:
-        """End a lease whose wake was handled.
+        """End a lease whose wake was handled, counting it against the hourly cap.
 
         Args:
             lease: The lease to end.
         """
+        await self._shaper.finish(lease)
         await self._inner.complete(lease)
 
     async def release(self, lease: Lease, *, retry_at: datetime | None = None) -> None:
-        """End a lease without handling its wake.
+        """End a lease without handling its wake, which does not count against the cap.
 
         Args:
             lease: The lease to end.
             retry_at: The earliest time the wake may be claimed again, or None for now.
         """
+        self._shaper.forget(lease)
         await self._inner.release(lease, retry_at=retry_at)

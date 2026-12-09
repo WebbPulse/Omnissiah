@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.models import AgentId
     from omnissiah.core.registry import Sme
+    from omnissiah.core.traffic import TrafficStore
     from omnissiah.local.autonomy import FileAutonomyOverrides
     from omnissiah.local.lock_queue import SqliteLockQueue
     from omnissiah.local.registry_store import SqliteRegistryStore
@@ -66,6 +67,8 @@ class SmeRow:
         not_before: When its next wake may run, or None if nothing is pending.
         lease_holder: Who is running it now, or None.
         lease_expires_at: When the current lease lapses unless renewed, or None.
+        last_capped: When a turn of its last stopped at its per-turn spend or turn
+            limit, or None if never.
     """
 
     agent_id: AgentId
@@ -79,6 +82,7 @@ class SmeRow:
     not_before: datetime | None
     lease_holder: str | None
     lease_expires_at: datetime | None
+    last_capped: datetime | None = None
 
 
 async def status_rows(
@@ -86,14 +90,17 @@ async def status_rows(
     queue: SqliteLockQueue,
     manifest: Manifest,
     overrides: Mapping[str, Autonomy],
+    traffic: TrafficStore | None = None,
 ) -> list[SmeRow]:
-    """Describe every SME with its effective autonomy, queue depth and lease.
+    """Describe every SME with its effective autonomy, queue depth, lease and caps.
 
     Args:
         store: The registry.
         queue: The lock queue.
         manifest: The scope manifest.
         overrides: The runtime autonomy overrides, by scope id.
+        traffic: The per-SME traffic state, which records capped turns, or None to
+            leave `last_capped` unset.
 
     Returns:
         One row per SME, retired ones included, sorted by agent ID.
@@ -102,6 +109,7 @@ async def status_rows(
     rows: list[SmeRow] = []
     for sme in await store.list_smes():
         entry = entries.get(sme.agent_id)
+        capped = None if traffic is None else (await traffic.load(sme.agent_id)).last_capped_at
         rows.append(
             SmeRow(
                 agent_id=sme.agent_id,
@@ -115,6 +123,7 @@ async def status_rows(
                 not_before=None if entry is None else entry.not_before,
                 lease_holder=None if entry is None else entry.holder,
                 lease_expires_at=None if entry is None else entry.expires_at,
+                last_capped=capped,
             )
         )
     return rows
@@ -373,12 +382,12 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
 
     Args:
         rows: The rows.
-        now: The current time, for relative lease and wake times.
+        now: The current time, for relative lease, wake and cap times.
 
     Returns:
         The table's lines, header first.
     """
-    header = ("SME", "STATUS", "AUTONOMY", "QUEUED", "LEASE", "LAST WAKE", "NAME")
+    header = ("SME", "STATUS", "AUTONOMY", "QUEUED", "LEASE", "LAST WAKE", "LAST CAPPED", "NAME")
     table: list[tuple[str, ...]] = [header]
     for row in rows:
         lease = "-"
@@ -392,6 +401,7 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
                 str(row.pending_events),
                 lease,
                 "-" if row.last_wake is None else _relative(row.last_wake, now),
+                "-" if row.last_capped is None else _relative(row.last_capped, now),
                 row.name,
             )
         )

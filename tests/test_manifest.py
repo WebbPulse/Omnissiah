@@ -29,6 +29,7 @@ from omnissiah.core.manifest import (
     specificity,
     validate,
 )
+from omnissiah.core.models import TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 REPO = "WebbPulse/web"
@@ -425,6 +426,29 @@ def test_traffic_defaults_and_overrides_per_scope() -> None:
     assert manifest.scope("web").traffic == TrafficPolicy(
         debounce=timedelta(seconds=60), max_delay=timedelta(minutes=5), max_wakes_per_hour=4
     )
+
+
+def test_rewake_floor_and_turn_limits_default_and_override_per_scope() -> None:
+    """A scope may set its re-wake floor and per-turn limits; others get the defaults."""
+    text = EXAMPLE.replace(
+        "    autonomy: act\n",
+        "    autonomy: act\n    traffic: {min_rewake_seconds: 1800}\n"
+        "    turn_limits: {max_budget_usd: 0.5}\n",
+    )
+    manifest = parse_manifest(text)
+    assert manifest.scope("docs").traffic.min_rewake_delay == timedelta(minutes=10)
+    assert manifest.scope("docs").turn_limits == TurnLimits()
+    assert manifest.scope("web").traffic.min_rewake_delay == timedelta(minutes=30)
+    assert manifest.scope("web").turn_limits == TurnLimits(max_budget_usd=0.5)
+
+
+@pytest.mark.parametrize(
+    "limits", ["{max_budget_usd: 0}", "{max_budget_usd: 5000}", "{max_turns: 10}"]
+)
+def test_turn_limits_out_of_range_are_problems(limits: str) -> None:
+    """A zero, huge or unknown turn limit is reported, not parsed."""
+    text = EXAMPLE.replace("    autonomy: act\n", f"    autonomy: act\n    turn_limits: {limits}\n")
+    assert _problems(text)
 
 
 def test_traffic_rejects_a_debounce_past_the_max_delay() -> None:
