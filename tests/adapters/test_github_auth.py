@@ -20,6 +20,9 @@ from omnissiah.adapters.github import (
     FilePrivateKey,
     GitHubAppAuth,
     GitHubAuthError,
+    GitHubForge,
+    GitIdentity,
+    GitWorkspace,
     RepoRef,
 )
 from omnissiah.core.models import AuthMode, Secret
@@ -410,3 +413,43 @@ def test_repo_ref_parse_and_validation() -> None:
     for bad in ("omnissiah", "a/b/c", "../x", "a/..", "a/b c", "/x"):
         with pytest.raises(ValueError, match="owner"):
             RepoRef.parse(bad)
+
+
+async def test_git_workspace_mints_a_contents_write_token(
+    auth: GitHubAppAuth, router: respx.MockRouter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Git's token can push contents and nothing else."""
+    _install(router, REPO)
+    mint = _mint(router, MINTED)
+    shim = tmp_path / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text("#!/bin/sh\nexit 0\n")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(shim.parent))
+    workspace = GitWorkspace.for_github(
+        REPO, tmp_path / "clone", auth, GitIdentity.for_app("omnissiah", 7)
+    )
+
+    await workspace.sync()
+
+    assert json.loads(mint.calls.last.request.content) == {
+        "repositories": ["omnissiah"],
+        "permissions": {"contents": "write"},
+    }
+
+
+async def test_forge_mints_only_the_permissions_its_endpoints_use(
+    auth: GitHubAppAuth, router: respx.MockRouter, client: httpx.AsyncClient
+) -> None:
+    """The forge's token covers pull requests, merges and check runs, and no issues access."""
+    _install(router, REPO)
+    mint = _mint(router, MINTED)
+    router.post("/repos/WebbPulse/omnissiah/issues/5/comments").respond(201, json={})
+    forge = GitHubForge(REPO, auth, client=client)
+
+    await forge.comment_on_pull_request(5, "hello")
+
+    assert json.loads(mint.calls.last.request.content) == {
+        "repositories": ["omnissiah"],
+        "permissions": {"pull_requests": "write", "contents": "write", "checks": "read"},
+    }

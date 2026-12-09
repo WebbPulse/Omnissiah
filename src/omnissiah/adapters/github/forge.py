@@ -47,12 +47,18 @@ if TYPE_CHECKING:
 
     import httpx
 
-    from omnissiah.adapters.github.auth import GitHubAppAuth, RepoRef
+    from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
     from omnissiah.core.models import MergeMethod, PullRequestDraft
 
 type ReviewEvent = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
 PAGE_SIZE = 100
+
+FORGE_PERMISSIONS: Mapping[str, PermissionLevel] = {
+    "pull_requests": "write",
+    "contents": "write",
+    "checks": "read",
+}
 
 _MARK_READY_MUTATION = (
     "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
@@ -209,7 +215,7 @@ class GitHubForge:
             api_url: The GitHub REST API root, for GitHub Enterprise Server.
         """
         self.repo = repo
-        self._auth = app.httpx_auth(repo)
+        self._auth = app.httpx_auth(repo, permissions=FORGE_PERMISSIONS)
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._base = f"{self._api_root}repos/{repo.owner}/{repo.name}"
