@@ -73,7 +73,7 @@ class Event:
         pull_request: The forge pull request number the event concerns, if any.
         agent_session_id: The tracker agent session the event belongs to, if any.
         source: The upstream stream the change came from, such as
-            `github:WebbPulse/omnissiah` or `standupless:OMNI`, named the same by the
+            `github:WebbPulse/Omnissiah` or `standupless:OMNI`, named the same by the
             poller and the webhook. Events are ordered within a source.
     """
 

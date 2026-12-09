@@ -10,7 +10,7 @@ Example:
       - id: omnissiah
         tracker: {kind: project, id: OMNI}
         repos:
-          - repo: WebbPulse/omnissiah
+          - repo: WebbPulse/Omnissiah
             paths: ["**"]
         checks: [ruff, pyright, pytest]
         autonomy: propose
