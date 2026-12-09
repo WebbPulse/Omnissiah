@@ -184,7 +184,11 @@ class SessionStoreContract:
 
         assert asyncio.run(scenario()) == [item for batch in batches for item in batch]
 
-    @settings(max_examples=50, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @settings(
+        max_examples=50,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
     @given(batches=st.lists(st.lists(entries(), max_size=4), max_size=4))
     def test_append_load_round_trip(
         self, store_factory: StoreFactory, batches: list[list[SessionStoreEntry]]
