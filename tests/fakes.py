@@ -28,6 +28,7 @@ from omnissiah.core import (
     merge_wakes,
     unseen_entries,
 )
+from omnissiah.core.registry import merge_change, with_status, with_wake
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,6 +56,13 @@ if TYPE_CHECKING:
         SessionStoreEntry,
         SessionStoreListEntry,
         Wake,
+    )
+    from omnissiah.core.registry import (
+        Sme,
+        SmeChange,
+        SmeStatus,
+        TrackerInitiative,
+        TrackerProject,
     )
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
@@ -153,7 +161,25 @@ class InMemoryTracker:
         self.documents: dict[str, list[Document]] = {}
         self.sessions: dict[IssueKey, AgentSessionRef] = {}
         self.activities: dict[str, list[AgentActivity]] = {}
+        self.projects: dict[str, TrackerProject] = {}
+        self.initiatives: dict[str, TrackerInitiative] = {}
         self._ids = itertools.count(1)
+
+    def add_project(self, project: TrackerProject) -> None:
+        """Store or replace a project.
+
+        Args:
+            project: The project to store.
+        """
+        self.projects[project.project_id] = project
+
+    def add_initiative(self, initiative: TrackerInitiative) -> None:
+        """Store or replace an initiative.
+
+        Args:
+            initiative: The initiative to store.
+        """
+        self.initiatives[initiative.initiative_id] = initiative
 
     def add_issue(self, issue: Issue) -> None:
         """Store or replace an issue.
@@ -315,6 +341,22 @@ class InMemoryTracker:
         elif activity.is_final:
             log.append(activity)
             await self.comment(session.issue, activity.body)
+
+    async def list_projects(self) -> Sequence[TrackerProject]:
+        """List every stored project.
+
+        Returns:
+            The projects, in insertion order.
+        """
+        return tuple(self.projects.values())
+
+    async def list_initiatives(self) -> Sequence[TrackerInitiative]:
+        """List every stored initiative.
+
+        Returns:
+            The initiatives, in insertion order.
+        """
+        return tuple(self.initiatives.values())
 
 
 class InMemoryForge:
@@ -833,3 +875,66 @@ class InMemoryBudget:
             The remaining amount.
         """
         return self.ledger.remaining_micro_usd
+
+
+class InMemoryRegistryStore:
+    """An SME registry held in a dictionary."""
+
+    def __init__(self) -> None:
+        """Create an empty registry."""
+        self.smes: dict[AgentId, Sme] = {}
+
+    async def list_smes(self) -> list[Sme]:
+        """List every SME.
+
+        Returns:
+            The SMEs, sorted by agent ID.
+        """
+        return [self.smes[agent_id] for agent_id in sorted(self.smes)]
+
+    async def get(self, agent_id: AgentId) -> Sme:
+        """Fetch one SME.
+
+        Args:
+            agent_id: The SME's agent ID.
+
+        Returns:
+            The SME.
+        """
+        return self.smes[agent_id]
+
+    async def apply(self, changes: Sequence[SmeChange]) -> None:
+        """Apply a sync's changes.
+
+        Args:
+            changes: The changes to apply.
+        """
+        for change in changes:
+            self.smes[change.agent_id] = merge_change(self.smes.get(change.agent_id), change)
+
+    async def set_status(self, agent_id: AgentId, status: SmeStatus) -> Sme:
+        """Move a live SME to another status.
+
+        Args:
+            agent_id: The SME's agent ID.
+            status: The status to move it to.
+
+        Returns:
+            The SME after the move.
+        """
+        self.smes[agent_id] = with_status(self.smes[agent_id], status)
+        return self.smes[agent_id]
+
+    async def record_wake(self, agent_id: AgentId, at: datetime, session: SessionRef | None) -> Sme:
+        """Record a wake and the session to resume next.
+
+        Args:
+            agent_id: The SME's agent ID.
+            at: When it woke.
+            session: The session to resume next time, or None to keep the current one.
+
+        Returns:
+            The SME after the update.
+        """
+        self.smes[agent_id] = with_wake(self.smes[agent_id], at, session)
+        return self.smes[agent_id]
