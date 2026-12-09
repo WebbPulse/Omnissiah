@@ -19,7 +19,8 @@ from omnissiah.tools import (
     subagent_policy,
     tool_name,
 )
-from tests.fakes import EPOCH, InMemoryAuditSink, InMemoryForge, InMemoryTracker, InMemoryWorkspace
+from tests.fakes import EPOCH, InMemoryAuditSink, InMemoryTracker, InMemoryWorkspace
+from tests.ready_forge import ReadyForge
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -41,7 +42,7 @@ def _context(autonomy: Autonomy, worktrees: Path) -> ToolContext:
     Returns:
         The context.
     """
-    forge = InMemoryForge(BOT, repo_id=7)
+    forge = ReadyForge(BOT, repo_id=7)
     access = RepoAccess(
         forge=forge, identity=BOT, workspace=InMemoryWorkspace(forge), worktrees=worktrees
     )

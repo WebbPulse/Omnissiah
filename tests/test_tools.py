@@ -68,12 +68,12 @@ from tests.fakes import (
     BASE_SHA,
     EPOCH,
     InMemoryAuditSink,
-    InMemoryForge,
     InMemoryTracker,
     InMemoryWorkspace,
     ManualClock,
     ScriptedVerifier,
 )
+from tests.ready_forge import ReadyForge
 
 if TYPE_CHECKING:
     from omnissiah.adapters.github import GitHubForge
@@ -160,7 +160,7 @@ class World:
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
     tracker: InMemoryTracker = field(init=False)
-    forge: InMemoryForge = field(init=False)
+    forge: ReadyForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
     audit: InMemoryAuditSink = field(init=False)
     context: ToolContext = field(init=False)
@@ -173,7 +173,7 @@ class World:
             Issue(ISSUE, "Build it", Status("Todo", StatusCategory.UNSTARTED), project_id="OMNI")
         )
         self.tracker.documents["OMNI"] = [Document("d-1", "Design", "the plan")]
-        self.forge = InMemoryForge(BOT, repo_id=7)
+        self.forge = ReadyForge(BOT, repo_id=7)
         self.workspace = InMemoryWorkspace(self.forge)
         self.audit = InMemoryAuditSink()
         access = RepoAccess(
@@ -291,7 +291,7 @@ def test_fakes_and_adapters_satisfy_the_tool_protocols() -> None:
         """
         return forge, workspace
 
-    forge = InMemoryForge(BOT)
+    forge = ReadyForge(BOT)
     pair: tuple[ReviewingForge, BranchWorkspace] = (forge, InMemoryWorkspace(forge))
     assert callable(conform)
     assert len(pair) == 2
@@ -638,6 +638,95 @@ async def test_a_draft_pull_request_is_not_merged() -> None:
     assert error
     assert "is a draft" in text
     assert world.forge.merges == []
+
+
+async def test_marking_its_own_draft_ready_lets_it_merge() -> None:
+    """An SME takes its own draft out of draft, and the merge then accepts it."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    readied, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert not error
+    assert json.loads(readied) == {"ready": 1, "was_draft": True}
+    assert world.forge.readied == [1]
+    assert not world.forge.pull_requests[1].draft
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+    assert world.outcomes[0] == ("mark_ready_for_review", AuditOutcome.DONE)
+
+
+async def test_marking_a_ready_pull_request_ready_changes_nothing() -> None:
+    """A pull request that is already ready is left as it is."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    world.forge.files[1] = ("src/a.py",)
+    readied, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert not error
+    assert json.loads(readied) == {"ready": 1, "was_draft": False}
+    assert world.forge.readied == []
+
+
+async def test_a_human_pull_request_is_not_marked_ready() -> None:
+    """Only a pull request Omnissiah opened can be marked ready by an SME."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(replace(world.add_pull_request(author=HUMAN), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error
+    assert "only pull requests opened by omnissiah may be marked ready" in text
+    assert world.forge.readied == []
+    assert world.outcomes == [("mark_ready_for_review", AuditOutcome.DENIED)]
+
+
+async def test_another_smes_pull_request_is_not_marked_ready() -> None:
+    """A pull request changing none of the SME's paths belongs to another SME."""
+    world = World(Autonomy.ACT, manifest=SPLIT, agent_id=DOCS)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error
+    assert "changes no path this SME's scopes own" in text
+    assert world.forge.readied == []
+    assert world.forge.pull_requests[1].draft
+
+
+async def test_a_closed_pull_request_is_not_marked_ready() -> None:
+    """Only an open pull request is marked ready."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(
+        replace(world.add_pull_request(), draft=True, state=PullRequestState.CLOSED)
+    )
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error
+    assert "is closed, not open" in text
+    assert world.forge.readied == []
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "denied", "shadowed"),
+    [
+        (Autonomy.OBSERVE, True, False),
+        (Autonomy.SHADOW, False, True),
+        (Autonomy.PROPOSE, False, False),
+    ],
+)
+async def test_marking_ready_is_gated_by_autonomy(
+    autonomy: Autonomy, *, denied: bool, shadowed: bool
+) -> None:
+    """Marking ready needs propose; shadow records it without writing."""
+    world = World(autonomy)
+    world.forge.add_pull_request(replace(world.add_pull_request(), draft=True))
+    world.forge.files[1] = ("src/a.py",)
+    text, error = await world.call("mark_ready_for_review", repo=REPO, number=1)
+    assert error is denied
+    if denied:
+        assert "needs propose autonomy" in text
+    assert world.audit.events[-1].shadow is shadowed
+    assert world.forge.readied == ([] if denied or shadowed else [1])
 
 
 async def test_a_merge_for_an_issue_outside_the_scope_is_denied() -> None:

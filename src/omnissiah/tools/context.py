@@ -53,6 +53,22 @@ class ReviewingForge(Forge, Protocol):
         """
         ...
 
+    async def mark_ready_for_review(self, number: int) -> PullRequest:
+        """Take a draft pull request out of draft so it can be reviewed and merged.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request afterwards. One that was already ready is returned as it is.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        ...
+
     async def list_files(self, number: int) -> Sequence[str]:
         """List the files a pull request changes.
 
