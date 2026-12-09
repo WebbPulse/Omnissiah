@@ -25,6 +25,7 @@ from omnissiah.core import (
     Status,
     StatusCategory,
     TrackerCapability,
+    TrafficState,
     TurnOutcome,
     TurnResult,
     merge_wakes,
@@ -1271,3 +1272,31 @@ class ScriptedVerifier:
                 )
             )
         return VerificationRecord(sha=sha, evidence=tuple(evidence))
+
+
+class InMemoryTrafficStore:
+    """A traffic store held in a dictionary."""
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.states: dict[AgentId, TrafficState] = {}
+
+    async def load(self, agent_id: AgentId) -> TrafficState:
+        """Read an agent's state.
+
+        Args:
+            agent_id: The agent.
+
+        Returns:
+            The stored state, or a fresh one.
+        """
+        return self.states.get(agent_id, TrafficState())
+
+    async def save(self, agent_id: AgentId, state: TrafficState) -> None:
+        """Store an agent's state.
+
+        Args:
+            agent_id: The agent.
+            state: The state.
+        """
+        self.states[agent_id] = state

@@ -1,6 +1,7 @@
 """Tests for the scope manifest: loading, validation, the schema and owner resolution."""
 
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ from omnissiah.core.manifest import (
     specificity,
     validate,
 )
+from omnissiah.core.traffic import TrafficPolicy
 
 REPO = "WebbPulse/web"
 
@@ -410,3 +412,27 @@ def test_autonomy_defaults_to_comment_only_and_accepts_shadow() -> None:
     manifest = parse_manifest(text)
     assert manifest.scope("web").autonomy is Autonomy.OBSERVE
     assert manifest.scope("docs").autonomy is Autonomy.SHADOW
+
+
+def test_traffic_defaults_and_overrides_per_scope() -> None:
+    """A scope without traffic gets the defaults; one with it overrides what it names."""
+    text = EXAMPLE.replace(
+        "    autonomy: act\n",
+        "    autonomy: act\n    traffic: {debounce_seconds: 60, max_wakes_per_hour: 4}\n",
+    )
+    manifest = parse_manifest(text)
+    assert manifest.scope("docs").traffic == TrafficPolicy()
+    assert manifest.scope("web").traffic == TrafficPolicy(
+        debounce=timedelta(seconds=60), max_delay=timedelta(minutes=5), max_wakes_per_hour=4
+    )
+
+
+def test_traffic_rejects_a_debounce_past_the_max_delay() -> None:
+    """A debounce longer than the max delay is a problem, not a crash."""
+    text = EXAMPLE.replace(
+        "    autonomy: act\n",
+        "    autonomy: act\n    traffic: {debounce_seconds: 600}\n",
+    )
+    assert _problems(text) == (
+        "m.yaml: scopes[0].traffic: debounce_seconds 600 exceeds max_delay_seconds 300",
+    )

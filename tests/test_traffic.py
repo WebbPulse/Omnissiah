@@ -12,17 +12,23 @@ from omnissiah.core import (
     ActorKind,
     AgentId,
     Event,
+    LockQueue,
+    ShapedLockQueue,
     TrafficPolicy,
+    TrafficShaper,
     TrafficState,
+    TrafficStore,
     Wake,
     WakeReason,
     admit,
+    combined_policy,
     hold_until,
     note_event,
     note_wake,
     rate_limited_until,
 )
-from tests.fakes import EPOCH, InMemoryLockQueue, ManualClock
+from omnissiah.core.rewake import wake_me_in
+from tests.fakes import EPOCH, InMemoryLockQueue, InMemoryTrafficStore, ManualClock
 
 pytestmark = pytest.mark.anyio
 
@@ -220,3 +226,105 @@ def test_policy_rejects_inconsistent_settings(
     """A policy with a negative debounce, short max_delay or zero cap is refused."""
     with pytest.raises(ValueError, match=message):
         TrafficPolicy(debounce=debounce, max_delay=max_delay, max_wakes_per_hour=cap)
+
+
+class Shaped:
+    """A shaper over the in-memory queue and store, with the queue the supervisor sees."""
+
+    def __init__(self, policy: TrafficPolicy) -> None:
+        """Create the shaper, its store and the shaped queue.
+
+        Args:
+            policy: Every agent's policy.
+        """
+        self.clock = ManualClock()
+        self.inner = InMemoryLockQueue(self.clock)
+        self.store = InMemoryTrafficStore()
+        checked: TrafficStore = self.store
+
+        async def resolve(_agent_id: AgentId) -> TrafficPolicy:
+            """Give every agent the same policy.
+
+            Returns:
+                The policy.
+            """
+            return policy
+
+        self.shaper = TrafficShaper(self.inner, checked, resolve, self.clock)
+        self.queue: LockQueue = ShapedLockQueue(self.inner, self.shaper)
+
+    async def claim_all(self) -> list[int]:
+        """Claim and complete every wake claimable now.
+
+        Returns:
+            How many events each claimed wake carried, in claim order.
+        """
+        counts: list[int] = []
+        while (lease := await self.queue.claim("worker", TTL)) is not None:
+            counts.append(len(lease.wake.events))
+            await self.queue.complete(lease)
+        return counts
+
+
+async def test_a_burst_wakes_the_agent_once_after_the_debounce() -> None:
+    """Events seconds apart become one wake, claimable a debounce after the last."""
+    shaped = Shaped(TrafficPolicy())
+    for n in range(5):
+        await shaped.shaper.admit(_event(n))
+        shaped.clock.advance(timedelta(seconds=5))
+    shaped.clock.advance(timedelta(seconds=24))
+    assert await shaped.claim_all() == []
+    shaped.clock.advance(timedelta(seconds=1))
+    assert await shaped.claim_all() == [5]
+    assert shaped.store.states[AGENT] == TrafficState(recent_wakes=(shaped.clock(),))
+
+
+async def test_wakes_past_the_hourly_cap_wait_on_the_queue() -> None:
+    """Once the cap is spent, the next wake waits for the hour to roll; nothing drops."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0), max_wakes_per_hour=2))
+    for n in range(3):
+        await shaped.shaper.admit(_event(n))
+        assert await shaped.claim_all() == ([1] if n < 2 else [])
+    shaped.clock.advance(RATE_WINDOW - timedelta(seconds=1))
+    assert await shaped.claim_all() == []
+    shaped.clock.advance(timedelta(seconds=1))
+    assert await shaped.claim_all() == [1]
+
+
+async def test_the_agents_own_events_never_reach_the_queue() -> None:
+    """A wake of the agent's own comments enqueues nothing and stores no state."""
+    shaped = Shaped(TrafficPolicy(own_actor_ids=OWN))
+    await shaped.shaper.admit(_event(0, actor=BOT))
+    assert shaped.inner.pending == {}
+    assert shaped.store.states == {}
+
+
+async def test_a_claimed_rewake_does_not_count_against_the_cap() -> None:
+    """Re-wakes are never shaped, so claiming one leaves the agent's state alone."""
+    shaped = Shaped(TrafficPolicy())
+    rewake = wake_me_in(AGENT, timedelta(minutes=1), "check", now=shaped.clock())
+    await shaped.queue.enqueue(rewake.wake, not_before=rewake.due_at)
+    shaped.clock.advance(timedelta(minutes=2))
+    assert await shaped.claim_all() == [1]
+    assert shaped.store.states == {}
+
+
+async def test_the_shaped_queue_releases_and_renews_through_the_inner_queue() -> None:
+    """Releasing a lease puts its wake back on the inner queue for a later claim."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0)))
+    await shaped.shaper.admit(_event(0))
+    lease = await shaped.queue.claim("worker", TTL)
+    assert lease is not None
+    lease = await shaped.queue.renew(lease, TTL)
+    await shaped.queue.release(lease, retry_at=shaped.clock() + TTL)
+    assert AGENT in shaped.inner.pending
+
+
+def test_combined_policy_takes_the_strictest_settings() -> None:
+    """Several scopes' policies combine to the longest waits and the lowest cap."""
+    loose = TrafficPolicy(timedelta(seconds=10), timedelta(minutes=10), None, frozenset({"a"}))
+    tight = TrafficPolicy(timedelta(seconds=60), timedelta(minutes=2), 4, frozenset({"b"}))
+    assert combined_policy([loose, tight]) == TrafficPolicy(
+        timedelta(seconds=60), timedelta(minutes=10), 4, frozenset({"a", "b"})
+    )
+    assert combined_policy([]) == TrafficPolicy()

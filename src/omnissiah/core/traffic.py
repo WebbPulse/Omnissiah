@@ -13,23 +13,31 @@ wake by computing the `not_before` they are enqueued with:
   comments and pushes never wake it.
 
 The functions are pure: callers pass the time and keep each agent's `TrafficState`
-wherever their deployment mode keeps state. Re-wakes are the agent's own deliberate
-requests and are scheduled directly, not shaped.
+wherever their deployment mode keeps state. `TrafficShaper` binds them to a queue, a
+`TrafficStore` and each agent's policy, and `ShapedLockQueue` notes each wake as it is
+claimed. Re-wakes are the agent's own deliberate requests and are scheduled directly, not
+shaped.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from omnissiah.core.models import Wake
-from omnissiah.core.scheduling import drop_own_events
+from omnissiah.core.scheduling import drop_own_events, is_rewake_only
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterable
     from datetime import datetime
 
     from omnissiah.core.interfaces import LockQueue
+    from omnissiah.core.models import AgentId, Lease
+
+type PolicyResolver = Callable[[AgentId], Awaitable[TrafficPolicy]]
+type Clock = Callable[[], datetime]
 
 RATE_WINDOW = timedelta(hours=1)
 
@@ -183,3 +191,176 @@ async def admit(
     shaped = Wake(agent_id=wake.agent_id, events=tuple(events))
     await queue.enqueue(shaped, not_before=hold_until(policy, state, now))
     return state
+
+
+def combined_policy(policies: Iterable[TrafficPolicy]) -> TrafficPolicy:
+    """Combine the policies of every scope an agent serves into the strictest one.
+
+    Args:
+        policies: The policies to combine.
+
+    Returns:
+        The longest debounce and max delay, the lowest hourly cap, and every own actor
+        ID. The default policy if there are none.
+    """
+    chosen = list(policies)
+    if not chosen:
+        return TrafficPolicy()
+    caps = [policy.max_wakes_per_hour for policy in chosen if policy.max_wakes_per_hour]
+    return TrafficPolicy(
+        debounce=max(policy.debounce for policy in chosen),
+        max_delay=max(policy.max_delay for policy in chosen),
+        max_wakes_per_hour=min(caps) if caps else None,
+        own_actor_ids=frozenset(actor for policy in chosen for actor in policy.own_actor_ids),
+    )
+
+
+class TrafficStore(Protocol):
+    """Keeps each agent's `TrafficState` between polls and across restarts."""
+
+    async def load(self, agent_id: AgentId) -> TrafficState:
+        """Read an agent's state.
+
+        Args:
+            agent_id: The agent.
+
+        Returns:
+            The stored state, or a fresh `TrafficState` if none was saved.
+        """
+        ...
+
+    async def save(self, agent_id: AgentId, state: TrafficState) -> None:
+        """Store an agent's state, replacing the old one.
+
+        Args:
+            agent_id: The agent.
+            state: The state.
+        """
+        ...
+
+
+class TrafficShaper:
+    """Shapes each agent's upstream wakes onto a queue, keeping its state in a store.
+
+    One shaper serves every poller of a process, so it serializes reads and writes of
+    the stored state.
+    """
+
+    def __init__(
+        self,
+        queue: LockQueue,
+        store: TrafficStore,
+        policies: PolicyResolver,
+        clock: Clock,
+    ) -> None:
+        """Create a shaper.
+
+        Args:
+            queue: The queue shaped wakes are enqueued on.
+            store: Where each agent's state is kept.
+            policies: Resolves an agent's policy at each wake.
+            clock: Returns the current time.
+        """
+        self._queue = queue
+        self._store = store
+        self._policies = policies
+        self._clock = clock
+        self._lock = asyncio.Lock()
+
+    async def admit(self, wake: Wake) -> None:
+        """Shape a wake of upstream events and enqueue what is left of it.
+
+        Args:
+            wake: The new events for one agent.
+        """
+        policy = await self._policies(wake.agent_id)
+        async with self._lock:
+            state = await self._store.load(wake.agent_id)
+            shaped = await admit(self._queue, wake, policy=policy, state=state, now=self._clock())
+            if shaped != state:
+                await self._store.save(wake.agent_id, shaped)
+
+    async def note_claim(self, lease: Lease) -> None:
+        """Count a claimed wake against its agent's hourly cap and end its burst.
+
+        A wake of re-wakes alone was never shaped, so it counts for nothing.
+
+        Args:
+            lease: The lease just claimed.
+        """
+        if is_rewake_only(lease.wake):
+            return
+        async with self._lock:
+            state = await self._store.load(lease.agent_id)
+            await self._store.save(lease.agent_id, note_wake(state, self._clock()))
+
+
+class ShapedLockQueue:
+    """A `LockQueue` that tells a `TrafficShaper` about every wake it hands out.
+
+    Enqueueing passes straight through: upstream events are shaped before they reach
+    it, and re-wakes and follow-ups are scheduled as asked.
+    """
+
+    def __init__(self, inner: LockQueue, shaper: TrafficShaper) -> None:
+        """Wrap a queue.
+
+        Args:
+            inner: The queue that holds the wakes.
+            shaper: Notes each claimed wake.
+        """
+        self._inner = inner
+        self._shaper = shaper
+
+    async def enqueue(self, wake: Wake, *, not_before: datetime | None = None) -> None:
+        """Add a wake to the inner queue.
+
+        Args:
+            wake: The wake to add.
+            not_before: The earliest time the wake may be claimed, or None for now.
+        """
+        await self._inner.enqueue(wake, not_before=not_before)
+
+    async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
+        """Lease the next claimable wake and note it with the shaper.
+
+        Args:
+            holder: Who is claiming.
+            ttl: How long the lease lasts unless it is renewed.
+
+        Returns:
+            The lease, or None if nothing is claimable.
+        """
+        lease = await self._inner.claim(holder, ttl)
+        if lease is not None:
+            await self._shaper.note_claim(lease)
+        return lease
+
+    async def renew(self, lease: Lease, ttl: timedelta) -> Lease:
+        """Extend a live lease.
+
+        Args:
+            lease: The lease to extend.
+            ttl: How long the lease lasts from now.
+
+        Returns:
+            The extended lease.
+        """
+        return await self._inner.renew(lease, ttl)
+
+    async def complete(self, lease: Lease) -> None:
+        """End a lease whose wake was handled.
+
+        Args:
+            lease: The lease to end.
+        """
+        await self._inner.complete(lease)
+
+    async def release(self, lease: Lease, *, retry_at: datetime | None = None) -> None:
+        """End a lease without handling its wake.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the wake may be claimed again, or None for now.
+        """
+        await self._inner.release(lease, retry_at=retry_at)

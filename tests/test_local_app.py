@@ -2,6 +2,7 @@
 
 import json
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -47,6 +48,7 @@ from omnissiah.core.registry import (
     SmeStatus,
     TrackerProject,
 )
+from omnissiah.core.traffic import TrafficPolicy
 from omnissiah.local import control
 from omnissiah.local.app import (
     FollowUpRuntime,
@@ -68,11 +70,13 @@ from omnissiah.local.app import (
     stop_logging,
     tracker_open_work,
     tracker_scopes,
+    traffic_policies,
 )
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.tools import SmeToolset
 from tests.fakes import (
@@ -678,6 +682,43 @@ async def test_up_rewakes_an_sme_left_with_open_work(tmp_path: Path) -> None:
 async def test_up_leaves_an_sme_without_open_work_asleep(tmp_path: Path) -> None:
     """A turn that leaves no work held by Omnissiah queues no re-wake."""
     assert await _pending_after_one_turn(tmp_path, None) == []
+
+
+async def test_up_counts_each_claimed_wake_against_the_hourly_cap(tmp_path: Path) -> None:
+    """The supervisor's claim of an upstream wake is persisted in the traffic store."""
+    started = datetime.now(UTC)
+    await _pending_after_one_turn(tmp_path, None)
+    store = SqliteTrafficStore(tmp_path / "data")
+    state = await store.load(CORE)
+    store.close()
+    assert state.burst_started_at is None
+    (claimed,) = state.recent_wakes
+    assert started <= claimed <= datetime.now(UTC)
+
+
+async def test_traffic_policies_take_the_strictest_scope_and_skip_omnissiah(
+    tmp_path: Path,
+) -> None:
+    """An SME on two scopes gets the strictest settings, and Omnissiah's actor is its own."""
+    manifest = parse_manifest(
+        TWO_SCOPES.replace(
+            "    model: claude-opus-5-5\n",
+            "    model: claude-opus-5-5\n    traffic: {max_wakes_per_hour: 6}\n",
+            1,
+        )
+    )
+    store = SqliteRegistryStore(tmp_path)
+    both = replace(_sme(CORE), scope_ids=("omnissiah", "platform"))
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=both)])
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    resolve = traffic_policies(tracker, store, manifest)
+    assert await resolve(CORE) == TrafficPolicy(
+        max_wakes_per_hour=6, own_actor_ids=frozenset({BOT.actor_id})
+    )
+    assert await resolve(AgentId("project-GONE")) == TrafficPolicy(
+        own_actor_ids=frozenset({BOT.actor_id})
+    )
+    store.close()
 
 
 PLATFORM = AgentId("project-PLAT")
