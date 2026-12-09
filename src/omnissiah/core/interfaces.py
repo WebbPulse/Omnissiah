@@ -173,6 +173,21 @@ class Tracker(Protocol):
         """
         ...
 
+    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
+        """Move an issue into another project, keeping its team, status and labels.
+
+        Args:
+            key: The issue to move.
+            project_id: The project to move it into.
+
+        Returns:
+            The issue after the move.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link, such as a pull request, to an issue.
 

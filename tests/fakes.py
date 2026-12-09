@@ -316,6 +316,20 @@ class InMemoryTracker:
         self.issues[key] = moved
         return moved
 
+    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
+        """Move an issue into another project.
+
+        Args:
+            key: The issue to move.
+            project_id: The project to move it into.
+
+        Returns:
+            The moved issue.
+        """
+        moved = replace(self._issue(key), project_id=project_id)
+        self.issues[key] = moved
+        return moved
+
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link once.
 

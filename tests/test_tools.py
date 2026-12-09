@@ -58,6 +58,7 @@ from omnissiah.tools.arguments import (
     text,
 )
 from omnissiah.tools.toolset import (
+    CODE_TOOLS,
     GATE_TOOL,
     PR_BODY_LIMIT,
     SHADOW_DETAIL_LIMIT,
@@ -85,6 +86,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HUMAN = Actor("u-1", "tyler")
 SME = AgentId("project-OMNI")
+INITIATIVE = AgentId("initiative-PLAT")
 REPO = "WebbPulse/omnissiah"
 ISSUE = IssueKey("OMNI-1")
 ROOT = Path("/work/omni/worktrees")
@@ -141,6 +143,7 @@ class World:
         manifest: The scope manifest.
         agent_id: The SME.
         tracker_scope: The SME's explicit tracker scope, or None to derive it.
+        code_tools: Whether the SME gets the code tools, or None for its kind's default.
         redactor: The secret values the process holds.
         clock: The clock shared by the tracker and the toolset.
         tracker: The tracker.
@@ -156,6 +159,7 @@ class World:
     manifest: Manifest = MANIFEST
     agent_id: AgentId = SME
     tracker_scope: Scope | None = None
+    code_tools: bool | None = None
     redactor: Redactor = field(default_factory=Redactor)
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
@@ -192,6 +196,7 @@ class World:
             verifier=self.verifier,
             tracker_scope=self.tracker_scope,
             redactor=self.redactor,
+            code_tools=self.code_tools,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -308,6 +313,112 @@ def test_server_and_allowed_tools_cover_every_tool() -> None:
     assert world.toolset.allowed_tools == [tool_name(name) for name in names]
     assert tool_name("merge_pull_request") == "mcp__omnissiah__merge_pull_request"
     assert {"get_issue", "sign_off", "request_advice", "wake_me_in"} <= set(names)
+
+
+def _initiative(autonomy: Autonomy, *, code_tools: bool | None = None) -> World:
+    """Build an initiative SME whose child projects are OMNI and DOCS.
+
+    Args:
+        autonomy: The SME's autonomy.
+        code_tools: Whether the SME gets the code tools, or None for the default.
+
+    Returns:
+        The world.
+    """
+    return World(
+        autonomy,
+        agent_id=INITIATIVE,
+        tracker_scope=Scope(project_ids=frozenset({"OMNI", "DOCS"})),
+        code_tools=code_tools,
+    )
+
+
+def test_project_sme_gets_code_tools_and_no_routing() -> None:
+    """A project SME writes code and has no child projects to route to."""
+    names = {tool.name for tool in World(Autonomy.ACT).toolset.tools}
+    assert names >= CODE_TOOLS
+    assert "route_issue" not in names
+
+
+def test_initiative_sme_coordinates_without_forge_write_tools() -> None:
+    """An initiative SME routes and reviews by default but cannot write code or merge."""
+    world = _initiative(Autonomy.ACT)
+    names = {tool.name for tool in world.toolset.tools}
+    assert names.isdisjoint(CODE_TOOLS)
+    assert {"route_issue", "sign_off", "request_advice", "list_documents"} <= names
+    assert world.toolset.allowed_tools == [tool_name(tool.name) for tool in world.toolset.tools]
+    assert all(not name.endswith(tuple(CODE_TOOLS)) for name in world.toolset.allowed_tools)
+
+
+def test_initiative_sme_can_be_given_code_tools() -> None:
+    """Opting an initiative SME into code tools restores them alongside routing."""
+    names = {tool.name for tool in _initiative(Autonomy.ACT, code_tools=True).toolset.tools}
+    assert CODE_TOOLS | {"route_issue"} <= names
+
+
+async def test_route_issue_moves_an_issue_to_a_child_project_with_a_note() -> None:
+    """Routing moves the issue and tells its new owner why on the issue."""
+    world = _initiative(Autonomy.PROPOSE)
+    result, error = await world.call(
+        "route_issue", issue=ISSUE, project_id="DOCS", reason="It is a docs change."
+    )
+    assert not error
+    assert world.tracker.issues[ISSUE].project_id == "DOCS"
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body == (
+        "**Routed** by `initiative-PLAT` from project `OMNI` to project `DOCS`, owned by "
+        "`project-DOCS`\n\nIt is a docs change."
+    )
+    assert '"owner": "project-DOCS"' in result
+    assert world.outcomes == [("route_issue", AuditOutcome.DONE)]
+    assert world.audit.events[0].target == f"{ISSUE} DOCS"
+
+
+@pytest.mark.parametrize(
+    ("project_id", "reason"),
+    [("WEB", "not one of this SME's child projects"), ("OMNI", "already in project OMNI")],
+)
+async def test_route_issue_refuses_other_projects_and_no_op_moves(
+    project_id: str, reason: str
+) -> None:
+    """A project outside the initiative, or the issue's own, is refused untouched."""
+    world = _initiative(Autonomy.PROPOSE)
+    result, error = await world.call("route_issue", issue=ISSUE, project_id=project_id, reason="x")
+    assert error
+    assert reason in result
+    assert world.tracker.issues[ISSUE].project_id == "OMNI"
+    assert world.tracker.comments[ISSUE] == []
+    assert world.outcomes == [("route_issue", AuditOutcome.DENIED)]
+
+
+async def test_route_issue_refuses_an_issue_outside_the_initiative() -> None:
+    """An issue in no child project cannot be routed in."""
+    world = _initiative(Autonomy.PROPOSE)
+    world.tracker.add_issue(
+        Issue(
+            IssueKey("WEB-1"),
+            "Elsewhere",
+            Status("Todo", StatusCategory.UNSTARTED),
+            project_id="WEB",
+        )
+    )
+    result, error = await world.call("route_issue", issue="WEB-1", project_id="DOCS", reason="x")
+    assert error
+    assert "outside this SME's tracker scope" in result
+    assert world.tracker.issues[IssueKey("WEB-1")].project_id == "WEB"
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "outcome"),
+    [(Autonomy.OBSERVE, AuditOutcome.DENIED), (Autonomy.SHADOW, AuditOutcome.SHADOWED)],
+)
+async def test_route_issue_needs_propose(autonomy: Autonomy, outcome: AuditOutcome) -> None:
+    """Below propose, routing is refused or only recorded, and nothing moves."""
+    world = _initiative(autonomy)
+    await world.call("route_issue", issue=ISSUE, project_id="DOCS", reason="x")
+    assert world.tracker.issues[ISSUE].project_id == "OMNI"
+    assert world.tracker.comments[ISSUE] == []
+    assert world.outcomes == [("route_issue", outcome)]
 
 
 async def test_tracker_reads_render_domain_models() -> None:
