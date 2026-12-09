@@ -9,12 +9,20 @@ from omnissiah.adapters.standupless._wire import (
     StanduplessError,
     StanduplessProtocolError,
 )
+from omnissiah.adapters.standupless.e2e_users import (
+    DigestSigner,
+    E2eUserConfig,
+    E2eUserProvisioner,
+)
 from omnissiah.adapters.standupless.tracker import (
     StanduplessConfig,
     StanduplessTracker,
 )
 
 __all__ = [
+    "DigestSigner",
+    "E2eUserConfig",
+    "E2eUserProvisioner",
     "MissingCredentialError",
     "StanduplessAPIError",
     "StanduplessConfig",
