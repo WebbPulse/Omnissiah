@@ -38,20 +38,15 @@ from omnissiah.adapters.github import (
     manifest_router,
 )
 from omnissiah.adapters.linear import (
-    FileCursorStore,
     LinearClient,
     LinearEventSource,
     LinearTokenKind,
     LinearTracker,
+    linear_poll_loop,
 )
-from omnissiah.adapters.linear import PollLoop as LinearPollLoop
+from omnissiah.adapters.polling import CursorFile, PollLoop, lock_queue_sink
 from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
-from omnissiah.adapters.standupless.poller import (
-    CursorFile,
-    PollLoop,
-    StanduplessPoller,
-    lock_queue_sink,
-)
+from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import RuntimeConfig, Scope
@@ -103,7 +98,6 @@ audit_logger = logging.getLogger("omnissiah.audit")
 
 LOG_FILE = Path("logs") / "omnissiah.jsonl"
 REGISTRY_SYNC_INTERVAL = timedelta(minutes=5)
-FIRST_POLL = timedelta(0)
 
 
 class UpError(Exception):
@@ -501,34 +495,6 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
     )
 
 
-class LoopPoller:
-    """Adapts a poll loop's step to the supervisor's `Poller`.
-
-    The interval is whatever delay the step last returned, so a loop's backoff and
-    `has_more` draining carry over to the supervisor.
-    """
-
-    def __init__(self, name: str, step: Callable[[], Awaitable[timedelta]]) -> None:
-        """Wrap a step.
-
-        Args:
-            name: What is polled, for logs.
-            step: Polls once and returns how long to wait before the next poll.
-        """
-        self.name = name
-        self._step = step
-        self._interval = FIRST_POLL
-
-    @property
-    def interval(self) -> timedelta:
-        """How long to wait before the next poll, as the last step asked."""
-        return self._interval
-
-    async def poll_once(self) -> None:
-        """Poll once and remember the delay it asked for."""
-        self._interval = await self._step()
-
-
 class RegistrySyncPoller:
     """Syncs the registry with the tracker and the manifest on an interval."""
 
@@ -670,25 +636,13 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     pollers: list[Poller] = []
     if inputs.linear is not None:
         source = LinearEventSource(inputs.linear, await scopes())
-        linear_loop = LinearPollLoop(source, FileCursorStore(cursors / "linear.cursor"), sink)
-
-        async def linear_step() -> timedelta:
-            """Poll Linear once.
-
-            Returns:
-                The wait before the next poll.
-            """
-            return timedelta(seconds=await linear_loop.run_once())
-
-        pollers.append(LoopPoller("linear", linear_step))
+        pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
         poller = StanduplessPoller(standupless_config(config), inputs.tracker_credentials, scopes)
         stack.push_async_callback(poller.aclose)
-        standupless_loop = PollLoop(
-            poller, CursorFile(cursors / f"standupless-{workspace}.cursor"), sink
-        )
-        pollers.append(LoopPoller("standupless", standupless_loop.poll_once))
+        cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
+        pollers.append(standupless_poll_loop(poller, cursor, sink))
     repos = sorted({rule.repo for scope in inputs.manifest.scopes for rule in scope.repos})
     if config.github is not None and repos:
         app = GitHubAppAuth(
@@ -703,8 +657,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             router=manifest_router(inputs.manifest),
             client=inputs.http,
         )
-        github_loop = PollLoop(github, CursorFile(cursors / "github.cursor"), sink)
-        pollers.append(LoopPoller("github", github_loop.poll_once))
+        pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), sink))
     return pollers
 
 
