@@ -187,6 +187,12 @@ mutation AgentSessionCreateOnIssue($input: AgentSessionCreateOnIssue!) {
 }
 """
 
+AGENT_SESSION_UPDATE: Final = """
+mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
+  agentSessionUpdate(id: $id, input: $input) { success }
+}
+"""
+
 AGENT_ACTIVITY_CREATE: Final = """
 mutation AgentActivityCreate($input: AgentActivityCreateInput!) {
   agentActivityCreate(input: $input) { success }
@@ -218,7 +224,7 @@ query PromptActivities($since: DateTimeOrDuration!, $after: String) {{
     filter: {{ type: {{ eq: "prompt" }}, createdAt: {{ gte: $since }} }}
   ) {{
     nodes {{
-      id createdAt
+      id createdAt signal
       user {{ {_USER_FIELDS} }}
       content {{ ... on AgentActivityPromptContent {{ body }} }}
       agentSession {{ {_SESSION_FIELDS} }}

@@ -22,6 +22,8 @@ from omnissiah.core import (
     LeaseLostError,
     LockQueue,
     MergeMethod,
+    PlanStep,
+    PlanStepStatus,
     PullRequestDraft,
     PullRequestState,
     RateLimit,
@@ -29,6 +31,7 @@ from omnissiah.core import (
     Runtime,
     RuntimeConfig,
     Secret,
+    SessionLink,
     SessionStore,
     Status,
     StatusCategory,
@@ -168,6 +171,27 @@ async def test_tracker_without_sessions_posts_final_activities_as_comments() -> 
     await tracker.post_activity(session, AgentActivity(ActivityKind.RESPONSE, "done"))
     comments = await tracker.list_comments(key)
     assert [(c.body, c.author) for c in comments] == [("done", BOT)]
+
+
+async def test_tracker_records_session_updates_only_with_native_sessions() -> None:
+    """Links accumulate and the plan and summary are replaced; without sessions, dropped."""
+    key = IssueKey("OMNI-1")
+    native = InMemoryTracker(BOT)
+    plain = InMemoryTracker(BOT, capabilities=frozenset())
+    link = SessionLink("https://github.com/o/r/pull/7", "PR #7")
+    plan = [PlanStep("Fix it", PlanStepStatus.IN_PROGRESS)]
+    for tracker in (native, plain):
+        tracker.add_issue(Issue(key, "t", Status("Todo", StatusCategory.UNSTARTED)))
+        session = await tracker.open_agent_session(key)
+        await tracker.update_agent_session(session, external_urls=[link], plan=plan)
+        await tracker.update_agent_session(session, external_urls=[link], summary="Fixing")
+    session = await native.open_agent_session(key)
+    assert native.session_links[session.session_id] == [link]
+    assert native.session_plans[session.session_id] == tuple(plan)
+    assert native.session_summaries[session.session_id] == "Fixing"
+    assert not plain.session_links
+    assert not plain.session_plans
+    assert not plain.session_summaries
 
 
 async def test_forge_merges_only_the_reviewed_head_and_never_forks() -> None:

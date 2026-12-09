@@ -12,22 +12,31 @@ before the registry was updated is still resumed.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Manifest, RepoRule, Scope
-from omnissiah.core.models import SessionRef, TurnLimits, capped, strictest_limits
+from omnissiah.core.models import (
+    SessionRef,
+    TurnLimits,
+    TurnOutcome,
+    TurnResult,
+    capped,
+    strictest_limits,
+)
 from omnissiah.core.prompt import LATEST_PROMPT_VERSION, PromptVersion, build_prompt, sme_role
 from omnissiah.core.registry import SmeStatus
 from omnissiah.core.sessions import latest_session
+from omnissiah.core.stop import STOPPED_NOTE, after_last_stop
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from datetime import datetime
 
-    from omnissiah.core.interfaces import RegistryStore, Runtime, SessionStore
-    from omnissiah.core.models import AgentId, Event, TurnResult, Wake
+    from omnissiah.core.interfaces import RegistryStore, Runtime, SessionStore, StopSignal
+    from omnissiah.core.models import AgentId, Event, Wake
     from omnissiah.core.registry import Sme
 
 UNAVAILABLE_STATUSES = frozenset({SmeStatus.PAUSED, SmeStatus.RETIRED})
@@ -264,6 +273,36 @@ async def _finish_running(registry: RegistryStore, agent_id: AgentId) -> None:
         await registry.set_status(agent_id, SmeStatus.DORMANT)
 
 
+async def _run_until_stopped(
+    runtime: Runtime, wake: Wake, session: SessionRef | None, stop: StopSignal | None
+) -> TurnResult | None:
+    """Run a turn, cancelling it if a stop for its agent arrives first.
+
+    Args:
+        runtime: The runtime that runs the turn.
+        wake: The wake to handle.
+        session: The session to resume, or None to start one.
+        stop: Where stops arrive, or None to never stop mid-turn.
+
+    Returns:
+        The runtime's result, or None if a stop cancelled the turn.
+    """
+    if stop is None:
+        return await runtime.run_turn(wake, session)
+    turn = asyncio.ensure_future(runtime.run_turn(wake, session))
+    stopped = asyncio.ensure_future(stop.stopped(wake.agent_id))
+    try:
+        await asyncio.wait({turn, stopped}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in (turn, stopped):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(turn, stopped, return_exceptions=True)
+    if turn.done() and not turn.cancelled():
+        return turn.result()
+    return None
+
+
 async def run_sme_turn(  # noqa: PLR0913
     wake: Wake,
     *,
@@ -272,12 +311,19 @@ async def run_sme_turn(  # noqa: PLR0913
     runtime: Runtime,
     project_key: ProjectKeyResolver,
     clock: Callable[[], datetime],
+    stop: StopSignal | None = None,
 ) -> TurnResult:
     """Run one SME turn for a wake.
 
     The caller holds the agent's lease. The SME is marked running for the turn and
     dormant after it, even if the runtime raises. The wake time and the session to
     resume next are recorded once the runtime returns.
+
+    A human's stop ends the turn as completed, with `STOPPED_NOTE` in its notes, so the
+    wake is not retried. Events at or before a wake's last stop are dropped, and a wake
+    with nothing after its stop runs no model at all. A stop that arrives through `stop`
+    while the runtime runs cancels it; what the runtime persisted so far is resumed by
+    the next turn.
 
     Args:
         wake: The wake to handle.
@@ -286,6 +332,7 @@ async def run_sme_turn(  # noqa: PLR0913
         runtime: The runtime that runs the turn.
         project_key: Maps an agent to the store scope its sessions live under.
         clock: Returns the current, timezone-aware time.
+        stop: Where stops for a running turn arrive, or None to stop only between turns.
 
     Returns:
         The runtime's result, with a turn that failed at its limits reported as CAPPED.
@@ -298,11 +345,40 @@ async def run_sme_turn(  # noqa: PLR0913
     sme = await registry.get(agent_id)
     if sme.status in UNAVAILABLE_STATUSES:
         raise SmeUnavailableError(sme)
-    session = await resume_point(agent_id, project_key(agent_id), sessions)
+    store_scope = project_key(agent_id)
+    session = await resume_point(agent_id, store_scope, sessions)
+    remaining = after_last_stop(wake)
+    if remaining is None:
+        result = _stopped(agent_id, session)
+        await registry.record_wake(agent_id, clock(), session)
+        return result
     await registry.set_status(agent_id, SmeStatus.RUNNING)
     try:
-        result = await runtime.run_turn(wake, session)
+        ran = await _run_until_stopped(runtime, remaining, session, stop)
     finally:
         await _finish_running(registry, agent_id)
+    if ran is None:
+        result = _stopped(agent_id, await resume_point(agent_id, store_scope, sessions))
+    else:
+        result = ran if remaining is wake else replace(ran, notes=(*ran.notes, STOPPED_NOTE))
     await registry.record_wake(agent_id, clock(), result.session)
     return capped(result)
+
+
+def _stopped(agent_id: AgentId, session: SessionRef | None) -> TurnResult:
+    """Report a turn that a human's stop ended.
+
+    Args:
+        agent_id: The agent.
+        session: The session the next turn resumes.
+
+    Returns:
+        A completed, free result noting the stop.
+    """
+    return TurnResult(
+        agent_id=agent_id,
+        outcome=TurnOutcome.COMPLETED,
+        session=session,
+        cost_micro_usd=0,
+        notes=(STOPPED_NOTE,),
+    )

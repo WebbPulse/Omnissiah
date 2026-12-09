@@ -150,12 +150,21 @@ class FakeLinear:
         self.sessions.append(session)
         return session
 
-    def add_prompt(self, activity_id: str, session: Json, created_at: datetime, body: str) -> None:
+    def add_prompt(
+        self,
+        activity_id: str,
+        session: Json,
+        created_at: datetime,
+        body: str,
+        *,
+        signal: str | None = None,
+    ) -> None:
         """Store a prompt activity in a session."""
         self.activities.append(
             {
                 "id": activity_id,
                 "createdAt": _iso(created_at),
+                "signal": signal,
                 "user": HUMAN,
                 "content": {"body": body},
                 "agentSession": session,
@@ -370,6 +379,23 @@ async def test_prompt_becomes_a_comment_keyed_by_the_activity(
     assert event.reason is WakeReason.COMMENT
     assert event.event_id == event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-1")
     assert event.subject == "Rebase it"
+    assert event.agent_session_id == "session-1"
+
+
+async def test_a_stop_prompt_becomes_a_stop_keyed_by_the_activity(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A prompt carrying Linear's stop signal wakes the agent with a stop, not a comment."""
+    session = linear.add_session("session-1", "ENG-1", NOW - timedelta(days=2))
+    linear.add_prompt("activity-1", session, NOW - timedelta(minutes=1), "", signal="stop")
+
+    page = await source.poll(None)
+
+    assert len(page.events) == 1
+    event = page.events[0]
+    assert event.reason is WakeReason.STOP
+    assert event.event_id == event_key(WakeReason.STOP, LINEAR_SOURCE, "activity-1")
+    assert event.subject == "Title of ENG-1"
     assert event.agent_session_id == "session-1"
 
 

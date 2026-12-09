@@ -33,6 +33,7 @@ from omnissiah.core.models import (
     IssueKey,
     StatusCategory,
     TrackerCapability,
+    check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from omnissiah.adapters.linear.client import LinearClient
-    from omnissiah.core.models import AgentActivity, Scope
+    from omnissiah.core.models import AgentActivity, PlanStep, Scope, SessionLink
 
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
@@ -337,7 +338,8 @@ class LinearTracker:
         """Publish an activity into a native Linear agent session.
 
         Only thoughts and actions can be ephemeral on Linear, so the flag is dropped for
-        other kinds. An action's first line is its verb and the rest is its parameter.
+        other kinds. An action is published with its structured fields; one built without
+        them is published with its body as the action and an empty parameter.
 
         Args:
             session: The session to report into.
@@ -356,6 +358,50 @@ class LinearTracker:
             "AgentActivityCreate", queries.AGENT_ACTIVITY_CREATE, {"input": activity_input}
         )
         _succeeded("agentActivityCreate", data)
+
+    async def update_agent_session(
+        self,
+        session: AgentSessionRef,
+        *,
+        external_urls: Sequence[SessionLink] = (),
+        plan: Sequence[PlanStep] | None = None,
+        summary: str | None = None,
+    ) -> None:
+        """Show links, a plan or a summary on a native Linear agent session.
+
+        Sends one `agentSessionUpdate` with only the fields given, and nothing at all when
+        none are. Links are added, so links the session already shows are kept.
+
+        Args:
+            session: The session to update.
+            external_urls: Links to add to the session.
+            plan: The plan to show in place of the current one, or None to keep it.
+            summary: The session's one-line title, or None to keep it.
+
+        Raises:
+            KeyError: If Linear has no such session.
+            ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+        """
+        check_session_update(plan, summary)
+        update: dict[str, object] = {}
+        if external_urls:
+            update["addedExternalUrls"] = [
+                {"label": link.label, "url": link.url} for link in external_urls
+            ]
+        if plan is not None:
+            update["plan"] = [
+                {"content": step.content, "status": step.status.value} for step in plan
+            ]
+        if summary is not None:
+            update["summary"] = summary
+        if not update:
+            return
+        data = await self._client.execute(
+            "AgentSessionUpdate",
+            queries.AGENT_SESSION_UPDATE,
+            {"id": session.session_id, "input": update},
+        )
+        _succeeded("agentSessionUpdate", data)
 
     async def _find_open_session(self, key: IssueKey, me: Actor) -> AgentSessionRef | None:
         """Find this app's most recently updated open session on an issue.
@@ -547,11 +593,17 @@ def _activity_content(activity: AgentActivity) -> dict[str, str]:
         activity: The activity to publish.
 
     Returns:
-        The content object, with an action split into its verb and parameter.
+        The content object: an action's structured fields, or any other kind's body.
     """
     if activity.kind is ActivityKind.ACTION:
-        action, _, parameter = activity.body.partition("\n")
-        return {"type": "action", "action": action.strip(), "parameter": parameter.strip()}
+        content = {
+            "type": "action",
+            "action": activity.action if activity.action is not None else activity.body,
+            "parameter": activity.parameter or "",
+        }
+        if activity.result is not None:
+            content["result"] = activity.result
+        return content
     return {"type": activity.kind.value, "body": activity.body}
 
 

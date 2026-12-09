@@ -26,8 +26,11 @@ from omnissiah.core.models import (
     AgentActivity,
     AgentSessionRef,
     IssueKey,
+    PlanStep,
+    PlanStepStatus,
     Scope,
     Secret,
+    SessionLink,
     StatusCategory,
     TrackerCapability,
 )
@@ -94,6 +97,7 @@ class FakeLinear:
     attachments: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
     sessions: list[Json] = field(default_factory=list[Json])
     activities: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    session_updates: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     projects: list[Json] = field(default_factory=list[Json])
     initiatives: list[Json] = field(default_factory=list[Json])
     documents: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
@@ -301,6 +305,16 @@ class FakeLinear:
         }
         self.sessions.append(session)
         return session
+
+    def _op_AgentSessionUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `agentSessionUpdate`."""
+        session_id = field_str(variables, "id")
+        if not any(session["id"] == session_id for session in self.sessions):
+            return _not_found("AgentSession")
+        self.session_updates.setdefault(session_id, []).append(
+            dict(field_object(variables, "input"))
+        )
+        return {"data": {"agentSessionUpdate": {"success": True}}}
 
     def _op_AgentActivityCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `agentActivityCreate`."""
@@ -624,11 +638,15 @@ async def test_open_agent_session_raises_key_error_for_a_missing_issue(
 async def test_post_activity_publishes_native_activities(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:
-    """Thoughts keep ephemerality, responses drop it, and actions split verb and parameter."""
+    """Thoughts keep ephemerality, responses drop it, and actions keep their structure."""
     linear.add_issue("ENG-1")
     session = await tracker.open_agent_session(IssueKey("ENG-1"))
     await tracker.post_activity(session, AgentActivity(ActivityKind.THOUGHT, "Hmm", ephemeral=True))
-    await tracker.post_activity(session, AgentActivity(ActivityKind.ACTION, "Searching\nsrc/**"))
+    await tracker.post_activity(session, AgentActivity.of_action("Searching", "src/**"))
+    await tracker.post_activity(
+        session, AgentActivity.of_action("Commented", "ENG-2", result="Posted\nthe plan")
+    )
+    await tracker.post_activity(session, AgentActivity(ActivityKind.ACTION, "Thinking\nhard"))
     await tracker.post_activity(
         session, AgentActivity(ActivityKind.RESPONSE, "Done", ephemeral=True)
     )
@@ -642,8 +660,73 @@ async def test_post_activity_publishes_native_activities(
             "agentSessionId": session.session_id,
             "content": {"type": "action", "action": "Searching", "parameter": "src/**"},
         },
+        {
+            "agentSessionId": session.session_id,
+            "content": {
+                "type": "action",
+                "action": "Commented",
+                "parameter": "ENG-2",
+                "result": "Posted\nthe plan",
+            },
+        },
+        {
+            "agentSessionId": session.session_id,
+            "content": {"type": "action", "action": "Thinking\nhard", "parameter": ""},
+        },
         {"agentSessionId": session.session_id, "content": {"type": "response", "body": "Done"}},
     ]
+
+
+async def test_update_agent_session_sends_only_the_given_fields(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Links are added, the plan is replaced, and an empty update sends nothing."""
+    linear.add_issue("ENG-1")
+    session = await tracker.open_agent_session(IssueKey("ENG-1"))
+    await tracker.update_agent_session(
+        session,
+        external_urls=[SessionLink("https://github.com/o/r/pull/7", "PR #7")],
+        plan=[
+            PlanStep("Write the fix", PlanStepStatus.COMPLETED),
+            PlanStep("Open the PR", PlanStepStatus.IN_PROGRESS),
+        ],
+        summary="Fixing ENG-1",
+    )
+    await tracker.update_agent_session(session)
+    await tracker.update_agent_session(session, summary="Done")
+    assert linear.session_updates[session.session_id] == [
+        {
+            "addedExternalUrls": [{"label": "PR #7", "url": "https://github.com/o/r/pull/7"}],
+            "plan": [
+                {"content": "Write the fix", "status": "completed"},
+                {"content": "Open the PR", "status": "inProgress"},
+            ],
+            "summary": "Fixing ENG-1",
+        },
+        {"summary": "Done"},
+    ]
+
+
+@pytest.mark.parametrize(("plan", "summary"), [([], None), (None, "  "), (None, "two\nlines")])
+async def test_update_agent_session_rejects_an_empty_plan_or_bad_summary(
+    linear: FakeLinear, tracker: LinearTracker, plan: list[PlanStep] | None, summary: str | None
+) -> None:
+    """An empty plan, or a blank or multi-line summary, is refused before any request."""
+    session = AgentSessionRef("session-1", IssueKey("ENG-1"))
+    with pytest.raises(ValueError, match="session"):
+        await tracker.update_agent_session(session, plan=plan, summary=summary)
+    assert "AgentSessionUpdate" not in linear.operations
+
+
+async def test_update_agent_session_raises_key_error_for_a_missing_session(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Updating a session Linear does not have is a KeyError."""
+    assert not linear.sessions
+    with pytest.raises(KeyError):
+        await tracker.update_agent_session(
+            AgentSessionRef("missing", IssueKey("ENG-1")), summary="Working"
+        )
 
 
 async def test_post_activity_raises_key_error_for_a_missing_session(

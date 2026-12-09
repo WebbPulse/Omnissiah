@@ -16,6 +16,7 @@ from omnissiah.core import (
     Issue,
     IssueKey,
     Lease,
+    PlanStep,
     PullRequest,
     RateLimit,
     RateLimitStatus,
@@ -23,6 +24,7 @@ from omnissiah.core import (
     Status,
     StatusCategory,
     Wake,
+    check_session_update,
     combine_checks,
 )
 
@@ -133,6 +135,60 @@ def test_lease_expires_at_its_deadline() -> None:
 def test_activity_finality(kind: ActivityKind, *, final: bool) -> None:
     """Elicitations, responses and errors end the agent's turn."""
     assert AgentActivity(kind, "body").is_final is final
+
+
+def test_of_action_fills_the_structure_and_a_plain_body() -> None:
+    """A structured action keeps its fields and renders a body for trackers without sessions."""
+    bare = AgentActivity.of_action("Searching", "")
+    full = AgentActivity.of_action("Commented", "OMNI-2", result="Posted", ephemeral=True)
+    assert (bare.kind, bare.body, bare.action, bare.parameter) == (
+        ActivityKind.ACTION,
+        "Searching",
+        "Searching",
+        "",
+    )
+    assert full.body == "Commented: OMNI-2\n\nPosted"
+    assert (full.action, full.parameter, full.result, full.ephemeral) == (
+        "Commented",
+        "OMNI-2",
+        "Posted",
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "action", "parameter", "result"),
+    [
+        (ActivityKind.THOUGHT, "Searching", None, None),
+        (ActivityKind.RESPONSE, None, None, "done"),
+        (ActivityKind.ACTION, None, "src/**", None),
+        (ActivityKind.ACTION, None, None, "done"),
+    ],
+)
+def test_action_fields_belong_to_actions_only(
+    kind: ActivityKind, action: str | None, parameter: str | None, result: str | None
+) -> None:
+    """Only an action carries action fields, and never a parameter or result alone."""
+    with pytest.raises(ValueError, match="action"):
+        AgentActivity(kind, "body", action=action, parameter=parameter, result=result)
+
+
+@pytest.mark.parametrize(
+    ("plan", "summary"),
+    [([], None), (None, ""), (None, "   "), (None, "two\nlines"), (None, "cr\rhere")],
+)
+def test_session_updates_refuse_an_empty_plan_or_bad_summary(
+    plan: list[PlanStep] | None, summary: str | None
+) -> None:
+    """A plan needs a step, and a summary is one non-blank line."""
+    with pytest.raises(ValueError, match="session"):
+        check_session_update(plan, summary)
+
+
+def test_session_updates_accept_omitted_or_valid_fields() -> None:
+    """Omitted fields and a one-line summary with a plan pass."""
+    check_session_update(None, None)
+    check_session_update([PlanStep("Fix it")], "Fixing OMNI-1")
 
 
 def test_rate_limit_parking() -> None:
