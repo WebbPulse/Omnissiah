@@ -30,7 +30,14 @@ from omnissiah.core.models import (
     Secret,
     Wake,
 )
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus, TrackerProject
+from omnissiah.core.registry import (
+    ChangeKind,
+    PauseOrigin,
+    Sme,
+    SmeChange,
+    SmeStatus,
+    TrackerProject,
+)
 from omnissiah.local import control
 from omnissiah.local.app import (
     FollowUpRuntime,
@@ -46,6 +53,7 @@ from omnissiah.local.app import (
     log_path,
     open_tracker,
     overridden_manifest,
+    registry_scopes,
     run_up,
     start_logging,
     stop_logging,
@@ -113,6 +121,7 @@ def _sme(
     *,
     children: tuple[AgentId, ...] = (),
     status: SmeStatus = SmeStatus.DORMANT,
+    paused_by: PauseOrigin | None = None,
 ) -> Sme:
     """Build an SME on the test manifest's scope.
 
@@ -121,6 +130,7 @@ def _sme(
         kind: Whether it owns a project or an initiative.
         children: Its child SMEs.
         status: Its status.
+        paused_by: Why it is paused, when it is.
 
     Returns:
         The SME.
@@ -132,8 +142,9 @@ def _sme(
         status=status,
         autonomy=Autonomy.OBSERVE,
         model=Model.OPUS,
-        scope_ids=("omnissiah",),
+        scope_ids=("omnissiah",) if paused_by is not PauseOrigin.MANIFEST else (),
         children=children,
+        paused_by=paused_by,
     )
 
 
@@ -266,6 +277,44 @@ def test_tracker_scopes_route_initiatives_through_live_children() -> None:
     )
     assert set(scopes) == {CORE, child, initiative}
     assert scopes[initiative].project_ids == frozenset({"WEB"})
+
+
+def test_tracker_scopes_skip_smes_paused_by_the_manifest() -> None:
+    """Only the listed SME and operator-paused SMEs are routed; unlisted SMEs get nothing."""
+    unlisted = [AgentId(f"project-U{n}") for n in range(5)]
+    held = AgentId("project-HELD")
+    scopes = tracker_scopes(
+        [
+            _sme(CORE),
+            _sme(held, status=SmeStatus.PAUSED, paused_by=PauseOrigin.OPERATOR),
+            *(
+                _sme(agent, status=SmeStatus.PAUSED, paused_by=PauseOrigin.MANIFEST)
+                for agent in unlisted
+            ),
+        ]
+    )
+    assert set(scopes) == {CORE, held}
+
+
+async def test_registry_scopes_route_an_unlisted_sme_once_resumed(tmp_path: Path) -> None:
+    """Resuming a manifest-paused SME routes its scope from the next read on."""
+    unlisted = AgentId("project-OPS")
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply(
+        [
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE)),
+            SmeChange(
+                kind=ChangeKind.CREATED,
+                after=_sme(unlisted, status=SmeStatus.PAUSED, paused_by=PauseOrigin.MANIFEST),
+            ),
+        ]
+    )
+    scopes = registry_scopes(store)
+    assert set(await scopes()) == {CORE}
+    await store.set_status(unlisted, SmeStatus.DORMANT)
+    routed = await scopes()
+    assert set(routed) == {CORE, unlisted}
+    assert routed[unlisted].project_ids == frozenset({"OPS"})
 
 
 CONFIG = """\
