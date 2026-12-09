@@ -19,6 +19,7 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Tracked in Standup
 ## Standards
 
 - Tests: `uv run pytest tests/test_<area>.py -k <name>` for what you changed; CI runs the suite.
+- Suites: every test is `unit`, `component`, `functional` or `e2e` (registered in `tests/conftest.py`). Undeclared modules default to `unit` and `tests/e2e` to `e2e`; mark a module `component` (one subsystem against fakes) or `functional` (the whole local process) in its `pytestmark`. CI runs `-m "unit or component or functional"`.
 - Docstrings: Google style, enforced by ruff `D` with `convention = "google"`. Test functions need only the summary line.
 - Typing: pyright `typeCheckingMode = "strict"` over `src` and `tests`.
 - Lint and format: `uv run ruff check`, `uv run ruff format --check`, `uv run bandit -r src`, `actionlint`, `uvx zizmor .github`. The ruff `select` is an explicit list; the target is `ALL` with deliberate excludes.

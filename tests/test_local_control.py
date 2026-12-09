@@ -34,7 +34,7 @@ from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from tests.fakes import ManualClock
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 CORE = AgentId("project-OMNI")
 WEB = AgentId("project-WEB")

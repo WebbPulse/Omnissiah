@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
@@ -12,6 +13,8 @@ from omnissiah.core.models import AgentId, SessionRef
 from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.registry_store import SqliteRegistryStore
+
+pytestmark = pytest.mark.component
 
 CORE = AgentId("project-OMNI")
 NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)

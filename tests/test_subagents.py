@@ -31,7 +31,7 @@ from tests.fakes import (
     StaticSnapshots,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 ROOT = Path("/work/worktrees")
 SME = AgentId("project-1")

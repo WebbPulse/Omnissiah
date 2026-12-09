@@ -28,7 +28,7 @@ from omnissiah.verification.sandbox import (
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import Verifier
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 SECRET = "planted-fake-credential"  # noqa: S105

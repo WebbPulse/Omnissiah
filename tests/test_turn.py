@@ -47,7 +47,7 @@ from tests.fakes import (
     StaticCredentialProvider,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 OMNI = AgentId("omni")
 PROJECT_KEY = "work-omni"

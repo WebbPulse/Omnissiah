@@ -22,6 +22,7 @@ from omnissiah.local.config import (
     resolve_credentials,
     runtime_env,
 )
+from tests.fakes import InMemoryKeychain
 
 VALID = """\
 manifest = "manifest.yaml"
@@ -50,31 +51,7 @@ TRACKER_ENV = {"STANDUPLESS_API_TOKEN": "tracker-value"}
 NULL_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
 
 
-class FakeKeychain:
-    """An in-memory keychain."""
-
-    def __init__(self, entries: dict[tuple[str, str], str] | None = None) -> None:
-        """Create the keychain.
-
-        Args:
-            entries: Stored values keyed by service and account.
-        """
-        self.entries = entries or {}
-
-    def get_password(self, service: str, username: str) -> str | None:
-        """Look up a stored value.
-
-        Args:
-            service: The service name.
-            username: The account name.
-
-        Returns:
-            The stored value, or None.
-        """
-        return self.entries.get((service, username))
-
-
-STORED = FakeKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
+STORED = InMemoryKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
 
 
 def _write(tmp_path: Path, text: str = VALID, *, manifest: bool = True) -> Path:
@@ -208,7 +185,7 @@ def test_oauth_token_prefers_keychain(tmp_path: Path) -> None:
 def test_oauth_token_falls_back_to_environment(tmp_path: Path) -> None:
     """Without a keychain entry the OAuth token comes from the environment."""
     config = load_config(_write(tmp_path), {})
-    credentials = resolve_credentials(config, {OAUTH_VAR: SENTINEL}, FakeKeychain())
+    credentials = resolve_credentials(config, {OAUTH_VAR: SENTINEL}, InMemoryKeychain())
     assert credentials.claude_oauth_source is TokenSource.ENVIRONMENT
     assert credentials.claude_oauth_token is not None
     assert credentials.claude_oauth_token.reveal() == SENTINEL
@@ -228,7 +205,7 @@ def test_secrets_are_redacted(tmp_path: Path) -> None:
 def test_check_reports_missing_manifest_and_credentials(tmp_path: Path) -> None:
     """The checks flag a missing manifest and each missing credential."""
     config = load_config(_write(tmp_path, manifest=False), {})
-    problems = check(config, {}, resolve_credentials(config, {}, FakeKeychain()))
+    problems = check(config, {}, resolve_credentials(config, {}, InMemoryKeychain()))
     assert any("does not exist" in problem for problem in problems)
     assert any("STANDUPLESS_API_TOKEN" in problem for problem in problems)
     assert any("claude setup-token" in problem for problem in problems)
@@ -379,7 +356,7 @@ def test_check_needs_workspace_and_key_file(tmp_path: Path) -> None:
 def test_tracker_token_prefers_keychain(tmp_path: Path) -> None:
     """The tracker token comes from the keychain before the environment."""
     config = load_config(_write(tmp_path), {})
-    keychain = FakeKeychain({("omnissiah", "standupless-api-token"): "from-keychain"})
+    keychain = InMemoryKeychain({("omnissiah", "standupless-api-token"): "from-keychain"})
     credentials = resolve_credentials(config, TRACKER_ENV, keychain)
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "from-keychain"
@@ -389,7 +366,7 @@ def test_tracker_token_prefers_keychain(tmp_path: Path) -> None:
 def test_tracker_token_falls_back_to_environment(tmp_path: Path) -> None:
     """With no keychain entry the tracker token comes from its variable."""
     config = load_config(_write(tmp_path), {})
-    credentials = resolve_credentials(config, TRACKER_ENV, FakeKeychain())
+    credentials = resolve_credentials(config, TRACKER_ENV, InMemoryKeychain())
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "tracker-value"
     assert credentials.tracker_source is TokenSource.ENVIRONMENT
@@ -403,7 +380,7 @@ def test_tracker_keychain_account_is_configurable(tmp_path: Path) -> None:
     )
     custom = VALID + 'keychain_account = "other"\n'
     config = load_config(_write(tmp_path, custom), {})
-    keychain = FakeKeychain({("omnissiah", "other"): "custom-value"})
+    keychain = InMemoryKeychain({("omnissiah", "other"): "custom-value"})
     credentials = resolve_credentials(config, {}, keychain)
     assert credentials.tracker_token is not None
     assert credentials.tracker_token.reveal() == "custom-value"

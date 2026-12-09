@@ -32,9 +32,9 @@ from omnissiah.local.app import KeychainCredentials, RuntimeInputs, log_path, ru
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.supervisor import SupervisorConfig
-from tests.fakes import InMemoryTracker, ManualClock, ScriptedRuntime
+from tests.fakes import InMemoryKeychain, InMemoryTracker, ManualClock, ScriptedRuntime
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 CORE: Final = AgentId("project-OMNI")
 NOW: Final = datetime(2026, 12, 8, 12, tzinfo=UTC)
@@ -86,23 +86,6 @@ linear_auth = "oauth"
 LINEAR_SUBJECT: Final = "Smoke the Linear path"
 LINEAR_SESSION: Final = "session-smoke"
 LINEAR_POLLED: Final = frozenset({"Viewer", "UpdatedAgentSessions", "PromptActivities"})
-
-
-class EmptyKeychain:
-    """A keychain with nothing stored, so credentials come from the environment."""
-
-    def get_password(self, service: str, username: str) -> str | None:
-        """Find nothing.
-
-        Args:
-            service: The service name.
-            username: The account name.
-
-        Returns:
-            None, always.
-        """
-        del service, username
-        return None
 
 
 class LoopbackApi(ABC):
@@ -396,7 +379,7 @@ async def _up_once(  # noqa: PLR0913, PLR0917
             run_up(
                 config,
                 environ,
-                EmptyKeychain(),
+                InMemoryKeychain(),
                 runtime_factory=factory,
                 tracker_opener=opener,
                 supervisor_config=scheduling,

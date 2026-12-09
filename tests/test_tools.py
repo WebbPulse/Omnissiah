@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.github.git import GitWorkspace
     from omnissiah.tools import BranchWorkspace, ReviewingForge
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HUMAN = Actor("u-1", "tyler")

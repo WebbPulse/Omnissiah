@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -11,7 +12,9 @@ from omnissiah.core import (
     ActorKind,
     AgentActivity,
     AgentId,
+    AuditSink,
     AuthMode,
+    AutonomyOverrides,
     Budget,
     CredentialProvider,
     Event,
@@ -40,16 +43,26 @@ from omnissiah.core import (
     WakeReason,
 )
 from tests.fakes import (
+    InMemoryAuditSink,
+    InMemoryAutonomyOverrides,
     InMemoryBudget,
     InMemoryEventSource,
     InMemoryForge,
+    InMemoryKeychain,
+    InMemoryKillSwitch,
     InMemoryLockQueue,
+    InMemoryRegistryStore,
     InMemorySessionStore,
     InMemoryTracker,
     ManualClock,
     ScriptedRuntime,
+    ScriptedVerifier,
     StaticCredentialProvider,
 )
+
+if TYPE_CHECKING:
+    from omnissiah.core.interfaces import KillSwitch, RegistryStore, Verifier
+    from omnissiah.local.config import Keychain
 
 pytestmark = pytest.mark.anyio
 
@@ -77,7 +90,7 @@ def test_fakes_satisfy_protocols() -> None:
     """Pyright checks each fake against its Protocol through this annotation."""
     clock = ManualClock()
     credentials = StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("token"))
-    implementations: tuple[
+    core: tuple[
         EventSource, Tracker, Forge, SessionStore, LockQueue, CredentialProvider, Runtime, Budget
     ] = (
         InMemoryEventSource(),
@@ -89,7 +102,16 @@ def test_fakes_satisfy_protocols() -> None:
         ScriptedRuntime(CONFIG, credentials),
         InMemoryBudget(100),
     )
-    assert len(implementations) == 8
+    control: tuple[AutonomyOverrides, RegistryStore, KillSwitch, AuditSink, Verifier] = (
+        InMemoryAutonomyOverrides(),
+        InMemoryRegistryStore(),
+        InMemoryKillSwitch(),
+        InMemoryAuditSink(),
+        ScriptedVerifier(),
+    )
+    keychain: Keychain = InMemoryKeychain()
+    assert len(core) + len(control) == 13
+    assert keychain.get_password("omnissiah", "missing") is None
 
 
 async def test_event_source_pages_with_a_cursor() -> None:

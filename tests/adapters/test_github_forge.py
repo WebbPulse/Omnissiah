@@ -16,6 +16,7 @@ from omnissiah.adapters.github import GitHubApiError, GitHubAppAuth, GitHubForge
 from omnissiah.core.models import (
     Actor,
     ActorKind,
+    AuthMode,
     CheckConclusion,
     CheckRun,
     CheckStatus,
@@ -25,13 +26,14 @@ from omnissiah.core.models import (
     ReviewState,
     Secret,
 )
+from tests.fakes import StaticCredentialProvider
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
     from omnissiah.core.interfaces import Forge
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 API = "https://api.github.com"
 REPO = RepoRef("WebbPulse", "omnissiah")
@@ -42,26 +44,6 @@ MOVED = "b" * 40
 MINTED = "ghs_forgeinstallation"
 APP_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
 HUMAN_USER: dict[str, object] = {"login": "T-Webb1", "id": 8, "type": "User"}
-
-
-class StaticKey:
-    """A private key source that always returns the same key."""
-
-    def __init__(self, pem: str) -> None:
-        """Hold the key.
-
-        Args:
-            pem: The PEM-encoded private key.
-        """
-        self._key = Secret(pem)
-
-    async def resolve(self) -> Secret | None:
-        """Return the key.
-
-        Returns:
-            The key.
-        """
-        return self._key
 
 
 @pytest.fixture(scope="module")
@@ -105,7 +87,9 @@ async def forge(private_pem: str) -> AsyncIterator[GitHubForge]:
         The forge.
     """
     async with httpx.AsyncClient() as client:
-        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
         yield GitHubForge(REPO, app, client=client)
 
 

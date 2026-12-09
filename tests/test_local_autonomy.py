@@ -9,7 +9,7 @@ from omnissiah.core.manifest import Autonomy
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from tests.fakes import InMemoryAutonomyOverrides
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 
 def _stores(tmp_path: Path) -> tuple[AutonomyOverrides, ...]:

@@ -31,7 +31,7 @@ from tests.fakes import ScriptedSubagentSession, ScriptedVerifier
 if TYPE_CHECKING:
     from pathlib import Path
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 GIT = shutil.which("git") or "git"
 MINTED = "ghs_gitinstallation"

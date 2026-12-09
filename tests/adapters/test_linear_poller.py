@@ -39,6 +39,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.scheduling import coalesce
+from tests.fakes import ManualClock
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import EventSource
     from omnissiah.core.models import Event
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 TOKEN = "lin_oauth_test_token_value"  # noqa: S105
 APP_ID = "app-user-1"
@@ -243,21 +244,6 @@ class FakeLinear:
     def count(self, operation: str) -> int:
         """Count the requests made for an operation."""
         return self.operations.count(operation)
-
-
-@dataclass
-class ManualClock:
-    """A clock that moves only when told to."""
-
-    now: datetime
-
-    def __call__(self) -> datetime:
-        """Return the current time."""
-        return self.now
-
-    def advance(self, delta: timedelta) -> None:
-        """Move the clock forward."""
-        self.now += delta
 
 
 @dataclass
