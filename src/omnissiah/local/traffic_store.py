@@ -9,21 +9,21 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 from omnissiah.core.traffic import TrafficState
+from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable
     from pathlib import Path
 
     from omnissiah.core.models import AgentId
 
 DATABASE_NAME = "traffic.sqlite3"
-BUSY_TIMEOUT = timedelta(seconds=30)
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MICROSECOND = timedelta(microseconds=1)
 
@@ -78,13 +78,7 @@ class SqliteTrafficStore:
         data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / DATABASE_NAME
         self._lock = threading.Lock()
-        self._connection = sqlite3.connect(
-            self.path,
-            timeout=BUSY_TIMEOUT.total_seconds(),
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
 
     def close(self) -> None:
