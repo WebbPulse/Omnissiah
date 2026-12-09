@@ -43,3 +43,47 @@ variable "github_subject_prefixes" {
     error_message = "github_subject_prefixes must hold at least one repo:<owner>/<name> prefix, with no wildcards and no :environment suffix."
   }
 }
+
+variable "ingress_throttle_rate_limit" {
+  description = "Steady-state requests per second the webhook API accepts across every provider and org, before it answers 429."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.ingress_throttle_rate_limit >= 1 && var.ingress_throttle_rate_limit <= 1000
+    error_message = "ingress_throttle_rate_limit must be between 1 and 1000 requests per second."
+  }
+}
+
+variable "ingress_throttle_burst_limit" {
+  description = "Requests the webhook API accepts in a burst above its steady rate."
+  type        = number
+  default     = 50
+
+  validation {
+    condition     = floor(var.ingress_throttle_burst_limit) == var.ingress_throttle_burst_limit && var.ingress_throttle_burst_limit >= 1 && var.ingress_throttle_burst_limit <= 5000
+    error_message = "ingress_throttle_burst_limit must be a whole number between 1 and 5000."
+  }
+}
+
+variable "ingress_message_retention_seconds" {
+  description = "How long an enqueued webhook change waits for the router before SQS drops it."
+  type        = number
+  default     = 345600
+
+  validation {
+    condition     = floor(var.ingress_message_retention_seconds) == var.ingress_message_retention_seconds && var.ingress_message_retention_seconds >= 60 && var.ingress_message_retention_seconds <= 1209600
+    error_message = "ingress_message_retention_seconds must be a whole number of seconds between 60 and 1209600 (14 days)."
+  }
+}
+
+variable "ingress_log_retention_days" {
+  description = "Days the webhook ingress Lambda's logs are kept."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365], var.ingress_log_retention_days)
+    error_message = "ingress_log_retention_days must be a CloudWatch Logs retention period up to 365 days."
+  }
+}

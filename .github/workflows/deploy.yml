@@ -6,6 +6,11 @@ on:
 
 permissions: {}
 
+env:
+  UV_VERSION: 0.12.10
+  UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
+  INGRESS_FUNCTION: omnissiah-webhook-ingress
+
 concurrency:
   group: deploy-${{ github.ref_name }}
   cancel-in-progress: false
@@ -21,6 +26,28 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - name: Package the webhook ingress
+        run: |
+          set -euo pipefail
+          mkdir -p build/ingress
+          uv export --frozen --no-dev --no-emit-project --no-emit-package claude-agent-sdk \
+            --format requirements.txt --output-file build/requirements.txt
+          uv pip install --python 3.13 --require-hashes --no-deps --only-binary :all: \
+            --python-platform aarch64-manylinux2014 --target build/ingress \
+            --requirement build/requirements.txt
+          cp -R src/omnissiah build/ingress/
+          find build/ingress -name __pycache__ -prune -exec rm -rf {} +
+          (cd build/ingress && zip -qrX ../ingress.zip .)
+          ls -l build/ingress.zip
       - name: Assume the deploy role
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
@@ -48,3 +75,22 @@ jobs:
               ;;
           esac
           echo "Assumed role ${role_name} in account ${account}"
+      - name: Deploy the webhook ingress
+        run: |
+          set -euo pipefail
+          aws lambda update-function-code --function-name "${INGRESS_FUNCTION}" \
+            --zip-file fileb://build/ingress.zip --query CodeSha256 --output text
+          aws lambda wait function-updated-v2 --function-name "${INGRESS_FUNCTION}"
+      - name: Smoke-test that an unsigned delivery is refused
+        run: |
+          set -euo pipefail
+          printf '%s' '{"version":"2.0","requestContext":{"http":{"method":"POST"}},"pathParameters":{"provider":"github","org_id":"smoke"},"headers":{"x-github-event":"ping"},"body":"{}","isBase64Encoded":false}' > build/smoke.json
+          aws lambda invoke --function-name "${INGRESS_FUNCTION}" \
+            --cli-binary-format raw-in-base64-out --payload fileb://build/smoke.json build/smoke-out.json \
+            --query FunctionError --output text > build/smoke-error.txt
+          status="$(jq -r .statusCode build/smoke-out.json)"
+          if [ "$(cat build/smoke-error.txt)" != "None" ] || [ "${status}" != "401" ]; then
+            echo "::error::The ingress answered ${status} to an unsigned delivery, expected 401"
+            exit 1
+          fi
+          echo "Unsigned delivery refused with 401"
