@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from omnissiah.core.interfaces import Forge
-from omnissiah.core.manifest import Autonomy
+from omnissiah.core.manifest import Autonomy, TrackerScopeKind
+from omnissiah.core.models import Scope
 from omnissiah.core.registry import AUTONOMY_ORDER
+from omnissiah.tools.ownership import caller_scopes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -166,6 +168,9 @@ class ToolContext:
             that writes no code.
         verifier: Runs the checks a change requires before a pull request is opened,
             updated or merged. With None, any change that requires a check is refused.
+        tracker_scope: The issues the SME may read and write, such as the scope its
+            events are routed by. With None, it is the projects of the SME's own
+            project scopes in the manifest; an initiative SME then reaches no issue.
     """
 
     agent_id: AgentId
@@ -174,6 +179,26 @@ class ToolContext:
     manifest: Manifest
     repos: Mapping[str, RepoAccess] = field(default_factory=dict[str, RepoAccess])
     verifier: Verifier | None = None
+    tracker_scope: Scope | None = None
+
+    @property
+    def issue_scope(self) -> Scope | None:
+        """The issues the SME's tracker tools may touch, or None for none at all."""
+        if self.tracker_scope is not None:
+            return self.tracker_scope
+        projects = frozenset(
+            scope.tracker.id
+            for scope in caller_scopes(self.manifest, self.agent_id)
+            if scope.tracker.kind is TrackerScopeKind.PROJECT
+        )
+        return Scope(project_ids=projects) if projects else None
+
+    @property
+    def document_scope(self) -> frozenset[str]:
+        """The projects and initiatives whose documents the SME may read."""
+        own = {scope.tracker.id for scope in caller_scopes(self.manifest, self.agent_id)}
+        issues = self.issue_scope
+        return frozenset(own | (issues.project_ids if issues is not None else set()))
 
     @property
     def shadowed(self) -> bool:
