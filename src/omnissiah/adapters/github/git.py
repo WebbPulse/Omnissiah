@@ -37,13 +37,14 @@ from omnissiah.core.worktrees import WorktreeEntry
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-    from omnissiah.adapters.github.auth import GitHubAppAuth, RepoRef
+    from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
     from omnissiah.core.models import Secret
 
 type TokenSource = Callable[[], Awaitable[Secret]]
 
 PREFERRED_BASES = ("staging",)
 PROTECTED_BRANCHES = frozenset({"main", "master", "staging"})
+GIT_PERMISSIONS: Mapping[str, PermissionLevel] = {"contents": "write"}
 
 _SCRUBBED_VARIABLES = frozenset(
     {
@@ -176,7 +177,7 @@ class GitWorkspace:
             Returns:
                 The token.
             """
-            return (await app.installation_token(repo)).token
+            return (await app.installation_token(repo, permissions=GIT_PERMISSIONS)).token
 
         return cls(
             clone_dir,
