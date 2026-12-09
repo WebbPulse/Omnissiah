@@ -758,7 +758,8 @@ async def test_a_runtime_crash_releases_the_wake_and_keeps_running() -> None:
 
 async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() -> None:
     """Each failure doubles the wait, and the capped attempt's failure drops the wake."""
-    h = harness(ALPHA, runtime=GatedRuntime(failing={ALPHA}))
+    config = replace(CONFIG, idle_interval=CONFIG.failure_retry)
+    h = harness(ALPHA, runtime=GatedRuntime(failing={ALPHA}), config=config)
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
     waits = [CONFIG.failure_retry * 2**n for n in range(CONFIG.max_failed_attempts - 1)]
@@ -769,7 +770,7 @@ async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() 
     assert len(h.runtime.started) == CONFIG.max_failed_attempts
     assert ALPHA not in h.queue.pending
     assert not h.queue.leases
-    await h.time.advance(timedelta(days=1))
+    await h.time.advance(config.max_failure_retry)
     assert len(h.runtime.started) == CONFIG.max_failed_attempts
     await h.shutdown()
 
