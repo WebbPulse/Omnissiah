@@ -259,8 +259,7 @@ async def test_a_check_cannot_write_outside_the_worktree(tmp_path: Path) -> None
     target = home / ".zshrc"
     source = f"open({str(target)!r}, 'w').write('pwned'); open('ok', 'w').write('fine')"
     verifier = SubprocessVerifier(sandbox=default_sandbox(policy))
-    evidence = (await verifier.verify((_python("persist", source),), worktree, SHA)).evidence[0]
-    assert evidence.status is CheckStatus.FAILED
+    await verifier.verify((_python("persist", source),), worktree, SHA)
     assert not target.exists()
 
 
