@@ -1,8 +1,10 @@
 """Tests for the SQLite registry store."""
 
 import json
+import sqlite3
+import threading
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,13 @@ import pytest
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
 from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
-from omnissiah.local.registry_store import SqliteRegistryStore, decode_sme, encode_sme
+from omnissiah.local import registry_store
+from omnissiah.local.registry_store import (
+    DATABASE_NAME,
+    SqliteRegistryStore,
+    decode_sme,
+    encode_sme,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -78,3 +86,32 @@ def test_entry_without_pause_origin_decodes(status: SmeStatus, origin: PauseOrig
     decoded = decode_sme(json.dumps(body))
     assert decoded.status is status
     assert decoded.paused_by is origin
+
+
+async def test_store_opens_while_another_connection_creates_the_database(tmp_path: Path) -> None:
+    """A first open that races another writer on a fresh database waits instead of failing."""
+    other = sqlite3.connect(tmp_path / DATABASE_NAME, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.2, lambda: other.execute("COMMIT"))
+    release.start()
+    try:
+        store = SqliteRegistryStore(tmp_path)
+    finally:
+        release.join()
+        other.close()
+    assert await store.list_smes() == []
+    store.close()
+
+
+def test_store_open_gives_up_on_a_database_that_stays_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first open names the locked database once the busy timeout runs out."""
+    monkeypatch.setattr(registry_store, "BUSY_TIMEOUT", timedelta(milliseconds=100))
+    other = sqlite3.connect(tmp_path / DATABASE_NAME, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="stayed locked"):
+            SqliteRegistryStore(tmp_path)
+    finally:
+        other.close()
