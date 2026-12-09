@@ -67,6 +67,7 @@ import logging
 import os
 import signal
 import socket
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
@@ -90,6 +91,7 @@ from omnissiah.observability import log_context
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from omnissiah.core import (
         Budget,
@@ -101,8 +103,10 @@ if TYPE_CHECKING:
         Runtime,
         SessionStore,
         TurnResult,
+        Wake,
     )
-    from omnissiah.core.interfaces import KillSwitch, RegistryStore
+    from omnissiah.core.interfaces import KillSwitch, RegistryStore, StopSignal
+    from omnissiah.core.progress import SessionProgress
     from omnissiah.core.registry import KillSwitchState
     from omnissiah.core.turn import ProjectKeyResolver
 
@@ -114,6 +118,7 @@ BUDGET_HOLDER = AgentId("supervisor")
 type Sleep = Callable[[timedelta], Awaitable[None]]
 type Clock = Callable[[], datetime]
 type CappedHook = Callable[[AgentId], Awaitable[None]]
+type TurnScope = Callable[[Wake], AbstractAsyncContextManager[None]]
 
 
 class Poller(Protocol):
@@ -313,6 +318,9 @@ class Supervisor:
         on_capped: CappedHook | None = None,
         kill_switch: KillSwitch | None = None,
         budget: Budget | None = None,
+        stop: StopSignal | None = None,
+        progress: SessionProgress | None = None,
+        turn_scope: TurnScope | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -335,6 +343,12 @@ class Supervisor:
                 turns run, or None to run without one.
             budget: The global daily budget each turn reserves against before its wake
                 is claimed, or None to run without one.
+            stop: Where a human's stop reaches a running turn, which it cancels, or None
+                to stop only between turns.
+            progress: Reports each turn into the tracker's agent session, or None to
+                report nothing.
+            turn_scope: Opens a scope around each turn for its wake, such as
+                `TrackerAuditMirror.turn`, or None for no scope.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -352,6 +366,9 @@ class Supervisor:
         self._killed: KillSwitchState | None = None
         self._budget = budget
         self._budget_exhausted = False
+        self._stop = stop
+        self._progress = progress
+        self._turn_scope = turn_scope
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -623,16 +640,7 @@ class Supervisor:
         """
         held = _Held(lease)
         with log_context(sme_id=lease.agent_id):
-            turn = asyncio.create_task(
-                run_sme_turn(
-                    lease.wake,
-                    registry=self._registry,
-                    sessions=self._sessions,
-                    runtime=self._runtime,
-                    project_key=self._project_key,
-                    clock=self._clock,
-                )
-            )
+            turn = asyncio.create_task(self._turn(lease.wake))
             keeper = asyncio.create_task(self._keep_alive(held, turn))
             try:
                 result = await turn
@@ -657,6 +665,28 @@ class Supervisor:
                 await asyncio.gather(keeper, return_exceptions=True)
             await self._settle(held, result)
             return result.cost_micro_usd
+
+    async def _turn(self, wake: Wake) -> TurnResult:
+        """Run one wake's turn inside its turn scope.
+
+        Args:
+            wake: The claimed wake.
+
+        Returns:
+            The turn's result.
+        """
+        scope = nullcontext() if self._turn_scope is None else self._turn_scope(wake)
+        async with scope:
+            return await run_sme_turn(
+                wake,
+                registry=self._registry,
+                sessions=self._sessions,
+                runtime=self._runtime,
+                project_key=self._project_key,
+                clock=self._clock,
+                stop=self._stop,
+                progress=self._progress,
+            )
 
     async def _keep_alive(self, held: _Held, turn: asyncio.Task[TurnResult]) -> None:
         """Renew a running turn's lease, and cancel the turn if the lease is lost.

@@ -23,10 +23,11 @@ import anyio
 import pytest
 from typer.testing import CliRunner
 
-from omnissiah.adapters.linear import LinearClient, LinearTokenKind
+from omnissiah.adapters.linear import LinearClient, LinearTokenKind, LinearTracker
 from omnissiah.cli import app
 from omnissiah.core import Runtime, Tracker
 from omnissiah.core.models import Actor, ActorKind, AgentId, WakeReason
+from omnissiah.core.progress import ACKNOWLEDGEMENT, DONE_RESPONSE
 from omnissiah.core.registry import TrackerProject
 from omnissiah.local.app import KeychainCredentials, RuntimeInputs, log_path, run_up
 from omnissiah.local.config import LocalConfig, load_config
@@ -87,6 +88,13 @@ linear_auth = "oauth"
 LINEAR_SUBJECT: Final = "Smoke the Linear path"
 LINEAR_SESSION: Final = "session-smoke"
 LINEAR_POLLED: Final = frozenset({"Viewer", "UpdatedAgentSessions", "PromptActivities"})
+LINEAR_STARTUP: Final = frozenset({"Projects", "Initiatives"})
+LINEAR_PROJECT: Final[dict[str, object]] = {
+    "id": "OMNI",
+    "name": "Omnissiah",
+    "archivedAt": None,
+    "status": {"type": "started"},
+}
 
 
 class LoopbackApi(ABC):
@@ -203,6 +211,20 @@ class StubLinearApi(LoopbackApi):
         self._stamp = datetime.now(UTC).isoformat()
 
     @property
+    def activities(self) -> list[tuple[str, str, str]]:
+        """Each activity posted so far, as its session, type and body."""
+        posted: list[tuple[str, str, str]] = []
+        for _, _, body in self.requests:
+            payload = json.loads(body)
+            if payload["operationName"] == "AgentActivityCreate":
+                activity = payload["variables"]["input"]
+                content = activity["content"]
+                posted.append(
+                    (activity["agentSessionId"], content["type"], content.get("body", ""))
+                )
+        return posted
+
+    @property
     def operations(self) -> set[str]:
         """The GraphQL operation names requested so far."""
         return {_operation(body) for _, _, body in self.requests}
@@ -232,6 +254,12 @@ class StubLinearApi(LoopbackApi):
                 data = {"agentSessions": _connection([self._session()])}
             case "PromptActivities":
                 data = {"agentActivities": _connection([])}
+            case "Projects":
+                data = {"projects": _connection([LINEAR_PROJECT])}
+            case "Initiatives":
+                data = {"initiatives": _connection([])}
+            case "AgentActivityCreate":
+                data = {"agentActivityCreate": {"success": True}}
             case "Issues" | "UpdatedIssues":
                 data = {"issues": _connection([])}
             case "NewComments":
@@ -350,7 +378,8 @@ async def _up_once(  # noqa: PLR0913, PLR0917
         Returns:
             The tracker, and the Linear client.
         """
-        return tracker, await linear(token, stack)
+        client = await linear(token, stack)
+        return (tracker if client is None else LinearTracker(client)), client
 
     def factory(inputs: RuntimeInputs) -> Runtime:
         """Run turns on a scripted runtime the test can inspect.
@@ -490,7 +519,16 @@ async def test_up_on_linear_wakes_for_a_delegated_session_and_shuts_down_cleanly
     assert [(e.reason, e.subject, e.agent_session_id) for e in wake.events] == [
         (WakeReason.DELEGATION, LINEAR_SUBJECT, LINEAR_SESSION)
     ]
-    assert api.operations <= LINEAR_POLLED | {"Issues", "UpdatedIssues", "NewComments"}
+    assert api.operations <= LINEAR_POLLED | LINEAR_STARTUP | {
+        "Issues",
+        "UpdatedIssues",
+        "NewComments",
+        "AgentActivityCreate",
+    }
+    assert api.activities == [
+        (LINEAR_SESSION, "thought", ACKNOWLEDGEMENT),
+        (LINEAR_SESSION, "response", DONE_RESPONSE),
+    ]
     assert api.authorizations == {f"Bearer {LINEAR_TOKEN}"}
     await _assert_clean_shutdown(config, runtime, before, LINEAR_ENVIRON)
 
