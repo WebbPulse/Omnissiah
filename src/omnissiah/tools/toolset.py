@@ -106,6 +106,7 @@ from omnissiah.core.verification import (
     plan_checks,
     render_evidence,
 )
+from omnissiah.core.worktrees import WorktreeOutcome
 from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
 from omnissiah.tools.arguments import (
     Arguments,
@@ -1556,7 +1557,8 @@ class SmeToolset:
             arguments: `repo`, `number` and `issue`.
 
         Returns:
-            The merged pull request's number, the commit merged and the method used.
+            The merged pull request's number, the commit merged and the method used, and
+            the subagent whose worktree the merge released, when one worked on its branch.
 
         Raises:
             ToolDeniedError: If the pull request is not the SME's own or is a draft, the
@@ -1616,9 +1618,36 @@ class SmeToolset:
             f"**Merged** {pull_request.url} into `{pull_request.base_ref}` with {method} at "
             f"`{pull_request.head_sha}`",
         )
-        return render(
-            {"merged": pull_request.number, "sha": pull_request.head_sha, "method": method}
-        )
+        merged: dict[str, object] = {
+            "merged": pull_request.number,
+            "sha": pull_request.head_sha,
+            "method": method,
+        }
+        released = await self._release_merged_subagent(access, pull_request.head_ref)
+        if released is not None:
+            merged["released"] = released
+        return render(merged)
+
+    async def _release_merged_subagent(self, access: RepoAccess, branch: str) -> str | None:
+        """Release the worktree of the finished subagent whose branch just merged.
+
+        The GitHub poller drops changes the App made, so a merge done here never reaches
+        the release that follows a merged pull request's event. The merge releases the
+        worktree itself instead.
+
+        Args:
+            access: The repository's access.
+            branch: The merged pull request's head branch.
+
+        Returns:
+            The released subagent's name, or None when no finished subagent has the branch.
+        """
+        pool = access.subagents
+        name = None if pool is None else pool.find_branch(branch)
+        if pool is None or name is None or not pool.report(name).finished:
+            return None
+        await pool.release(name, WorktreeOutcome.MERGED)
+        return name
 
     @property
     def _scopes(self) -> tuple[Scope, ...]:
