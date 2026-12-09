@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime, timedelta
+    from pathlib import Path
 
+    from omnissiah.core.manifest import VerificationCheck
     from omnissiah.core.models import (
         Actor,
         AgentActivity,
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
         TrackerInitiative,
         TrackerProject,
     )
+    from omnissiah.core.verification import VerificationRecord
 
 
 class EventSource(Protocol):
@@ -672,5 +675,27 @@ class AuditSink(Protocol):
 
         Args:
             event: The action and its outcome. Its detail is already redacted.
+        """
+        ...
+
+
+class Verifier(Protocol):
+    """Runs a change's required checks in a worktree and reports the evidence."""
+
+    async def verify(
+        self, checks: Sequence[VerificationCheck], worktree: Path, sha: str
+    ) -> VerificationRecord:
+        """Run each check in turn and record what it produced.
+
+        A check that fails, times out or cannot start is reported in its evidence, not
+        raised, so one bad check never hides the others.
+
+        Args:
+            checks: The checks to run, from `plan_checks`.
+            worktree: The root of the worktree to run them in.
+            sha: The commit checked out in the worktree, recorded on the evidence.
+
+        Returns:
+            One piece of evidence per check, in the order given.
         """
         ...
