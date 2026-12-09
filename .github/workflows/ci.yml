@@ -55,6 +55,9 @@ jobs:
           enable-cache: false
       - run: uv sync --locked
       - run: uv run --no-sync pyright
+        env:
+          PYRIGHT_PYTHON_DEBUG: "1"
+          PYRIGHT_PYTHON_GLOBAL_NODE: "0"
 
   test:
     name: pytest

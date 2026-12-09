@@ -44,7 +44,7 @@ test = [
 ]
 lint = [
     "bandit>=1.8",
-    "pyright>=1.1.390",
+    "pyright[nodejs]>=1.1.390",
     "ruff>=0.8",
     "types-boto3-lite[dynamodb,kms,secretsmanager,sqs,ssm]>=1.35",
     "types-jsonschema>=4.23",
