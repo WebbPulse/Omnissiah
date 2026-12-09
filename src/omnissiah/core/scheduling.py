@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from omnissiah.core.events import prefer
-from omnissiah.core.models import AgentId, Event, Wake
+from omnissiah.core.models import AgentId, Event, Wake, WakeReason
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -74,6 +74,48 @@ def merge_wakes(first: Wake, second: Wake) -> Wake:
         msg = "cannot merge wakes for different agents"
         raise ValueError(msg)
     return coalesce((*first.events, *second.events))[0]
+
+
+def is_rewake_only(wake: Wake) -> bool:
+    """Report whether a wake holds nothing but timed re-wakes.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if every event in the wake is a `timed_rewake`.
+    """
+    return wake.reasons == frozenset({WakeReason.TIMED_REWAKE})
+
+
+def merged_not_before(
+    pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
+) -> datetime:
+    """Choose when a merged wake becomes claimable.
+
+    A re-wake only guarantees the agent wakes by its due time, so it never holds back
+    upstream events: merged with them, it rides along early. Between wakes that carry
+    upstream events the later time wins, which lets traffic shaping push a burst back.
+    Between two re-wakes the earlier wins, so the sooner request is honoured.
+
+    Args:
+        pending: The agent's pending wake.
+        pending_at: When the pending wake becomes claimable.
+        incoming: The wake being merged into it.
+        incoming_at: When the incoming wake asked to become claimable.
+
+    Returns:
+        The merged wake's claimable time.
+    """
+    pending_rewake = is_rewake_only(pending)
+    incoming_rewake = is_rewake_only(incoming)
+    if pending_rewake and incoming_rewake:
+        return min(pending_at, incoming_at)
+    if pending_rewake:
+        return incoming_at
+    if incoming_rewake:
+        return pending_at
+    return max(pending_at, incoming_at)
 
 
 def drop_own_events(events: Iterable[Event], own_actor_ids: Collection[str]) -> list[Event]:
