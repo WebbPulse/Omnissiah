@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,7 +12,6 @@ import pytest
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
 from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
-from omnissiah.local import registry_store
 from omnissiah.local.registry_store import (
     DATABASE_NAME,
     SqliteRegistryStore,
@@ -101,17 +100,3 @@ async def test_store_opens_while_another_connection_creates_the_database(tmp_pat
         other.close()
     assert await store.list_smes() == []
     store.close()
-
-
-def test_store_open_gives_up_on_a_database_that_stays_locked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A first open names the locked database once the busy timeout runs out."""
-    monkeypatch.setattr(registry_store, "BUSY_TIMEOUT", timedelta(milliseconds=100))
-    other = sqlite3.connect(tmp_path / DATABASE_NAME, isolation_level=None)
-    other.execute("BEGIN IMMEDIATE")
-    try:
-        with pytest.raises(sqlite3.OperationalError, match="stayed locked"):
-            SqliteRegistryStore(tmp_path)
-    finally:
-        other.close()

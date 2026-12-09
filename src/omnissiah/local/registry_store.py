@@ -11,10 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import threading
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
@@ -27,16 +25,16 @@ from omnissiah.core.registry import (
     with_status,
     with_wake,
 )
+from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from omnissiah.core.registry import SmeChange
 
 DATABASE_NAME = "registry.sqlite3"
-BUSY_TIMEOUT = timedelta(seconds=30)
-WAL_RETRY_INTERVAL = timedelta(milliseconds=10)
 ENTRY_VERSION = 1
 
 SCHEMA = """
@@ -127,62 +125,6 @@ def decode_sme(text: str) -> Sme:
         last_wake=None if last_wake is None else datetime.fromisoformat(last_wake),
         paused_by=None if paused_by is None else PauseOrigin(paused_by),
     )
-
-
-def _try_wal(connection: sqlite3.Connection) -> bool:
-    """Try once to put a database in WAL journal mode.
-
-    Args:
-        connection: The open connection.
-
-    Returns:
-        True if the database is now in WAL mode, False if another connection held it busy.
-
-    Raises:
-        sqlite3.OperationalError: If the switch failed for any reason but a busy database.
-    """
-    try:
-        connection.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError as error:
-        if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-            raise
-        return False
-    return True
-
-
-def open_database(path: Path) -> sqlite3.Connection:
-    """Open a SQLite database in WAL mode, waiting out another connection's first open.
-
-    SQLite answers `PRAGMA journal_mode=WAL` with `SQLITE_BUSY` at once, without waiting
-    out the busy timeout, while another connection holds a write lock on a database still
-    in rollback mode. `omnissiah up` and a CLI command opening a fresh data directory
-    together hit that, so the switch is retried until `BUSY_TIMEOUT` runs out.
-
-    Args:
-        path: The database file. It is created if it does not exist.
-
-    Returns:
-        The connection, in autocommit mode, usable from any thread.
-
-    Raises:
-        sqlite3.OperationalError: If the database stays busy for `BUSY_TIMEOUT`, or cannot
-            be opened.
-    """
-    connection = sqlite3.connect(
-        path,
-        timeout=BUSY_TIMEOUT.total_seconds(),
-        isolation_level=None,
-        check_same_thread=False,
-    )
-    deadline = time.monotonic() + BUSY_TIMEOUT.total_seconds()
-    while not _try_wal(connection):
-        if time.monotonic() >= deadline:
-            connection.close()
-            msg = f"{path} stayed locked for {BUSY_TIMEOUT.total_seconds():g}s while opening"
-            raise sqlite3.OperationalError(msg)
-        time.sleep(WAL_RETRY_INTERVAL.total_seconds())
-    connection.execute("PRAGMA synchronous=FULL")
-    return connection
 
 
 def _read(connection: sqlite3.Connection, agent_id: str) -> Sme | None:
