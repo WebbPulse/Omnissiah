@@ -19,6 +19,7 @@ from omnissiah.core import (
     CheckRun,
     CheckStatus,
     Document,
+    Event,
     Issue,
     IssueKey,
     MergeMethod,
@@ -27,11 +28,13 @@ from omnissiah.core import (
     ReviewState,
     Status,
     StatusCategory,
+    Wake,
     WakeReason,
     event_key,
 )
 from omnissiah.core.manifest import Autonomy, parse_manifest
 from omnissiah.core.verification import CheckStatus as VerificationStatus
+from omnissiah.observability import TrackerAuditMirror
 from omnissiah.tools import (
     ADVICE_SOURCE,
     SERVER_NAME,
@@ -111,6 +114,7 @@ class World:
         forge: The forge.
         workspace: The git workspace.
         audit: The audit sink.
+        context: The SME's tool context.
         verifier: The verifier, or None to build the toolset without one.
         toolset: The toolset under test.
     """
@@ -122,6 +126,7 @@ class World:
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
     audit: InMemoryAuditSink = field(init=False)
+    context: ToolContext = field(init=False)
     toolset: SmeToolset = field(init=False)
 
     def __post_init__(self) -> None:
@@ -139,7 +144,7 @@ class World:
             worktrees=ROOT,
             required_checks=frozenset({"pytest"}),
         )
-        context = ToolContext(
+        self.context = ToolContext(
             agent_id=SME,
             autonomy=self.autonomy,
             tracker=self.tracker,
@@ -147,7 +152,7 @@ class World:
             repos={REPO: access},
             verifier=self.verifier,
         )
-        self.toolset = SmeToolset(context, self.audit, clock=self.clock)
+        self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
     def add_pull_request(self, number: int = 1, *, author: Actor = BOT) -> PullRequest:
         """Store a pull request in the forge.
@@ -313,6 +318,36 @@ async def test_propose_moves_and_links_issues() -> None:
     _, error = await world.call("attach_link", issue=ISSUE, url="https://x.invalid", title="PR")
     assert not error
     assert world.tracker.links[ISSUE] == {"https://x.invalid": "PR"}
+
+
+async def test_audit_events_mark_writes_and_the_issue_they_named() -> None:
+    """Each audited call says whether it wrote, whether the SME is shadowed, and its issue."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    await world.call("get_issue", issue=ISSUE)
+    await world.call("set_issue_status", issue=ISSUE, category="started")
+    await world.call("comment_on_pull_request", repo=REPO, number=1, body="hi")
+    assert [(event.writes, event.shadow, event.issue) for event in world.audit.events] == [
+        (False, False, ISSUE),
+        (True, False, ISSUE),
+        (True, False, None),
+    ]
+
+
+async def test_a_mirrored_turn_comments_its_side_effects_on_the_ticket() -> None:
+    """Wrapped in a `TrackerAuditMirror`, a turn's writes land on the ticket, its reads do not."""
+    world = World(Autonomy.PROPOSE)
+    mirror = TrackerAuditMirror(world.audit, world.tracker)
+    world.toolset = SmeToolset(world.context, mirror, clock=world.clock)
+    cause = Event("comment:1", SME, WakeReason.COMMENT, EPOCH, issue=ISSUE)
+    async with mirror.turn(Wake(SME, (cause,))):
+        await world.call("get_issue", issue=ISSUE)
+        await world.call("set_issue_status", issue=ISSUE, category="started")
+    (comment,) = world.tracker.comments[ISSUE]
+    assert "Woken by: comment on OMNI-1" in comment.body
+    assert "`set_issue_status` done (OMNI-1)" in comment.body
+    assert "get_issue" not in comment.body
+    assert {event.cause for event in world.audit.events} == {("comment:1",)}
 
 
 async def test_bad_arguments_fail_and_are_audited() -> None:
@@ -691,6 +726,7 @@ async def test_shadow_reads_run_and_writes_are_recorded_not_performed() -> None:
         ("request_advice", AuditOutcome.SHADOWED),
     ]
     shadowed = world.audit.events[2]
+    assert shadowed.shadow
     assert shadowed.target == ISSUE
     assert '"issue": "OMNI-1"' in shadowed.detail
     assert "ghp_" + "x" * 36 not in shadowed.detail
