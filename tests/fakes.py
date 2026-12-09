@@ -16,6 +16,8 @@ from omnissiah.core import (
     Comment,
     DailyLedger,
     EventPage,
+    Issue,
+    IssueKey,
     Lease,
     LeaseLostError,
     PullRequest,
@@ -53,8 +55,8 @@ if TYPE_CHECKING:
         CredentialProvider,
         Document,
         Event,
-        Issue,
-        IssueKey,
+        FileUpload,
+        IssueDraft,
         MergeMethod,
         PlanStep,
         PullRequestDraft,
@@ -184,6 +186,9 @@ class InMemoryTracker:
         self.session_summaries: dict[str, str] = {}
         self.projects: dict[str, TrackerProject] = {}
         self.initiatives: dict[str, TrackerInitiative] = {}
+        self.teams: set[str] | None = None
+        self.drafts: list[IssueDraft] = []
+        self.uploads: dict[IssueKey, list[FileUpload]] = {}
         self._ids = itertools.count(1)
 
     def add_project(self, project: TrackerProject) -> None:
@@ -321,6 +326,51 @@ class InMemoryTracker:
         """
         self._issue(key)
         self.links.setdefault(key, {}).setdefault(url, title)
+
+    async def create_issue(self, draft: IssueDraft) -> Issue:
+        """Create an issue in the draft's team, numbered after every issue so far.
+
+        Args:
+            draft: What to create.
+
+        Returns:
+            The created issue, in triage or the backlog.
+
+        Raises:
+            KeyError: If `teams` is set and lacks the draft's team.
+        """
+        if self.teams is not None and draft.team_key not in self.teams:
+            raise KeyError(draft.team_key)
+        self.drafts.append(draft)
+        status = (
+            Status("Triage", StatusCategory.TRIAGE)
+            if draft.triage
+            else Status("Backlog", StatusCategory.BACKLOG)
+        )
+        created = Issue(
+            key=IssueKey(f"{draft.team_key}-{len(self.drafts)}"),
+            title=draft.title,
+            status=status,
+            body=draft.body,
+            labels=tuple(dict.fromkeys(draft.labels)),
+            project_id=draft.project_id,
+        )
+        self.add_issue(created)
+        return created
+
+    async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
+        """Keep an uploaded file against its issue.
+
+        Args:
+            key: The issue to attach to.
+            upload: The file.
+
+        Returns:
+            A fake URL naming the file.
+        """
+        self._issue(key)
+        self.uploads.setdefault(key, []).append(upload)
+        return f"https://files.test/{key}/{upload.filename}"
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List a project's documents.

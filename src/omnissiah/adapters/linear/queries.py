@@ -233,3 +233,44 @@ query PromptActivities($since: DateTimeOrDuration!, $after: String) {{
   }}
 }}
 """
+
+TEAM_FOR_FILING: Final = """
+query TeamForFiling($key: String!, $labels: [String!]!) {
+  teams(first: 1, filter: { key: { eq: $key } }) {
+    nodes {
+      id triageEnabled
+      states(first: 100) { nodes { id type position } }
+    }
+  }
+  issueLabels(first: 100, filter: { name: { in: $labels } }) {
+    nodes { id name team { id } }
+  }
+}
+"""
+
+ISSUE_LABEL_CREATE: Final = """
+mutation IssueLabelCreate($input: IssueLabelCreateInput!) {
+  issueLabelCreate(input: $input) { success issueLabel { id } }
+}
+"""
+
+ISSUE_CREATE: Final = f"""
+mutation IssueCreate($input: IssueCreateInput!) {{
+  issueCreate(input: $input) {{ success issue {{ {_ISSUE_FIELDS} }} }}
+}}
+"""
+
+FILE_UPLOAD: Final = """
+mutation FileUpload($contentType: String!, $filename: String!, $size: Int!) {
+  fileUpload(contentType: $contentType, filename: $filename, size: $size) {
+    success
+    uploadFile { uploadUrl assetUrl headers { key value } }
+  }
+}
+"""
+
+ATTACHMENT_CREATE: Final = """
+mutation AttachmentCreate($input: AttachmentCreateInput!) {
+  attachmentCreate(input: $input) { success }
+}
+"""

@@ -25,7 +25,10 @@ from omnissiah.core.models import (
     ActorKind,
     AgentActivity,
     AgentSessionRef,
+    FileUpload,
+    IssueDraft,
     IssueKey,
+    IssuePriority,
     PlanStep,
     PlanStepStatus,
     Scope,
@@ -46,6 +49,8 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 TOKEN = "lin_oauth_test_token_value"  # noqa: S105
 APP_ID = "app-user-1"
 PAGE = 2
+STORE_URL = "https://uploads.example.test/signed"
+ASSET_URL = "https://uploads.example.test/assets"
 
 type Json = dict[str, object]
 type Handler = Callable[[Mapping[str, object]], Json]
@@ -105,6 +110,11 @@ class FakeLinear:
     operations: list[str] = field(default_factory=list[str])
     variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
     queued: list[httpx.Response] = field(default_factory=list[httpx.Response])
+    teams: list[Json] = field(default_factory=list[Json])
+    labels: list[Json] = field(default_factory=list[Json])
+    stored: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    store_status: int = 200
+    file_attachments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
 
     def add_issue(self, key: str, **overrides: object) -> Json:
         """Store an issue with sensible defaults."""
@@ -243,6 +253,92 @@ class FakeLinear:
         self.attachments[field_str(issue, "identifier")].append(field_str(variables, "url"))
         return {"data": {"attachmentLinkURL": {"success": True}}}
 
+    def add_team(self, key: str, *, triage: bool = True) -> Json:
+        """Store a team whose workflow has a triage, a backlog and a todo state."""
+        states: list[Json] = [
+            {"id": f"{key}-backlog", "type": "backlog", "position": 0.0},
+            {"id": f"{key}-triage", "type": "triage", "position": 0.0},
+            {"id": f"{key}-todo", "type": "unstarted", "position": 1.0},
+        ]
+        team: Json = {
+            "id": f"team-{key}",
+            "key": key,
+            "triageEnabled": triage,
+            "states": {"nodes": states},
+        }
+        self.teams.append(team)
+        return team
+
+    def _op_TeamForFiling(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `teams(filter: key)` and `issueLabels(filter: name in)`."""
+        teams = [
+            {name: value for name, value in team.items() if name != "key"}
+            for team in self.teams
+            if team["key"] == variables["key"]
+        ]
+        wanted = variables["labels"]
+        assert isinstance(wanted, list)
+        labels = [label for label in self.labels if label["name"] in wanted]
+        return {"data": {"teams": {"nodes": teams}, "issueLabels": {"nodes": labels}}}
+
+    def _op_IssueLabelCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issueLabelCreate`."""
+        label_input = field_object(variables, "input")
+        label: Json = {
+            "id": f"label-{len(self.labels) + 1}",
+            "name": field_str(label_input, "name"),
+            "team": {"id": field_str(label_input, "teamId")},
+        }
+        self.labels.append(label)
+        return {"data": {"issueLabelCreate": {"success": True, "issueLabel": {"id": label["id"]}}}}
+
+    def _op_IssueCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issueCreate`, landing in the named state or the team's backlog."""
+        issue_input = field_object(variables, "input")
+        team = next(team for team in self.teams if team["id"] == issue_input["teamId"])
+        key = f"{team['key']}-{len(self.issues) + 1}"
+        state_id = issue_input.get("stateId", f"{team['key']}-backlog")
+        state_type = str(state_id).rpartition("-")[2]
+        label_ids = issue_input["labelIds"]
+        assert isinstance(label_ids, list)
+        names = [{"name": label["name"]} for label in self.labels if label["id"] in label_ids]
+        project_id = issue_input.get("projectId")
+        issue = self.add_issue(
+            key,
+            title=issue_input["title"],
+            description=issue_input["description"],
+            state={"name": state_type.title(), "type": state_type},
+            labels={"nodes": names},
+            project=None if project_id is None else {"id": project_id},
+            priority=issue_input["priority"],
+        )
+        public = {name: value for name, value in self._public(issue).items() if name != "priority"}
+        return {"data": {"issueCreate": {"success": True, "issue": public}}}
+
+    def _op_FileUpload(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `fileUpload` with a signed URL on the fake store."""
+        upload = {
+            "uploadUrl": f"{STORE_URL}/{variables['filename']}",
+            "assetUrl": f"{ASSET_URL}/{variables['filename']}",
+            "headers": [{"key": "x-goog-meta-size", "value": str(variables["size"])}],
+        }
+        return {"data": {"fileUpload": {"success": True, "uploadFile": upload}}}
+
+    def _op_AttachmentCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `attachmentCreate`."""
+        attachment_input = dict(field_object(variables, "input"))
+        issue = self._issue_for({"id": attachment_input["issueId"]})
+        if issue is None:
+            return _not_found("Issue")
+        key = field_str(issue, "identifier")
+        self.file_attachments.setdefault(key, []).append(attachment_input)
+        return {"data": {"attachmentCreate": {"success": True}}}
+
+    def store(self, request: httpx.Request) -> httpx.Response:
+        """Accept an upload to the signed URL."""
+        self.stored.append(request)
+        return httpx.Response(self.store_status)
+
     def _documents(self, kind: str, variables: Mapping[str, object]) -> Json:
         """Answer `project { documents }` or `initiative { documents }`."""
         entity_id = field_str(variables, "id")
@@ -332,6 +428,7 @@ def linear() -> Iterator[FakeLinear]:
     fake = FakeLinear()
     with respx.mock(assert_all_called=False) as router:
         router.post(LINEAR_API_URL).mock(side_effect=fake.handle)
+        router.put(url__startswith=STORE_URL).mock(side_effect=fake.store)
         yield fake
 
 
@@ -793,3 +890,109 @@ async def test_server_errors_never_reveal_the_token(linear: FakeLinear) -> None:
         await LinearTracker(client).whoami()
     assert TOKEN not in str(raised.value)
     assert "502" in str(raised.value)
+
+
+async def test_create_issue_files_into_triage_and_creates_missing_labels(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A triage draft lands in the triage state with a team label created on demand."""
+    linear.add_team("ENG")
+    linear.labels.append({"id": "label-ws", "name": "bug", "team": None})
+    linear.labels.append({"id": "label-other", "name": "bug", "team": {"id": "team-CAR"}})
+
+    issue = await tracker.create_issue(
+        IssueDraft(
+            "ENG",
+            "Crash",
+            "Body",
+            labels=("bug", "qa-exploratory", "bug"),
+            priority=IssuePriority.URGENT,
+            triage=True,
+            project_id="proj-1",
+        )
+    )
+
+    sent = field_object(linear.variables[-1], "input")
+    assert sent == {
+        "teamId": "team-ENG",
+        "title": "Crash",
+        "description": "Body",
+        "priority": 1,
+        "labelIds": ["label-ws", "label-3"],
+        "stateId": "ENG-triage",
+        "projectId": "proj-1",
+    }
+    assert issue.key == "ENG-1"
+    assert issue.status.category is StatusCategory.TRIAGE
+    assert issue.labels == ("bug", "qa-exploratory")
+    assert issue.project_id == "proj-1"
+
+
+async def test_create_issue_uses_the_default_state_without_triage(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A team without triage gets no explicit state."""
+    linear.add_team("ENG", triage=False)
+
+    issue = await tracker.create_issue(IssueDraft("ENG", "Crash", triage=True))
+
+    assert "stateId" not in field_object(linear.variables[-1], "input")
+    assert issue.status.category is StatusCategory.BACKLOG
+
+
+async def test_create_issue_raises_key_error_for_an_unknown_team(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An unknown team key is a KeyError."""
+    linear.add_team("ENG")
+
+    with pytest.raises(KeyError):
+        await tracker.create_issue(IssueDraft("NOPE", "Crash"))
+
+
+async def test_upload_attachment_puts_the_file_and_attaches_its_asset(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """The bytes go to the signed URL without the token, then attach to the issue."""
+    linear.add_issue("ENG-1")
+
+    url = await tracker.upload_attachment(
+        IssueKey("ENG-1"), FileUpload("shot.png", "image/png", b"\x89PNG")
+    )
+
+    assert url == f"{ASSET_URL}/shot.png"
+    (stored,) = linear.stored
+    assert stored.content == b"\x89PNG"
+    assert stored.headers["Content-Type"] == "image/png"
+    assert stored.headers["x-goog-meta-size"] == "4"
+    assert "Authorization" not in stored.headers
+    assert linear.file_attachments["ENG-1"] == [
+        {"issueId": "uuid-ENG-1", "url": f"{ASSET_URL}/shot.png", "title": "shot.png"}
+    ]
+
+
+async def test_upload_attachment_reports_a_refused_upload(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A refused PUT is a LinearError and nothing is attached."""
+    linear.add_issue("ENG-1")
+    linear.store_status = 403
+
+    with pytest.raises(LinearError):
+        await tracker.upload_attachment(
+            IssueKey("ENG-1"), FileUpload("shot.png", "image/png", b"x")
+        )
+
+    assert "ENG-1" not in linear.file_attachments
+
+
+async def test_upload_attachment_raises_key_error_for_a_missing_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Uploading to a missing issue is a KeyError before any upload."""
+    with pytest.raises(KeyError):
+        await tracker.upload_attachment(
+            IssueKey("ENG-404"), FileUpload("shot.png", "image/png", b"x")
+        )
+
+    assert linear.stored == []

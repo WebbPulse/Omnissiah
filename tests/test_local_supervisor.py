@@ -10,6 +10,7 @@ import itertools
 import logging
 import os
 import signal
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -32,7 +33,23 @@ from omnissiah.core import (
     WakeReason,
 )
 from omnissiah.core.manifest import Model, TrackerScope, TrackerScopeKind
+from omnissiah.core.models import (
+    ActivityKind,
+    Actor,
+    ActorKind,
+    Issue,
+    IssueKey,
+    Status,
+    StatusCategory,
+)
+from omnissiah.core.progress import (
+    ACKNOWLEDGEMENT,
+    STOPPED_RESPONSE,
+    LiveSessions,
+    SessionProgress,
+)
 from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
+from omnissiah.core.stop import StopBoard
 from omnissiah.local import supervisor as supervisor_module
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.supervisor import (
@@ -50,22 +67,26 @@ from tests.fakes import (
     InMemoryLockQueue,
     InMemoryRegistryStore,
     InMemorySessionStore,
+    InMemoryTracker,
     ManualClock,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
     from datetime import datetime
     from pathlib import Path
 
     from omnissiah.core import Lease, LockQueue, OpenWork, Reservation, SessionRef
     from omnissiah.core.registry import KillSwitchState
-    from omnissiah.local.supervisor import CappedHook
+    from omnissiah.local.supervisor import CappedHook, TurnScope
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 ALPHA = AgentId("alpha")
 BETA = AgentId("beta")
 GAMMA = AgentId("gamma")
+BOT = Actor("app-1", "omnissiah", ActorKind.APP)
+ISSUE = IssueKey("OMNI-1")
 CONFIG = SupervisorConfig(
     max_concurrent_turns=2,
     lease_ttl=timedelta(seconds=60),
@@ -403,6 +424,9 @@ def harness(  # noqa: PLR0913
     on_capped: CappedHook | None = None,
     kill_switch: InMemoryKillSwitch | None = None,
     budget: InMemoryBudget | None = None,
+    stop: StopBoard | None = None,
+    progress: SessionProgress | None = None,
+    turn_scope: TurnScope | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -415,6 +439,9 @@ def harness(  # noqa: PLR0913
         on_capped: Records a capped turn, if anything should.
         kill_switch: The kill switch, or None to run without one.
         budget: The daily budget, or None to run without one.
+        stop: Where stops arrive, or None to never stop mid-turn.
+        progress: Reports each turn into its agent session, or None to report nothing.
+        turn_scope: Wraps each turn, or None to run turns bare.
 
     Returns:
         The harness.
@@ -438,6 +465,9 @@ def harness(  # noqa: PLR0913
         on_capped=on_capped,
         kill_switch=kill_switch,
         budget=budget,
+        stop=stop,
+        progress=progress,
+        turn_scope=turn_scope,
         clock=clock,
         sleep=time.sleep,
     )
@@ -454,6 +484,53 @@ async def test_runs_a_queued_wake_and_completes_its_lease() -> None:
     assert not h.queue.pending
     assert h.registry.smes[ALPHA].status is SmeStatus.DORMANT
     assert h.registry.smes[ALPHA].last_wake == EPOCH
+    await h.shutdown()
+
+
+async def test_a_stop_cancels_the_running_turn_inside_its_scope_and_reports_it() -> None:
+    """A noticed stop cancels the running turn, closes its session as stopped, ends scope."""
+    tracker = InMemoryTracker(BOT)
+    tracker.add_issue(Issue(ISSUE, "t", Status("Todo", StatusCategory.UNSTARTED)))
+    board = StopBoard()
+    scoped: list[str] = []
+
+    @asynccontextmanager
+    async def scope(turn_wake: Wake) -> AsyncGenerator[None]:
+        """Record entering and leaving the turn's scope.
+
+        Args:
+            turn_wake: The wake the turn handles.
+
+        Yields:
+            Nothing; the turn runs inside.
+        """
+        scoped.append(f"enter {turn_wake.agent_id}")
+        try:
+            yield
+        finally:
+            scoped.append(f"exit {turn_wake.agent_id}")
+
+    h = harness(
+        ALPHA,
+        runtime=GatedRuntime(gated=True),
+        stop=board,
+        progress=SessionProgress(tracker, LiveSessions()),
+        turn_scope=scope,
+    )
+    (event,) = wake(ALPHA).events
+    await h.queue.enqueue(Wake(ALPHA, (replace(event, issue=ISSUE),)))
+    await h.start()
+    stopping = replace(event, event_id="e2", reason=WakeReason.STOP, issue=ISSUE)
+    assert board.notice([stopping]) == [ALPHA]
+    await settle()
+    assert h.runtime.cancelled == [ALPHA]
+    session = tracker.sessions[ISSUE]
+    assert [(a.kind, a.body) for a in tracker.activities[session.session_id]] == [
+        (ActivityKind.THOUGHT, ACKNOWLEDGEMENT),
+        (ActivityKind.RESPONSE, STOPPED_RESPONSE),
+    ]
+    assert scoped == [f"enter {ALPHA}", f"exit {ALPHA}"]
+    assert not h.queue.leases
     await h.shutdown()
 
 
@@ -681,7 +758,8 @@ async def test_a_runtime_crash_releases_the_wake_and_keeps_running() -> None:
 
 async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() -> None:
     """Each failure doubles the wait, and the capped attempt's failure drops the wake."""
-    h = harness(ALPHA, runtime=GatedRuntime(failing={ALPHA}))
+    config = replace(CONFIG, idle_interval=CONFIG.failure_retry)
+    h = harness(ALPHA, runtime=GatedRuntime(failing={ALPHA}), config=config)
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
     waits = [CONFIG.failure_retry * 2**n for n in range(CONFIG.max_failed_attempts - 1)]
@@ -692,7 +770,7 @@ async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() 
     assert len(h.runtime.started) == CONFIG.max_failed_attempts
     assert ALPHA not in h.queue.pending
     assert not h.queue.leases
-    await h.time.advance(timedelta(days=1))
+    await h.time.advance(config.max_failure_retry)
     assert len(h.runtime.started) == CONFIG.max_failed_attempts
     await h.shutdown()
 

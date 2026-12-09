@@ -333,6 +333,84 @@ class Document:
     content: str
 
 
+class IssuePriority(StrEnum):
+    """How urgent a new issue is, in the scale both Linear and Standupless share."""
+
+    NONE = "none"
+    URGENT = "urgent"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+@dataclass(frozen=True, slots=True)
+class IssueDraft:
+    """An issue to create in a tracker.
+
+    Attributes:
+        team_key: The key prefix of the team to file into, such as "OMNI".
+        title: The issue's title.
+        body: The issue's description, as Markdown.
+        labels: The names of the labels to put on it. A label the team lacks is created.
+        priority: How urgent the issue is.
+        triage: Whether to file it into the team's triage queue rather than its
+            default status.
+        project_id: The project to put it in, or None.
+    """
+
+    team_key: str
+    title: str
+    body: str = ""
+    labels: tuple[str, ...] = ()
+    priority: IssuePriority = IssuePriority.NONE
+    triage: bool = False
+    project_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the draft.
+
+        Raises:
+            ValueError: If the team key or the title is blank, or a label name is.
+        """
+        if not self.team_key.strip():
+            msg = "an issue draft needs a team key"
+            raise ValueError(msg)
+        if not self.title.strip():
+            msg = "an issue draft needs a title"
+            raise ValueError(msg)
+        if any(not label.strip() for label in self.labels):
+            msg = "an issue draft's label names must not be blank"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class FileUpload:
+    """A file to attach to an issue.
+
+    Attributes:
+        filename: The file's name, as the tracker shows it.
+        content_type: The file's media type, such as `image/png`.
+        data: The file's bytes.
+    """
+
+    filename: str
+    content_type: str
+    data: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """Validate the upload.
+
+        Raises:
+            ValueError: If the filename or content type is blank, or the file is empty.
+        """
+        if not self.filename.strip() or not self.content_type.strip():
+            msg = "an upload needs a filename and a content type"
+            raise ValueError(msg)
+        if not self.data:
+            msg = "an upload must not be empty"
+            raise ValueError(msg)
+
+
 class TrackerCapability(StrEnum):
     """An optional tracker feature that adapters advertise."""
 

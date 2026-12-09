@@ -14,6 +14,8 @@ from omnissiah.adapters.linear.nodes import (
     state_category,
 )
 from omnissiah.adapters.linear.parse import (
+    as_list,
+    as_object,
     connection_next_cursor,
     connection_nodes,
     field_bool,
@@ -32,6 +34,7 @@ from omnissiah.core.models import (
     Document,
     Issue,
     IssueKey,
+    IssuePriority,
     StatusCategory,
     TrackerCapability,
     check_session_update,
@@ -42,12 +45,28 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from omnissiah.adapters.linear.client import LinearClient
-    from omnissiah.core.models import AgentActivity, PlanStep, Scope, SessionLink
+    from omnissiah.core.models import (
+        AgentActivity,
+        FileUpload,
+        IssueDraft,
+        PlanStep,
+        Scope,
+        SessionLink,
+    )
 
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
 EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
+TRIAGE_STATE_TYPE: Final = "triage"
+UPLOAD_CACHE_CONTROL: Final = "public, max-age=31536000"
+PRIORITIES: Final = {
+    IssuePriority.NONE: 0,
+    IssuePriority.URGENT: 1,
+    IssuePriority.HIGH: 2,
+    IssuePriority.MEDIUM: 3,
+    IssuePriority.LOW: 4,
+}
 
 type Locate = Callable[[Mapping[str, object]], Mapping[str, object]]
 
@@ -218,6 +237,92 @@ class LinearTracker:
             {"issueId": field_id(issue, "id"), "url": url, "title": title},
         )
         _succeeded("attachmentLinkURL", linked)
+
+    async def create_issue(self, draft: IssueDraft) -> Issue:
+        """Create an issue, creating any label the team cannot see first.
+
+        A triage draft goes to the team's triage state when the team has triage turned
+        on, and to the team's default state otherwise.
+
+        Args:
+            draft: What to create, and where.
+
+        Returns:
+            The created issue.
+
+        Raises:
+            KeyError: If Linear has no team with the draft's key.
+        """
+        labels = list(dict.fromkeys(draft.labels))
+        data = await self._client.execute(
+            "TeamForFiling", queries.TEAM_FOR_FILING, {"key": draft.team_key, "labels": labels}
+        )
+        teams = connection_nodes(data, "teams")
+        if not teams:
+            raise LinearNotFoundError(draft.team_key)
+        team = teams[0]
+        team_id = field_id(team, "id")
+        label_ids = await self._label_ids(team_id, labels, connection_nodes(data, "issueLabels"))
+        issue_input: dict[str, object] = {
+            "teamId": team_id,
+            "title": draft.title,
+            "description": draft.body,
+            "priority": PRIORITIES[draft.priority],
+            "labelIds": label_ids,
+        }
+        if draft.triage and field_bool(team, "triageEnabled"):
+            triage = [
+                state
+                for state in connection_nodes(team, "states")
+                if field_str(state, "type") == TRIAGE_STATE_TYPE
+            ]
+            if triage:
+                state = min(triage, key=lambda candidate: field_float(candidate, "position"))
+                issue_input["stateId"] = field_id(state, "id")
+        if draft.project_id is not None:
+            issue_input["projectId"] = draft.project_id
+        created = await self._client.execute(
+            "IssueCreate", queries.ISSUE_CREATE, {"input": issue_input}
+        )
+        return self._issue(field_object(_succeeded("issueCreate", created), "issue"))
+
+    async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
+        """Upload a file to Linear's storage and attach it to an issue.
+
+        Args:
+            key: The issue to attach the file to.
+            upload: The file.
+
+        Returns:
+            The uploaded file's asset URL.
+
+        Raises:
+            KeyError: If Linear has no such issue.
+        """
+        issue_id = await self._issue_id(key)
+        data = await self._client.execute(
+            "FileUpload",
+            queries.FILE_UPLOAD,
+            {
+                "contentType": upload.content_type,
+                "filename": upload.filename,
+                "size": len(upload.data),
+            },
+        )
+        target = field_object(_succeeded("fileUpload", data), "uploadFile")
+        headers = {"Content-Type": upload.content_type, "Cache-Control": UPLOAD_CACHE_CONTROL}
+        for header in as_list(target.get("headers"), "an upload's headers"):
+            entry = as_object(header, "an upload header")
+            headers[field_str(entry, "key")] = field_str(entry, "value")
+        await self._client.put_file(field_str(target, "uploadUrl"), upload.data, headers)
+        asset_url = field_str(target, "assetUrl")
+        attached = await self._client.execute(
+            "AttachmentCreate",
+            queries.ATTACHMENT_CREATE,
+            {"input": {"issueId": issue_id, "url": asset_url, "title": upload.filename}},
+        )
+        _succeeded("attachmentCreate", attached)
+        return asset_url
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List the documents of a project, or of an initiative if no project matches.
@@ -445,6 +550,40 @@ class LinearTracker:
         return AgentSessionRef(
             session_id=field_id(field_object(payload, "agentSession"), "id"), issue=key
         )
+
+    async def _label_ids(
+        self, team_id: str, names: Sequence[str], found: Sequence[Mapping[str, object]]
+    ) -> list[str]:
+        """Resolve label names to labels a team can use, creating the ones it lacks.
+
+        Args:
+            team_id: The team's UUID.
+            names: The label names, without repeats.
+            found: The workspace's labels with those names, team and workspace labels.
+
+        Returns:
+            The labels' UUIDs, in the order named. A team label wins over a workspace one.
+        """
+        usable: dict[str, str] = {}
+        for label in found:
+            owner = field_optional_object(label, "team")
+            owner_id = None if owner is None else field_id(owner, "id")
+            name = field_str(label, "name")
+            if owner_id == team_id or (owner_id is None and name not in usable):
+                usable[name] = field_id(label, "id")
+        resolved: list[str] = []
+        for name in names:
+            label_id = usable.get(name)
+            if label_id is None:
+                data = await self._client.execute(
+                    "IssueLabelCreate",
+                    queries.ISSUE_LABEL_CREATE,
+                    {"input": {"name": name, "teamId": team_id}},
+                )
+                payload = _succeeded("issueLabelCreate", data)
+                label_id = field_id(field_object(payload, "issueLabel"), "id")
+            resolved.append(label_id)
+        return resolved
 
     async def _issue_id(self, key: IssueKey) -> str:
         """Resolve an issue's identifier to its UUID.

@@ -1,5 +1,6 @@
 """Tests for the wiring `omnissiah up` runs on."""
 
+import asyncio
 import json
 import subprocess  # nosec B404
 from contextlib import AsyncExitStack
@@ -18,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from omnissiah.adapters.github import GitHubAppAuth, GitIdentity, RepoRef
 from omnissiah.adapters.linear import LinearClient
-from omnissiah.adapters.polling import lock_queue_sink
+from omnissiah.adapters.polling import PollLoop, lock_queue_sink
 from omnissiah.core import Runtime, Tracker
 from omnissiah.core.manifest import (
     Autonomy,
@@ -56,6 +57,7 @@ from omnissiah.core.registry import (
     TrackerInitiative,
     TrackerProject,
 )
+from omnissiah.core.stop import StopBoard
 from omnissiah.core.traffic import TrafficPolicy
 from omnissiah.local import control
 from omnissiah.local.app import (
@@ -744,6 +746,92 @@ async def test_build_pollers_for_linear_and_github(tmp_path: Path) -> None:
         pollers = await build_pollers(inputs, stack)
     assert len(pollers) == 2
     assert all(poller.interval >= timedelta(0) for poller in pollers)
+    store.close()
+
+
+def _linear_answer(request: httpx.Request) -> httpx.Response:
+    """Answer the Linear poller with one stop pressed in a session the app owns.
+
+    Args:
+        request: The GraphQL request.
+
+    Returns:
+        The response for its operation.
+    """
+    stamp = datetime.now(UTC).isoformat()
+    person = {"id": "user-1", "displayName": "Operator", "app": False}
+    session: dict[str, object] = {
+        "id": "session-1",
+        "createdAt": stamp,
+        "updatedAt": stamp,
+        "appUser": {"id": BOT.actor_id},
+        "creator": person,
+        "comment": None,
+        "issue": {
+            "id": "issue-1",
+            "identifier": "OMNI-1",
+            "title": "t",
+            "description": "",
+            "url": "",
+            "state": {"name": "Todo", "type": "unstarted"},
+            "assignee": None,
+            "delegate": {"id": BOT.actor_id, "displayName": BOT.name, "app": True},
+            "labels": {"nodes": []},
+            "project": {"id": "OMNI"},
+            "parent": None,
+        },
+    }
+    stop: dict[str, object] = {
+        "id": "activity-stop",
+        "createdAt": stamp,
+        "signal": "stop",
+        "user": person,
+        "content": {"body": ""},
+        "agentSession": session,
+    }
+    nodes: dict[str, tuple[str, list[dict[str, object]]]] = {
+        "UpdatedAgentSessions": ("agentSessions", []),
+        "PromptActivities": ("agentActivities", [stop]),
+        "Issues": ("issues", []),
+        "UpdatedIssues": ("issues", []),
+        "NewComments": ("comments", []),
+    }
+    operation = json.loads(request.content)["operationName"]
+    if operation == "Viewer":
+        viewer = {"id": BOT.actor_id, "displayName": BOT.name, "app": True, "url": None}
+        return httpx.Response(200, json={"data": {"viewer": viewer}})
+    field, found = nodes[operation]
+    page = {"nodes": found, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+    return httpx.Response(200, json={"data": {field: page}})
+
+
+async def test_build_pollers_stops_a_running_turn_when_linear_reports_a_stop(
+    tmp_path: Path,
+) -> None:
+    """A stop on a polled Linear page signals the running turn before it is enqueued."""
+    config = _config(tmp_path, "linear")
+    store = SqliteRegistryStore(config.data_dir)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    board = StopBoard()
+    with respx.mock(assert_all_called=False) as linear:
+        linear.post(LINEAR_GRAPHQL).mock(side_effect=_linear_answer)
+        async with AsyncExitStack() as stack:
+            http = await stack.enter_async_context(httpx.AsyncClient())
+            client = LinearClient(Secret("t"), http=http)
+            inputs = PollerInputs(
+                config, parse_manifest(MANIFEST), store, queue, _credentials(), client, http
+            )
+            inputs = replace(inputs, stop=board)
+            (poller, *_) = await build_pollers(inputs, stack)
+            assert isinstance(poller, PollLoop)
+            running = asyncio.ensure_future(board.stopped(CORE))
+            await asyncio.sleep(0)
+            await poller.poll_once()
+            await asyncio.wait_for(running, 1)
+    lease = await queue.claim("test", timedelta(minutes=1))
+    assert lease is not None
+    assert [event.reason for event in lease.wake.events] == [WakeReason.STOP]
     store.close()
 
 

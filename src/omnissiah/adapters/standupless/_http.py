@@ -176,6 +176,25 @@ class StanduplessHttp:
             raise StanduplessAPIError(response.status_code, code, msg)
         return as_object(_decode(response), f"the body of {method} {path}")
 
+    async def put_object(self, url: str, data: bytes, headers: Mapping[str, str]) -> None:
+        """Upload bytes to a presigned URL, without the API key.
+
+        The URL carries its own signature, so the request sends exactly the headers the
+        API signed into it and no `Authorization` header.
+
+        Args:
+            url: The presigned URL.
+            data: The bytes to store.
+            headers: The headers the URL was signed with.
+
+        Raises:
+            StanduplessAPIError: If the storage service refuses the upload.
+        """
+        response = await self._client.put(url, content=data, headers=dict(headers))
+        if response.is_error:
+            msg = f"the attachment store answered PUT with {response.status_code}"
+            raise StanduplessAPIError(response.status_code, None, msg)
+
 
 def parse_retry_after(value: str | None) -> tuple[timedelta | None, datetime | None]:
     """Parse a `Retry-After` header.

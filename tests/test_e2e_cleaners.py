@@ -1,0 +1,451 @@
+"""Tests for the live e2e cleaners and the orphan sweeper against in-memory services."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+
+from omnissiah.adapters.linear import LinearClient
+from omnissiah.adapters.linear.parse import as_object
+from omnissiah.core.models import Secret
+from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, StanduplessCleaner
+from tests.e2e.isolation import LeftoverKind, RunNamespace, older_than, only, sweep
+from tests.e2e.live import (
+    github_tenant,
+    linear_tenant,
+    open_cleaners,
+    standupless_tenant,
+)
+from tests.e2e.sweep import main
+
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
+
+type Json = dict[str, object]
+
+NOW = datetime(2026, 12, 9, 12, tzinfo=UTC)
+OLD = RunNamespace.new(NOW - timedelta(days=2))
+FRESH = RunNamespace.new(NOW - timedelta(minutes=5))
+WORKSPACE = "ws1"
+TEAM = "team1"
+BASE = f"/api/workspaces/{WORKSPACE}"
+
+
+def _body(request: httpx.Request) -> Json:
+    """Decode a request's JSON body.
+
+    Args:
+        request: The request.
+
+    Returns:
+        The body.
+    """
+    decoded: Json = json.loads(request.content)
+    return decoded
+
+
+@dataclass(slots=True)
+class StanduplessServer:
+    """An in-memory Standupless workspace API, paging issues two at a time.
+
+    Attributes:
+        issues: Issue id to title, in the e2e team.
+        foreign: Issue id to title, in another team.
+        projects: Project id to name.
+        labels: Label id to name, in the e2e team.
+        seen: Every request's method and path.
+    """
+
+    issues: dict[str, str] = field(default_factory=dict[str, str])
+    foreign: dict[str, str] = field(default_factory=dict[str, str])
+    projects: dict[str, str] = field(default_factory=dict[str, str])
+    labels: dict[str, str] = field(default_factory=dict[str, str])
+    seen: list[str] = field(default_factory=list[str])
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """Serve one request.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        path = request.url.path.removeprefix(BASE)
+        self.seen.append(f"{request.method} {path}")
+        assert request.headers["Authorization"] == "Bearer sl-key"
+        if request.method == "DELETE":
+            return self._delete(path)
+        if request.method == "POST":
+            return self._archive(path)
+        if path == "/issues":
+            return self._issues(request.url.params)
+        if path == "/projects":
+            items = [{"project_id": key, "name": name} for key, name in self.projects.items()]
+            return httpx.Response(200, json={"projects": items, "next_cursor": None})
+        rows = [{"id": key, "name": name} for key, name in self.labels.items()]
+        return httpx.Response(200, json={"labels": rows})
+
+    def _issues(self, params: httpx.QueryParams) -> httpx.Response:
+        """List issues filtered by team and content.
+
+        Args:
+            params: The query.
+
+        Returns:
+            One page.
+        """
+        assert params["team_id"] == TEAM
+        matching = [
+            {"id": key, "title": title}
+            for key, title in self.issues.items()
+            if params["content"] in title
+        ]
+        start = int(params.get("cursor", "0"))
+        end = start + 2
+        cursor = str(end) if end < len(matching) else None
+        return httpx.Response(200, json={"issues": matching[start:end], "next_cursor": cursor})
+
+    def _archive(self, path: str) -> httpx.Response:
+        """Archive an issue or project, hiding it from listings.
+
+        Args:
+            path: The object's archive path.
+
+        Returns:
+            200, or 404 if it does not exist.
+        """
+        kind, _, ident = path.removesuffix("/archive").rpartition("/")
+        store = {"/issues": self.issues, "/projects": self.projects}[kind]
+        if store.pop(ident, None) is None:
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(200, json={})
+
+    def _delete(self, path: str) -> httpx.Response:
+        """Delete a label; deleting an issue or project needs an administrator.
+
+        Args:
+            path: The object's path.
+
+        Returns:
+            204, 403 for an issue or project, or 404 if the label is already gone.
+        """
+        kind, _, ident = path.rpartition("/")
+        if kind != f"/teams/{TEAM}/labels":
+            return httpx.Response(403, json={"detail": "team administrators only"})
+        if self.labels.pop(ident, None) is None:
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(204)
+
+
+def _standupless(server: StanduplessServer) -> httpx.AsyncClient:
+    """Open a client served by the in-memory workspace.
+
+    Args:
+        server: The workspace.
+
+    Returns:
+        The client.
+    """
+    return httpx.AsyncClient(
+        base_url="https://sl.test",
+        headers={"Authorization": "Bearer sl-key"},
+        transport=httpx.MockTransport(server.handle),
+    )
+
+
+async def test_standupless_cleaner_lists_only_tagged_objects_across_pages() -> None:
+    """Untagged objects are never listed, and every page of issues is read."""
+    server = StanduplessServer(
+        issues={
+            "i1": OLD.title("a"),
+            "i2": FRESH.title("b"),
+            "i3": OLD.title("c"),
+            "i4": "omx-e2e mention without a full tag",
+            "i5": "a real ticket",
+        },
+        projects={"p1": OLD.name("project"), "p2": "Roadmap"},
+        labels={"l1": FRESH.name("label"), "l2": "bug"},
+    )
+    async with _standupless(server) as http:
+        found = await StanduplessCleaner(http, WORKSPACE, TEAM).leftovers()
+
+    assert {(item.kind, item.ident) for item in found} == {
+        (LeftoverKind.ISSUE, "i1"),
+        (LeftoverKind.ISSUE, "i2"),
+        (LeftoverKind.ISSUE, "i3"),
+        (LeftoverKind.PROJECT, "p1"),
+        (LeftoverKind.LABEL, "l1"),
+    }
+    assert server.seen.count("GET /issues") == 2
+
+
+async def test_sweeping_standupless_by_age_spares_fresh_runs_and_untagged_objects() -> None:
+    """Old runs' issues and projects go; a fresh run and real tickets stay."""
+    server = StanduplessServer(
+        issues={"i1": OLD.title("a"), "i2": FRESH.title("b"), "i5": "a real ticket"},
+        projects={"p1": OLD.name("project"), "p2": "Roadmap"},
+        labels={"l1": OLD.name("label")},
+    )
+    async with _standupless(server) as http:
+        report = await sweep([StanduplessCleaner(http, WORKSPACE, TEAM)], older_than(NOW))
+
+    assert report.ok, report.summary()
+    assert server.issues == {"i2": FRESH.title("b"), "i5": "a real ticket"}
+    assert server.projects == {"p2": "Roadmap"}
+    assert server.labels == {}
+    assert server.seen.index("POST /issues/i1/archive") < server.seen.index(
+        "POST /projects/p1/archive"
+    )
+
+
+async def test_standupless_removal_of_an_already_gone_object_succeeds() -> None:
+    """A concurrent sweep deleting the same object first is not a failure."""
+    server = StanduplessServer()
+    async with _standupless(server) as http:
+        cleaner = StanduplessCleaner(http, WORKSPACE, TEAM)
+        server.issues["i1"] = OLD.title("a")
+        (leftover,) = await cleaner.leftovers()
+        server.issues.clear()
+        await cleaner.remove(leftover)
+
+
+async def test_standupless_server_errors_are_reported_not_raised() -> None:
+    """A refused archive lands in the report's failures."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        """Serve one tagged issue and refuse to archive it.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        if request.method == "POST":
+            return httpx.Response(403, json={"detail": "forbidden"})
+        return httpx.Response(
+            200,
+            json={"issues": [{"id": "i1", "title": OLD.title("a")}], "projects": [], "labels": []},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://sl.test", transport=httpx.MockTransport(refuse)
+    ) as http:
+        report = await sweep([StanduplessCleaner(http, WORKSPACE, TEAM)], only(OLD))
+
+    assert not report.ok
+    assert "403" in report.failed[0][1]
+
+
+@dataclass(slots=True)
+class LinearServer:
+    """An in-memory Linear GraphQL API for the e2e team.
+
+    Attributes:
+        issues: Issue id to title.
+        projects: Project id to name.
+        labels: Label id to name.
+        operations: Every operation's name and variables.
+    """
+
+    issues: dict[str, str] = field(default_factory=dict[str, str])
+    projects: dict[str, str] = field(default_factory=dict[str, str])
+    labels: dict[str, str] = field(default_factory=dict[str, str])
+    operations: list[tuple[str, Mapping[str, object]]] = field(
+        default_factory=list[tuple[str, Mapping[str, object]]]
+    )
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """Serve one GraphQL operation, paging one node at a time.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        body = _body(request)
+        operation = str(body["operationName"])
+        typed = as_object(body["variables"], "variables")
+        self.operations.append((operation, typed))
+        listings = {
+            "E2eIssues": ("issues", self.issues, "title"),
+            "E2eProjects": ("projects", self.projects, "name"),
+            "E2eLabels": ("issueLabels", self.labels, "name"),
+        }
+        if operation in listings:
+            root, store, key = listings[operation]
+            tag = str(typed["tag"])
+            nodes = [{"id": ident, key: text} for ident, text in store.items() if tag in text]
+            start = int(str(typed.get("after") or "0"))
+            more = start + 1 < len(nodes)
+            info = {"hasNextPage": more, "endCursor": str(start + 1) if more else None}
+            page = {"nodes": nodes[start : start + 1], "pageInfo": info}
+            return httpx.Response(200, json={"data": {root: page}})
+        deletes = {
+            "E2eIssueDelete": ("issueDelete", self.issues),
+            "E2eProjectDelete": ("projectDelete", self.projects),
+            "E2eLabelDelete": ("issueLabelDelete", self.labels),
+        }
+        mutation, store = deletes[operation]
+        removed = store.pop(str(typed["id"]), None) is not None
+        return httpx.Response(200, json={"data": {mutation: {"success": removed}}})
+
+
+async def test_linear_cleaner_sweeps_only_the_selected_run() -> None:
+    """The team filter is sent, every page is read, and other runs' objects stay."""
+    server = LinearServer(
+        issues={"a": OLD.title("x"), "b": FRESH.title("y"), "c": OLD.title("z")},
+        projects={"p": OLD.name("project"), "q": "Real project"},
+        labels={"l": OLD.name("label")},
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
+    client = LinearClient(Secret("lin-token"), http=http)
+    try:
+        report = await sweep([LinearCleaner(client, TEAM)], only(OLD))
+    finally:
+        await client.aclose()
+
+    assert report.ok, report.summary()
+    assert server.issues == {"b": FRESH.title("y")}
+    assert server.projects == {"q": "Real project"}
+    assert server.labels == {}
+    issue_queries = [variables for name, variables in server.operations if name == "E2eIssues"]
+    assert len(issue_queries) == 3
+    assert all(variables["team"] == TEAM for variables in issue_queries)
+
+
+async def test_linear_unsuccessful_deletion_is_a_failure() -> None:
+    """A deletion Linear reports as unsuccessful is not counted as removed."""
+    server = LinearServer(issues={"a": OLD.title("x")})
+    http = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
+    client = LinearClient(Secret("lin-token"), http=http)
+    try:
+        cleaner = LinearCleaner(client, TEAM)
+        (leftover,) = await cleaner.leftovers()
+        server.issues.clear()
+        with pytest.raises(RuntimeError, match="issueDelete did not succeed"):
+            await cleaner.remove(leftover)
+    finally:
+        await client.aclose()
+
+
+@dataclass(slots=True)
+class GitHubServer:
+    """An in-memory sandbox repository.
+
+    Attributes:
+        pulls: Open pull request number to head branch.
+        branches: Branch names.
+        seen: Every request's method and path.
+    """
+
+    pulls: dict[int, str] = field(default_factory=dict[int, str])
+    branches: set[str] = field(default_factory=set[str])
+    seen: list[str] = field(default_factory=list[str])
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """Serve one request.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        path = request.url.path.removeprefix("/repos/o/sandbox")
+        self.seen.append(f"{request.method} {path}")
+        if request.method == "PATCH":
+            assert _body(request) == {"state": "closed"}
+            self.pulls.pop(int(path.rpartition("/")[2]))
+            return httpx.Response(200, json={})
+        if request.method == "DELETE":
+            branch = path.removeprefix("/git/refs/heads/")
+            if branch not in self.branches:
+                return httpx.Response(422, json={"message": "Reference does not exist"})
+            self.branches.discard(branch)
+            return httpx.Response(204)
+        if path == "/pulls":
+            pulls = [{"number": key, "head": {"ref": ref}} for key, ref in self.pulls.items()]
+            return httpx.Response(200, json=pulls)
+        prefix = path.removeprefix("/git/matching-refs/heads/")
+        refs = [{"ref": f"refs/heads/{name}"} for name in self.branches if name.startswith(prefix)]
+        return httpx.Response(200, json=refs)
+
+
+async def test_github_cleaner_closes_pull_requests_before_deleting_their_branches() -> None:
+    """Tagged pull requests close first; untagged ones and other runs' branches stay."""
+    old_branch, fresh_branch = OLD.branch("fix"), FRESH.branch("fix")
+    server = GitHubServer(
+        pulls={1: old_branch, 2: "feature/real", 3: fresh_branch},
+        branches={old_branch, fresh_branch, "main"},
+    )
+    async with httpx.AsyncClient(
+        base_url="https://gh.test", transport=httpx.MockTransport(server.handle)
+    ) as http:
+        cleaner = GitHubCleaner(http, "o/sandbox")
+        report = await sweep([cleaner], only(OLD))
+        await cleaner.remove(report.removed[-1])
+
+    assert report.ok, report.summary()
+    assert server.pulls == {2: "feature/real", 3: fresh_branch}
+    assert server.branches == {fresh_branch, "main"}
+    assert server.seen.index("PATCH /pulls/1") < server.seen.index(
+        f"DELETE /git/refs/heads/{old_branch}"
+    )
+
+
+def test_tenants_are_configured_only_when_every_setting_is_present() -> None:
+    """A partial configuration counts as absent, so it skips rather than half-runs."""
+    full: Mapping[str, str] = {
+        "STANDUPLESS_E2E_API_URL": "https://sl.test",
+        "STANDUPLESS_E2E_WORKSPACE_ID": WORKSPACE,
+        "STANDUPLESS_E2E_TEAM_ID": TEAM,
+        "STANDUPLESS_E2E_API_KEY": "sl-key",
+        "LINEAR_E2E_CLIENT_ID": "cid",
+        "LINEAR_E2E_CLIENT_SECRET": "csecret",
+        "OMNISSIAH_E2E_SANDBOX_REPO": "o/sandbox",
+        "OMNISSIAH_E2E_GITHUB_TOKEN": "gh-token",
+    }
+    standupless = standupless_tenant(full)
+    assert standupless is not None
+    assert standupless.api_key.reveal() == "sl-key"
+    assert standupless.team_id == TEAM
+    linear = linear_tenant(full)
+    assert linear is not None
+    assert linear.team_id == ""
+    github = github_tenant(full)
+    assert github is not None
+    assert github.repo == "o/sandbox"
+    assert standupless_tenant({**full, "STANDUPLESS_E2E_API_KEY": ""}) is None
+    assert linear_tenant({}) is None
+    assert github_tenant({"OMNISSIAH_E2E_SANDBOX_REPO": "o/sandbox"}) is None
+
+
+async def test_open_cleaners_builds_one_per_configured_tenant() -> None:
+    """Standupless and GitHub need no network to build; Linear without a team is skipped."""
+    environ = {
+        "STANDUPLESS_E2E_API_URL": "https://sl.test",
+        "STANDUPLESS_E2E_WORKSPACE_ID": WORKSPACE,
+        "STANDUPLESS_E2E_TEAM_ID": TEAM,
+        "STANDUPLESS_E2E_API_KEY": "sl-key",
+        "LINEAR_E2E_CLIENT_ID": "cid",
+        "LINEAR_E2E_CLIENT_SECRET": "csecret",
+        "OMNISSIAH_E2E_SANDBOX_REPO": "o/sandbox",
+        "OMNISSIAH_E2E_GITHUB_TOKEN": "gh-token",
+    }
+    async with AsyncExitStack() as stack:
+        cleaners = await open_cleaners(stack, environ)
+        assert [cleaner.system for cleaner in cleaners] == ["standupless", "github"]
+
+
+def test_the_sweeper_succeeds_with_nothing_configured(capsys: pytest.CaptureFixture[str]) -> None:
+    """With no tenant configured the sweep removes nothing and exits cleanly."""
+    assert main(["--max-age-hours", "1"], {}) == 0
+    assert capsys.readouterr().out == "removed 0, kept 0, failed 0\n"

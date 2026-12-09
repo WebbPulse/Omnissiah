@@ -1,0 +1,70 @@
+"""Remove what crashed e2e runs left on the live tenants.
+
+Run as `python -m tests.e2e.sweep`. It removes every tagged object whose run started
+more than 24 hours ago, which no live run can still be using, and leaves younger runs
+alone so it can overlap a run in flight. It exits non-zero if anything failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from tests.e2e.isolation import SWEEP_AGE, older_than, sweep
+from tests.e2e.live import open_cleaners
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from tests.e2e.isolation import SweepReport
+
+
+async def run_sweep(environ: Mapping[str, str], age: timedelta, now: datetime) -> SweepReport:
+    """Sweep every configured tenant.
+
+    Args:
+        environ: The environment naming the tenants and their credentials.
+        age: How old a run must be for its objects to be removed.
+        now: The current time.
+
+    Returns:
+        The report.
+    """
+    async with AsyncExitStack() as stack:
+        cleaners = await open_cleaners(stack, environ)
+        return await sweep(cleaners, older_than(now, age))
+
+
+def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> int:
+    """Sweep the live tenants and print what was removed.
+
+    Args:
+        argv: The command-line arguments, or None for the process's.
+        environ: The environment, or None for the process's.
+
+    Returns:
+        The exit status: 0 if nothing failed, 1 otherwise.
+    """
+    parser = argparse.ArgumentParser(description="Remove objects left by old e2e runs.")
+    parser.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=SWEEP_AGE.total_seconds() / 3600,
+        help="remove objects of runs older than this many hours",
+    )
+    arguments = parser.parse_args(argv)
+    age = timedelta(hours=float(arguments.max_age_hours))
+    report = asyncio.run(
+        run_sweep(environ if environ is not None else os.environ, age, datetime.now(UTC))
+    )
+    sys.stdout.write(report.summary() + "\n")
+    return 0 if report.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
