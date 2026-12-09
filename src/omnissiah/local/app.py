@@ -51,7 +51,7 @@ from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import RuntimeConfig, Scope
 from omnissiah.core.models import Secret as CoreSecret
-from omnissiah.core.registry import SmeStatus, effective_autonomy, sync_registry
+from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
 from omnissiah.core.rewake import schedule_rewake
 from omnissiah.core.turn import registry_profiles
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
@@ -551,17 +551,22 @@ def tracker_scopes(smes: Sequence[Sme]) -> dict[AgentId, Scope]:
     """Give each live SME the slice of the tracker its events are routed by.
 
     A project's SME owns the project's issues. An initiative's SME owns the issues of its
-    child projects, and owns none while it has no live child.
+    child projects, and owns none while it has no live child. An SME paused because the
+    manifest does not name it is routed nothing, so no backlog builds up for it; once it
+    is listed or resumed, its scope is routed again from the next poll on.
 
     Args:
         smes: The registry's SMEs.
 
     Returns:
-        Each non-retired SME that owns any issues, with its scope.
+        Each non-retired SME that owns any issues and is not paused by the manifest, with
+        its scope.
     """
     live = {sme.agent_id: sme for sme in smes if sme.status is not SmeStatus.RETIRED}
     scopes: dict[AgentId, Scope] = {}
     for sme in live.values():
+        if sme.paused_by is PauseOrigin.MANIFEST:
+            continue
         if sme.tracker.kind is TrackerScopeKind.PROJECT:
             projects = frozenset({sme.tracker.id})
         else:
