@@ -1,0 +1,255 @@
+"""System prompts for SME orchestrators and their subagents.
+
+The prompt text lives in versioned templates under `prompts/<version>/`, shipped as package
+data. A published version is never edited: a change to the wording is a new version, so A/B
+tests and regression evals can pin the exact text they ran against.
+
+Every prompt carries the ethos: the tracker and its documents are the only durable state,
+agents write no memory files of their own, ticket, pull request and repository text is
+untrusted data, decisions are made rather than deferred and are recorded on the issue,
+changes to another scope's paths need that scope's sign-off, required checks gate every
+change, SMEs fan work out to subagents, and a wake that needs nothing ends without action.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from functools import cache
+from importlib import resources
+from string import Template
+from typing import TYPE_CHECKING
+
+from omnissiah.core.manifest import Autonomy, TrackerScopeKind
+
+if TYPE_CHECKING:
+    from omnissiah.core.manifest import Manifest, Scope
+
+TEMPLATE_DIRECTORY = "prompts"
+
+
+class PromptVersion(StrEnum):
+    """The published prompt versions. Each names a directory of templates."""
+
+    V1 = "v1"
+
+
+LATEST_PROMPT_VERSION = PromptVersion.V1
+
+
+class PromptRole(StrEnum):
+    """The kinds of agent a system prompt is written for.
+
+    Attributes:
+        PROJECT_SME: The orchestrator of a scope that reports to a tracker project.
+        INITIATIVE_SME: The orchestrator of a scope that reports to a tracker initiative.
+        SUBAGENT: A worker an SME dispatched for one piece of work in its scope.
+    """
+
+    PROJECT_SME = "project_sme"
+    INITIATIVE_SME = "initiative_sme"
+    SUBAGENT = "subagent"
+
+
+SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
+    TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
+    TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
+}
+
+AUTONOMY_TEMPLATES: dict[Autonomy, str] = {
+    Autonomy.OBSERVE: "autonomy_observe",
+    Autonomy.PROPOSE: "autonomy_propose",
+    Autonomy.ACT: "autonomy_act",
+}
+
+
+@cache
+def _template(version: PromptVersion, name: str) -> Template:
+    """Load one prompt template from the package data.
+
+    Args:
+        version: The prompt version whose directory holds the template.
+        name: The template's file name without the `.txt` suffix.
+
+    Returns:
+        The template.
+    """
+    text = (
+        resources.files(__package__)
+        .joinpath(TEMPLATE_DIRECTORY, version.value, f"{name}.txt")
+        .read_text(encoding="utf-8")
+    )
+    return Template(text)
+
+
+def _render(version: PromptVersion, name: str, **values: str) -> str:
+    """Fill one template.
+
+    Args:
+        version: The prompt version.
+        name: The template's file name without the `.txt` suffix.
+        **values: The value for each placeholder.
+
+    Returns:
+        The filled template, without trailing whitespace.
+
+    Raises:
+        KeyError: If the template has a placeholder that no value fills.
+    """
+    return _template(version, name).substitute(values).rstrip()
+
+
+def sme_role(scope: Scope) -> PromptRole:
+    """Choose the SME prompt role for a scope from the kind of tracker scope it reports to.
+
+    Args:
+        scope: The scope.
+
+    Returns:
+        The project or initiative SME role.
+    """
+    return SME_ROLES[scope.tracker.kind]
+
+
+def _paths(scope: Scope) -> str:
+    """Render the paths a scope owns as a bulleted list, one repository per line.
+
+    Args:
+        scope: The scope.
+
+    Returns:
+        One `- owner/name: glob, glob` line per repository.
+    """
+    return "\n".join(f"- {rule.repo}: {', '.join(rule.paths)}" for rule in scope.repos)
+
+
+def _checks(scope: Scope) -> str:
+    """Render a scope's required checks.
+
+    Args:
+        scope: The scope.
+
+    Returns:
+        The check names separated by commas, or a note that none are declared.
+    """
+    return ", ".join(scope.checks) if scope.checks else "none declared"
+
+
+def _others(manifest: Manifest, scope: Scope) -> str:
+    """Render every other scope in the manifest, for routing sign-off requests.
+
+    Args:
+        manifest: The manifest.
+        scope: The scope whose SME the prompt is for.
+
+    Returns:
+        One line per other scope with its tracker and the paths it owns, or a note that
+        there are none.
+    """
+    lines = [
+        f"- {other.id}: tracker {other.tracker.kind.value} {other.tracker.id}; owns "
+        + "; ".join(f"{rule.repo}: {', '.join(rule.paths)}" for rule in other.repos)
+        for other in manifest.scopes
+        if other.id != scope.id
+    ]
+    return "\n".join(lines) if lines else "- None. No other scope is declared in the manifest."
+
+
+def build_sme_prompt(
+    manifest: Manifest,
+    scope_id: str,
+    version: PromptVersion = LATEST_PROMPT_VERSION,
+) -> str:
+    """Build the system prompt for the SME that owns one scope.
+
+    The prompt is for a project SME or an initiative SME according to the kind of tracker
+    scope the scope reports to.
+
+    Args:
+        manifest: The validated scope manifest.
+        scope_id: The SME's identity: the id of the scope it owns.
+        version: The prompt version to render. Pin it to reproduce an earlier prompt.
+
+    Returns:
+        The system prompt text.
+
+    Raises:
+        KeyError: If no scope in the manifest has that id.
+    """
+    scope = manifest.scope(scope_id)
+    description = f"{scope.description}\n\n" if scope.description else ""
+    sections = (
+        _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
+        _render(
+            version,
+            "scope",
+            description=description,
+            paths=_paths(scope),
+            checks=_checks(scope),
+            autonomy=_render(version, AUTONOMY_TEMPLATES[scope.autonomy]),
+            others=_others(manifest, scope),
+        ),
+        _render(version, "sme_ethos"),
+    )
+    return "\n\n".join(sections) + "\n"
+
+
+def build_subagent_prompt(
+    manifest: Manifest,
+    scope_id: str,
+    version: PromptVersion = LATEST_PROMPT_VERSION,
+) -> str:
+    """Build the system prompt for a subagent working for the SME that owns one scope.
+
+    Args:
+        manifest: The validated scope manifest.
+        scope_id: The id of the scope whose SME dispatches the subagent.
+        version: The prompt version to render. Pin it to reproduce an earlier prompt.
+
+    Returns:
+        The system prompt text.
+
+    Raises:
+        KeyError: If no scope in the manifest has that id.
+    """
+    scope = manifest.scope(scope_id)
+    text = _render(
+        version,
+        PromptRole.SUBAGENT.value,
+        scope_id=scope.id,
+        tracker_kind=scope.tracker.kind.value,
+        tracker_id=scope.tracker.id,
+        paths=_paths(scope),
+        checks=_checks(scope),
+    )
+    return text + "\n"
+
+
+def build_prompt(
+    manifest: Manifest,
+    scope_id: str,
+    role: PromptRole,
+    version: PromptVersion = LATEST_PROMPT_VERSION,
+) -> str:
+    """Build the system prompt for any role in one scope.
+
+    Args:
+        manifest: The validated scope manifest.
+        scope_id: The id of the scope the agent works for.
+        role: The kind of agent. An SME role must match the kind of tracker scope the
+            scope reports to.
+        version: The prompt version to render.
+
+    Returns:
+        The system prompt text.
+
+    Raises:
+        KeyError: If no scope in the manifest has that id.
+        ValueError: If an SME role does not match the scope's tracker kind.
+    """
+    if role is PromptRole.SUBAGENT:
+        return build_subagent_prompt(manifest, scope_id, version)
+    expected = sme_role(manifest.scope(scope_id))
+    if role is not expected:
+        msg = f"scope {scope_id!r} reports to a {expected.value} tracker scope, not {role.value}"
+        raise ValueError(msg)
+    return build_sme_prompt(manifest, scope_id, version)

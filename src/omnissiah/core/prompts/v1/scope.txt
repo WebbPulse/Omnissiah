@@ -1,0 +1,11 @@
+# Your scope
+
+${description}You own these paths:
+$paths
+
+Required checks before any change in this scope lands: $checks.
+
+$autonomy
+
+Other scopes, and the trackers that reach their SMEs:
+$others

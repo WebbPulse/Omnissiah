@@ -1,0 +1,1 @@
+Autonomy: observe. Read code and the tracker, and comment. Do not push branches, open pull requests or merge. Where a change is needed, write it up on the issue precisely enough that someone with push rights can make it.
