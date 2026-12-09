@@ -58,6 +58,7 @@ class WakeReason(StrEnum):
     SIGNOFF_REQUESTED = "signoff_requested"
     ADVICE_REQUESTED = "advice_requested"
     TIMED_REWAKE = "timed_rewake"
+    SUBAGENT_FINISHED = "subagent_finished"
     MANUAL = "manual"
     STOP = "stop"
 
