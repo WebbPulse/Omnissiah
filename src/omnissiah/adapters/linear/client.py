@@ -147,6 +147,29 @@ class LinearClient:
                 continue
             return _data(operation, response, body)
 
+    async def put_file(self, url: str, data: bytes, headers: Mapping[str, str]) -> None:
+        """Upload bytes to a signed upload URL that `fileUpload` returned.
+
+        The URL carries its own signature, so the request sends the given headers and
+        never the Linear credential.
+
+        Args:
+            url: The signed upload URL.
+            data: The bytes to store.
+            headers: The headers to send, including those Linear signed into the URL.
+
+        Raises:
+            LinearError: If the upload fails.
+        """
+        try:
+            response = await self._http.put(url, content=data, headers=dict(headers))
+        except httpx.HTTPError as error:
+            msg = f"Linear file upload failed: {type(error).__name__}"
+            raise LinearError(msg) from error
+        if response.is_error:
+            msg = f"Linear file upload answered {response.status_code}"
+            raise LinearError(msg)
+
     def _headers(self) -> dict[str, str]:
         """Build the request headers.
 

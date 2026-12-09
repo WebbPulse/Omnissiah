@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -25,7 +26,10 @@ from omnissiah.core import (
     AgentSessionRef,
     AuthMode,
     Document,
+    FileUpload,
+    IssueDraft,
     IssueKey,
+    IssuePriority,
     PlanStep,
     Scope,
     Secret,
@@ -715,3 +719,147 @@ async def test_malformed_fields_are_protocol_errors(
     api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=["not", "an", "object"])
     with pytest.raises(StanduplessProtocolError):
         await tracker.get_issue(IssueKey("OMNI-1"))
+
+
+STORE = "https://store.example.test/bucket/obj-1"
+
+
+def created_issue(request: httpx.Request) -> httpx.Response:
+    """Echo a create-issue request back as the created issue."""
+    payload = json.loads(request.content)
+    body = issue_json(
+        "OMNI-77",
+        title=payload["title"],
+        body=payload["body"],
+        label_ids=payload["label_ids"],
+        in_triage=payload["triage"],
+        project_id=payload.get("project_id"),
+    )
+    return httpx.Response(201, json=body)
+
+
+async def test_create_issue_files_into_triage_with_existing_labels(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A triage draft names the team, priority and the labels' ids."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+    new_label = api.post(f"{BASE}/teams/team-omni/labels")
+
+    issue = await tracker.create_issue(
+        IssueDraft(
+            "OMNI",
+            "Crash",
+            "Body",
+            labels=("bug", "bug"),
+            priority=IssuePriority.HIGH,
+            triage=True,
+            project_id="p1",
+        )
+    )
+
+    assert not new_label.called
+    assert json.loads(create.calls.last.request.content) == {
+        "team_id": "team-omni",
+        "title": "Crash",
+        "body": "Body",
+        "priority": "high",
+        "label_ids": ["lb-bug"],
+        "triage": True,
+        "project_id": "p1",
+    }
+    assert issue.key == "OMNI-77"
+    assert issue.labels == ("bug",)
+    assert issue.status.category is StatusCategory.TRIAGE
+    assert issue.project_id == "p1"
+
+
+async def test_create_issue_creates_a_label_the_team_lacks(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A missing label is created on the team before the issue."""
+    api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+    new_label = api.post(f"{BASE}/teams/team-omni/labels").respond(
+        201, json={"id": "lb-qa", "name": "qa-exploratory", "color": "#8b5cf6"}
+    )
+
+    issue = await tracker.create_issue(IssueDraft("OMNI", "Crash", labels=("qa-exploratory",)))
+
+    assert json.loads(new_label.calls.last.request.content) == {
+        "name": "qa-exploratory",
+        "color": "#8b5cf6",
+    }
+    assert issue.labels == ("qa-exploratory",)
+    assert issue.status.category is StatusCategory.UNSTARTED
+
+
+async def test_create_issue_rereads_teams_then_refuses_an_unknown_one(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An unknown team key is a KeyError after one fresh read of the teams."""
+    teams = api.get(f"{BASE}/teams").respond(
+        json={"teams": [{"id": "team-omni", "key_prefix": "OMNI"}]}
+    )
+
+    with pytest.raises(KeyError):
+        await tracker.create_issue(IssueDraft("NOPE", "Crash"))
+
+    assert teams.call_count == 2
+
+
+async def test_upload_attachment_signs_puts_and_commits(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """The bytes go to the presigned URL without the API key, then the upload is committed."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    ticket = api.post(f"{BASE}/attachments/uploads").respond(
+        201,
+        json={
+            "upload_id": "up-1",
+            "ticket": "signed-ticket",
+            "url": STORE,
+            "headers": {"Content-Type": "image/png", "Content-Length": "4"},
+        },
+    )
+    put = api.put(STORE).respond(200)
+    commit = api.post(f"{BASE}/attachments").respond(201, json={"attachment_id": "att-1"})
+
+    url = await tracker.upload_attachment(
+        IssueKey("OMNI-1"), FileUpload("shot.png", "image/png", b"\x89PNG")
+    )
+
+    assert url == f"{API}{BASE}/attachments/att-1/content"
+    assert json.loads(ticket.calls.last.request.content) == {
+        "issue_id": "id-OMNI-1",
+        "filename": "shot.png",
+        "content_type": "image/png",
+        "size_bytes": 4,
+    }
+    stored = put.calls.last.request
+    assert stored.content == b"\x89PNG"
+    assert stored.headers["Content-Type"] == "image/png"
+    assert "Authorization" not in stored.headers
+    assert json.loads(commit.calls.last.request.content) == {
+        "issue_id": "id-OMNI-1",
+        "upload_id": "up-1",
+        "ticket": "signed-ticket",
+        "title": "shot.png",
+    }
+
+
+async def test_upload_attachment_reports_a_refused_put(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A storage refusal is an API error and nothing is committed."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.post(f"{BASE}/attachments/uploads").respond(
+        201, json={"upload_id": "up-1", "ticket": "t", "url": STORE, "headers": {}}
+    )
+    api.put(STORE).respond(403)
+    commit = api.post(f"{BASE}/attachments")
+
+    with pytest.raises(StanduplessAPIError):
+        await tracker.upload_attachment(
+            IssueKey("OMNI-1"), FileUpload("shot.png", "image/png", b"x")
+        )
+
+    assert not commit.called

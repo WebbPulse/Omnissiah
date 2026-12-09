@@ -55,6 +55,8 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import CredentialProvider
     from omnissiah.core.models import (
         AgentActivity,
+        FileUpload,
+        IssueDraft,
         PlanStep,
         Scope,
         SessionLink,
@@ -73,6 +75,7 @@ SESSION_PREFIX = "standupless-session:"
 CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
 CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
+NEW_LABEL_COLOR = "#8b5cf6"
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +344,84 @@ class StanduplessTracker:
             json={"issue_id": issue_id, "url": url, "title": title},
             missing=key,
         )
+
+    async def create_issue(self, draft: IssueDraft) -> Issue:
+        """Create an issue, creating any label the team lacks first.
+
+        A triage draft goes to the team's triage queue.
+
+        Args:
+            draft: What to create, and where.
+
+        Returns:
+            The created issue.
+
+        Raises:
+            KeyError: If the workspace has no team with the draft's key prefix.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        team_id = await self._team_id(draft.team_key)
+        payload: JsonObject = {
+            "team_id": team_id,
+            "title": draft.title,
+            "body": draft.body,
+            "priority": draft.priority.value,
+            "label_ids": list(await self._label_ids(team_id, draft.labels)),
+            "triage": draft.triage,
+        }
+        if draft.project_id is not None:
+            payload["project_id"] = draft.project_id
+        created = await self._http.request(
+            "POST", f"{self._workspace_path}/issues", json=payload, missing=draft.team_key
+        )
+        return await self.issue_from_wire(created)
+
+    async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
+        """Upload a file to the workspace's attachment store and attach it to an issue.
+
+        The API mints a presigned PUT, the bytes go straight to storage, and a commit
+        records the stored object on the issue.
+
+        Args:
+            key: The issue to attach the file to.
+            upload: The file.
+
+        Returns:
+            The API URL that serves the attachment's content.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API or the store refuses a request.
+        """
+        issue_id = identifier(await self._read_issue(key), "id")
+        ticket = await self._http.request(
+            "POST",
+            f"{self._workspace_path}/attachments/uploads",
+            json={
+                "issue_id": issue_id,
+                "filename": upload.filename,
+                "content_type": upload.content_type,
+                "size_bytes": len(upload.data),
+            },
+            missing=key,
+        )
+        signed = as_object(ticket.get("headers"), "an upload ticket's headers")
+        headers = {name: string(signed, name) for name in signed}
+        await self._http.put_object(string(ticket, "url"), upload.data, headers)
+        committed = await self._http.request(
+            "POST",
+            f"{self._workspace_path}/attachments",
+            json={
+                "issue_id": issue_id,
+                "upload_id": identifier(ticket, "upload_id"),
+                "ticket": string(ticket, "ticket"),
+                "title": upload.filename,
+            },
+            missing=key,
+        )
+        attachment_id = quote(identifier(committed, "attachment_id"), safe="")
+        base = self._config.api_url.rstrip("/")
+        return f"{base}{self._workspace_path}/attachments/{attachment_id}/content"
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List the documents of a project or initiative, with their content.
@@ -692,6 +773,62 @@ class StanduplessTracker:
             labels = {identifier(row, "id"): string(row, "name") for row in objects(body, "labels")}
             self._labels[team_id] = labels
         return tuple(labels[label_id] for label_id in label_ids if label_id in labels)
+
+    async def _team_id(self, team_key: str) -> str:
+        """Resolve a team's key prefix to its id, re-reading the teams once if unseen.
+
+        Args:
+            team_key: The team's key prefix, such as "OMNI".
+
+        Returns:
+            The team's id.
+
+        Raises:
+            KeyError: If the workspace has no such team.
+        """
+        teams = await self._team_ids_by_key_map()
+        if team_key not in teams:
+            self._team_ids_by_key = None
+            teams = await self._team_ids_by_key_map()
+        return teams[team_key]
+
+    async def _label_ids(self, team_id: str, names: Sequence[str]) -> tuple[str, ...]:
+        """Resolve label names to ids on a team, creating the labels it lacks.
+
+        Args:
+            team_id: The team the labels must apply to.
+            names: The label names.
+
+        Returns:
+            The labels' ids, in the order named, without repeats.
+        """
+        wanted = tuple(dict.fromkeys(names))
+        if not wanted:
+            return ()
+        body = await self._http.request(
+            "GET",
+            f"{self._workspace_path}/teams/{quote(team_id, safe='')}/labels",
+            params={"include_hidden": True},
+            missing=team_id,
+        )
+        rows = objects(body, "labels")
+        labels = {identifier(row, "id"): string(row, "name") for row in rows}
+        self._labels[team_id] = labels
+        ids_by_name = {name: label_id for label_id, name in labels.items()}
+        resolved: list[str] = []
+        for name in wanted:
+            label_id = ids_by_name.get(name)
+            if label_id is None:
+                created = await self._http.request(
+                    "POST",
+                    f"{self._workspace_path}/teams/{quote(team_id, safe='')}/labels",
+                    json={"name": name, "color": NEW_LABEL_COLOR},
+                    missing=team_id,
+                )
+                label_id = identifier(created, "id")
+                labels[label_id] = name
+            resolved.append(label_id)
+        return tuple(resolved)
 
     async def _member(self, user_id: str) -> Actor:
         """Resolve a workspace member to an actor.

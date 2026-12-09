@@ -21,7 +21,9 @@ if TYPE_CHECKING:
         Comment,
         Document,
         EventPage,
+        FileUpload,
         Issue,
+        IssueDraft,
         IssueKey,
         Lease,
         MergeMethod,
@@ -180,6 +182,38 @@ class Tracker(Protocol):
             key: The issue to attach the link to.
             url: The link's target.
             title: The link's display text.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def create_issue(self, draft: IssueDraft) -> Issue:
+        """Create an issue.
+
+        Labels the team lacks are created on the team first. A tracker or team without
+        a triage queue files a triage draft into the team's default status.
+
+        Args:
+            draft: What to create, and where.
+
+        Returns:
+            The created issue.
+
+        Raises:
+            KeyError: If the tracker has no team with the draft's team key.
+        """
+        ...
+
+    async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
+        """Upload a file, such as a screenshot, and attach it to an issue.
+
+        Args:
+            key: The issue to attach the file to.
+            upload: The file.
+
+        Returns:
+            The attachment's URL.
 
         Raises:
             KeyError: If the tracker has no such issue.
