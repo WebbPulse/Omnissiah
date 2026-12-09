@@ -9,7 +9,8 @@ Each call is checked against the SME's autonomy first:
 - observe: read issues, comments, documents, pull requests, reviews and checks; comment on
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
-- propose: also move issues, attach links, create and push branches, open pull requests
+- propose: also move issues, attach links, create and push branches, spawn, message and
+  stop subagents, open pull requests
   and request reviews.
 - act: also merge its own pull requests once every check, and every required one, passed.
 
@@ -70,6 +71,11 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.registry import sme_id
 from omnissiah.core.rewake import wake_me_in
+from omnissiah.core.subagents import (
+    SubagentFinishedError,
+    SubagentSpec,
+    UnknownSubagentError,
+)
 from omnissiah.core.verification import (
     GateDecision,
     VerificationRecord,
@@ -109,6 +115,7 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.models import PullRequest
     from omnissiah.core.rewake import Rewake
+    from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
@@ -246,6 +253,7 @@ NUMBER: dict[str, object] = {
     "description": "The pull request number",
 }
 ISSUE = _string("The issue key, such as OMNI-12")
+SUBAGENT = _string("The subagent's name, as you spawned it")
 BODY = _string("The text, as Markdown")
 
 
@@ -723,6 +731,54 @@ class SmeToolset:
                 self._push_branch,
             ),
             _Tool(
+                "spawn_subagent",
+                "Start a subagent on one task in its own worktree and branch. It runs in "
+                "the background, at most a few at once; you are woken when it finishes. "
+                "When it reports done, its branch has passed your scope's checks: push it "
+                "with push_branch and open its pull request.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "name": _string("A short name, unique among your subagents, like omni-12"),
+                        "task": _string("The whole task: the issue, what to change, and why"),
+                        "base": _string("The branch to cut from, if not the default base"),
+                    },
+                    "repo",
+                    "name",
+                    "task",
+                ),
+                propose,
+                self._spawn_subagent,
+            ),
+            _Tool(
+                "message_subagent",
+                "Send a running subagent more instructions. It takes them in as it works.",
+                _schema(
+                    {"repo": REPO, "name": SUBAGENT, "message": _string("The instructions")},
+                    "repo",
+                    "name",
+                    "message",
+                ),
+                propose,
+                self._message_subagent,
+            ),
+            _Tool(
+                "list_subagents",
+                "Read the status, branch, last reply and gate result of each of your "
+                "subagents in a repository.",
+                _schema({"repo": REPO}, "repo"),
+                observe,
+                self._list_subagents,
+                writes=False,
+            ),
+            _Tool(
+                "stop_subagent",
+                "Stop a subagent. Its worktree is removed and its branch kept.",
+                _schema({"repo": REPO, "name": SUBAGENT}, "repo", "name"),
+                propose,
+                self._stop_subagent,
+            ),
+            _Tool(
                 "open_pull_request",
                 "Run the checks the branch's scopes require in its worktree, then open a "
                 "pull request from the pushed branch only if they all pass. The evidence "
@@ -1136,7 +1192,7 @@ class SmeToolset:
         issue = optional_text(arguments, "issue")
         if issue is not None:
             await self._issue(IssueKey(issue))
-        path = worktree_path(access.worktrees, branch)
+        path = self._worktree(access, branch)
         try:
             sha = await access.workspace.commit(path, text(arguments, "message"))
         except ValueError:
@@ -1192,7 +1248,7 @@ class SmeToolset:
         base = text(arguments, "base")
         title = _forge_text(arguments, "title")
         body = _forge_text(arguments, "body")
-        path = worktree_path(access.worktrees, head)
+        path = self._worktree(access, head)
         sha = await access.workspace.head(path)
         paths = await access.workspace.changed_paths(path, base)
         split = self._claim(repo, paths, cross_scope=flag(arguments, "cross_scope", default=False))
@@ -1275,7 +1331,7 @@ class SmeToolset:
         if missing:
             msg = f"required checks have not run: {', '.join(sorted(missing))}"
             raise ToolDeniedError(msg)
-        path = worktree_path(access.worktrees, pull_request.head_ref)
+        path = self._worktree(access, pull_request.head_ref)
         await self._verify(
             "merge_pull_request",
             _Change(
@@ -1515,6 +1571,122 @@ class SmeToolset:
             The posted question and the SME it wakes.
         """
         return await self._route(arguments, ADVICE, text(arguments, "question"), None)
+
+    def _worktree(self, access: RepoAccess, branch: str) -> Path:
+        """Find a branch's worktree: a subagent's, or the one create_branch made.
+
+        Args:
+            access: The repository's access.
+            branch: The branch.
+
+        Returns:
+            The worktree's directory.
+        """
+        pool = access.subagents
+        name = None if pool is None else pool.find_branch(branch)
+        if pool is not None and name is not None:
+            worktree = pool.report(name).worktree
+            if worktree is not None:
+                return worktree.path
+        return worktree_path(access.worktrees, branch)
+
+    def _pool(self, arguments: Arguments) -> tuple[str, SubagentPool]:
+        """Look up the subagent pool for the repository a call names.
+
+        Args:
+            arguments: The call's arguments, with `repo`.
+
+        Returns:
+            The repository as named, and its pool.
+
+        Raises:
+            ToolDeniedError: If the SME has no subagents in the repository.
+        """
+        pool = self._repo(arguments).subagents
+        repo = text(arguments, "repo")
+        if pool is None:
+            msg = f"no subagents are configured for {repo}"
+            raise ToolDeniedError(msg)
+        return repo, pool
+
+    async def _spawn_subagent(self, arguments: Arguments) -> str:
+        """Start a subagent, gated by the checks the SME's own scopes require.
+
+        Args:
+            arguments: `repo`, `name`, `task` and optionally `base`.
+
+        Returns:
+            The subagent's report.
+
+        Raises:
+            ToolDeniedError: If the name is taken or cannot name a worktree.
+        """
+        repo, pool = self._pool(arguments)
+        manifest = self._context.manifest
+        own = [
+            scope for scope in manifest.scopes if sme_id(scope.tracker) == self._context.agent_id
+        ]
+        spec = SubagentSpec(
+            name=text(arguments, "name"),
+            prompt=text(arguments, "task"),
+            base=optional_text(arguments, "base"),
+            checks=plan_checks(manifest, own, repo),
+        )
+        try:
+            report = pool.spawn(spec)
+        except ValueError as error:
+            raise ToolDeniedError(str(error)) from error
+        return render(report)
+
+    async def _message_subagent(self, arguments: Arguments) -> str:
+        """Send a subagent a message.
+
+        Args:
+            arguments: `repo`, `name` and `message`.
+
+        Returns:
+            The subagent's report.
+
+        Raises:
+            ToolDeniedError: If there is no such subagent, or it has finished.
+        """
+        _, pool = self._pool(arguments)
+        try:
+            report = await pool.message(text(arguments, "name"), text(arguments, "message"))
+        except (UnknownSubagentError, SubagentFinishedError) as error:
+            raise ToolDeniedError(str(error)) from error
+        return render(report)
+
+    async def _list_subagents(self, arguments: Arguments) -> str:
+        """List a repository's subagents.
+
+        Args:
+            arguments: `repo`.
+
+        Returns:
+            Every subagent's report.
+        """
+        _, pool = self._pool(arguments)
+        return render(pool.reports)
+
+    async def _stop_subagent(self, arguments: Arguments) -> str:
+        """Stop a subagent.
+
+        Args:
+            arguments: `repo` and `name`.
+
+        Returns:
+            The subagent's report.
+
+        Raises:
+            ToolDeniedError: If there is no such subagent.
+        """
+        _, pool = self._pool(arguments)
+        try:
+            report = await pool.stop(text(arguments, "name"))
+        except UnknownSubagentError as error:
+            raise ToolDeniedError(str(error)) from error
+        return render(report)
 
     async def _wake_me_in(self, arguments: Arguments) -> str:
         """Ask to be woken again later.

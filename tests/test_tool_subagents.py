@@ -1,0 +1,274 @@
+"""Tests for the SME's subagent tools, over a real pool on in-memory fakes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from omnissiah.core.manifest import Autonomy, VerificationCheck, parse_manifest
+from omnissiah.core.models import Actor, ActorKind, AgentId, AuditOutcome
+from omnissiah.core.subagents import SubagentPool, SubagentSpec, SubagentStatus
+from omnissiah.core.worktrees import WorktreeManager
+from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
+from tests.fakes import (
+    InMemoryAuditSink,
+    InMemoryForge,
+    InMemoryTracker,
+    InMemoryWorkspace,
+    InMemoryWorktreeBackend,
+    ManualClock,
+    ScriptedSubagentLauncher,
+    ScriptedVerifier,
+    StaticSnapshots,
+)
+
+pytestmark = pytest.mark.anyio
+
+BOT = Actor("app-1", "omnissiah", ActorKind.APP)
+SME = AgentId("project-OMNI")
+REPO = "WebbPulse/omnissiah"
+OTHER_REPO = "WebbPulse/web"
+ROOT = Path("/work/omni/worktrees")
+SUBAGENTS = Path("/work/omni/subagents")
+PYTEST = VerificationCheck(name="pytest", command=("uv", "run", "pytest"))
+MANIFEST = parse_manifest(
+    """
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["**"]}]
+    checks: [pytest]
+    autonomy: act
+    model: claude-opus-5-5
+  - id: web
+    tracker: {kind: project, id: WEB}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["web/**"]}]
+    checks: [test]
+    autonomy: observe
+    model: claude-opus-5-5
+verification:
+  pytest: {command: [uv, run, pytest]}
+  test: {command: [npm, test]}
+"""
+)
+
+
+@dataclass(slots=True)
+class World:
+    """An SME's toolset whose repository has a subagent pool.
+
+    Attributes:
+        autonomy: The SME's autonomy.
+        hold: Whether subagents wait for `proceed` before answering.
+        launcher: The scripted launcher the pool runs subagents on.
+        workspace: The git workspace the tools commit and push through.
+        verifier: The verifier the push gate runs.
+        audit: The audit sink.
+        pool: The SME's subagent pool in `REPO`.
+        toolset: The toolset under test.
+    """
+
+    autonomy: Autonomy
+    hold: bool = False
+    launcher: ScriptedSubagentLauncher = field(init=False)
+    workspace: InMemoryWorkspace = field(init=False)
+    verifier: ScriptedVerifier = field(default_factory=ScriptedVerifier)
+    audit: InMemoryAuditSink = field(default_factory=InMemoryAuditSink)
+    pool: SubagentPool = field(init=False)
+    toolset: SmeToolset = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Build the pool, the fakes and the toolset."""
+        clock = ManualClock()
+        forge = InMemoryForge(BOT, repo_id=7)
+        self.workspace = InMemoryWorkspace(forge)
+        self.launcher = ScriptedSubagentLauncher(hold=self.hold)
+        manager = WorktreeManager(
+            InMemoryWorktreeBackend(Path("/work/clone")), root=SUBAGENTS, owner=SME
+        )
+        self.pool = SubagentPool(
+            manager, self.launcher, verifier=ScriptedVerifier(), snapshots=StaticSnapshots()
+        )
+        with_pool = RepoAccess(
+            forge=forge,
+            identity=BOT,
+            workspace=self.workspace,
+            worktrees=ROOT,
+            subagents=self.pool,
+        )
+        without_pool = RepoAccess(
+            forge=forge, identity=BOT, workspace=self.workspace, worktrees=ROOT
+        )
+        context = ToolContext(
+            agent_id=SME,
+            autonomy=self.autonomy,
+            tracker=InMemoryTracker(BOT, clock=clock),
+            manifest=MANIFEST,
+            repos={REPO: with_pool, OTHER_REPO: without_pool},
+            verifier=self.verifier,
+        )
+        self.toolset = SmeToolset(context, self.audit, clock=clock)
+
+    async def call(self, tool_name: str, /, **arguments: object) -> tuple[str, bool]:
+        """Call a tool the way the SDK does.
+
+        Args:
+            tool_name: The tool's name.
+            **arguments: The model's arguments.
+
+        Returns:
+            The result's text, and whether it is an error.
+        """
+        (tool,) = [tool for tool in self.toolset.tools if tool.name == tool_name]
+        result: dict[str, Any] = await tool.handler(dict(arguments))
+        (content,) = result["content"]
+        return content["text"], bool(result.get("is_error", False))
+
+
+async def _settle() -> None:
+    """Let every runnable task run until all of them are blocked."""
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
+async def test_spawn_starts_a_subagent_gated_by_the_smes_own_checks() -> None:
+    """The subagent gets its worktree and the checks of the SME's scopes only."""
+    world = World(Autonomy.PROPOSE)
+
+    output, error = await world.call(
+        "spawn_subagent", repo=REPO, name="omni-1", task="fix OMNI-1", base="staging"
+    )
+    report = await world.pool.wait("omni-1")
+
+    assert not error
+    assert json.loads(output)["name"] == "omni-1"
+    [(spec, worktree)] = world.launcher.launched
+    assert (spec.prompt, spec.base, spec.checks) == ("fix OMNI-1", "staging", (PYTEST,))
+    assert worktree.path == SUBAGENTS / SME / "omni-1"
+    assert report.status is SubagentStatus.DONE
+
+
+@pytest.mark.parametrize("autonomy", [Autonomy.OBSERVE, Autonomy.SHADOW])
+async def test_spawn_needs_propose_and_shadow_only_records_it(autonomy: Autonomy) -> None:
+    """Below propose the call is refused; in shadow it is recorded, not run."""
+    world = World(autonomy)
+
+    output, _ = await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    await _settle()
+
+    assert world.pool.reports == ()
+    assert ("shadow:" if autonomy is Autonomy.SHADOW else "denied:") in output
+    [event] = world.audit.events
+    expected = AuditOutcome.SHADOWED if autonomy is Autonomy.SHADOW else AuditOutcome.DENIED
+    assert (event.tool, event.outcome) == ("spawn_subagent", expected)
+
+
+async def test_a_taken_or_unsafe_name_is_denied() -> None:
+    """The pool's refusals come back as denials."""
+    world = World(Autonomy.PROPOSE, hold=True)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+
+    taken, taken_error = await world.call("spawn_subagent", repo=REPO, name="omni-1", task="x")
+    unsafe, unsafe_error = await world.call("spawn_subagent", repo=REPO, name="../x", task="x")
+    await world.pool.close()
+
+    assert taken_error
+    assert "already exists" in taken
+    assert unsafe_error
+    assert unsafe.startswith("denied:")
+
+
+async def test_message_reaches_a_running_subagent() -> None:
+    """A message to a running subagent goes straight to its session."""
+    world = World(Autonomy.PROPOSE, hold=True)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    await _settle()
+
+    output, error = await world.call(
+        "message_subagent", repo=REPO, name="omni-1", message="also add a test"
+    )
+    world.launcher.sessions["omni-1"].proceed()
+    await world.pool.wait("omni-1")
+
+    assert not error
+    assert json.loads(output)["status"] == SubagentStatus.RUNNING.value
+    assert world.launcher.sessions["omni-1"].messages == ["go", "also add a test"]
+
+
+async def test_message_to_an_unknown_or_finished_subagent_is_denied() -> None:
+    """Only a live subagent can be messaged."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    await world.pool.wait("omni-1")
+
+    unknown, unknown_error = await world.call(
+        "message_subagent", repo=REPO, name="omni-9", message="hi"
+    )
+    finished, finished_error = await world.call(
+        "message_subagent", repo=REPO, name="omni-1", message="hi"
+    )
+
+    assert unknown_error
+    assert "omni-9" in unknown
+    assert finished_error
+    assert "spawn a new one" in finished
+
+
+async def test_list_subagents_reads_every_report_at_observe() -> None:
+    """Listing is a read, open to an observing SME."""
+    world = World(Autonomy.OBSERVE)
+    world.pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    await world.pool.wait("omni-1")
+
+    output, error = await world.call("list_subagents", repo=REPO)
+
+    assert not error
+    [report] = json.loads(output)
+    assert (report["name"], report["status"]) == ("omni-1", SubagentStatus.DONE.value)
+
+
+async def test_stop_subagent_stops_it() -> None:
+    """A stopped subagent reports stopped and its session ends."""
+    world = World(Autonomy.PROPOSE, hold=True)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    await _settle()
+
+    output, error = await world.call("stop_subagent", repo=REPO, name="omni-1")
+
+    assert not error
+    assert json.loads(output)["status"] == SubagentStatus.STOPPED.value
+    assert world.launcher.sessions["omni-1"].stopped
+
+
+async def test_a_repository_without_subagents_is_denied() -> None:
+    """The tools refuse a repository with no pool."""
+    world = World(Autonomy.PROPOSE)
+
+    output, error = await world.call("list_subagents", repo=OTHER_REPO)
+
+    assert error
+    assert "no subagents are configured for WebbPulse/web" in output
+
+
+async def test_push_branch_finds_a_subagents_worktree() -> None:
+    """Pushing a subagent's branch commits, verifies and pushes its own worktree."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    report = await world.pool.wait("omni-1")
+    assert report.worktree is not None
+    path, branch = report.worktree.path, report.worktree.branch
+    await world.workspace.create_worktree(path, branch)
+    world.workspace.edit(path, "src/a.py")
+
+    output, error = await world.call("push_branch", repo=REPO, branch=branch, message="fix")
+
+    assert not error, output
+    [(checks, verified_path, sha)] = world.verifier.calls
+    assert (checks, verified_path) == ((PYTEST,), path)
+    assert json.loads(output)["sha"] == sha
