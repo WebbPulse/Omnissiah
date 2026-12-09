@@ -18,7 +18,7 @@ Pre-alpha. Nothing here is usable yet.
 
 ## Running locally
 
-Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`.
+Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`. With a `[github]` App configured, each SME's clones and worktrees go under `~/.cache/omnissiah/repos`. Set `github.workspace_dir` to move them anywhere outside the data directory.
 
 With Linear:
 

@@ -103,6 +103,7 @@ KNOWN_KEYS = frozenset(
         "github.app_id",
         "github.app_slug",
         "github.private_key_file",
+        "github.workspace_dir",
     }
 )
 NUMERIC_KEYS = frozenset({"daily_budget_usd"})
@@ -280,11 +281,14 @@ class GitHubConfig:
         app_slug: The App's slug, so its own changes wake no one.
         private_key_file: The PEM file holding the App's private key, readable only by its
             owner.
+        workspace_dir: Where repository clones and SME worktrees live. It lies outside
+            the data directory, which verification checks may not read.
     """
 
     app_id: str
     app_slug: str
     private_key_file: Path
+    workspace_dir: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +377,19 @@ def default_data_dir(environ: Mapping[str, str]) -> Path:
     """
     base = environ.get("XDG_DATA_HOME") or str(Path("~/.local/share").expanduser())
     return Path(base) / "omnissiah"
+
+
+def default_workspace_dir(environ: Mapping[str, str]) -> Path:
+    """Find the directory for repository clones and worktrees when the config names none.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        `omnissiah/repos` under `$XDG_CACHE_HOME`, which defaults to `~/.cache`.
+    """
+    base = environ.get("XDG_CACHE_HOME") or str(Path("~/.cache").expanduser())
+    return Path(base) / "omnissiah" / "repos"
 
 
 def override_variable(key: str) -> str:
@@ -556,7 +573,13 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
     linear_auth = _choice(
         LinearAuth, "tracker.linear_auth", value_of("tracker.linear_auth") or "api_key", problems
     )
-    github = _github_config(value_of, path_of, problems)
+    data_dir = path_of("data_dir") or default_data_dir(env)
+    github = _github_config(value_of, path_of, problems, default_workspace_dir(env))
+    if github is not None and github.workspace_dir.is_relative_to(data_dir):
+        problems.append(
+            "github.workspace_dir: must lie outside data_dir, which verification checks "
+            "may not read"
+        )
     daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
@@ -565,7 +588,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
     return LocalConfig(
         source=source,
         manifest=manifest,
-        data_dir=path_of("data_dir") or default_data_dir(env),
+        data_dir=data_dir,
         tracker=TrackerConfig(
             kind=kind,
             credential_env=credential_env or DEFAULT_TRACKER_CREDENTIAL_ENV[kind],
@@ -612,6 +635,7 @@ def _github_config(
     value_of: Callable[[str], str | None],
     path_of: Callable[[str], Path | None],
     problems: list[str],
+    default_workspace: Path,
 ) -> GitHubConfig | None:
     """Read the optional `[github]` table, which is all or nothing.
 
@@ -619,6 +643,7 @@ def _github_config(
         value_of: Looks up a merged setting.
         path_of: Looks up a merged path setting, resolved.
         problems: The list to append problems to.
+        default_workspace: The workspace directory when `github.workspace_dir` is unset.
 
     Returns:
         The GitHub settings, or None if none of them is set or some are missing.
@@ -632,7 +657,12 @@ def _github_config(
         missing = [key for key in GITHUB_KEYS if value_of(key) is None]
         problems.extend(f"{key}: required when [github] is configured" for key in missing)
         return None
-    return GitHubConfig(app_id=app_id, app_slug=app_slug, private_key_file=key_file)
+    return GitHubConfig(
+        app_id=app_id,
+        app_slug=app_slug,
+        private_key_file=key_file,
+        workspace_dir=path_of("github.workspace_dir") or default_workspace,
+    )
 
 
 def resolve_credentials(

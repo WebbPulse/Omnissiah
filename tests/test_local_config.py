@@ -359,6 +359,32 @@ def test_load_reads_tracker_connection_and_github(tmp_path: Path) -> None:
     assert config.github.private_key_file == tmp_path / "app.pem"
 
 
+GITHUB = '\n[github]\napp_id = "42"\napp_slug = "omni-bot"\nprivate_key_file = "app.pem"\n'
+
+
+def test_github_workspace_defaults_under_the_cache_directory(tmp_path: Path) -> None:
+    """Without `github.workspace_dir`, clones go under `$XDG_CACHE_HOME/omnissiah/repos`."""
+    environ = {"XDG_CACHE_HOME": str(tmp_path / "cache")}
+    config = load_config(_write(tmp_path, VALID + GITHUB), environ)
+    assert config.github is not None
+    assert config.github.workspace_dir == tmp_path / "cache" / "omnissiah" / "repos"
+
+
+def test_github_workspace_is_configurable(tmp_path: Path) -> None:
+    """`github.workspace_dir` resolves against the config file's directory."""
+    config = load_config(_write(tmp_path, VALID + GITHUB + 'workspace_dir = "repos"\n'), {})
+    assert config.github is not None
+    assert config.github.workspace_dir == tmp_path / "repos"
+
+
+def test_github_workspace_must_lie_outside_the_data_directory(tmp_path: Path) -> None:
+    """Verification checks cannot read the data directory, so worktrees may not live there."""
+    text = VALID + GITHUB + 'workspace_dir = "data/repos"\n'
+    with pytest.raises(ConfigError) as caught:
+        load_config(_write(tmp_path, text), {})
+    assert any(problem.startswith("github.workspace_dir") for problem in caught.value.problems)
+
+
 def test_load_rejects_partial_github_table(tmp_path: Path) -> None:
     """A GitHub table missing a key names every missing key."""
     text = VALID + '\n[github]\napp_id = "42"\n'

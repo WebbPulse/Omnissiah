@@ -1,6 +1,7 @@
 """Tests for the wiring `omnissiah up` runs on."""
 
 import json
+import subprocess  # nosec B404
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from omnissiah.adapters.github import GitHubAppAuth, GitIdentity, RepoRef
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.polling import lock_queue_sink
 from omnissiah.core import Runtime, Tracker
@@ -63,6 +65,7 @@ from omnissiah.local.app import (
     PollerInputs,
     RuntimeInputs,
     SmeTools,
+    SyncingWorkspace,
     UpError,
     UpInputs,
     assemble,
@@ -98,6 +101,7 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
+    from omnissiah.local.app import WorkspaceFactory
     from omnissiah.local.supervisor import Supervisor
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
@@ -105,6 +109,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 CORE = AgentId("project-OMNI")
 NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
+BOT_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
 MANIFEST = """\
 version: 1
 scopes:
@@ -348,6 +353,7 @@ workspace_id = "ws-1"
 app_id = "1"
 app_slug = "omnissiah"
 private_key_file = "key.pem"
+workspace_dir = "repos"
 """
 
 
@@ -383,13 +389,14 @@ def _credentials(value: str = "t") -> KeychainCredentials:
     )
 
 
-async def _assembled(
+async def _assembled(  # noqa: PLR0913
     tmp_path: Path,
     tracker: InMemoryTracker,
     stack: AsyncExitStack,
     *,
     manifest: str = MANIFEST,
     redactor: Redactor | None = None,
+    origin: Path | None = None,
 ) -> tuple["Supervisor", RuntimeInputs]:
     """Assemble local mode over an in-memory tracker and a scripted runtime.
 
@@ -399,6 +406,7 @@ async def _assembled(
         stack: Closes what assembly opened.
         manifest: The scope manifest's text.
         redactor: Masks credential values, or None for one holding the test token.
+        origin: A local repository every clone is made from, or None for GitHub.
 
     Returns:
         The supervisor and what its runtime was built from.
@@ -437,9 +445,125 @@ async def _assembled(
         runtime_factory=factory,
         tracker_opener=opener,
     )
+    if origin is not None:
+        inputs = replace(inputs, workspace_factory=_cloning(origin))
     supervisor = await assemble(inputs, stack)
     (runtime_inputs,) = captured
     return supervisor, runtime_inputs
+
+
+def _cloning(origin: Path) -> "WorkspaceFactory":
+    """Build workspaces that clone a local repository instead of GitHub.
+
+    Args:
+        origin: The repository to clone.
+
+    Returns:
+        The workspace factory.
+    """
+
+    async def token() -> Secret:
+        """Hand git a token the local remote ignores.
+
+        Returns:
+            The token.
+        """
+        return Secret("unused")
+
+    def factory(
+        _repo: RepoRef, clone_dir: Path, _app: GitHubAppAuth, identity: GitIdentity
+    ) -> SyncingWorkspace:
+        """Clone the local repository, committing as the given identity.
+
+        Args:
+            clone_dir: Where the clone lives.
+            identity: Who commits.
+
+        Returns:
+            The workspace.
+        """
+        return SyncingWorkspace(clone_dir, remote_url=str(origin), token=token, identity=identity)
+
+    return factory
+
+
+def _git(cwd: Path, *args: str) -> str:
+    """Run git and return its trimmed output.
+
+    Args:
+        cwd: The directory to run in.
+        *args: The git arguments.
+
+    Returns:
+        Standard output.
+    """
+    result = subprocess.run(  # noqa: S603
+        ["git", *args],  # noqa: S607
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _origin(tmp_path: Path) -> Path:
+    """Create a bare repository with a `staging` branch holding one commit.
+
+    Args:
+        tmp_path: The directory to create it in.
+
+    Returns:
+        The bare repository.
+    """
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    origin.mkdir()
+    seed.mkdir()
+    _git(origin, "init", "--quiet", "--bare", "--initial-branch=staging")
+    _git(seed, "init", "--quiet", "--initial-branch=staging")
+    (seed / "README").write_text("staging\n")
+    _git(seed, "add", "README")
+    _git(seed, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "seed")
+    _git(seed, "push", "--quiet", str(origin), "staging")
+    return origin
+
+
+PROPOSING_MANIFEST = MANIFEST.replace("autonomy: observe", "autonomy: propose")
+
+
+async def test_assembled_tools_check_out_an_sme_branch_from_its_manifest_repo(
+    tmp_path: Path,
+) -> None:
+    """An SME's create_branch clones its repository and checks out a worktree of its own."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        bot = github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST, origin=origin
+            )
+            _app_key(tmp_path / "key.pem")
+            first = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Omnissiah", branch="tw/omni-1"
+            )
+            again = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Omnissiah", branch="tw/omni-2"
+            )
+    worktree = tmp_path / "repos" / "worktrees" / "WebbPulse" / "Omnissiah" / CORE / "tw-omni-1"
+    assert json.loads(first)["worktree"] == str(worktree)
+    assert "tw-omni-2" in again
+    assert _git(worktree, "branch", "--show-current") == "tw/omni-1"
+    assert (worktree / "README").read_text() == "staging\n"
+    clone = tmp_path / "repos" / "clones" / "WebbPulse" / "Omnissiah"
+    assert _git(clone, "config", "--get", "remote.origin.url") == str(origin)
+    assert bot.call_count == 1
 
 
 async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
@@ -533,6 +657,7 @@ async def test_a_minted_github_token_is_masked_from_tool_writes(tmp_path: Path) 
             return httpx.Response(200, json=[])
 
         github.get("/repos/WebbPulse/Omnissiah/pulls").mock(side_effect=pulls)
+        github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
         async with AsyncExitStack() as stack:
             supervisor, runtime_inputs = await _assembled(tmp_path, tracker, stack)
             _app_key(tmp_path / "key.pem")
