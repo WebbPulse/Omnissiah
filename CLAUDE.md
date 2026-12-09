@@ -14,7 +14,7 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Tracked in Standup
 - The license is proprietary; the repo is public for viewing only. Keep `license = "LicenseRef-Proprietary"` and the `License :: Other/Proprietary License` classifier. Never add an OSI license, SPDX open-source identifier or third-party license header.
 - The version comment after a pinned action SHA (`# vX.Y.Z`) is load-bearing: Dependabot reads it.
 - Typer reads a command's docstring as its help text, so give each command an explicit `help=`.
-- Evals are not wired up yet. When they arrive they run only on push to `staging` and on `workflow_dispatch`, never on a PR.
+- Evals (`scripts/evals.py`, `evals/`): replay of the committed cassettes runs in pytest on every CI run and spends nothing. Live runs spend money and run only from `evals.yml`, nightly and on `workflow_dispatch`, behind the `OMNISSIAH_EVALS_ENABLED` variable and the `evals` environment, never on a PR.
 
 ## Standards
 
