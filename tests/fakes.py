@@ -32,6 +32,7 @@ from omnissiah.core import (
     unseen_entries,
 )
 from omnissiah.core.registry import merge_change, with_status, with_wake
+from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -1069,3 +1070,88 @@ class InMemoryRegistryStore:
         """
         self.smes[agent_id] = with_wake(self.smes[agent_id], at, session)
         return self.smes[agent_id]
+
+
+class InMemoryWorktreeBackend:
+    """A `WorktreeBackend` that tracks worktrees and branches in memory.
+
+    Attributes:
+        main: The main checkout, always listed first.
+        worktrees: Each worktree's path, mapped to its branch.
+        branches: The local branches, mapped to the base each was cut from.
+        stale: Worktrees whose directories are gone, forgotten by the next prune.
+    """
+
+    def __init__(self, main: Path) -> None:
+        """Start with only the main checkout.
+
+        Args:
+            main: The main checkout's path.
+        """
+        self.main = main
+        self.worktrees: dict[Path, str] = {}
+        self.branches: dict[str, str | None] = {}
+        self.stale: set[Path] = set()
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Record a new worktree on a new branch.
+
+        Args:
+            path: Where the worktree goes.
+            branch: The new branch.
+            base: The branch it is cut from.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the path or branch is already in use.
+        """
+        if path in self.worktrees or branch in self.branches:
+            msg = f"{path} or {branch} already exists"
+            raise ValueError(msg)
+        self.worktrees[path] = branch
+        self.branches[branch] = base
+        return path
+
+    async def remove_worktree(self, path: Path) -> None:
+        """Forget a worktree, keeping its branch.
+
+        Args:
+            path: The worktree.
+
+        Raises:
+            KeyError: If there is no such worktree.
+        """
+        del self.worktrees[path]
+
+    async def list_worktrees(self) -> Sequence[WorktreeEntry]:
+        """List the main checkout and every worktree.
+
+        Returns:
+            The worktrees.
+        """
+        listed = [WorktreeEntry(self.main, "main")]
+        listed += [WorktreeEntry(path, branch) for path, branch in self.worktrees.items()]
+        return listed
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch that no worktree has checked out.
+
+        Args:
+            branch: The branch.
+
+        Raises:
+            ValueError: If a worktree has it checked out.
+            KeyError: If there is no such branch.
+        """
+        if branch in self.worktrees.values():
+            msg = f"{branch} is checked out"
+            raise ValueError(msg)
+        del self.branches[branch]
+
+    async def prune_worktrees(self) -> None:
+        """Forget the worktrees marked stale."""
+        for path in self.stale:
+            self.worktrees.pop(path, None)
+        self.stale.clear()
