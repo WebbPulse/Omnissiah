@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import cast
 
 
@@ -174,7 +174,8 @@ def field_datetime(parent: Mapping[str, object], key: str) -> datetime:
         The field's value, timezone-aware.
 
     Raises:
-        LinearResponseError: If the field is missing or not a timezone-aware timestamp.
+        LinearResponseError: If the field is missing, not a timezone-aware timestamp or
+            out of range in UTC.
     """
     raw = field_str(parent, key)
     try:
@@ -185,6 +186,11 @@ def field_datetime(parent: Mapping[str, object], key: str) -> datetime:
     if parsed.tzinfo is None:
         msg = f"expected {key} to carry a timezone"
         raise LinearResponseError(msg)
+    try:
+        parsed.astimezone(UTC)
+    except OverflowError as error:
+        msg = f"expected {key} to be a time UTC can represent"
+        raise LinearResponseError(msg) from error
     return parsed
 
 

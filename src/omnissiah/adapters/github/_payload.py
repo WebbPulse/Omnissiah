@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -188,7 +188,8 @@ def get_datetime(payload: Mapping[str, object], key: str) -> datetime:
         The field's value, time zone aware.
 
     Raises:
-        GitHubApiError: If the field is missing, malformed or has no time zone.
+        GitHubApiError: If the field is missing, malformed, has no time zone or is out of
+            range in UTC.
     """
     raw = get_str(payload, key)
     try:
@@ -199,4 +200,9 @@ def get_datetime(payload: Mapping[str, object], key: str) -> datetime:
     if parsed.tzinfo is None:
         msg = f"expected {key} to carry a time zone"
         raise GitHubApiError(msg)
+    try:
+        parsed.astimezone(UTC)
+    except OverflowError:
+        msg = f"expected {key} to be a time UTC can represent"
+        raise GitHubApiError(msg) from None
     return parsed
