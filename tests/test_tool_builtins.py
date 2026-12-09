@@ -149,6 +149,86 @@ def test_a_symlink_out_of_a_root_is_refused(dirs: tuple[Path, Path], tmp_path: P
     assert policy.refusal("Read", {"file_path": "escape/key"}) is not None
 
 
+GIT_PATHS = (
+    ".git",
+    ".git/config",
+    ".git/hooks/pre-commit",
+    "sub/.git/config",
+    "sub/.git",
+    ".GIT/config",
+    "src/../.git/HEAD",
+)
+
+
+@pytest.mark.parametrize("tool", ["Read", "Write", "Edit"])
+@pytest.mark.parametrize("path", GIT_PATHS)
+def test_subagent_file_tools_refuse_git_paths(tool: str, path: str, tmp_path: Path) -> None:
+    """Read, Write and Edit refuse a `.git` file or anything under a `.git` directory."""
+    worktree = tmp_path / "wt"
+    (worktree / "src").mkdir(parents=True)
+    policy = subagent_policy(worktree)
+    reason = policy.refusal(tool, {"file_path": path})
+    assert reason is not None
+    assert ".git" in reason
+    assert policy.refusal(tool, {"file_path": str(worktree / path)}) is not None
+
+
+@pytest.mark.parametrize("path", ["WORKTREE/repo/.git/config", "WORKTREE/repo/.git"])
+def test_sme_edits_refuse_git_paths_in_its_worktrees(path: str, dirs: tuple[Path, Path]) -> None:
+    """An SME that may edit still may not read or write a worktree's `.git`."""
+    workdir, worktrees = dirs
+    policy = sme_policy(_context(Autonomy.ACT, worktrees), workdir, tool_name(""))
+    target = path.replace("WORKTREE", str(worktrees))
+    for tool in ("Read", "Write", "Edit"):
+        assert policy.refusal(tool, {"file_path": target}) is not None
+    assert policy.refusal("Edit", {"file_path": f"{worktrees}/repo/.gitignore"}) is None
+    assert policy.refusal("Read", {"file_path": f"{worktrees}/repo/.github/ci.yml"}) is None
+
+
+def test_a_symlink_into_git_is_refused(tmp_path: Path) -> None:
+    """A path that reaches `.git` through a symlink is refused once resolved."""
+    worktree = tmp_path / "wt"
+    (worktree / ".git" / "hooks").mkdir(parents=True)
+    (worktree / "innocent").symlink_to(worktree / ".git" / "hooks")
+    policy = subagent_policy(worktree)
+    assert policy.refusal("Write", {"file_path": "innocent/pre-commit"}) is not None
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "allowed"),
+    [
+        ("Glob", {"pattern": "**/*.py"}, True),
+        ("Glob", {"pattern": "*"}, True),
+        ("Glob", {"pattern": ".gitignore"}, True),
+        ("Glob", {"pattern": ".git/**"}, False),
+        ("Glob", {"pattern": "**/.git/config"}, False),
+        ("Glob", {"pattern": "**/.g*/config"}, False),
+        ("Glob", {"pattern": "{.git,src}/*"}, False),
+        ("Glob", {"pattern": "*", "path": ".git"}, False),
+        ("Grep", {"pattern": "token", "path": ".git"}, False),
+        ("Grep", {"pattern": "token", "path": "sub/.git/config"}, False),
+        ("Grep", {"pattern": "token", "glob": ".git/*"}, False),
+        ("Grep", {"pattern": "token", "glob": "*.py"}, True),
+    ],
+)
+def test_search_tools_refuse_git_paths(
+    tool: str, arguments: dict[str, str], *, allowed: bool, tmp_path: Path
+) -> None:
+    """Glob and Grep may not search a `.git` path or name one in their pattern."""
+    policy = subagent_policy(tmp_path)
+    assert (policy.refusal(tool, arguments) is None) is allowed
+
+
+async def test_guard_audits_a_git_refusal(tmp_path: Path) -> None:
+    """A refused `.git` write is audited as denied."""
+    audit = InMemoryAuditSink()
+    guard = BuiltinGuard(subagent_policy(tmp_path), SME, audit, lambda: EPOCH)
+    reason = await guard.check("Write", {"file_path": ".git/hooks/post-checkout"})
+    assert reason is not None
+    [event] = audit.events
+    assert (event.tool, event.outcome) == ("Write", AuditOutcome.DENIED)
+
+
 def test_own_mcp_tools_pass_and_others_do_not(dirs: tuple[Path, Path]) -> None:
     """The SME's own MCP tools gate themselves; another server's tools are refused."""
     workdir, worktrees = dirs
