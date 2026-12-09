@@ -30,9 +30,11 @@ from datetime import UTC, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
+import boto3
 import httpx
 from claude_agent_sdk import project_key_for_directory
 
+from omnissiah.adapters.aws import KmsDigestSigner, SecretsManagerReader
 from omnissiah.adapters.github import (
     FilePrivateKey,
     GitCommandError,
@@ -70,15 +72,28 @@ from omnissiah.adapters.polling import (
     shaped_sink,
     system_clock,
 )
-from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
+from omnissiah.adapters.standupless import (
+    E2eUserConfig,
+    E2eUserProvisioner,
+    StanduplessConfig,
+    StanduplessTracker,
+)
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core.budget import usd_to_micro
+from omnissiah.core.charter import SecretStore
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import Event, RuntimeConfig, Scope, StatusCategory, WakeReason
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.progress import LiveSessions, SessionProgress
+from omnissiah.core.qa_accounts import (
+    EnvironmentSecretReader,
+    RoutingProvisioner,
+    RoutingSecretReader,
+    SecretReader,
+    StaticCredentialProvisioner,
+)
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
@@ -126,6 +141,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from datetime import datetime
 
+    from types_boto3_kms import KMSClient
+    from types_boto3_secretsmanager import SecretsManagerClient as Boto3SecretsManagerClient
+
+    from omnissiah.adapters.aws import KmsClient, SecretsManagerClient
     from omnissiah.adapters.polling import EventSink
     from omnissiah.core import (
         CredentialProvider,
@@ -146,6 +165,7 @@ if TYPE_CHECKING:
         SessionRef,
         Wake,
     )
+    from omnissiah.core.qa_accounts import SecretRegistrar
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
@@ -1320,6 +1340,77 @@ def github_app(
         client=http,
         redactor=redactor,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class AwsClients:
+    """The AWS clients exploratory QA reads stored credentials and signs tokens with.
+
+    Attributes:
+        secrets: Reads `aws-secrets-manager` account secrets.
+        kms: Signs the identity tokens that create ephemeral e2e users.
+    """
+
+    secrets: SecretsManagerClient
+    kms: KmsClient
+
+
+def aws_clients(region: str | None = None) -> AwsClients:
+    """Build the AWS clients from the default credential chain.
+
+    No call is made until a secret is read or a token signed, so credentials can be
+    short-lived and refreshed by the chain.
+
+    Args:
+        region: The AWS region, or None for the chain's configured region.
+
+    Returns:
+        The clients.
+    """
+    session = boto3.Session(region_name=region)
+    secrets: Boto3SecretsManagerClient = session.client("secretsmanager")
+    kms: KMSClient = session.client("kms")
+    return AwsClients(secrets=secrets, kms=kms)
+
+
+def qa_provisioner(
+    *,
+    aws: AwsClients,
+    register: SecretRegistrar,
+    http: httpx.AsyncClient,
+    run_id: str,
+    e2e: E2eUserConfig | None = None,
+) -> RoutingProvisioner:
+    """Build the provisioner that turns a QA charter's accounts into credentials.
+
+    Stored accounts are read from the environment or Secrets Manager. Ephemeral accounts
+    become Standupless e2e users created for this session and deleted after it.
+
+    Args:
+        aws: The AWS clients.
+        register: Registers every password and token for redaction, such as `Redactor.add`.
+        http: The HTTP client for the e2e user route.
+        run_id: Identifies the session in every e2e user address.
+        e2e: The deployment's e2e user route, or None to refuse ephemeral accounts.
+
+    Returns:
+        The provisioner, for `provisioned_accounts`.
+    """
+    readers: dict[SecretStore, SecretReader] = {
+        SecretStore.ENVIRONMENT: EnvironmentSecretReader(),
+        SecretStore.AWS_SECRETS_MANAGER: SecretsManagerReader(aws.secrets),
+    }
+    stored = StaticCredentialProvisioner(RoutingSecretReader(readers), register)
+    if e2e is None:
+        return RoutingProvisioner(stored=stored)
+    ephemeral = E2eUserProvisioner(
+        http=http,
+        signer=KmsDigestSigner(aws.kms),
+        config=e2e,
+        register=register,
+        run_id=run_id,
+    )
+    return RoutingProvisioner(stored=stored, ephemeral=ephemeral)
 
 
 def local_open_work(

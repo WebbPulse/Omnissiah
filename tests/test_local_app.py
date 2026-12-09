@@ -22,7 +22,9 @@ from omnissiah.adapters.github import GitHubAppAuth, GitHubForge, GitIdentity, R
 from omnissiah.adapters.github.normalize import source_of
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.polling import PollLoop, lock_queue_sink
+from omnissiah.adapters.standupless import E2eUserConfig
 from omnissiah.core import Runtime, Tracker
+from omnissiah.core.charter import QaAccount, SecretRef, SecretStore
 from omnissiah.core.manifest import (
     Autonomy,
     Manifest,
@@ -51,6 +53,7 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.qa_accounts import ProvisioningError, provisioned_accounts
 from omnissiah.core.registry import (
     ChangeKind,
     PauseOrigin,
@@ -65,6 +68,7 @@ from omnissiah.core.subagents import SubagentLauncher, SubagentSpec
 from omnissiah.core.traffic import TrafficPolicy
 from omnissiah.local import control
 from omnissiah.local.app import (
+    AwsClients,
     FollowUpRuntime,
     KeychainCredentials,
     LauncherInputs,
@@ -77,12 +81,14 @@ from omnissiah.local.app import (
     UpError,
     UpInputs,
     assemble,
+    aws_clients,
     build_pollers,
     check_sandbox,
     github_app,
     log_path,
     open_tracker,
     overridden_manifest,
+    qa_provisioner,
     registry_scopes,
     run_up,
     start_logging,
@@ -97,6 +103,7 @@ from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
+from omnissiah.observability.redaction import redact_text
 from omnissiah.tools import SmeToolset
 from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
@@ -110,6 +117,7 @@ from tests.fakes import (
     ScriptedVerifier,
     StaticCredentialProvider,
 )
+from tests.qa_account_fakes import FakeKms, FakeSecretsManager, ephemeral_account
 
 if TYPE_CHECKING:
     from omnissiah.local.app import LauncherFactory, WorkspaceFactory
@@ -1570,3 +1578,81 @@ async def test_enqueuing_the_same_requests_twice_wakes_the_target_once(tmp_path:
     await queue.complete(lease)
     assert await queue.claim("worker", timedelta(minutes=1)) is None
     queue.close()
+
+
+QA_PASSWORD = "qa-password-never-logged-7"  # noqa: S105
+QA_API = "https://api.staging.example.test"
+QA_KEY = "alias/qa-identity"
+QA_E2E = E2eUserConfig(api_url=QA_API, issuer="https://auth.example.test", audience="qa")
+
+
+def _qa_created(request: httpx.Request) -> httpx.Response:
+    """Answer an e2e user create the way the Standupless route does.
+
+    Args:
+        request: The create request.
+
+    Returns:
+        A 201 carrying a user id.
+    """
+    body = json.loads(request.content)
+    return httpx.Response(201, json={"user_id": "u-1", "email": body["email"]})
+
+
+async def test_qa_provisioner_reads_stored_accounts_from_each_store_and_redacts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Environment and Secrets Manager accounts resolve, with every password registered."""
+    stored = json.dumps({"login": "alice@example.test", "password": QA_PASSWORD})
+    monkeypatch.setenv("QA_BOB", json.dumps({"login": "bob", "password": "bob-secret-9"}))
+    redactor = Redactor()
+    aws = AwsClients(secrets=FakeSecretsManager({"staging/qa-alice": stored}), kms=FakeKms())
+    accounts = [
+        QaAccount("alice", SecretRef(SecretStore.AWS_SECRETS_MANAGER, "staging/qa-alice")),
+        QaAccount("bob", SecretRef(SecretStore.ENVIRONMENT, "QA_BOB")),
+    ]
+    async with httpx.AsyncClient() as http:
+        provisioner = qa_provisioner(aws=aws, register=redactor.add, http=http, run_id="s-1")
+        async with provisioned_accounts(provisioner, accounts) as credentials:
+            assert credentials["alice"].login == "alice@example.test"
+            assert credentials["bob"].login == "bob"
+    masked = redact_text(f"typed {QA_PASSWORD} and bob-secret-9", redactor)
+    assert QA_PASSWORD not in masked
+    assert "bob-secret-9" not in masked
+
+
+async def test_qa_provisioner_refuses_ephemeral_accounts_without_an_e2e_route() -> None:
+    """With no e2e user route configured, an ephemeral account cannot be provisioned."""
+    aws = AwsClients(secrets=FakeSecretsManager(), kms=FakeKms())
+    async with httpx.AsyncClient() as http:
+        provisioner = qa_provisioner(aws=aws, register=Redactor().add, http=http, run_id="s-1")
+        with pytest.raises(ProvisioningError, match="ephemeral"):
+            async with provisioned_accounts(provisioner, [ephemeral_account("carol")]):
+                pass
+
+
+async def test_qa_provisioner_creates_and_deletes_an_ephemeral_e2e_user() -> None:
+    """An ephemeral account becomes an e2e user signed by KMS, deleted when the session ends."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    kms = FakeKms({QA_KEY: key})
+    aws = AwsClients(secrets=FakeSecretsManager(), kms=kms)
+    with respx.mock(base_url=QA_API) as api:
+        created = api.post("/api/auth/e2e/users").mock(side_effect=_qa_created)
+        deleted = api.delete("/api/auth/e2e/users/u-1").respond(200, json={"deleted": True})
+        async with httpx.AsyncClient() as http:
+            provisioner = qa_provisioner(
+                aws=aws, register=Redactor().add, http=http, run_id="s-1", e2e=QA_E2E
+            )
+            async with provisioned_accounts(provisioner, [ephemeral_account("carol")]) as made:
+                assert "s-1" in made["carol"].login
+                assert not deleted.called
+    assert created.call_count == 1
+    assert deleted.call_count == 1
+    assert QA_KEY in kms.signed
+
+
+def test_aws_clients_build_without_calling_aws() -> None:
+    """Building the clients needs only a region; nothing is called until first use."""
+    clients = aws_clients("us-east-1")
+    assert callable(clients.kms.sign)
+    assert callable(clients.secrets.get_secret_value)
