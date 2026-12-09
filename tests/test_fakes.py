@@ -1,10 +1,13 @@
 """Tests that the fakes satisfy the core Protocols and model their contracts."""
 
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from omnissiah.core import (
     ActivityKind,
@@ -31,6 +34,7 @@ from omnissiah.core import (
     PullRequestState,
     RateLimit,
     RateLimitStatus,
+    Reservation,
     Runtime,
     RuntimeConfig,
     Secret,
@@ -241,6 +245,82 @@ async def test_budget_settles_each_reservation_once() -> None:
     await budget.settle(reservation, 20)
     await budget.settle(reservation, 20)
     assert await budget.remaining_micro_usd() == 80
+
+
+CAPS = st.integers(min_value=0, max_value=1_000_000)
+CLAIMS = st.lists(
+    st.tuples(st.integers(min_value=0, max_value=400_000), st.integers(min_value=0, max_value=100)),
+    max_size=12,
+)
+
+
+async def _claim_concurrently(
+    budget: InMemoryBudget, claims: list[tuple[int, int]]
+) -> list[tuple[int, int, Reservation | None]]:
+    """Reserve every claim at once, then settle each granted one twice at once.
+
+    Args:
+        budget: The budget.
+        claims: Each claim's amount and the percentage of it actually spent.
+
+    Returns:
+        Each claim's amount, spent amount and reservation, or None where refused.
+    """
+    reservations = await asyncio.gather(
+        *(budget.reserve(AgentId(f"a{index}"), amount) for index, (amount, _) in enumerate(claims))
+    )
+    spent = [amount * percent // 100 for amount, percent in claims]
+    granted = [
+        (reservation, cost)
+        for reservation, cost in zip(reservations, spent, strict=True)
+        if reservation is not None
+    ]
+    await asyncio.gather(
+        *(budget.settle(reservation, cost) for reservation, cost in granted for _ in range(2))
+    )
+    return [
+        (amount, cost, reservation)
+        for (amount, _), cost, reservation in zip(claims, spent, reservations, strict=True)
+    ]
+
+
+@given(CAPS, CLAIMS)
+def test_concurrent_reservations_are_all_or_nothing_and_never_overspend(
+    cap: int, claims: list[tuple[int, int]]
+) -> None:
+    """Concurrent claims are held whole or refused, and never commit past the cap."""
+    budget = InMemoryBudget(cap)
+
+    async def reserve_all() -> list[Reservation | None]:
+        """Reserve every claim at once.
+
+        Returns:
+            Each claim's reservation, or None where refused.
+        """
+        return await asyncio.gather(
+            *(budget.reserve(AgentId(f"a{i}"), amount) for i, (amount, _) in enumerate(claims))
+        )
+
+    reservations = asyncio.run(reserve_all())
+    held = 0
+    for (amount, _), reservation in zip(claims, reservations, strict=True):
+        if reservation is not None:
+            assert reservation.micro_usd == amount
+            held += amount
+    assert held <= cap
+    assert asyncio.run(budget.remaining_micro_usd()) == cap - held
+
+
+@given(CAPS, CLAIMS)
+def test_settling_twice_leaves_exactly_what_was_spent(
+    cap: int, claims: list[tuple[int, int]]
+) -> None:
+    """After settling every reservation twice, the budget has spent the sum of the actual costs."""
+    budget = InMemoryBudget(cap)
+    outcomes = asyncio.run(_claim_concurrently(budget, claims))
+    spent = sum(cost for _, cost, reservation in outcomes if reservation is not None)
+    assert spent <= cap
+    assert asyncio.run(budget.remaining_micro_usd()) == cap - spent
 
 
 async def test_runtime_resolves_auth_every_turn() -> None:

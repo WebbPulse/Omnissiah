@@ -9,12 +9,22 @@ release with `retry_at`, and `not_before`.
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import anyio
 import pytest
+from hypothesis import settings
+from hypothesis import strategies as st
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    precondition,
+    rule,
+    run_state_machine_as_test,
+)
 
 from omnissiah.core import AgentId, Event, Lease, LeaseLostError, Wake, WakeReason
 from tests.fakes import ManualClock
@@ -28,6 +38,9 @@ if TYPE_CHECKING:
 
 TTL = timedelta(minutes=5)
 SECOND = timedelta(seconds=1)
+AGENTS = ("a", "b", "c")
+HOLDERS = ("w1", "w2")
+STEPS = (timedelta(seconds=61), timedelta(minutes=7))
 
 
 def wake(
@@ -94,6 +107,135 @@ async def must_claim(queue: LockQueue, holder: str = "w1") -> Lease:
     lease = await queue.claim(holder, TTL)
     assert lease is not None
     return lease
+
+
+def lock_queue_machine(factory: QueueFactory) -> type[RuleBasedStateMachine]:
+    """Build a state machine that drives a fresh queue against a model of its pending events.
+
+    The model tracks, per agent, the events no lease holds and the live lease, if any. Clock
+    steps never land exactly on a lease's expiry, so the model needs no boundary rule.
+
+    Args:
+        factory: Makes an empty queue on a given clock.
+
+    Returns:
+        The state machine class.
+    """
+
+    class LockQueueMachine(RuleBasedStateMachine):
+        """Random enqueues, claims, renewals, completions, releases and clock steps."""
+
+        def __init__(self) -> None:
+            """Open a fresh queue with an empty model."""
+            super().__init__()
+            self.runner = asyncio.Runner()
+            self.clock = ManualClock()
+            self.queue = factory(self.clock)
+            self.event_ids = itertools.count()
+            self.pending: dict[str, set[str]] = {agent: set() for agent in AGENTS}
+            self.live: dict[str, Lease] = {}
+            self.ended: list[Lease] = []
+
+        def teardown(self) -> None:
+            """Close the event loop."""
+            self.runner.close()
+
+        @rule(agent=st.sampled_from(AGENTS))
+        def enqueue(self, agent: str) -> None:
+            """Enqueue a one-event wake with a never-seen event ID.
+
+            Args:
+                agent: The agent to wake.
+            """
+            event_id = f"e{next(self.event_ids)}"
+            self.runner.run(self.queue.enqueue(wake(self.clock, agent, event_id)))
+            self.pending[agent].add(event_id)
+
+        @rule(holder=st.sampled_from(HOLDERS))
+        def claim(self, holder: str) -> None:
+            """Claim, and check the lease holds exactly the agent's unheld events.
+
+            Args:
+                holder: Who is claiming.
+            """
+            lease = self.runner.run(self.queue.claim(holder, TTL))
+            claimable = {agent for agent, events in self.pending.items() if events} - set(self.live)
+            if lease is None:
+                assert not claimable
+                return
+            assert lease.agent_id in claimable
+            assert set(ids(lease)) == self.pending[lease.agent_id]
+            self.pending[lease.agent_id] = set()
+            self.live[lease.agent_id] = lease
+
+        @precondition(lambda self: bool(self.live))
+        @rule(data=st.data())
+        def renew(self, data: st.DataObject) -> None:
+            """Renew a live lease, which stays the agent's only lease.
+
+            Args:
+                data: Draws which lease to renew.
+            """
+            agent = data.draw(st.sampled_from(sorted(self.live)))
+            renewed = self.runner.run(self.queue.renew(self.live[agent], TTL))
+            assert renewed.agent_id == agent
+            assert renewed.expires_at == self.clock() + TTL
+            self.live[agent] = renewed
+
+        @precondition(lambda self: bool(self.live))
+        @rule(data=st.data())
+        def complete(self, data: st.DataObject) -> None:
+            """Complete a live lease, which handles its events.
+
+            Args:
+                data: Draws which lease to complete.
+            """
+            lease = self.live.pop(data.draw(st.sampled_from(sorted(self.live))))
+            self.runner.run(self.queue.complete(lease))
+            self.ended.append(lease)
+
+        @precondition(lambda self: bool(self.live))
+        @rule(data=st.data())
+        def release(self, data: st.DataObject) -> None:
+            """Release a live lease, which returns its events to the queue.
+
+            Args:
+                data: Draws which lease to release.
+            """
+            lease = self.live.pop(data.draw(st.sampled_from(sorted(self.live))))
+            self.runner.run(self.queue.release(lease))
+            self.pending[lease.agent_id] |= set(ids(lease))
+            self.ended.append(lease)
+
+        @rule(step=st.sampled_from(STEPS))
+        def advance(self, step: timedelta) -> None:
+            """Move the clock, expiring leases past their time, whose events go back.
+
+            Args:
+                step: How far to move the clock.
+            """
+            self.clock.advance(step)
+            for agent, lease in list(self.live.items()):
+                if self.clock() >= lease.expires_at:
+                    del self.live[agent]
+                    self.pending[agent] |= set(ids(lease))
+                    self.ended.append(lease)
+
+        @precondition(lambda self: bool(self.ended))
+        @rule(data=st.data())
+        def stale_holder_is_fenced(self, data: st.DataObject) -> None:
+            """An ended or expired lease can be neither renewed nor completed.
+
+            Args:
+                data: Draws which ended lease to try.
+            """
+            lease = data.draw(st.sampled_from(self.ended))
+            with pytest.raises(LeaseLostError):
+                self.runner.run(self.queue.renew(lease, TTL))
+            with pytest.raises(LeaseLostError):
+                self.runner.run(self.queue.complete(lease))
+
+    return LockQueueMachine
 
 
 @pytest.mark.anyio
@@ -486,3 +628,10 @@ class LockQueueContract:
         await queue.complete(await must_claim(queue))
         await queue.enqueue(wake(clock, "a", "2"))
         assert ids(await must_claim(queue)) == ["2"]
+
+    def test_random_operations_keep_the_lease_invariants(self, queue_factory: QueueFactory) -> None:
+        """Any run keeps one live lease per agent, hands over on expiry and drops no event."""
+        run_state_machine_as_test(
+            lock_queue_machine(queue_factory),
+            settings=settings(max_examples=50, stateful_step_count=40, deadline=None),
+        )
