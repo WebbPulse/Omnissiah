@@ -18,10 +18,10 @@ Every agent whose scope holds the issue gets its own copy of the event.
 All poll state lives in the cursor the poll returns, an opaque versioned JSON string:
 the delta read's `synced_at`, each agent's scope, and for every tracked issue its key,
 the agents holding it and the newest comments seen. `CursorFile` keeps it on disk and
-`PollLoop` saves it only after the events are handed off, so a restart neither replays
-nor misses events. The first poll, or a poll after a scope changes or the API asks for
-a resync, reads the open issues in full; the first one treats the comments already on
-an issue as history rather than as events.
+the loop from `standupless_poll_loop` saves it only after the events are handed off, so
+a restart neither replays nor misses events. The first poll, or a poll after a scope
+changes or the API asks for a resync, reads the open issues in full; the first one
+treats the comments already on an issue as history rather than as events.
 
 The API key is resolved before every request and sent only in its header; it never
 reaches the cursor, a log line or an error message.
@@ -29,19 +29,18 @@ reaches the cursor, a log line or an error message.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
-import os
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self, cast
 from urllib.parse import quote
 
 import httpx
 
+from omnissiah.adapters.polling import PollLoop, Pushback
 from omnissiah.adapters.standupless._http import QueryValue, StanduplessRateLimitError
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
@@ -67,29 +66,23 @@ from omnissiah.core.models import (
     IssueKey,
     WakeReason,
 )
-from omnissiah.core.scheduling import coalesce, event_order
+from omnissiah.core.scheduling import event_order
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
-    from pathlib import Path
     from types import TracebackType
 
+    from omnissiah.adapters.polling import CursorFile, EventSink, PollSchedule, PollTiming
     from omnissiah.adapters.standupless.tracker import StanduplessConfig
-    from omnissiah.core.interfaces import CredentialProvider, EventSource, LockQueue
+    from omnissiah.core.interfaces import CredentialProvider, EventSource
     from omnissiah.core.models import Comment, Issue, Scope
 
 SIGNOFF_MARKER = "<!-- omnissiah:signoff-request -->"
 ADVICE_MARKER = "<!-- omnissiah:advice-request -->"
 SOURCE_PREFIX = "standupless:"
 CURSOR_VERSION = 1
-DEFAULT_POLL_INTERVAL = timedelta(seconds=60)
-DEFAULT_MIN_BACKOFF = timedelta(seconds=5)
-DEFAULT_MAX_BACKOFF = timedelta(minutes=5)
 
 type ScopeProvider = Callable[[], Awaitable[Mapping[AgentId, Scope]]]
-type EventSink = Callable[[Sequence[Event]], Awaitable[None]]
-type Clock = Callable[[], datetime]
-type Sleep = Callable[[float], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
@@ -739,242 +732,52 @@ def _text(value: object, what: str) -> str:
     return value
 
 
-class CursorFile:
-    """Keeps a poll cursor in one file, as local mode's only poll state.
-
-    The file is written to a temporary sibling and renamed over the old one, so a crash
-    leaves either the old cursor or the new one, never half of either. It is readable
-    by its owner alone.
-    """
-
-    def __init__(self, path: Path) -> None:
-        """Bind to a cursor file, which need not exist yet.
-
-        Args:
-            path: The file, such as `<data_dir>/standupless-<workspace>.cursor`.
-        """
-        self._path = path
-
-    def load(self) -> str | None:
-        """Read the stored cursor.
-
-        Returns:
-            The cursor, or None if none was ever saved.
-        """
-        try:
-            return self._path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-
-    def save(self, cursor: str | None) -> None:
-        """Store a cursor, replacing the old one.
-
-        Args:
-            cursor: The cursor, or None to forget it and start afresh next time.
-        """
-        if cursor is None:
-            self._path.unlink(missing_ok=True)
-            return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        staging = self._path.with_name(f"{self._path.name}.tmp")
-        descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(cursor)
-            handle.flush()
-            os.fsync(handle.fileno())
-        staging.replace(self._path)
-
-
-@dataclass(frozen=True, slots=True)
-class PollSchedule:
-    """How often to poll, and how to back off when the API pushes back.
-
-    Attributes:
-        interval: The wait between polls that found nothing more to read.
-        min_backoff: The wait after the first failed poll in a row.
-        max_backoff: The longest wait after failed polls, which double from
-            `min_backoff`. A `Retry-After` from the API is honored even past it.
-    """
-
-    interval: timedelta = DEFAULT_POLL_INTERVAL
-    min_backoff: timedelta = DEFAULT_MIN_BACKOFF
-    max_backoff: timedelta = DEFAULT_MAX_BACKOFF
-
-    def __post_init__(self) -> None:
-        """Validate the schedule.
-
-        Raises:
-            ValueError: If a wait is not positive, or `min_backoff` exceeds `max_backoff`.
-        """
-        if min(self.interval, self.min_backoff, self.max_backoff) <= timedelta(0):
-            msg = "poll interval and backoffs must be positive"
-            raise ValueError(msg)
-        if self.min_backoff > self.max_backoff:
-            msg = "min_backoff must not exceed max_backoff"
-            raise ValueError(msg)
-
-    def backoff(self, failures: int) -> timedelta:
-        """Give the wait after a number of failed polls in a row.
-
-        Args:
-            failures: How many polls in a row have failed, at least one.
-
-        Returns:
-            `min_backoff` doubled for each failure after the first, capped at
-            `max_backoff`.
-        """
-        doublings = min(max(failures - 1, 0), 32)
-        return min(self.min_backoff * (2**doublings), self.max_backoff)
-
-
-def _system_clock() -> datetime:
-    """Read the system clock.
-
-    Returns:
-        The current time in UTC.
-    """
-    return datetime.now(UTC)
-
-
-@dataclass(frozen=True, slots=True)
-class PollTiming:
-    """The clock and sleep a poll loop uses, replaceable in tests.
-
-    Attributes:
-        clock: Returns the current time, for a `Retry-After` given as a date.
-        sleep: Waits a number of seconds.
-    """
-
-    clock: Clock = _system_clock
-    sleep: Sleep = asyncio.sleep
-
-
-class PollLoop:
-    """Drives an event source: polls it, hands its events off, then saves the cursor.
-
-    The cursor is saved only after the sink accepts the events, so delivery is at least
-    once across restarts. Rate limits, server errors and network failures back off
-    and retry; any other failure propagates.
-    """
-
-    def __init__(
-        self,
-        source: EventSource,
-        cursors: CursorFile,
-        sink: EventSink,
-        *,
-        schedule: PollSchedule | None = None,
-        timing: PollTiming | None = None,
-    ) -> None:
-        """Create a loop.
-
-        Args:
-            source: The event source to poll.
-            cursors: Where the cursor is kept between polls and restarts.
-            sink: Receives each poll's events, such as `lock_queue_sink`.
-            schedule: The poll interval and backoff, or None for the defaults.
-            timing: The clock and sleep to use, or None for the system's.
-        """
-        self._source = source
-        self._cursors = cursors
-        self._sink = sink
-        self._schedule = schedule or PollSchedule()
-        self._timing = timing or PollTiming()
-        self._failures = 0
-
-    async def poll_once(self) -> timedelta:
-        """Poll once and hand off what it found.
-
-        Returns:
-            How long to wait before the next poll: zero when the source has more, the
-            backoff after a failure, otherwise the poll interval.
-
-        Raises:
-            StanduplessAPIError: If the API refuses a request with a status that
-                retrying will not fix, such as 401.
-        """
-        try:
-            page = await self._source.poll(self._cursors.load())
-        except StanduplessRateLimitError as error:
-            return self._back_off(error.status_code, self._retry_hint(error))
-        except StanduplessAPIError as error:
-            if error.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
-                raise
-            return self._back_off(error.status_code, None)
-        except httpx.TransportError as error:
-            return self._back_off(type(error).__name__, None)
-        self._failures = 0
-        if page.events:
-            await self._sink(page.events)
-        self._cursors.save(page.cursor)
-        return timedelta(0) if page.has_more else self._schedule.interval
-
-    async def run(self) -> None:
-        """Poll until cancelled.
-
-        Raises:
-            StanduplessAPIError: If the API refuses a request with a status that
-                retrying will not fix.
-        """
-        while True:
-            delay = await self.poll_once()
-            await self._timing.sleep(delay.total_seconds())
-
-    def _retry_hint(self, error: StanduplessRateLimitError) -> timedelta | None:
-        """Read how long a rate limit asked the client to wait.
-
-        Args:
-            error: The rate limit.
-
-        Returns:
-            The wait, or None if the API gave none.
-        """
-        if error.retry_after is not None:
-            return error.retry_after
-        if error.retry_at is not None:
-            return max(error.retry_at - self._timing.clock(), timedelta(0))
-        return None
-
-    def _back_off(self, cause: int | str, hint: timedelta | None) -> timedelta:
-        """Count a failed poll and give the wait before the next.
-
-        Args:
-            cause: The status code or error type that failed the poll, for the log.
-            hint: The wait the API asked for, if any.
-
-        Returns:
-            The exponential backoff, or the API's wait if that is longer.
-        """
-        self._failures += 1
-        delay = self._schedule.backoff(self._failures)
-        if hint is not None:
-            delay = max(delay, hint)
-        logger.warning(
-            "Standupless poll failed (%s); retrying in %.0f s (failure %d in a row)",
-            cause,
-            delay.total_seconds(),
-            self._failures,
-        )
-        return delay
-
-
-def lock_queue_sink(queue: LockQueue) -> EventSink:
-    """Build a sink that batches events into wakes and enqueues them.
+def standupless_pushback(error: Exception) -> Pushback | None:
+    """Say which errors from a Standupless poll are worth retrying.
 
     Args:
-        queue: The queue to enqueue into.
+        error: The error the poll raised.
 
     Returns:
-        The sink.
+        Pushback carrying the API's `Retry-After` for a 429, plain pushback for a 5xx or
+        a network failure, or None for a refusal that retrying will not fix, such as 401.
     """
+    if isinstance(error, StanduplessRateLimitError):
+        return Pushback(
+            cause=str(error.status_code), retry_after=error.retry_after, retry_at=error.retry_at
+        )
+    if isinstance(error, StanduplessAPIError):
+        if error.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
+            return None
+        return Pushback(cause=str(error.status_code))
+    if isinstance(error, httpx.TransportError):
+        return Pushback(cause=type(error).__name__)
+    return None
 
-    async def enqueue(events: Sequence[Event]) -> None:
-        """Enqueue one wake for each agent the events are for.
 
-        Args:
-            events: The events.
-        """
-        for wake in coalesce(events):
-            await queue.enqueue(wake)
+def standupless_poll_loop(
+    source: EventSource,
+    cursors: CursorFile,
+    sink: EventSink,
+    *,
+    schedule: PollSchedule | None = None,
+    timing: PollTiming | None = None,
+) -> PollLoop:
+    """Build the poll loop for a Standupless poller.
 
-    return enqueue
+    Rate limits, server errors and network failures back off and retry; any other
+    failure propagates.
+
+    Args:
+        source: The event source to poll.
+        cursors: Where the cursor is kept between polls and restarts.
+        sink: Receives each poll's events, such as `lock_queue_sink`.
+        schedule: The poll interval and backoff, or None for the defaults.
+        timing: The clock and sleep to use, or None for the system's.
+
+    Returns:
+        The loop.
+    """
+    return PollLoop(
+        source, cursors, sink, classify=standupless_pushback, schedule=schedule, timing=timing
+    )

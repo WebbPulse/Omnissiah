@@ -14,6 +14,13 @@ import httpx
 import pytest
 import respx
 
+from omnissiah.adapters.polling import (
+    CursorFile,
+    PollLoop,
+    PollSchedule,
+    PollTiming,
+    lock_queue_sink,
+)
 from omnissiah.adapters.standupless import (
     StanduplessAPIError,
     StanduplessConfig,
@@ -21,12 +28,8 @@ from omnissiah.adapters.standupless import (
 from omnissiah.adapters.standupless.poller import (
     ADVICE_MARKER,
     SIGNOFF_MARKER,
-    CursorFile,
-    PollLoop,
-    PollSchedule,
-    PollTiming,
     StanduplessPoller,
-    lock_queue_sink,
+    standupless_poll_loop,
 )
 from omnissiah.core import (
     Actor,
@@ -663,7 +666,7 @@ def loop_for(
     Returns:
         The loop.
     """
-    return PollLoop(
+    return standupless_poll_loop(
         poller,
         cursors,
         recorder.sink,
@@ -674,6 +677,19 @@ def loop_for(
         ),
         timing=PollTiming(clock=clock or ManualClock(), sleep=recorder.sleep),
     )
+
+
+async def wait_after(loop: PollLoop) -> timedelta:
+    """Poll once and give the wait the loop chose before the next poll.
+
+    Args:
+        loop: The loop.
+
+    Returns:
+        The wait.
+    """
+    await loop.poll_once()
+    return loop.interval
 
 
 @pytest.mark.usefixtures("api")
@@ -745,7 +761,7 @@ async def test_the_loop_backs_off_on_rate_limits_and_server_errors(
         httpx.Response(502),
     ]
 
-    waits = [await loop.poll_once() for _ in range(6)]
+    waits = [await wait_after(loop) for _ in range(6)]
 
     assert waits == [
         timedelta(seconds=120),
@@ -758,10 +774,10 @@ async def test_the_loop_backs_off_on_rate_limits_and_server_errors(
     assert cursors.load() is None
     assert recorder.batches == []
     issues.side_effect = workspace.serve_issues
-    assert await loop.poll_once() == timedelta(minutes=1)
+    assert await wait_after(loop) == timedelta(minutes=1)
     assert cursors.load() is not None
     issues.side_effect = [httpx.Response(429)]
-    assert await loop.poll_once() == timedelta(seconds=5)
+    assert await wait_after(loop) == timedelta(seconds=5)
     assert "429" in caplog.text
     assert TOKEN not in caplog.text
 

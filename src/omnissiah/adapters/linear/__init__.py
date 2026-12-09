@@ -17,17 +17,16 @@ from omnissiah.adapters.linear.normalize import (
 )
 from omnissiah.adapters.linear.parse import LinearResponseError
 from omnissiah.adapters.linear.poller import (
-    FileCursorStore,
     LinearCursorError,
     LinearEventSource,
-    PollLoop,
+    linear_poll_loop,
+    linear_pushback,
 )
 from omnissiah.adapters.linear.tracker import LinearTracker
 
 __all__ = [
     "LINEAR_API_URL",
     "LINEAR_SOURCE",
-    "FileCursorStore",
     "LinearChange",
     "LinearClient",
     "LinearCursorError",
@@ -40,6 +39,7 @@ __all__ = [
     "LinearSessionCreated",
     "LinearTokenKind",
     "LinearTracker",
-    "PollLoop",
+    "linear_poll_loop",
+    "linear_pushback",
     "normalize",
 ]

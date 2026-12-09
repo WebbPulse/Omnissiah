@@ -51,6 +51,7 @@ from omnissiah.adapters.github.normalize import (
     issue_comment_change,
     review_change,
 )
+from omnissiah.adapters.polling import exponential_backoff
 from omnissiah.core.models import EventPage
 from omnissiah.core.registry import sme_id
 
@@ -614,8 +615,10 @@ class GitHubPoller:
     def _back_off(self) -> None:
         """Wait exponentially longer after each failure in a row, up to the policy's cap."""
         self._failures += 1
-        delay = self._policy.base_backoff * 2 ** (self._failures - 1)
-        self._resume_at = self._clock() + min(delay, self._policy.max_backoff)
+        delay = exponential_backoff(
+            self._failures, base=self._policy.base_backoff, cap=self._policy.max_backoff
+        )
+        self._resume_at = self._clock() + delay
 
     def _limit_ends(self, response: httpx.Response) -> datetime:
         """Work out when a rate limited request may be retried.
