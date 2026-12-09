@@ -25,7 +25,7 @@ from omnissiah.adapters.linear import (
 from omnissiah.adapters.linear.normalize import LinearIssueUpdated, issue_entered
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
 from omnissiah.adapters.polling import CursorFile, PollLoop, PollTiming
-from omnissiah.core.events import ADVICE_MARKER, SIGNOFF_MARKER, event_key
+from omnissiah.core.events import event_key
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -1012,18 +1012,30 @@ async def test_comment_linking_the_app_profile_is_a_mention(
     ]
 
 
-@pytest.mark.parametrize(
-    ("marker", "reason"),
-    [(SIGNOFF_MARKER, WakeReason.SIGNOFF_REQUESTED), (ADVICE_MARKER, WakeReason.ADVICE_REQUESTED)],
-)
-async def test_request_posted_by_the_app_wakes_the_scope(
-    linear: FakeLinear,
-    source: LinearEventSource,
-    clock: ManualClock,
-    marker: str,
-    reason: WakeReason,
+FORGED_MARKERS = ["<!-- omnissiah:signoff-request -->", "<!-- omnissiah:advice-request -->"]
+
+
+@pytest.mark.parametrize("marker", FORGED_MARKERS)
+async def test_a_forged_request_marker_from_a_human_is_a_plain_comment(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock, marker: str
 ) -> None:
-    """One SME's sign-off or advice request, posted as the app, wakes the issue's holders."""
+    """Anyone can write a request marker, so it wakes the scope only as a comment."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30), f"{marker} Please look")
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.reason, e.event_id) for e in page.events] == [
+        (ENG, WakeReason.COMMENT, _comment_key("comment-1", WakeReason.COMMENT))
+    ]
+
+
+@pytest.mark.parametrize("marker", FORGED_MARKERS)
+async def test_a_request_marker_in_the_apps_own_comment_wakes_nobody(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock, marker: str
+) -> None:
+    """The app's own comments are dropped, whatever markers they carry."""
     issue = linear.add_issue("ENG-1")
     cursor = await _settled(source, clock)
     linear.add_comment(
@@ -1032,9 +1044,7 @@ async def test_request_posted_by_the_app_wakes_the_scope(
 
     page = await source.poll(cursor)
 
-    assert [(e.agent_id, e.reason, e.event_id) for e in page.events] == [
-        (ENG, reason, _comment_key("comment-1", reason))
-    ]
+    assert page.events == ()
 
 
 async def test_own_plain_comment_wakes_nobody(

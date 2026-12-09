@@ -8,9 +8,9 @@ identifiers alone, so a later webhook path produces the same keys:
 - `issue_entered_scope` when an open issue newly falls inside an agent's scope: it was
   created there, moved there by a team, project or label change, or reopened. Keyed by
   issue key, agent ID and the issue's `updated_at`.
-- `signoff_requested`, `advice_requested`, `mention` or `comment` for a new comment, as
-  `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
-  own comments are dropped, except requests, which one SME posts for another.
+- `mention` or `comment` for a new comment, as `omnissiah.core.events.comment_reason`
+  classifies it, keyed by comment ID. Omnissiah's own comments are dropped. Sign-off and
+  advice requests never come from comment text; the SME tools deliver them as events.
 
 Every agent whose scope holds the issue gets its own copy of the event.
 
@@ -385,7 +385,7 @@ def _comment_events(
         me: The actor Omnissiah acts as.
 
     Returns:
-        The change, or None for Omnissiah's own comment that is not a request.
+        The change, or None for Omnissiah's own comment.
     """
     comment, row = found
     reason = comment_reason(comment, strings(row, "mentions"), me)
