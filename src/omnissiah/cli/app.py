@@ -54,14 +54,31 @@ STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and l
 WAKE_HELP = "Queue a manual wake for an SME."
 ATTACH_HELP = "Print how to resume an SME's latest session in an interactive Claude Code."
 LOGS_HELP = "Show the structured log, optionally for one SME, optionally following it."
-PAUSE_HELP = "Pause an SME, or all of them, so they take no turns. Wakes stay queued."
+RUNBOOK = "the Standupless document 'Omnissiah oncall runbooks' (01M9CVEE2BTJJPTCMA7628WXTM)"
+PAUSE_HELP = (
+    "Pause an SME, or all of them, so they take no new turns. Wakes stay queued and replay "
+    "on resume. A turn already running finishes; to stop it now, use `kill-switch on`. "
+    f"Runbooks: {RUNBOOK}."
+)
 RESUME_HELP = "Resume a paused SME, or all of them."
+KILL_SWITCH_HELP = (
+    f"The global kill switch: stop every SME at once and cancel running turns. Runbooks: {RUNBOOK}."
+)
+KILL_ON_HELP = (
+    "Engage the kill switch. Running supervisors claim nothing more and cancel running "
+    "turns within seconds, releasing their wakes. It survives restarts until `off`."
+)
+KILL_OFF_HELP = "Release the kill switch. Queued and cancelled wakes run again."
+KILL_STATUS_HELP = "Show whether the kill switch is engaged, since when and why."
 AUTONOMY_HELP = (
     "Override a manifest scope's autonomy (shadow, observe, propose or act) from its "
     "SME's next turn, or `manifest` to clear the override."
 )
 MANIFEST_LEVEL = "manifest"
 FOLLOW_INTERVAL_SECONDS = 1.0
+
+kill_switch_app = typer.Typer(no_args_is_help=True)
+app.add_typer(kill_switch_app, name="kill-switch", help=KILL_SWITCH_HELP)
 
 
 def _fail(message: str) -> None:
@@ -153,12 +170,16 @@ def status(config: ConfigOption = None) -> None:
     try:
         with _stores(loaded) as (store, queue):
             rows = asyncio.run(control.status_rows(store, queue, manifest, levels, traffic))
+            killed = asyncio.run(store.kill_switch())
     finally:
         traffic.close()
+    now = datetime.now(UTC)
+    if killed is not None:
+        typer.echo(control.kill_switch_line(killed, now))
     if not rows:
         typer.echo("No SMEs yet: `omnissiah up` creates them from the manifest.")
         return
-    for line in control.format_rows(rows, datetime.now(UTC)):
+    for line in control.format_rows(rows, now):
         typer.echo(line)
     if any(row.overridden for row in rows):
         typer.echo("* autonomy overridden with `omnissiah autonomy`")
@@ -339,6 +360,63 @@ def autonomy(
         return
     source = "its manifest level" if override is None else "an override"
     typer.echo(f"{scope} runs at {now.value} ({source}) from its SME's next turn.")
+
+
+@kill_switch_app.command("on", help=KILL_ON_HELP)
+def kill_switch_on(
+    reason: Annotated[
+        str, typer.Option("--reason", "-m", help="Why, for the log and `status`.")
+    ] = "",
+    config: ConfigOption = None,
+) -> None:
+    """Engage the global kill switch.
+
+    Args:
+        reason: Why.
+        config: The config file, if not the default.
+    """
+    store = SqliteRegistryStore(_load(config).data_dir)
+    try:
+        before = asyncio.run(store.kill_switch())
+        state = asyncio.run(store.engage_kill_switch(reason, datetime.now(UTC)))
+    finally:
+        store.close()
+    if before is not None:
+        typer.echo("The kill switch was already on.")
+    typer.echo(control.kill_switch_line(state, datetime.now(UTC)))
+
+
+@kill_switch_app.command("off", help=KILL_OFF_HELP)
+def kill_switch_off(config: ConfigOption = None) -> None:
+    """Release the global kill switch.
+
+    Args:
+        config: The config file, if not the default.
+    """
+    store = SqliteRegistryStore(_load(config).data_dir)
+    try:
+        released = asyncio.run(store.release_kill_switch())
+    finally:
+        store.close()
+    if released is None:
+        typer.echo("Nothing to change: the kill switch is already off.")
+        return
+    typer.echo("Released the kill switch. Queued wakes run again; paused SMEs stay paused.")
+
+
+@kill_switch_app.command("status", help=KILL_STATUS_HELP)
+def kill_switch_status(config: ConfigOption = None) -> None:
+    """Print the global kill switch's state.
+
+    Args:
+        config: The config file, if not the default.
+    """
+    store = SqliteRegistryStore(_load(config).data_dir)
+    try:
+        state = asyncio.run(store.kill_switch())
+    finally:
+        store.close()
+    typer.echo(control.kill_switch_line(state, datetime.now(UTC)))
 
 
 def _manifest(config: LocalConfig) -> Manifest:

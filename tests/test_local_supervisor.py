@@ -45,6 +45,7 @@ from omnissiah.local.supervisor import (
 )
 from tests.fakes import (
     EPOCH,
+    InMemoryKillSwitch,
     InMemoryLockQueue,
     InMemoryRegistryStore,
     InMemorySessionStore,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from omnissiah.core import Lease, LockQueue, OpenWork, SessionRef
+    from omnissiah.core.registry import KillSwitchState
     from omnissiah.local.supervisor import CappedHook
 
 pytestmark = pytest.mark.anyio
@@ -73,6 +75,7 @@ CONFIG = SupervisorConfig(
     unavailable_retry=timedelta(minutes=15),
     auth_retry=timedelta(minutes=10),
     rate_limit_jitter=timedelta(seconds=7),
+    kill_switch_interval=timedelta(seconds=2),
     holder="test",
 )
 
@@ -390,13 +393,14 @@ class Harness:
         await self.task
 
 
-def harness(
+def harness(  # noqa: PLR0913
     *agents: AgentId,
     runtime: GatedRuntime | None = None,
     pollers: tuple[CountingPoller, ...] = (),
     config: SupervisorConfig = CONFIG,
     open_work: OpenWork | None = None,
     on_capped: CappedHook | None = None,
+    kill_switch: InMemoryKillSwitch | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -407,6 +411,7 @@ def harness(
         config: The supervisor configuration.
         open_work: The open-work check, if any.
         on_capped: Records a capped turn, if anything should.
+        kill_switch: The kill switch, or None to run without one.
 
     Returns:
         The harness.
@@ -428,6 +433,7 @@ def harness(
         config=config,
         open_work=open_work,
         on_capped=on_capped,
+        kill_switch=kill_switch,
         clock=clock,
         sleep=time.sleep,
     )
@@ -843,6 +849,112 @@ async def test_a_paused_sme_is_released_without_running() -> None:
     await h.shutdown()
 
 
+async def test_an_engaged_kill_switch_claims_nothing_until_released() -> None:
+    """A supervisor that starts with the switch engaged claims nothing, but keeps polling."""
+    switch = InMemoryKillSwitch()
+    await switch.engage_kill_switch("incident", EPOCH)
+    poller = CountingPoller(interval=timedelta(seconds=10), wake=wake(ALPHA))
+    h = harness(ALPHA, pollers=(poller,), kill_switch=switch)
+    poller.queue = h.queue
+    await h.start()
+    await h.time.advance(timedelta(minutes=5))
+    assert h.runtime.started == []
+    assert poller.polls > 1
+    assert ALPHA in h.queue.pending
+    assert h.supervisor.killed == switch.state
+    await switch.release_kill_switch()
+    await h.time.advance(CONFIG.kill_switch_interval)
+    assert h.runtime.started == [ALPHA]
+    assert h.supervisor.killed is None
+    await h.shutdown()
+
+
+async def test_engaging_the_kill_switch_cancels_running_turns_and_requeues_them(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Running turns are cancelled within the switch's interval and replay on release."""
+    switch = InMemoryKillSwitch()
+    h = harness(ALPHA, BETA, runtime=GatedRuntime(gated=True), kill_switch=switch)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.queue.enqueue(wake(BETA))
+    await h.start()
+    assert h.runtime.started == [ALPHA, BETA]
+    caplog.set_level(logging.WARNING, logger=supervisor_module.__name__)
+    await switch.engage_kill_switch("runaway", h.clock.now)
+    await h.time.advance(CONFIG.kill_switch_interval)
+    assert sorted(h.runtime.cancelled) == [ALPHA, BETA]
+    assert not h.queue.leases
+    assert h.queue.pending[ALPHA].not_before <= h.clock.now
+    assert h.registry.smes[ALPHA].status is SmeStatus.DORMANT
+    assert "kill switch engaged" in caplog.text
+    await h.time.advance(timedelta(minutes=5))
+    assert h.runtime.started == [ALPHA, BETA]
+    await switch.release_kill_switch()
+    await h.time.advance(CONFIG.kill_switch_interval)
+    assert h.runtime.started == [ALPHA, BETA, ALPHA, BETA]
+    h.runtime.open(ALPHA)
+    h.runtime.open(BETA)
+    await settle()
+    assert not h.queue.leases
+    assert not h.queue.pending
+    await h.shutdown()
+
+
+async def test_the_kill_switch_does_not_touch_an_sme_pause() -> None:
+    """Releasing the switch leaves an operator-paused SME paused."""
+    switch = InMemoryKillSwitch()
+    await switch.engage_kill_switch("incident", EPOCH)
+    h = harness(ALPHA, kill_switch=switch)
+    h.registry.smes[ALPHA] = sme(ALPHA, SmeStatus.PAUSED)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    await switch.release_kill_switch()
+    await h.time.advance(CONFIG.kill_switch_interval)
+    assert h.runtime.started == []
+    assert h.registry.smes[ALPHA].status is SmeStatus.PAUSED
+    await h.shutdown()
+
+
+class BrokenKillSwitch(InMemoryKillSwitch):
+    """A kill switch whose reads can be made to fail."""
+
+    def __init__(self) -> None:
+        """Start released and readable."""
+        super().__init__()
+        self.broken = False
+
+    async def kill_switch(self) -> KillSwitchState | None:
+        """Read the switch, or fail if broken.
+
+        Returns:
+            The state if it is engaged, or None.
+
+        Raises:
+            OSError: If broken.
+        """
+        if self.broken:
+            msg = "database is locked"
+            raise OSError(msg)
+        return await super().kill_switch()
+
+
+async def test_a_failed_kill_switch_read_keeps_the_last_state() -> None:
+    """A read that fails is logged and the switch stays as last read."""
+    switch = BrokenKillSwitch()
+    await switch.engage_kill_switch("incident", EPOCH)
+    h = harness(ALPHA, kill_switch=switch)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    switch.broken = True
+    await switch.release_kill_switch()
+    await h.time.advance(CONFIG.kill_switch_interval * 3)
+    assert h.runtime.started == []
+    switch.broken = False
+    await h.time.advance(CONFIG.kill_switch_interval)
+    assert h.runtime.started == [ALPHA]
+    await h.shutdown()
+
+
 async def test_a_lease_lost_at_the_end_of_a_turn_is_logged_not_raised() -> None:
     """Completing or releasing a lost lease does not crash the supervisor."""
     runtime = GatedRuntime(outcomes={BETA: TurnResult(BETA, TurnOutcome.FAILED, None, 0)})
@@ -963,6 +1075,7 @@ def test_has_no_cloud_dependency() -> None:
         ({"renew_interval": timedelta(minutes=10)}, "renew_interval must be shorter"),
         ({"max_failed_attempts": 0}, "max_failed_attempts"),
         ({"max_failure_retry": timedelta(minutes=1)}, "max_failure_retry"),
+        ({"kill_switch_interval": timedelta(0)}, "kill_switch_interval must be positive"),
     ],
 )
 def test_rejects_an_invalid_config(changes: dict[str, object], message: str) -> None:

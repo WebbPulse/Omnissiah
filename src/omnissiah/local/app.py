@@ -980,6 +980,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         config=inputs.supervisor_config,
         open_work=tracker_open_work(tracker, store),
         on_capped=shaper.note_capped,
+        kill_switch=store,
     )
 
 

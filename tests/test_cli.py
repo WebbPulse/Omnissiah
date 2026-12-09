@@ -189,3 +189,38 @@ def test_status_explains_unlisted_pauses(tmp_path: Path) -> None:
     assert code == 0
     assert "paused (unlisted)" in output
     assert "omnissiah resume" in output
+
+
+def test_kill_switch_on_status_off(tmp_path: Path) -> None:
+    """`kill-switch on` engages it durably, `status` shows it, and `off` releases it."""
+    config = str(_setup(tmp_path))
+    assert _invoke("kill-switch", "status", "-c", config) == (0, "kill switch: off\n")
+    code, output = _invoke("kill-switch", "on", "-m", "runaway SME", "-c", config)
+    assert code == 0
+    assert "KILL SWITCH ON" in output
+    assert "runaway SME" in output
+    code, output = _invoke("kill-switch", "on", "-c", config)
+    assert code == 0
+    assert "already on" in output
+    assert "runaway SME" in output
+    code, output = _invoke("status", "-c", config)
+    assert code == 0
+    assert output.startswith("KILL SWITCH ON")
+    assert CORE in output
+    store = SqliteRegistryStore(tmp_path / "data")
+    state = asyncio.run(store.kill_switch())
+    store.close()
+    assert state is not None
+    assert state.reason == "runaway SME"
+    code, output = _invoke("kill-switch", "off", "-c", config)
+    assert code == 0
+    assert "Released" in output
+    assert "already off" in _invoke("kill-switch", "off", "-c", config)[1]
+    assert "KILL SWITCH" not in _invoke("status", "-c", config)[1]
+
+
+def test_help_points_at_the_runbooks() -> None:
+    """The kill switch and pause help name the oncall runbooks."""
+    for command in ("kill-switch", "pause"):
+        output = _invoke(command, "--help")[1]
+        assert "Omnissiah oncall runbooks" in " ".join(output.replace("│", " ").split())

@@ -16,7 +16,14 @@ from omnissiah.core.manifest import (
     parse_manifest,
 )
 from omnissiah.core.models import AgentId, SessionRef, Wake, WakeReason
-from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import (
+    ChangeKind,
+    KillSwitchState,
+    PauseOrigin,
+    Sme,
+    SmeChange,
+    SmeStatus,
+)
 from omnissiah.core.traffic import TrafficState
 from omnissiah.local import control
 from omnissiah.local.app import local_workdir
@@ -291,3 +298,12 @@ async def test_format_rows_names_why_an_sme_is_paused(
     resumed = control.format_rows(await control.status_rows(registry, queue, manifest, {}), NOW)
     assert any(WEB in line and "dormant" in line for line in resumed)
     registry.close()
+
+
+def test_kill_switch_line_names_when_and_why() -> None:
+    """An engaged switch shows how long ago and why; a released one shows off."""
+    state = KillSwitchState(engaged_at=NOW - timedelta(minutes=3), reason="runaway")
+    line = control.kill_switch_line(state, NOW)
+    assert line.startswith("KILL SWITCH ON since 3m ago: runaway.")
+    assert "no reason given" in control.kill_switch_line(KillSwitchState(NOW, ""), NOW)
+    assert control.kill_switch_line(None, NOW) == "kill switch: off"

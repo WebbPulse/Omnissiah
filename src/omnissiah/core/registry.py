@@ -17,6 +17,9 @@ moves an SME between dormant, running and paused, through `set_status`. A pause 
 its origin: a sync owns a manifest pause, which it sets when an SME is created, revived or
 dropped from the manifest and lifts when the manifest names it again; it never touches a
 pause or resume an operator set.
+
+The global kill switch, `KillSwitchState`, sits above every SME's own pause: while it is
+engaged no SME runs, whatever its status.
 """
 
 from __future__ import annotations
@@ -113,6 +116,24 @@ class PauseOrigin(StrEnum):
 
     MANIFEST = "manifest"
     OPERATOR = "operator"
+
+
+@dataclass(frozen=True, slots=True)
+class KillSwitchState:
+    """The global kill switch, while it is engaged.
+
+    An engaged switch stops every SME at once: no wake is claimed, and turns already
+    running are cancelled with their wakes released, so they replay once it is released.
+    Pollers keep queueing wakes meanwhile. It outlives a restart, unlike a usage-limit
+    pause, and it is separate from every SME's own pause, which it neither sets nor lifts.
+
+    Attributes:
+        engaged_at: When it was engaged. Timezone-aware.
+        reason: Why, as the operator gave it.
+    """
+
+    engaged_at: datetime
+    reason: str
 
 
 class SmeStatus(StrEnum):
