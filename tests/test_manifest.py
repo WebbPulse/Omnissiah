@@ -400,3 +400,13 @@ def test_owners_are_scopes_of_the_manifest(manifest: Manifest, path: str) -> Non
     """Resolution only ever returns scopes that list the repository."""
     listing = {scope for scope in manifest.scopes if any(r.repo == REPO for r in scope.repos)}
     assert manifest.owners_of(REPO, path) <= listing
+
+
+def test_autonomy_defaults_to_comment_only_and_accepts_shadow() -> None:
+    """A scope that omits autonomy is comment-only, and shadow is a valid level."""
+    text = EXAMPLE.replace("    autonomy: act\n", "").replace(
+        "autonomy: propose", "autonomy: shadow"
+    )
+    manifest = parse_manifest(text)
+    assert manifest.scope("web").autonomy is Autonomy.OBSERVE
+    assert manifest.scope("docs").autonomy is Autonomy.SHADOW

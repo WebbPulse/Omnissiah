@@ -196,3 +196,12 @@ def test_build_prompt_rejects_mismatched_sme_role(manifest: Manifest) -> None:
     """An SME role that does not match the scope's tracker kind is refused."""
     with pytest.raises(ValueError, match="initiative_sme"):
         build_prompt(manifest, "omnissiah", PromptRole.INITIATIVE_SME)
+
+
+def test_shadow_autonomy_says_writes_are_recorded() -> None:
+    """A shadow scope is told its writes are recorded, not performed, and never to merge."""
+    shadow = parse_manifest(MANIFEST.replace("autonomy: observe", "autonomy: shadow"))
+    prompt = build_sme_prompt(shadow, "watcher")
+    assert "Autonomy: shadow" in prompt
+    assert "recorded for review and not performed" in prompt
+    assert "Never merge" in prompt

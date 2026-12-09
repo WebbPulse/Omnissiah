@@ -970,11 +970,13 @@ class AuditOutcome(StrEnum):
         DONE: The action ran and succeeded.
         DENIED: The agent's autonomy, or a gate such as required checks, refused it.
         FAILED: The action ran and raised.
+        SHADOWED: The agent runs in shadow, so the write was recorded and not performed.
     """
 
     DONE = "done"
     DENIED = "denied"
     FAILED = "failed"
+    SHADOWED = "shadowed"
 
 
 @dataclass(frozen=True, slots=True)

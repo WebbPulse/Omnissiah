@@ -14,6 +14,7 @@ from omnissiah.core.events import (
 )
 from omnissiah.core.interfaces import (
     AuditSink,
+    AutonomyOverrides,
     Budget,
     CredentialProvider,
     EventSource,
@@ -144,6 +145,7 @@ __all__ = [
     "AuditOutcome",
     "AuditSink",
     "AuthMode",
+    "AutonomyOverrides",
     "Budget",
     "BudgetExceededError",
     "CheckConclusion",

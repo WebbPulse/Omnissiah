@@ -24,7 +24,7 @@
       "title": "scope",
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "tracker", "repos", "checks", "autonomy", "model"],
+      "required": ["id", "tracker", "repos", "checks", "model"],
       "properties": {
         "id": { "$ref": "#/$defs/scopeId" },
         "description": {
@@ -138,8 +138,9 @@
     },
     "autonomy": {
       "title": "autonomy level",
-      "description": "observe: read and comment only. propose: may push branches and open pull requests, never merge. act: may merge its own pull requests once every required check passes.",
-      "enum": ["observe", "propose", "act"]
+      "description": "shadow: attempts are recorded in the audit log, nothing is written. observe: comment-only, read and comment. propose: PR-only, may push branches and open pull requests, never merge. act: merge-when-allowed, may merge its own pull requests once every required check passes. Defaults to observe.",
+      "enum": ["shadow", "observe", "propose", "act"],
+      "default": "observe"
     },
     "model": {
       "title": "model",

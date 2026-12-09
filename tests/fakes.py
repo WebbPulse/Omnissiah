@@ -63,7 +63,7 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
-    from omnissiah.core.manifest import VerificationCheck
+    from omnissiah.core.manifest import Autonomy, VerificationCheck
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -635,6 +635,34 @@ class InMemoryAuditSink:
             event: The event.
         """
         self.events.append(event)
+
+
+class InMemoryAutonomyOverrides:
+    """Runtime autonomy overrides kept in a dict."""
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.overrides: dict[str, Autonomy] = {}
+
+    async def levels(self) -> Mapping[str, Autonomy]:
+        """Read every override in force.
+
+        Returns:
+            A copy of the overrides by scope id.
+        """
+        return dict(self.overrides)
+
+    async def set_level(self, scope_id: str, level: Autonomy | None) -> None:
+        """Override one scope's level, or clear its override.
+
+        Args:
+            scope_id: The manifest scope id.
+            level: The level to enforce, or None to clear.
+        """
+        if level is None:
+            self.overrides.pop(scope_id, None)
+        else:
+            self.overrides[scope_id] = level
 
 
 type _StoreKey = tuple[str, str, str | None]

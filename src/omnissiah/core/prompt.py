@@ -56,6 +56,7 @@ SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
 }
 
 AUTONOMY_TEMPLATES: dict[Autonomy, str] = {
+    Autonomy.SHADOW: "autonomy_shadow",
     Autonomy.OBSERVE: "autonomy_observe",
     Autonomy.PROPOSE: "autonomy_propose",
     Autonomy.ACT: "autonomy_act",

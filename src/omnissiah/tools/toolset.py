@@ -3,6 +3,9 @@
 An SME acts only through these tools, so every action is gated and audited in one place.
 Each call is checked against the SME's autonomy first:
 
+- shadow: may attempt everything propose may, but only reads and `wake_me_in` run. Every
+  other call is recorded in the audit log as shadowed, with its arguments, and returns
+  without writing anything, so the log shows what the SME would have done.
 - observe: read issues, comments, documents, pull requests, reviews and checks; comment on
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
@@ -21,6 +24,7 @@ the turn.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -76,6 +80,7 @@ SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
 TARGET_KEYS = ("repo", "number", "issue", "branch", "scope", "project_id")
+SHADOW_DETAIL_LIMIT = 4000
 
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -170,6 +175,19 @@ def _target(arguments: Arguments) -> str:
     return " ".join(str(arguments[key]) for key in TARGET_KEYS if key in arguments)
 
 
+def _shadow_detail(arguments: Arguments) -> str:
+    """Describe a shadowed call for the audit trail.
+
+    Args:
+        arguments: The call's arguments.
+
+    Returns:
+        The arguments as sorted JSON, redacted and cut to `SHADOW_DETAIL_LIMIT` characters.
+    """
+    rendered = redact_text(json.dumps(arguments, sort_keys=True, default=str))
+    return rendered[:SHADOW_DETAIL_LIMIT]
+
+
 def _result(output: str) -> ToolResult:
     """Wrap text as a successful tool result.
 
@@ -244,6 +262,8 @@ class _Tool:
         schema: The JSON Schema of its arguments.
         autonomy: The least autonomy that may call it.
         run: Performs the action and renders its result.
+        writes: Whether it changes the tracker, the forge or a repository, so that a
+            shadow SME's call is recorded instead of run.
     """
 
     name: str
@@ -251,6 +271,7 @@ class _Tool:
     schema: dict[str, object]
     autonomy: Autonomy
     run: Callable[[Arguments], Awaitable[str]]
+    writes: bool = True
 
 
 class SmeToolset:
@@ -368,6 +389,12 @@ class SmeToolset:
             )
             await self._record(spec, AuditOutcome.DENIED, target, detail)
             return _error(f"denied: {detail}")
+        if spec.writes and self._context.shadowed:
+            await self._record(spec, AuditOutcome.SHADOWED, target, _shadow_detail(arguments))
+            return _result(
+                f"shadow: {spec.name} was recorded, not performed. This SME runs in shadow "
+                "autonomy, so nothing reaches the tracker, forge or repository."
+            )
         try:
             output = await spec.run(arguments)
         except ToolDeniedError as denial:
@@ -397,6 +424,7 @@ class SmeToolset:
                 _schema({"issue": ISSUE}, "issue"),
                 observe,
                 self._get_issue,
+                writes=False,
             ),
             _Tool(
                 "list_comments",
@@ -404,6 +432,7 @@ class SmeToolset:
                 _schema({"issue": ISSUE}, "issue"),
                 observe,
                 self._list_comments,
+                writes=False,
             ),
             _Tool(
                 "comment_on_issue",
@@ -453,6 +482,7 @@ class SmeToolset:
                 _schema({"project_id": _string("The project or initiative id")}, "project_id"),
                 observe,
                 self._list_documents,
+                writes=False,
             ),
             _Tool(
                 "get_pull_request",
@@ -460,6 +490,7 @@ class SmeToolset:
                 pr,
                 observe,
                 self._get_pull_request,
+                writes=False,
             ),
             _Tool(
                 "list_reviews",
@@ -467,6 +498,7 @@ class SmeToolset:
                 pr,
                 observe,
                 self._list_reviews,
+                writes=False,
             ),
             _Tool(
                 "list_checks",
@@ -474,6 +506,7 @@ class SmeToolset:
                 pr,
                 observe,
                 self._list_checks,
+                writes=False,
             ),
             _Tool(
                 "comment_on_pull_request",
@@ -651,6 +684,7 @@ class SmeToolset:
                 ),
                 observe,
                 self._wake_me_in,
+                writes=False,
             ),
         )
 

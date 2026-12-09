@@ -3,7 +3,7 @@
 An SME's identity is the tracker project or initiative it stands for, so its agent ID is
 derived from that alone. Manifest scopes attach code ownership, autonomy and model to the
 SME of the tracker scope they report to; a tracker scope that no manifest scope names
-still gets an SME, which runs with the safest defaults.
+still gets an SME, which runs with the default autonomy and model.
 
 `plan_sync` is pure: given what the tracker holds, the manifest and the current registry,
 it returns the next registry and the changes that lead to it. `sync_registry` wires it to
@@ -21,20 +21,25 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
+from omnissiah.core.manifest import (
+    DEFAULT_AUTONOMY,
+    Autonomy,
+    Model,
+    TrackerScope,
+    TrackerScopeKind,
+)
 from omnissiah.core.models import AgentId
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from datetime import datetime
 
     from omnissiah.core.interfaces import RegistryStore, Tracker
     from omnissiah.core.manifest import Manifest, Scope
     from omnissiah.core.models import SessionRef
 
-DEFAULT_AUTONOMY = Autonomy.OBSERVE
 DEFAULT_MODEL = Model.OPUS
-AUTONOMY_ORDER = (Autonomy.OBSERVE, Autonomy.PROPOSE, Autonomy.ACT)
+AUTONOMY_ORDER = tuple(Autonomy)
 MODEL_PREFERENCE = tuple(Model)
 
 
@@ -241,17 +246,42 @@ def sme_id(tracker: TrackerScope) -> AgentId:
     return AgentId(f"{tracker.kind.value}-{tracker.id}")
 
 
-def combined_autonomy(scopes: Iterable[Scope]) -> Autonomy:
+def combined_autonomy(
+    scopes: Iterable[Scope], overrides: Mapping[str, Autonomy] | None = None
+) -> Autonomy:
     """Pick the autonomy for an SME that several manifest scopes attach to.
 
     Args:
         scopes: The attached scopes.
+        overrides: Runtime levels by scope id, each replacing that scope's manifest level,
+            whether higher or lower.
 
     Returns:
         The least autonomy any of them grants, or `DEFAULT_AUTONOMY` if there are none.
     """
-    levels = [AUTONOMY_ORDER.index(scope.autonomy) for scope in scopes]
+    replaced = overrides or {}
+    levels = [AUTONOMY_ORDER.index(replaced.get(scope.id, scope.autonomy)) for scope in scopes]
     return AUTONOMY_ORDER[min(levels)] if levels else DEFAULT_AUTONOMY
+
+
+def effective_autonomy(sme: Sme, manifest: Manifest, overrides: Mapping[str, Autonomy]) -> Autonomy:
+    """Work out the autonomy an SME's tools enforce for a turn.
+
+    Read this at the start of every turn, so a runtime override takes effect on the next
+    turn without a sync, restart or redeploy.
+
+    Args:
+        sme: The SME.
+        manifest: The current scope manifest.
+        overrides: Runtime levels by scope id, from an `AutonomyOverrides` store.
+
+    Returns:
+        The combined level of the SME's scopes still in the manifest, overrides applied,
+        or the SME's synced autonomy if none of its scopes is.
+    """
+    known = {scope.id: scope for scope in manifest.scopes}
+    scopes = [known[scope_id] for scope_id in sme.scope_ids if scope_id in known]
+    return combined_autonomy(scopes, overrides) if scopes else sme.autonomy
 
 
 def combined_model(scopes: Iterable[Scope]) -> Model:

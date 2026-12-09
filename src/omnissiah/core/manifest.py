@@ -74,17 +74,27 @@ DEFAULT_CHECK_TIMEOUT_SECONDS = 600
 
 
 class Autonomy(StrEnum):
-    """How far a scope's SME may act without a human.
+    """How far a scope's SME may act without a human, least first.
+
+    The levels are the promotion ladder a scope climbs: shadow, comment-only, PR-only and
+    merge-when-allowed.
 
     Attributes:
-        OBSERVE: Read code and the tracker, and comment. No pushes.
-        PROPOSE: Also push branches and open pull requests, but never merge.
-        ACT: Also merge its own pull requests once every required check passes.
+        SHADOW: Read, and attempt anything up to `PROPOSE`, but every write is recorded in
+            the audit log instead of performed.
+        OBSERVE: Comment-only. Read code and the tracker, and comment. No pushes.
+        PROPOSE: PR-only. Also push branches and open pull requests, but never merge.
+        ACT: Merge-when-allowed. Also merge its own pull requests once every required check
+            passes.
     """
 
+    SHADOW = "shadow"
     OBSERVE = "observe"
     PROPOSE = "propose"
     ACT = "act"
+
+
+DEFAULT_AUTONOMY = Autonomy.OBSERVE
 
 
 class Model(StrEnum):
@@ -172,7 +182,8 @@ class Scope:
         tracker: The tracker project or initiative the scope reports to.
         repos: The repositories and paths the scope owns.
         checks: The verification checks required before the scope's changes land.
-        autonomy: How far the scope's SME may act alone.
+        autonomy: How far the scope's SME may act alone. `DEFAULT_AUTONOMY` when the
+            manifest leaves it out.
         model: The model the scope's SME runs on.
         description: A human-readable summary, or an empty string.
     """
@@ -562,7 +573,7 @@ def _build(document: dict[str, Any]) -> Manifest:
                     for rule in scope["repos"]
                 ),
                 checks=tuple(scope["checks"]),
-                autonomy=Autonomy(scope["autonomy"]),
+                autonomy=Autonomy(scope.get("autonomy", DEFAULT_AUTONOMY)),
                 model=Model(scope["model"]),
                 description=scope.get("description", ""),
             )
