@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import sqlite3
+import threading
 from dataclasses import fields
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -237,3 +238,18 @@ def test_creates_the_data_directory(tmp_path: Path) -> None:
         assert (tmp_path / "nested" / "data" / DATABASE_NAME).exists()
     finally:
         queue.close()
+
+
+async def test_queue_opens_while_another_connection_creates_the_database(tmp_path: Path) -> None:
+    """A first open that races another writer on a fresh database waits instead of failing."""
+    other = sqlite3.connect(tmp_path / DATABASE_NAME, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.2, lambda: other.execute("COMMIT"))
+    release.start()
+    try:
+        queue = SqliteLockQueue(tmp_path)
+    finally:
+        release.join()
+        other.close()
+    assert await queue.snapshot() == []
+    queue.close()

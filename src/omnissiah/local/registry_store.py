@@ -11,9 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
@@ -26,15 +25,16 @@ from omnissiah.core.registry import (
     with_status,
     with_wake,
 )
+from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from omnissiah.core.registry import SmeChange
 
 DATABASE_NAME = "registry.sqlite3"
-BUSY_TIMEOUT = timedelta(seconds=30)
 ENTRY_VERSION = 1
 
 SCHEMA = """
@@ -189,14 +189,7 @@ class SqliteRegistryStore:
         data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / DATABASE_NAME
         self._lock = threading.Lock()
-        self._connection = sqlite3.connect(
-            self.path,
-            timeout=BUSY_TIMEOUT.total_seconds(),
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.execute("PRAGMA synchronous=FULL")
+        self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
 
     def close(self) -> None:
