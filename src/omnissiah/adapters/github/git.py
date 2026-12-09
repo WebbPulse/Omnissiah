@@ -1,0 +1,357 @@
+"""Local git work as the GitHub App: clone, fetch, worktrees, commits and pushes.
+
+An agent works in a worktree of a shared clone, on a new branch cut from the
+repository's base: `staging` when the remote has it, otherwise the remote's default
+branch. Commits carry the App's bot identity, and pushes go only to the agent's own
+branch, never to a protected one.
+
+The installation token reaches git only through `GIT_CONFIG_*` environment variables
+that set an HTTP Authorization header for that one command. It is never written to a
+remote URL, a config file or a command line, so it cannot leak through `.git/config`,
+`ps` argument lists or git's own error messages.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import shutil
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Self
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from pathlib import Path
+
+    from omnissiah.adapters.github.auth import GitHubAppAuth, RepoRef
+    from omnissiah.core.models import Secret
+
+type TokenSource = Callable[[], Awaitable[Secret]]
+
+PREFERRED_BASES = ("staging",)
+PROTECTED_BRANCHES = frozenset({"main", "master", "staging"})
+
+_SCRUBBED_VARIABLES = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_COUNT"}
+)
+
+
+class GitCommandError(Exception):
+    """A git command exited non-zero.
+
+    Attributes:
+        returncode: Git's exit status.
+        stderr: What git wrote to standard error.
+    """
+
+    def __init__(self, args: Sequence[str], returncode: int, stderr: str) -> None:
+        """Describe the failure.
+
+        Args:
+            args: The git arguments, which never contain a credential.
+            returncode: Git's exit status.
+            stderr: What git wrote to standard error.
+        """
+        super().__init__(f"git {' '.join(args)} exited {returncode}: {stderr.strip()}")
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+class NothingToCommitError(ValueError):
+    """A commit was asked for in a worktree with no changes."""
+
+
+@dataclass(frozen=True, slots=True)
+class GitIdentity:
+    """The author and committer of the commits an agent makes.
+
+    Attributes:
+        name: The git author name.
+        email: The git author email.
+    """
+
+    name: str
+    email: str
+
+    @classmethod
+    def for_app(cls, slug: str, bot_user_id: int) -> Self:
+        """Build the identity GitHub attributes to an App's bot user.
+
+        Args:
+            slug: The App's slug, such as `omnissiah`.
+            bot_user_id: The user ID of the App's `<slug>[bot]` account.
+
+        Returns:
+            The identity, with GitHub's noreply address for the bot.
+        """
+        login = f"{slug}[bot]"
+        return cls(login, f"{bot_user_id}+{login}@users.noreply.github.com")
+
+
+class GitWorkspace:
+    """A local clone of one repository, and the worktrees cut from it."""
+
+    def __init__(
+        self,
+        clone_dir: Path,
+        *,
+        remote_url: str,
+        token: TokenSource,
+        identity: GitIdentity,
+    ) -> None:
+        """Configure the workspace.
+
+        Args:
+            clone_dir: Where the shared clone lives, created on the first `sync`.
+            remote_url: The repository's URL, without credentials.
+            token: Returns a current token for the repository, called before each
+                fetch, clone or push.
+            identity: Who commits.
+
+        Raises:
+            FileNotFoundError: If git is not on the PATH.
+        """
+        git = shutil.which("git")
+        if git is None:
+            msg = "git is not installed"
+            raise FileNotFoundError(msg)
+        self.clone_dir = clone_dir
+        self._git = git
+        self._remote_url = remote_url
+        self._token = token
+        self._identity = identity
+
+    @classmethod
+    def for_github(
+        cls,
+        repo: RepoRef,
+        clone_dir: Path,
+        app: GitHubAppAuth,
+        identity: GitIdentity,
+    ) -> Self:
+        """Build a workspace that authenticates to github.com as the App.
+
+        Args:
+            repo: The repository.
+            clone_dir: Where the shared clone lives.
+            app: The App whose repo-scoped installation tokens authenticate git.
+            identity: Who commits, normally `GitIdentity.for_app`.
+
+        Returns:
+            The workspace.
+        """
+
+        async def token() -> Secret:
+            """Mint or reuse the repository's installation token.
+
+            Returns:
+                The token.
+            """
+            return (await app.installation_token(repo)).token
+
+        return cls(
+            clone_dir,
+            remote_url=f"https://github.com/{repo.full_name}.git",
+            token=token,
+            identity=identity,
+        )
+
+    async def sync(self) -> None:
+        """Clone the repository on first use, and fetch from it afterwards.
+
+        Raises:
+            GitCommandError: If git fails.
+        """
+        if (self.clone_dir / ".git").exists():
+            await self._run(("fetch", "--prune", "origin"), cwd=self.clone_dir, network=True)
+            return
+        self.clone_dir.parent.mkdir(parents=True, exist_ok=True)
+        await self._run(
+            ("clone", "--", self._remote_url, str(self.clone_dir)),
+            cwd=self.clone_dir.parent,
+            network=True,
+        )
+
+    async def base_branch(self) -> str:
+        """Pick the branch new work is cut from.
+
+        Returns:
+            `staging` if the remote has it, otherwise the remote's default branch.
+
+        Raises:
+            GitCommandError: If git fails or the remote has no default branch.
+        """
+        for candidate in PREFERRED_BASES:
+            if await self._has_ref(f"refs/remotes/origin/{candidate}"):
+                return candidate
+        head = await self._run(
+            ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), cwd=self.clone_dir
+        )
+        return head.removeprefix("origin/")
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Check out a new branch in its own worktree, cut from the base branch.
+
+        The branch tracks nothing, so a bare `git push` cannot reach the base.
+
+        Args:
+            path: Where to create the worktree.
+            branch: The new branch's name.
+            base: The branch to cut from, or None for `base_branch()`.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+            GitCommandError: If git fails, such as when the branch already exists.
+        """
+        await self._check_branch(branch)
+        start = base or await self.base_branch()
+        await self._run(
+            ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
+            cwd=self.clone_dir,
+        )
+        return path
+
+    async def remove_worktree(self, path: Path) -> None:
+        """Delete a worktree and anything uncommitted in it.
+
+        Args:
+            path: The worktree.
+
+        Raises:
+            GitCommandError: If git fails.
+        """
+        await self._run(("worktree", "remove", "--force", str(path)), cwd=self.clone_dir)
+
+    async def commit(self, worktree: Path, message: str) -> str:
+        """Stage every change in a worktree and commit it as the App.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message.
+
+        Returns:
+            The new commit's SHA.
+
+        Raises:
+            NothingToCommitError: If the worktree has no changes.
+            GitCommandError: If git fails.
+        """
+        if not await self._run(("status", "--porcelain"), cwd=worktree):
+            msg = "nothing to commit"
+            raise NothingToCommitError(msg)
+        await self._run(("add", "--all"), cwd=worktree)
+        await self._run(
+            ("-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "-m", message),
+            cwd=worktree,
+        )
+        return await self._run(("rev-parse", "HEAD"), cwd=worktree)
+
+    async def push(self, worktree: Path, branch: str) -> None:
+        """Push a worktree's HEAD to its branch on the remote.
+
+        Args:
+            worktree: The worktree.
+            branch: The remote branch to update.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+            GitCommandError: If git fails, such as on a non-fast-forward.
+        """
+        await self._check_branch(branch)
+        await self._run(
+            ("push", "--porcelain", "origin", f"HEAD:refs/heads/{branch}"),
+            cwd=worktree,
+            network=True,
+        )
+
+    async def _check_branch(self, branch: str) -> None:
+        """Refuse branch names git rejects, and branches agents must never write.
+
+        Args:
+            branch: The branch name.
+
+        Raises:
+            ValueError: If the name is invalid or protected.
+        """
+        if branch in PROTECTED_BRANCHES:
+            msg = f"refusing to write the protected branch {branch!r}"
+            raise ValueError(msg)
+        try:
+            await self._run(("check-ref-format", "--branch", branch), cwd=self.clone_dir)
+        except GitCommandError:
+            msg = f"invalid branch name {branch!r}"
+            raise ValueError(msg) from None
+
+    async def _has_ref(self, ref: str) -> bool:
+        """Check whether the clone has a ref.
+
+        Args:
+            ref: The full ref name.
+
+        Returns:
+            Whether it exists.
+        """
+        try:
+            await self._run(("rev-parse", "--verify", "--quiet", ref), cwd=self.clone_dir)
+        except GitCommandError:
+            return False
+        return True
+
+    async def _environment(self, *, network: bool) -> Mapping[str, str]:
+        """Build git's environment: the App identity, and the token for network commands.
+
+        Args:
+            network: Whether the command talks to the remote.
+
+        Returns:
+            The environment.
+        """
+        env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_VARIABLES}
+        env |= {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": self._identity.name,
+            "GIT_AUTHOR_EMAIL": self._identity.email,
+            "GIT_COMMITTER_NAME": self._identity.name,
+            "GIT_COMMITTER_EMAIL": self._identity.email,
+        }
+        if network:
+            token = await self._token()
+            basic = base64.b64encode(f"x-access-token:{token.reveal()}".encode()).decode()
+            env |= {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.extraHeader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+            }
+        return env
+
+    async def _run(self, args: Sequence[str], *, cwd: Path, network: bool = False) -> str:
+        """Run git and return its trimmed standard output.
+
+        Args:
+            args: The git arguments.
+            cwd: The directory to run in.
+            network: Whether the command talks to the remote and needs the token.
+
+        Returns:
+            Standard output, without surrounding whitespace.
+
+        Raises:
+            GitCommandError: If git exits non-zero.
+        """
+        process = await asyncio.create_subprocess_exec(
+            self._git,
+            *args,
+            cwd=cwd,
+            env=await self._environment(network=network),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        if process.returncode != 0:
+            raise GitCommandError(args, process.returncode or 1, stderr.decode(errors="replace"))
+        return stdout.decode().strip()
