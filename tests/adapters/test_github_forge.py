@@ -327,6 +327,40 @@ async def test_submit_review(forge: GitHubForge, router: respx.MockRouter) -> No
     assert review.submitted_at == datetime(2026, 12, 8, 10, tzinfo=UTC)
 
 
+async def test_list_files_lists_renames_once_across_pages(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request's files come from every page, with both sides of a rename."""
+    next_page = f'<{API}{PULLS}/5/files?per_page=100&page=2>; rel="next"'
+    router.get(f"{PULLS}/5/files").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=[
+                    {"filename": "src/a.py"},
+                    {"filename": "docs/new.md", "previous_filename": "docs/old.md"},
+                ],
+                headers={"Link": next_page},
+            ),
+            httpx.Response(200, json=[{"filename": "src/a.py"}]),
+        ]
+    )
+
+    files = await forge.list_files(5)
+
+    assert files == ("src/a.py", "docs/old.md", "docs/new.md")
+
+
+async def test_list_files_of_a_missing_pull_request(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A 404 names the missing pull request."""
+    router.get(f"{PULLS}/9/files").respond(404, json={})
+
+    with pytest.raises(KeyError, match="pull request 9"):
+        await forge.list_files(9)
+
+
 async def test_list_reviews_follows_pages_and_drops_pending(
     forge: GitHubForge, router: respx.MockRouter
 ) -> None:

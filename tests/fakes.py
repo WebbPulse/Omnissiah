@@ -393,6 +393,7 @@ class InMemoryForge:
         self.checks: dict[str, list[CheckRun]] = {}
         self.requested: dict[int, list[str]] = {}
         self.merges: list[tuple[int, MergeMethod]] = []
+        self.files: dict[int, tuple[str, ...]] = {}
         self._numbers = itertools.count(1)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
@@ -475,6 +476,18 @@ class InMemoryForge:
         """
         self._pull_request(number)
         return tuple(self.reviews.get(number, ()))
+
+    async def list_files(self, number: int) -> Sequence[str]:
+        """List the files a pull request changes, as set on `files`.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The files, or none if `files` has no entry for it.
+        """
+        self._pull_request(number)
+        return self.files.get(number, ())
 
     async def list_checks(self, sha: str) -> Sequence[CheckRun]:
         """List the check runs on a commit.

@@ -13,6 +13,14 @@ Each call is checked against the SME's autonomy first:
   and request reviews.
 - act: also merge its own pull requests once every check, and every required one, passed.
 
+Pushing a branch, opening a pull request, signing one off and merging one are held to
+scope ownership, as `omnissiah.tools.ownership` describes. A push or pull request may
+change only paths the SME's own scopes own, unless the SME declares it cross-scope; a
+path no scope owns is always refused. A sign-off needs one of the SME's scopes to own a
+changed path, and is recorded in the review for that scope and the pull request's head. A
+merge needs a recorded sign-off at the head from every other scope that owns a changed
+path. No model-written forge text may contain a sign-off record.
+
 Pushing a branch, opening a pull request and merging one also pass a verification gate.
 The tool finds the scopes that own the changed paths, runs their declared checks in the
 branch's worktree through the context's `Verifier`, and refuses the action unless every
@@ -75,18 +83,26 @@ from omnissiah.tools.arguments import (
     text,
 )
 from omnissiah.tools.builtins import BuiltinGuard, sme_policy
+from omnissiah.tools.ownership import (
+    SIGNOFF_TAG,
+    Ownership,
+    SignoffRecord,
+    approvals,
+    caller_scopes,
+    ownership,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
     from pathlib import Path
 
     from claude_agent_sdk import McpSdkServerConfig
 
     from omnissiah.core.interfaces import AuditSink
-    from omnissiah.core.manifest import VerificationCheck
+    from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.models import PullRequest
     from omnissiah.core.rewake import Rewake
-    from omnissiah.tools.context import RepoAccess, ToolContext
+    from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
 type ToolResult = dict[str, Any]
@@ -211,6 +227,11 @@ def _enum(description: str, values: list[str]) -> dict[str, object]:
     return {"type": "string", "enum": values, "description": description}
 
 
+CROSS_SCOPE: dict[str, object] = {
+    "type": "boolean",
+    "description": "True if the change deliberately touches paths other scopes own; "
+    "each of those scopes must then sign it off before it merges",
+}
 REPO = _string("The repository, as owner/name")
 NUMBER: dict[str, object] = {
     "type": "integer",
@@ -268,6 +289,39 @@ def _error(message: str) -> ToolResult:
         The MCP result, marked as an error.
     """
     return {"content": [{"type": "text", "text": message}], "is_error": True}
+
+
+def _forge_text(arguments: Arguments, name: str) -> str:
+    """Read model-written text bound for the forge.
+
+    Args:
+        arguments: The call's arguments.
+        name: The argument's name.
+
+    Returns:
+        The text.
+
+    Raises:
+        ToolDeniedError: If the text carries a sign-off record's tag, which only
+            `sign_off` may write.
+    """
+    value = text(arguments, name)
+    if SIGNOFF_TAG in value:
+        msg = f"{name} may not contain {SIGNOFF_TAG!r}; only sign_off writes sign-off records"
+        raise ToolDeniedError(msg)
+    return value
+
+
+def _ids(values: Iterable[str]) -> str:
+    """List names for a message.
+
+    Args:
+        values: The names.
+
+    Returns:
+        The names, sorted, each in backticks and comma-separated.
+    """
+    return ", ".join(f"`{value}`" for value in sorted(values))
 
 
 def worktree_path(root: Path, branch: str) -> Path:
@@ -652,6 +706,7 @@ class SmeToolset:
                             "description": "The open pull request this branch updates, if any",
                         },
                         "issue": _string("The issue the work is for, to post the evidence on"),
+                        "cross_scope": CROSS_SCOPE,
                     },
                     "repo",
                     "branch",
@@ -674,6 +729,7 @@ class SmeToolset:
                         "head": _string("The branch the changes come from"),
                         "base": _string("The branch to merge into"),
                         "draft": {"type": "boolean", "description": "Open as a draft"},
+                        "cross_scope": CROSS_SCOPE,
                     },
                     "repo",
                     "issue",
@@ -709,7 +765,8 @@ class SmeToolset:
             _Tool(
                 "merge_pull_request",
                 "Merge your own pull request at its current head, once every check has passed "
-                "on the forge and the required checks pass again in its branch's worktree.",
+                "on the forge, the required checks pass again in its branch's worktree, and "
+                "every other scope that owns a changed path has signed off that head.",
                 _schema(
                     {
                         "repo": REPO,
@@ -937,7 +994,7 @@ class SmeToolset:
         """
         access = self._repo(arguments)
         number = integer(arguments, "number")
-        await access.forge.comment_on_pull_request(number, text(arguments, "body"))
+        await access.forge.comment_on_pull_request(number, _forge_text(arguments, "body"))
         return render({"commented": number})
 
     async def _review_pull_request(self, arguments: Arguments) -> str:
@@ -951,25 +1008,49 @@ class SmeToolset:
         """
         access = self._repo(arguments)
         review = await access.forge.submit_review(
-            integer(arguments, "number"), text(arguments, "body"), event="COMMENT"
+            integer(arguments, "number"), _forge_text(arguments, "body"), event="COMMENT"
         )
         return render(review)
 
     async def _sign_off(self, arguments: Arguments) -> str:
-        """Give or withhold sign-off as a review.
+        """Give or withhold sign-off as a review that carries a sign-off record.
+
+        The record names the SME's scopes that own a changed path and the pull request's
+        head. The forge refuses an approval or change request on a pull request its own
+        identity opened, so there the verdict is a comment review and lives only in the
+        record.
 
         Args:
             arguments: `repo`, `number`, `approve` and `body`.
 
         Returns:
             The review.
+
+        Raises:
+            ToolDeniedError: If none of the SME's scopes owns a path the pull request
+                changes.
         """
-        access = self._repo(arguments)
+        access, pull_request = await self._pull_request(arguments)
         approve = flag(arguments, "approve", default=False)
+        body = _forge_text(arguments, "body")
+        repo = text(arguments, "repo")
+        files = await access.forge.list_files(pull_request.number)
+        split = ownership(self._context.manifest, repo, files, self._scopes)
+        if not split.own:
+            msg = (
+                f"scopes {_ids(scope.id for scope in self._scopes)} own none of the paths "
+                f"pull request #{pull_request.number} changes in {repo}"
+            )
+            raise ToolDeniedError(msg)
+        record = SignoffRecord(
+            scopes=tuple(sorted(split.own)), sha=pull_request.head_sha, approve=approve
+        )
+        own_pull_request = pull_request.author.actor_id == access.identity.actor_id
+        event: ReviewVerdict = "APPROVE" if approve else "REQUEST_CHANGES"
         review = await access.forge.submit_review(
-            integer(arguments, "number"),
-            text(arguments, "body"),
-            event="APPROVE" if approve else "REQUEST_CHANGES",
+            pull_request.number,
+            f"{body.rstrip()}\n\n{record.render()}",
+            event="COMMENT" if own_pull_request else event,
         )
         return render(review)
 
@@ -1011,6 +1092,8 @@ class SmeToolset:
             sha = await access.workspace.commit(path, text(arguments, "message"))
         except ValueError:
             sha = await access.workspace.head(path)
+        paths = await access.workspace.changed_paths(path, None)
+        split = self._claim(repo, paths, cross_scope=flag(arguments, "cross_scope", default=False))
         verified = await self._verify(
             "push_branch",
             _Change(
@@ -1021,6 +1104,7 @@ class SmeToolset:
                 worktree_sha=sha,
                 head_sha=sha,
             ),
+            paths,
         )
         await access.workspace.push(path, branch)
         evidence = verified.evidence
@@ -1030,7 +1114,14 @@ class SmeToolset:
             issue = optional_text(arguments, "issue")
             if issue is not None:
                 await self._context.tracker.comment(IssueKey(issue), evidence)
-        return render({"branch": branch, "sha": sha, "evidence": evidence})
+        return render(
+            {
+                "branch": branch,
+                "sha": sha,
+                "evidence": evidence,
+                "signoffs_needed": sorted(split.others),
+            }
+        )
 
     async def _open_pull_request(self, arguments: Arguments) -> str:
         """Verify a branch's worktree, then open a pull request carrying the evidence.
@@ -1044,15 +1135,19 @@ class SmeToolset:
 
         Raises:
             ToolDeniedError: If the body with the evidence appended is too long for the
-                forge.
+                forge, or the branch changes paths the SME may not change.
         """
         access = self._repo(arguments)
         repo = text(arguments, "repo")
         issue = IssueKey(text(arguments, "issue"))
         head = text(arguments, "head")
         base = text(arguments, "base")
+        title = _forge_text(arguments, "title")
+        body = _forge_text(arguments, "body")
         path = worktree_path(access.worktrees, head)
         sha = await access.workspace.head(path)
+        paths = await access.workspace.changed_paths(path, base)
+        split = self._claim(repo, paths, cross_scope=flag(arguments, "cross_scope", default=False))
         verified = await self._verify(
             "open_pull_request",
             _Change(
@@ -1063,8 +1158,8 @@ class SmeToolset:
                 worktree_sha=sha,
                 head_sha=sha,
             ),
+            paths,
         )
-        body = text(arguments, "body")
         evidence = verified.evidence
         if evidence is not None:
             body = f"{body.rstrip()}\n\n{evidence}"
@@ -1076,7 +1171,7 @@ class SmeToolset:
             raise ToolDeniedError(msg)
         opened = await access.forge.open_pull_request(
             PullRequestDraft(
-                title=text(arguments, "title"),
+                title=title,
                 body=body,
                 head_ref=head,
                 base_ref=base,
@@ -1085,7 +1180,7 @@ class SmeToolset:
         )
         if evidence is not None:
             await self._context.tracker.comment(issue, evidence)
-        return render(opened)
+        return render({"pull_request": opened, "signoffs_needed": sorted(split.others)})
 
     async def _request_review(self, arguments: Arguments) -> str:
         """Ask people to review a pull request.
@@ -1112,15 +1207,17 @@ class SmeToolset:
             The merged pull request's number and the commit merged.
 
         Raises:
-            ToolDeniedError: If the pull request is not the SME's own, a check has not
-                passed, a required check is missing, or the verification gate is closed
-                for the pull request's head.
+            ToolDeniedError: If the pull request is not the SME's own, it changes a path no
+                scope owns, another owning scope has not signed off its head, a check has
+                not passed, a required check is missing, or the verification gate is
+                closed for the pull request's head.
         """
         access, pull_request = await self._pull_request(arguments)
         method = choice(arguments, "method", MergeMethod)
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
             raise ToolDeniedError(msg)
+        await self._require_signoffs(text(arguments, "repo"), access, pull_request)
         checks = await access.forge.list_checks(pull_request.head_sha)
         state = combine_checks(checks)
         if state is not ChecksState.SUCCESS:
@@ -1141,13 +1238,76 @@ class SmeToolset:
                 worktree_sha=await access.workspace.head(path),
                 head_sha=pull_request.head_sha,
             ),
+            await access.workspace.changed_paths(path, pull_request.base_ref),
         )
         await access.forge.merge(
             pull_request.number, method=method, expected_head_sha=pull_request.head_sha
         )
         return render({"merged": pull_request.number, "sha": pull_request.head_sha})
 
-    async def _verify(self, action: str, change: _Change) -> _Verified:
+    @property
+    def _scopes(self) -> tuple[Scope, ...]:
+        """The manifest scopes this SME acts for."""
+        return caller_scopes(self._context.manifest, self._context.agent_id)
+
+    def _claim(self, repo: str, paths: Sequence[str], *, cross_scope: bool) -> Ownership:
+        """Check that the SME may change every path a change touches.
+
+        Args:
+            repo: The repository as `owner/name`.
+            paths: The changed paths.
+            cross_scope: Whether the SME declared the change cross-scope.
+
+        Returns:
+            How the paths divide among the scopes.
+
+        Raises:
+            ToolDeniedError: If a path has no owning scope, or, unless the change is
+                cross-scope, a path is owned only by other scopes.
+        """
+        split = ownership(self._context.manifest, repo, paths, self._scopes)
+        if split.unowned:
+            msg = f"no scope owns {_ids(split.unowned)} in {repo}; add it to the manifest first"
+            raise ToolDeniedError(msg)
+        if split.foreign and not cross_scope:
+            msg = (
+                f"{_ids(split.foreign)} in {repo} belong to scopes {_ids(split.others)}, not "
+                "this SME's; set cross_scope to change them and ask those scopes to sign off"
+            )
+            raise ToolDeniedError(msg)
+        return split
+
+    async def _require_signoffs(
+        self, repo: str, access: RepoAccess, pull_request: PullRequest
+    ) -> None:
+        """Check that every other owning scope signed off a pull request's head.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            pull_request: The pull request to merge.
+
+        Raises:
+            ToolDeniedError: If it changes a path no scope owns, or another scope that owns
+                a changed path has no standing sign-off at its head.
+        """
+        files = await access.forge.list_files(pull_request.number)
+        split = ownership(self._context.manifest, repo, files, self._scopes)
+        if split.unowned:
+            msg = f"no scope owns {_ids(split.unowned)} in {repo}"
+            raise ToolDeniedError(msg)
+        if not split.others:
+            return
+        reviews = await access.forge.list_reviews(pull_request.number)
+        missing = split.others - approvals(reviews, access.identity, pull_request.head_sha)
+        if missing:
+            msg = (
+                f"scopes {_ids(missing)} own paths pull request #{pull_request.number} "
+                f"changes and have not signed off {pull_request.head_sha}"
+            )
+            raise ToolDeniedError(msg)
+
+    async def _verify(self, action: str, change: _Change, paths: Sequence[str]) -> _Verified:
         """Run the checks a change requires and pass it through the verification gate.
 
         The checks run only when the worktree is at `head_sha`; otherwise the gate closes
@@ -1157,6 +1317,7 @@ class SmeToolset:
         Args:
             action: The tool that asked, for the audit trail.
             change: The change to verify.
+            paths: The paths the change touches.
 
         Returns:
             The evidence and the open gate's decision.
@@ -1165,7 +1326,6 @@ class SmeToolset:
             ToolDeniedError: If the gate is closed, listing its problems and the evidence.
         """
         repo, head_sha = change.repo, change.head_sha
-        paths = await change.access.workspace.changed_paths(change.worktree, change.base)
         manifest = self._context.manifest
         scopes = manifest.owners(repo, paths)
         plan = plan_checks(manifest, scopes, repo)
