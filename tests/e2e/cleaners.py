@@ -148,7 +148,9 @@ class StanduplessCleaner:
         issues = await self._pages(
             "/issues", "issues", {"team_id": self._team_id, "content": TAG_PREFIX, "limit": limit}
         )
-        projects = await self._pages("/projects", "items", {"limit": limit})
+        projects = await self._pages(
+            "/projects", "projects", {"include_archived": "true", "limit": limit}
+        )
         labels = as_object(
             _json(
                 await self._http.get(f"{self._base}/teams/{quote(self._team_id, safe='')}/labels")

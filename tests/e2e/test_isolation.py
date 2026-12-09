@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
+import anyio
 import pytest
 
 from omnissiah.adapters.linear import LinearClient
@@ -25,6 +27,33 @@ mutation E2eIssueCreate($team: String!, $title: String!) {
   issueCreate(input: {teamId: $team, title: $title}) { success issue { id } }
 }
 """
+
+
+SETTLE_SECONDS = 30.0
+
+
+async def _settled(
+    cleaner: Cleaner, run: RunNamespace, expected: set[tuple[LeftoverKind, str]]
+) -> set[tuple[LeftoverKind, str]]:
+    """List what a cleaner finds of one run once its listings catch up with recent writes.
+
+    Both trackers serve listings from eventually consistent indexes, so a fresh object
+    can be missing, or a deleted one present, for a few seconds.
+
+    Args:
+        cleaner: The cleaner.
+        run: The run.
+        expected: What the listing should settle on.
+
+    Returns:
+        The listing once it matches, or the last listing when the wait ran out.
+    """
+    deadline = time.monotonic() + SETTLE_SECONDS
+    found = await _labels(cleaner, run)
+    while found != expected and time.monotonic() < deadline:
+        await anyio.sleep(1)
+        found = await _labels(cleaner, run)
+    return found
 
 
 async def _labels(cleaner: Cleaner, run: RunNamespace) -> set[tuple[LeftoverKind, str]]:
@@ -61,19 +90,18 @@ async def test_standupless_teardown_removes_only_its_runs_objects(
         made.raise_for_status()
         cleaner = StanduplessCleaner(http, standupless.workspace_id, standupless.team_id)
         try:
-            assert await _labels(cleaner, e2e_run.namespace) == {
-                (LeftoverKind.ISSUE, mine),
-                (LeftoverKind.PROJECT, project),
-            }
+            created = {(LeftoverKind.ISSUE, mine), (LeftoverKind.PROJECT, project)}
+            assert await _settled(cleaner, e2e_run.namespace, created) == created
 
             report = await sweep([cleaner], only(e2e_run.namespace))
 
             assert report.ok, report.summary()
-            assert await _labels(cleaner, e2e_run.namespace) == set()
-            assert await _labels(cleaner, other) == {(LeftoverKind.ISSUE, theirs)}
+            assert await _settled(cleaner, e2e_run.namespace, set()) == set()
+            spared = {(LeftoverKind.ISSUE, theirs)}
+            assert await _settled(cleaner, other, spared) == spared
         finally:
             await sweep([cleaner], only(other))
-        assert await _labels(cleaner, other) == set()
+        assert await _settled(cleaner, other, set()) == set()
         assert e2e_run.cleaners
 
 
@@ -95,11 +123,12 @@ async def test_linear_teardown_removes_its_runs_issue(
         assert created.get("success") is True
         field_str(as_object(created.get("issue"), "issue"), "id")
         cleaner = LinearCleaner(client, tenant.team_id)
-        assert await _labels(cleaner, e2e_run.namespace) == {(LeftoverKind.ISSUE, title)}
+        expected = {(LeftoverKind.ISSUE, title)}
+        assert await _settled(cleaner, e2e_run.namespace, expected) == expected
 
         report = await sweep([cleaner], only(e2e_run.namespace))
 
         assert report.ok, report.summary()
-        assert await _labels(cleaner, e2e_run.namespace) == set()
+        assert await _settled(cleaner, e2e_run.namespace, set()) == set()
     finally:
         await client.aclose()
