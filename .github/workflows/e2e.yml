@@ -7,6 +7,10 @@ on:
 
 permissions: {}
 
+env:
+  UV_VERSION: 0.12.10
+  UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
+
 concurrency:
   group: e2e-${{ github.ref }}
   cancel-in-progress: false
@@ -26,6 +30,9 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
           enable-cache: false
       - run: uv sync --locked
       - run: uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider
