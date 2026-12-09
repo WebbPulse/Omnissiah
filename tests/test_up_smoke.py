@@ -32,6 +32,7 @@ from omnissiah.local.app import KeychainCredentials, RuntimeInputs, log_path, ru
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.supervisor import SupervisorConfig
+from omnissiah.observability import Redactor
 from tests.fakes import InMemoryKeychain, InMemoryTracker, ManualClock, ScriptedRuntime
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
@@ -335,7 +336,10 @@ async def _up_once(  # noqa: PLR0913, PLR0917
     runtimes: list[ScriptedRuntime] = []
 
     async def opener(
-        _config: LocalConfig, token: KeychainCredentials, stack: AsyncExitStack
+        _config: LocalConfig,
+        token: KeychainCredentials,
+        stack: AsyncExitStack,
+        _redactor: Redactor,
     ) -> tuple[Tracker, LinearClient | None]:
         """Hand over the in-memory tracker and the Linear client, if any.
 

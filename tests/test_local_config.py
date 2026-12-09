@@ -12,6 +12,7 @@ from omnissiah.local.config import (
     AuthMode,
     ConfigError,
     Credentials,
+    LinearAuth,
     Secret,
     TokenSource,
     TrackerKind,
@@ -329,6 +330,21 @@ def test_cli_config_check_uses_environment_token(tmp_path: Path) -> None:
     assert SENTINEL not in result.output
 
 
+def test_cli_config_check_reports_linear_app_mode(tmp_path: Path) -> None:
+    """The CLI names Linear's app mode and never prints the client secret."""
+    path = _write(tmp_path, LINEAR_APP)
+    env = {
+        **NULL_KEYRING,
+        OAUTH_VAR: "oauth-value",
+        "LINEAR_CLIENT_ID": "client-1",
+        "LINEAR_CLIENT_SECRET": SENTINEL,
+    }
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "tracker:  linear via app (token found in $LINEAR_CLIENT_SECRET)" in result.output
+    assert SENTINEL not in result.output
+
+
 def test_cli_config_check_fails(tmp_path: Path) -> None:
     """`omnissiah config check` exits non-zero and lists problems."""
     path = _write(tmp_path, manifest=False)
@@ -357,6 +373,42 @@ def test_load_reads_tracker_connection_and_github(tmp_path: Path) -> None:
     assert config.github is not None
     assert config.github.app_slug == "omni-bot"
     assert config.github.private_key_file == tmp_path / "app.pem"
+
+
+LINEAR_APP = VALID.replace('kind = "standupless"', 'kind = "linear"') + 'linear_auth = "app"\n'
+
+
+def test_linear_app_mode_reads_the_client_secret_by_default(tmp_path: Path) -> None:
+    """App mode looks for the client secret, not an API key, unless told otherwise."""
+    config = load_config(_write(tmp_path, LINEAR_APP), {})
+    assert config.tracker.linear_auth is LinearAuth.APP
+    assert config.tracker.credential_env == "LINEAR_CLIENT_SECRET"
+    assert config.tracker.keychain_account == "linear-client-secret"
+
+
+def test_linear_app_mode_resolves_the_client_id_and_secret(tmp_path: Path) -> None:
+    """App mode finds the client ID beside the client secret and reports no problem."""
+    config = load_config(_write(tmp_path, LINEAR_APP), {})
+    environ = {"LINEAR_CLIENT_ID": "client-1", "LINEAR_CLIENT_SECRET": SENTINEL}
+    credentials = resolve_credentials(config, environ, InMemoryKeychain())
+    assert credentials.linear_client_id is not None
+    assert credentials.linear_client_id.reveal() == "client-1"
+    assert credentials.tracker_token is not None
+    assert credentials.tracker_token.reveal() == SENTINEL
+    assert not [problem for problem in check(config, environ, credentials) if "Linear" in problem]
+
+
+def test_linear_app_mode_reports_a_missing_client_id_and_secret(tmp_path: Path) -> None:
+    """Without either credential app mode names both, and where it looked."""
+    config = load_config(_write(tmp_path, LINEAR_APP), {})
+    problems = check(config, {}, resolve_credentials(config, {}, InMemoryKeychain()))
+    assert any(
+        "no Linear client ID" in problem and "LINEAR_CLIENT_ID" in problem for problem in problems
+    )
+    assert any(
+        "no Linear client secret" in problem and "LINEAR_CLIENT_SECRET" in problem
+        for problem in problems
+    )
 
 
 GITHUB = '\n[github]\napp_id = "42"\napp_slug = "omni-bot"\nprivate_key_file = "app.pem"\n'

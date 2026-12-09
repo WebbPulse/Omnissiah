@@ -56,6 +56,12 @@ from omnissiah.adapters.linear import (
     LinearTracker,
     linear_poll_loop,
 )
+from omnissiah.adapters.linear.app_token import (
+    LINEAR_OAUTH_URL,
+    AppActorAuth,
+    LinearTokenError,
+)
+from omnissiah.adapters.linear.client import DEFAULT_TIMEOUT_SECONDS
 from omnissiah.adapters.polling import (
     CursorFile,
     PollLoop,
@@ -81,10 +87,13 @@ from omnissiah.core.turn import registry_profiles
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import (
     API_KEY_VAR,
+    LINEAR_CLIENT_ID_ACCOUNT,
+    LINEAR_CLIENT_ID_VAR,
     OAUTH_VAR,
     AuthMode,
     LinearAuth,
     TrackerKind,
+    linear_app,
     lookup_secret,
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
@@ -1059,25 +1068,33 @@ def standupless_config(config: LocalConfig) -> StanduplessConfig:
 
 
 async def open_tracker(
-    config: LocalConfig, credentials: KeychainCredentials, stack: AsyncExitStack
+    config: LocalConfig,
+    credentials: KeychainCredentials,
+    stack: AsyncExitStack,
+    redactor: Redactor | None = None,
 ) -> tuple[Tracker, LinearClient | None]:
     """Open the configured tracker.
 
     Args:
         config: The local configuration.
-        credentials: The tracker token's provider.
+        credentials: The tracker token's provider, or with `linear_auth = "app"` the Linear
+            client secret's.
         stack: Closes the tracker's connections when `up` exits.
+        redactor: Where each minted Linear token is registered, or None.
 
     Returns:
         The tracker, and the Linear client when the tracker is Linear.
 
     Raises:
-        UpError: If the tracker token cannot be found.
+        UpError: If the tracker token cannot be found, or Linear will not mint one.
     """
     if config.tracker.kind is TrackerKind.STANDUPLESS:
         tracker = StanduplessTracker(standupless_config(config), credentials)
         stack.push_async_callback(tracker.aclose)
         return tracker, None
+    if linear_app(config):
+        client = await linear_app_client(credentials, stack, redactor)
+        return LinearTracker(client), client
     token = await credentials.resolve()
     if token is None:
         msg = "no Linear token in the keychain or the environment"
@@ -1090,6 +1107,55 @@ async def open_tracker(
     client = LinearClient(token, token_kind=kind)
     stack.push_async_callback(client.aclose)
     return LinearTracker(client), client
+
+
+async def linear_app_client(
+    secret: KeychainCredentials,
+    stack: AsyncExitStack,
+    redactor: Redactor | None,
+    oauth_url: str = LINEAR_OAUTH_URL,
+) -> LinearClient:
+    """Open a Linear client that mints and renews its own app-actor token.
+
+    Args:
+        secret: The Linear client secret's provider. The client ID is read from the same
+            keychain service's `linear-client-id` account, else `LINEAR_CLIENT_ID`.
+        stack: Closes the client's connections when `up` exits.
+        redactor: Where each minted token is registered, or None.
+        oauth_url: Linear's OAuth token endpoint.
+
+    Returns:
+        The client, holding a freshly minted token.
+
+    Raises:
+        UpError: If the client ID or secret cannot be found, or Linear will not mint.
+    """
+    client_secret = await secret.resolve()
+    client_id = await replace(
+        secret, account=LINEAR_CLIENT_ID_ACCOUNT, variable=LINEAR_CLIENT_ID_VAR
+    ).resolve()
+    if client_secret is None or client_id is None:
+        msg = "no Linear client ID and secret in the keychain or the environment"
+        raise UpError(msg)
+    minting = await stack.enter_async_context(httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS))
+    auth = AppActorAuth(
+        client_id.reveal(),
+        client_secret,
+        http=minting,
+        endpoint=oauth_url,
+        on_mint=None if redactor is None else lambda token: redactor.add(token.reveal()),
+    )
+    try:
+        token = await auth.token()
+    except LinearTokenError as error:
+        raise UpError(str(error)) from None
+    client = LinearClient(
+        token,
+        token_kind=LinearTokenKind.OAUTH,
+        http=httpx.AsyncClient(auth=auth, timeout=DEFAULT_TIMEOUT_SECONDS),
+    )
+    stack.push_async_callback(client.aclose)
+    return client
 
 
 def start_logging(
@@ -1133,7 +1199,7 @@ def stop_logging(handlers: Sequence[logging.Handler]) -> None:
 
 
 type TrackerOpener = Callable[
-    [LocalConfig, KeychainCredentials, AsyncExitStack],
+    [LocalConfig, KeychainCredentials, AsyncExitStack, Redactor],
     Awaitable[tuple[Tracker, LinearClient | None]],
 ]
 
@@ -1185,7 +1251,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     traffic = SqliteTrafficStore(config.data_dir)
     stack.callback(traffic.close)
     sessions = LocalSessionStore(config.data_dir)
-    tracker, linear = await inputs.tracker_opener(config, inputs.tracker_token, stack)
+    tracker, linear = await inputs.tracker_opener(
+        config, inputs.tracker_token, stack, inputs.redactor
+    )
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
     await sync_and_log(tracker, store, manifest)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
