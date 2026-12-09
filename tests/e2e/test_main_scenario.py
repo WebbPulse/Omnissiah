@@ -97,13 +97,13 @@ async def _standupless_team_key(http: httpx.AsyncClient, tenant: StanduplessTena
         tenant: The workspace.
 
     Returns:
-        The team key.
+        The team key prefix, such as "OMNI".
     """
     workspace = quote(tenant.workspace_id, safe="")
     team = quote(tenant.team_id, safe="")
     response = await http.get(f"/api/workspaces/{workspace}/teams/{team}")
     response.raise_for_status()
-    return field_str(as_object(response.json(), "team"), "key")
+    return field_str(as_object(response.json(), "team"), "key_prefix")
 
 
 async def _standupless_links(
