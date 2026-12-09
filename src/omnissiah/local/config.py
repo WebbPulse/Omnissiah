@@ -3,17 +3,18 @@
 The file holds only non-secret settings, and the loader rejects any key that looks like a
 secret. Credentials are resolved separately by `resolve_credentials`: the Claude OAuth token
 from `claude setup-token` comes from the OS keychain first and `CLAUDE_CODE_OAUTH_TOKEN`
-second, and the tracker token comes from the environment. Resolved secrets are wrapped in
+second, and the tracker token comes from the keychain account `tracker.keychain_account`
+first and the variable `tracker.credential_env` second. Resolved secrets are wrapped in
 `Secret`, which never shows its value in `repr` or `str`.
 
-Example:
+Example, with a Standupless tracker:
     ```toml
     manifest = "manifest.yaml"
     data_dir = "~/.local/share/omnissiah"
 
     [tracker]
     kind = "standupless"
-    credential_env = "STANDUPLESS_API_TOKEN"
+    workspace_id = "<workspace id>"
 
     [auth]
     mode = "oauth_token"
@@ -21,9 +22,23 @@ Example:
     keychain_account = "claude-oauth-token"
     ```
 
-A Standupless tracker also needs `tracker.workspace_id` to run, and a Linear one takes
-`tracker.linear_auth` to say whether its credential is a personal API key (the default)
-or an OAuth token. An optional `[github]` table with `app_id`, `app_slug` and
+Example, with a Linear tracker:
+    ```toml
+    manifest = "manifest.yaml"
+
+    [tracker]
+    kind = "linear"
+    linear_auth = "oauth"
+    ```
+
+A Standupless tracker needs `tracker.workspace_id` to run, and takes `tracker.api_url` to
+point at a Standupless other than the hosted one. Its token defaults to the keychain
+account `standupless-api-token` and the variable `STANDUPLESS_API_TOKEN`. A Linear tracker
+takes `tracker.linear_auth` to say whether its credential is a personal API key (the
+default) or an OAuth access token; either way it defaults to the keychain account
+`linear-api-token` and the variable `LINEAR_API_KEY`. Only an OAuth token minted for an
+app installed as the app actor receives agent sessions, so mentions and delegation wake an
+SME only in `oauth` mode. An optional `[github]` table with `app_id`, `app_slug` and
 `private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the

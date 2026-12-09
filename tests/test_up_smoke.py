@@ -1,9 +1,10 @@
-"""End-to-end smoke test: `omnissiah up` boots, takes one turn and shuts down cleanly.
+"""End-to-end smoke tests: `omnissiah up` boots, takes one turn and shuts down cleanly.
 
 `run_up` runs local mode in this process against an in-memory tracker and a scripted
-runtime. The real Standupless poller talks to a stub API on the loopback interface, so the
-test needs no network. The operator commands run through the Typer CLI beside it, the way
-an operator would run them in a second terminal.
+runtime, once with a Standupless tracker and once with a Linear one. The real tracker
+poller for each kind talks to a stub API on the loopback interface, so the tests need no
+network and no tracker credentials. The operator commands run through the Typer CLI
+beside it, the way an operator would run them in a second terminal.
 """
 
 import asyncio
@@ -11,20 +12,21 @@ import itertools
 import json
 import os
 import signal
-from collections.abc import Awaitable, Callable
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Self
+from typing import Final, Self
 
 import anyio
 import pytest
 from typer.testing import CliRunner
 
-from omnissiah.adapters.linear import LinearClient
+from omnissiah.adapters.linear import LinearClient, LinearTokenKind
 from omnissiah.cli import app
 from omnissiah.core import Runtime, Tracker
-from omnissiah.core.models import Actor, ActorKind, AgentId
+from omnissiah.core.models import Actor, ActorKind, AgentId, WakeReason
 from omnissiah.core.registry import TrackerProject
 from omnissiah.local.app import KeychainCredentials, RuntimeInputs, log_path, run_up
 from omnissiah.local.config import LocalConfig, load_config
@@ -34,12 +36,12 @@ from tests.fakes import InMemoryTracker, ManualClock, ScriptedRuntime
 
 pytestmark = pytest.mark.anyio
 
-CORE = AgentId("project-OMNI")
-NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)
-BOT = Actor("app-1", "omnissiah", ActorKind.APP)
-BUDGET_SECONDS = 30
-ENVIRON = {"CLAUDE_CODE_OAUTH_TOKEN": "smoke-oauth", "STANDUPLESS_API_TOKEN": "smoke-token"}
-MANIFEST = """\
+CORE: Final = AgentId("project-OMNI")
+NOW: Final = datetime(2026, 12, 8, 12, tzinfo=UTC)
+BOT: Final = Actor("app-1", "omnissiah", ActorKind.APP)
+BUDGET_SECONDS: Final = 30
+OAUTH_TOKEN: Final = "smoke-oauth"  # noqa: S105
+MANIFEST: Final = """\
 version: 1
 scopes:
   - id: omnissiah
@@ -50,21 +52,40 @@ scopes:
     checks: [pytest]
     autonomy: observe
     model: claude-opus-5-5
+    traffic: {debounce_seconds: 0}
 """
-CONFIG = """\
+CONFIG_HEAD: Final = """\
 manifest = "manifest.yaml"
 data_dir = "data"
 
+"""
+
+STANDUPLESS_ENVIRON: Final = {
+    "CLAUDE_CODE_OAUTH_TOKEN": OAUTH_TOKEN,
+    "STANDUPLESS_API_TOKEN": "smoke-token",
+}
+STANDUPLESS_TRACKER: Final = """\
 [tracker]
 kind = "standupless"
 workspace_id = "ws-smoke"
 api_url = "{api_url}"
 """
-ME_PATH = "/api/users/me"
-ME = json.dumps({"id": "user-bot", "display_name": "omnissiah"}).encode()
-EMPTY_PAGE = json.dumps(
+ME_PATH: Final = "/api/users/me"
+ME: Final = json.dumps({"id": "user-bot", "display_name": "omnissiah"}).encode()
+EMPTY_PAGE: Final = json.dumps(
     {"issues": [], "removed_ids": [], "synced_at": NOW.isoformat(), "next_cursor": None}
 ).encode()
+
+LINEAR_TOKEN: Final = "smoke-linear"  # noqa: S105
+LINEAR_ENVIRON: Final = {"CLAUDE_CODE_OAUTH_TOKEN": OAUTH_TOKEN, "LINEAR_API_KEY": LINEAR_TOKEN}
+LINEAR_TRACKER: Final = """\
+[tracker]
+kind = "linear"
+linear_auth = "oauth"
+"""
+LINEAR_SUBJECT: Final = "Smoke the Linear path"
+LINEAR_SESSION: Final = "session-smoke"
+LINEAR_POLLED: Final = frozenset({"Viewer", "UpdatedAgentSessions", "PromptActivities"})
 
 
 class EmptyKeychain:
@@ -84,12 +105,16 @@ class EmptyKeychain:
         return None
 
 
-class StubStanduplessApi:
-    """A loopback HTTP server that answers as a Standupless workspace with no open issues."""
+class LoopbackApi(ABC):
+    """A loopback HTTP server that answers every request with a JSON body.
+
+    Attributes:
+        requests: Each request's path, headers and body, in arrival order.
+    """
 
     def __init__(self) -> None:
         """Create the stub, not yet listening."""
-        self.paths: list[str] = []
+        self.requests: list[tuple[str, Mapping[str, str], bytes]] = []
         self._server: asyncio.Server | None = None
 
     @property
@@ -120,40 +145,380 @@ class StubStanduplessApi:
             self._server.close()
             await self._server.wait_closed()
 
+    @abstractmethod
+    def respond(self, path: str, body: bytes) -> bytes:
+        """Build the response body for one request.
+
+        Args:
+            path: The request path, without its query string.
+            body: The request body.
+
+        Returns:
+            The JSON response body.
+        """
+
     async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Answer one request with the bot's user or an empty page, and close the connection.
+        """Read one request, answer it with `respond`, and close the connection.
 
         Args:
             reader: The request stream.
             writer: The response stream.
         """
-        head = await reader.readuntil(b"\r\n\r\n")
-        path = head.split(b" ", 2)[1].decode().split("?", 1)[0]
-        self.paths.append(path)
-        body = ME if path == ME_PATH else EMPTY_PAGE
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        request_line, *header_lines = head.strip().split("\r\n")
+        headers = {
+            name.strip().lower(): value.strip()
+            for name, _, value in (line.partition(":") for line in header_lines)
+        }
+        body = await reader.readexactly(int(headers.get("content-length", "0")))
+        path = request_line.split(" ", 2)[1].split("?", 1)[0]
+        self.requests.append((path, headers, body))
+        answer = self.respond(path, body)
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode()
-            + body
+            + f"Content-Length: {len(answer)}\r\n\r\n".encode()
+            + answer
         )
         await writer.drain()
         writer.close()
         await writer.wait_closed()
 
 
-def _write_config(tmp_path: Path, api_url: str) -> LocalConfig:
-    """Write a Standupless config and manifest, and load the config.
+class StubStanduplessApi(LoopbackApi):
+    """A Standupless workspace with no open issues."""
+
+    @property
+    def paths(self) -> set[str]:
+        """The paths requested so far."""
+        return {path for path, _, _ in self.requests}
+
+    def respond(self, path: str, body: bytes) -> bytes:
+        """Answer with the bot's user or an empty page of issues.
+
+        Args:
+            path: The request path.
+            body: The request body, unused.
+
+        Returns:
+            The bot's user for the `me` path, otherwise an empty page.
+        """
+        del body
+        return ME if path == ME_PATH else EMPTY_PAGE
+
+
+class StubLinearApi(LoopbackApi):
+    """A Linear GraphQL API where a person has just delegated one OMNI issue to the app.
+
+    Operations the stub does not know get a GraphQL error, so a poller that starts sending
+    a new operation fails the smoke test until the stub learns it.
+    """
+
+    def __init__(self) -> None:
+        """Create the stub with its delegated session stamped now."""
+        super().__init__()
+        self._stamp = datetime.now(UTC).isoformat()
+
+    @property
+    def operations(self) -> set[str]:
+        """The GraphQL operation names requested so far."""
+        return {_operation(body) for _, _, body in self.requests}
+
+    @property
+    def authorizations(self) -> set[str]:
+        """The Authorization headers sent so far."""
+        return {headers.get("authorization", "") for _, headers, _ in self.requests}
+
+    def respond(self, path: str, body: bytes) -> bytes:
+        """Answer one GraphQL operation.
+
+        Args:
+            path: The request path, unused.
+            body: The GraphQL request.
+
+        Returns:
+            The operation's data, or a GraphQL error for an unknown operation.
+        """
+        del path
+        operation = _operation(body)
+        data: dict[str, object]
+        match operation:
+            case "Viewer":
+                data = {"viewer": {"id": BOT.actor_id, "displayName": BOT.name, "app": True}}
+            case "UpdatedAgentSessions":
+                data = {"agentSessions": _connection([self._session()])}
+            case "PromptActivities":
+                data = {"agentActivities": _connection([])}
+            case "Issues":
+                data = {"issues": _connection([])}
+            case _:
+                error = {"message": f"the stub does not answer {operation}"}
+                return json.dumps({"errors": [error]}).encode()
+        return json.dumps({"data": data}).encode()
+
+    def _session(self) -> dict[str, object]:
+        """Build the delegated session's node.
+
+        Returns:
+            The session node, with the fields the poller's queries select.
+        """
+        person = {"id": "user-1", "displayName": "Operator", "app": False}
+        return {
+            "id": LINEAR_SESSION,
+            "createdAt": self._stamp,
+            "updatedAt": self._stamp,
+            "appUser": {"id": BOT.actor_id},
+            "creator": person,
+            "comment": None,
+            "issue": {
+                "id": "issue-1",
+                "identifier": "OMNI-1",
+                "title": LINEAR_SUBJECT,
+                "description": "",
+                "url": "",
+                "state": {"name": "Todo", "type": "unstarted"},
+                "assignee": None,
+                "delegate": {"id": BOT.actor_id, "displayName": BOT.name, "app": True},
+                "labels": {"nodes": []},
+                "project": {"id": "OMNI"},
+                "parent": None,
+            },
+        }
+
+
+def _operation(body: bytes) -> str:
+    """Read a GraphQL request's operation name.
+
+    Args:
+        body: The request body.
+
+    Returns:
+        The operation name.
+    """
+    payload: dict[str, object] = json.loads(body)
+    return str(payload["operationName"])
+
+
+def _connection(nodes: list[dict[str, object]]) -> dict[str, object]:
+    """Wrap nodes in a single-page GraphQL connection.
+
+    Args:
+        nodes: The nodes.
+
+    Returns:
+        The connection.
+    """
+    return {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+
+
+type LinearOpener = Callable[[KeychainCredentials, AsyncExitStack], Awaitable[LinearClient | None]]
+type Operate = Callable[[str], Awaitable[None]]
+type Check = Callable[[], Awaitable[bool]]
+
+
+async def _no_linear(_token: KeychainCredentials, _stack: AsyncExitStack) -> LinearClient | None:
+    """Open no Linear client, for a Standupless tracker.
+
+    Returns:
+        None.
+    """
+    return None
+
+
+async def _up_once(  # noqa: PLR0913, PLR0917
+    config_file: Path,
+    config: LocalConfig,
+    environ: Mapping[str, str],
+    linear: LinearOpener,
+    operate: Operate,
+    polled: Check,
+) -> ScriptedRuntime:
+    """Run `up` until one turn has run and the tracker poller has polled, then stop it.
+
+    Args:
+        config_file: The config file the operator commands read.
+        config: The local configuration.
+        environ: The process environment.
+        linear: Opens the Linear client the tracker poller uses, if any.
+        operate: Runs the operator commands against the config file once `up` started.
+        polled: Checks whether the tracker poller has reached its stub API.
+
+    Returns:
+        The one runtime `up` built.
+    """
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    runtimes: list[ScriptedRuntime] = []
+
+    async def opener(
+        _config: LocalConfig, token: KeychainCredentials, stack: AsyncExitStack
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker and the Linear client, if any.
+
+        Args:
+            token: The tracker token's provider.
+            stack: Closes the Linear client when `up` exits.
+
+        Returns:
+            The tracker, and the Linear client.
+        """
+        return tracker, await linear(token, stack)
+
+    def factory(inputs: RuntimeInputs) -> Runtime:
+        """Run turns on a scripted runtime the test can inspect.
+
+        Args:
+            inputs: What the runtime is built from.
+
+        Returns:
+            The scripted runtime.
+        """
+        runtime = ScriptedRuntime(inputs.config, inputs.credentials)
+        runtimes.append(runtime)
+        return runtime
+
+    async def one_turn() -> bool:
+        """Check whether the runtime has taken a turn.
+
+        Returns:
+            True once a turn has run.
+        """
+        return any(runtime.turns for runtime in runtimes)
+
+    scheduling = SupervisorConfig(
+        idle_interval=timedelta(milliseconds=20),
+        shutdown_grace=timedelta(seconds=5),
+        holder="smoke",
+    )
+    with anyio.fail_after(BUDGET_SECONDS):
+        up = asyncio.create_task(
+            run_up(
+                config,
+                environ,
+                EmptyKeychain(),
+                runtime_factory=factory,
+                tracker_opener=opener,
+                supervisor_config=scheduling,
+                echo=None,
+            )
+        )
+        try:
+            await _until(lambda: _logged(config, "supervisor started"))
+            await operate(str(config_file))
+            await _until(one_turn)
+            await _until(polled)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await up
+        finally:
+            up.cancel()
+    (runtime,) = runtimes
+    return runtime
+
+
+async def test_up_boots_takes_one_turn_and_shuts_down_cleanly(tmp_path: Path) -> None:
+    """With Standupless, `up` runs one turn for a CLI wake and stops cleanly on SIGTERM."""
+
+    async def operate(config_file: str) -> None:
+        """Check the SME is registered and wake it from the CLI.
+
+        Args:
+            config_file: The config file the CLI reads.
+        """
+        assert CORE in await _cli("status", "-c", config_file)
+        assert await _cli("wake", CORE, "-c", config_file, "-m", "smoke") == (
+            f"Queued a wake for {CORE}.\n"
+        )
+
+    before = asyncio.all_tasks()
+    async with StubStanduplessApi() as api:
+        config = _write_config(tmp_path, STANDUPLESS_TRACKER.format(api_url=api.url))
+
+        async def polled() -> bool:
+            """Check whether the Standupless poller has reached the stub.
+
+            Returns:
+                True once the stub has served an issues page.
+            """
+            return any(path.endswith("/issues") for path in api.paths)
+
+        runtime = await _up_once(
+            tmp_path / "config.toml", config, STANDUPLESS_ENVIRON, _no_linear, operate, polled
+        )
+
+    ((wake, _session),) = runtime.turns
+    assert wake.agent_id == CORE
+    assert [event.subject for event in wake.events] == ["smoke"]
+    assert api.paths == {ME_PATH, "/api/workspaces/ws-smoke/issues"}
+    await _assert_clean_shutdown(config, runtime, before, STANDUPLESS_ENVIRON)
+
+
+async def test_up_on_linear_wakes_for_a_delegated_session_and_shuts_down_cleanly(
+    tmp_path: Path,
+) -> None:
+    """With Linear, `up` runs one turn for a delegated session and stops cleanly on SIGTERM."""
+
+    async def operate(config_file: str) -> None:
+        """Check the SME is registered.
+
+        Args:
+            config_file: The config file the CLI reads.
+        """
+        assert CORE in await _cli("status", "-c", config_file)
+
+    before = asyncio.all_tasks()
+    async with StubLinearApi() as api:
+
+        async def linear(token: KeychainCredentials, stack: AsyncExitStack) -> LinearClient:
+            """Open a Linear client on the configured token, pointed at the stub.
+
+            Args:
+                token: The tracker token's provider.
+                stack: Closes the client when `up` exits.
+
+            Returns:
+                The client.
+            """
+            secret = await token.resolve()
+            assert secret is not None
+            client = LinearClient(secret, token_kind=LinearTokenKind.OAUTH, endpoint=api.url)
+            stack.push_async_callback(client.aclose)
+            return client
+
+        async def polled() -> bool:
+            """Check whether the Linear poller has read both streams.
+
+            Returns:
+                True once the stub has served every operation a poll sends.
+            """
+            return api.operations >= LINEAR_POLLED
+
+        config = _write_config(tmp_path, LINEAR_TRACKER)
+        runtime = await _up_once(
+            tmp_path / "config.toml", config, LINEAR_ENVIRON, linear, operate, polled
+        )
+
+    ((wake, _session),) = runtime.turns
+    assert wake.agent_id == CORE
+    assert [(e.reason, e.subject, e.agent_session_id) for e in wake.events] == [
+        (WakeReason.DELEGATION, LINEAR_SUBJECT, LINEAR_SESSION)
+    ]
+    assert api.operations <= LINEAR_POLLED | {"Issues"}
+    assert api.authorizations == {f"Bearer {LINEAR_TOKEN}"}
+    await _assert_clean_shutdown(config, runtime, before, LINEAR_ENVIRON)
+
+
+def _write_config(tmp_path: Path, tracker: str) -> LocalConfig:
+    """Write a config with this tracker table and the manifest, and load the config.
 
     Args:
         tmp_path: The directory to write into.
-        api_url: The Standupless API's base URL.
+        tracker: The config's `[tracker]` table.
 
     Returns:
         The loaded config.
     """
     (tmp_path / "manifest.yaml").write_text(MANIFEST)
     path = tmp_path / "config.toml"
-    path.write_text(CONFIG.format(api_url=api_url))
+    path.write_text(CONFIG_HEAD + tracker)
     return load_config(path, {})
 
 
@@ -171,7 +536,7 @@ async def _cli(*args: str) -> str:
     return result.output
 
 
-async def _until(condition: Callable[[], Awaitable[bool]]) -> None:
+async def _until(condition: Check) -> None:
     """Wait until a condition holds, checking every 20 ms.
 
     Args:
@@ -198,92 +563,29 @@ def _live_children() -> bool:
             return True
 
 
-async def test_up_boots_takes_one_turn_and_shuts_down_cleanly(tmp_path: Path) -> None:
-    """`up` registers the SME, runs one turn for a CLI wake, and stops cleanly on SIGTERM."""
-    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
-    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
-    runtimes: list[ScriptedRuntime] = []
+async def _assert_clean_shutdown(
+    config: LocalConfig,
+    runtime: ScriptedRuntime,
+    before: set[asyncio.Task[object]],
+    environ: Mapping[str, str],
+) -> None:
+    """Assert the turn got the Claude token, and shutdown left nothing behind or leaked.
 
-    async def opener(
-        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
-    ) -> tuple[Tracker, LinearClient | None]:
-        """Hand over the in-memory tracker.
-
-        Returns:
-            The tracker, and no Linear client.
-        """
-        return tracker, None
-
-    def factory(inputs: RuntimeInputs) -> Runtime:
-        """Run turns on a scripted runtime the test can inspect.
-
-        Args:
-            inputs: What the runtime is built from.
-
-        Returns:
-            The scripted runtime.
-        """
-        runtime = ScriptedRuntime(inputs.config, inputs.credentials)
-        runtimes.append(runtime)
-        return runtime
-
-    async def one_turn() -> bool:
-        """Check whether the runtime has taken a turn.
-
-        Returns:
-            True once a turn has run.
-        """
-        return any(runtime.turns for runtime in runtimes)
-
-    before = asyncio.all_tasks()
-    async with StubStanduplessApi() as api:
-        config = _write_config(tmp_path, api.url)
-        config_file = str(tmp_path / "config.toml")
-        scheduling = SupervisorConfig(
-            idle_interval=timedelta(milliseconds=20),
-            shutdown_grace=timedelta(seconds=5),
-            holder="smoke",
-        )
-        with anyio.fail_after(BUDGET_SECONDS):
-            up = asyncio.create_task(
-                run_up(
-                    config,
-                    ENVIRON,
-                    EmptyKeychain(),
-                    runtime_factory=factory,
-                    tracker_opener=opener,
-                    supervisor_config=scheduling,
-                    echo=None,
-                )
-            )
-            try:
-                await _until(lambda: _logged(config, "supervisor started"))
-                assert CORE in await _cli("status", "-c", config_file)
-                assert await _cli("wake", CORE, "-c", config_file, "-m", "smoke") == (
-                    f"Queued a wake for {CORE}.\n"
-                )
-                await _until(one_turn)
-                await _until(lambda: _stub_polled(api))
-                os.kill(os.getpid(), signal.SIGTERM)
-                await up
-            finally:
-                up.cancel()
-
-    (runtime,) = runtimes
-    ((wake, _session),) = runtime.turns
-    assert wake.agent_id == CORE
-    assert [event.subject for event in wake.events] == ["smoke"]
+    Args:
+        config: The local configuration.
+        runtime: The runtime `up` built.
+        before: The tasks that were running before local mode started.
+        environ: The process environment `up` ran with, whose values are all secrets.
+    """
     secret = runtime.envs[0].secret
     assert secret is not None
-    assert secret.reveal() == ENVIRON["CLAUDE_CODE_OAUTH_TOKEN"]
-    assert set(api.paths) == {ME_PATH, "/api/workspaces/ws-smoke/issues"}
-
+    assert secret.reveal() == OAUTH_TOKEN
     await _assert_nothing_left(config, before)
     log = log_path(config.data_dir).read_text()
     lines = [json.loads(line) for line in log.splitlines()]
     assert "supervisor stopped" in [line["message"] for line in lines]
     assert [line for line in lines if line["level"] in {"WARNING", "ERROR", "CRITICAL"}] == []
-    assert secret.reveal() not in log
+    assert [value for value in environ.values() if value in log] == []
 
 
 async def _assert_nothing_left(config: LocalConfig, before: set[asyncio.Task[object]]) -> None:
@@ -322,15 +624,3 @@ async def _logged(config: LocalConfig, message: str) -> bool:
         line.endswith("}") and json.loads(line)["message"] == message
         for line in path.read_text().splitlines()
     )
-
-
-async def _stub_polled(api: StubStanduplessApi) -> bool:
-    """Check whether the Standupless poller has reached the stub API.
-
-    Args:
-        api: The stub.
-
-    Returns:
-        True once the stub has answered a request.
-    """
-    return any(path.endswith("/issues") for path in api.paths)
