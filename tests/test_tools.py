@@ -56,7 +56,13 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
-from omnissiah.tools.toolset import GATE_TOOL, PR_BODY_LIMIT, SHADOW_DETAIL_LIMIT, utc_now
+from omnissiah.tools.toolset import (
+    GATE_TOOL,
+    PR_BODY_LIMIT,
+    SHADOW_DETAIL_LIMIT,
+    names_issue,
+    utc_now,
+)
 from tests.fakes import (
     BASE_SHA,
     EPOCH,
@@ -1230,6 +1236,141 @@ async def test_a_merge_touching_an_unowned_path_is_refused() -> None:
     text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
     assert error
     assert "no scope owns `README.md`" in text
+
+
+async def test_opening_a_cross_scope_pull_request_asks_the_other_owner_to_sign_off() -> None:
+    """The other owning scope's SME gets a sign-off request for the head, posted on the issue."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    world.forge.heads["tw/x"] = HEAD
+    text, error = await world.call(
+        "open_pull_request",
+        repo=REPO,
+        issue=ISSUE,
+        title="OMNI-1: Fix it",
+        body="Fixes OMNI-1",
+        head="tw/x",
+        base="staging",
+        cross_scope=True,
+    )
+    assert not error
+    assert json.loads(text)["signoffs_requested"] == ["docs"]
+    (event,) = world.toolset.requests
+    assert event.agent_id == DOCS
+    assert event.reason is WakeReason.SIGNOFF_REQUESTED
+    assert event.source == SIGNOFF_SOURCE
+    assert event.event_id == event_key(
+        WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, REPO.casefold(), 1, HEAD
+    )
+    assert event.issue == ISSUE
+    assert event.pull_request == 1
+    assert HEAD in event.subject
+    (request,) = [
+        comment.body
+        for comment in world.tracker.comments[ISSUE]
+        if comment.body.startswith("**Sign-off requested**")
+    ]
+    assert request.startswith("**Sign-off requested** from `project-OMNI` to scopes `docs`")
+    assert f"Head: `{HEAD}`" in request
+
+
+async def test_a_single_scope_pull_request_asks_nobody() -> None:
+    """A pull request inside the SME's own paths needs and requests no sign-off."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.heads["tw/x"] = HEAD
+    text, error = await _open(world)
+    assert not error
+    assert json.loads(text)["signoffs_requested"] == []
+    assert world.toolset.requests == ()
+
+
+async def test_pushing_a_new_head_to_a_pull_request_asks_for_sign_off_once() -> None:
+    """Each new head is asked for once, even when pushed twice, and needs no issue."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.add_pull_request()
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    results = [
+        await world.call(
+            "push_branch", repo=REPO, branch="tw/x", message="m", number=1, cross_scope=True
+        )
+        for _ in range(2)
+    ]
+    assert [json.loads(text)["signoffs_requested"] for text, _ in results] == [["docs"], []]
+    (event,) = world.toolset.requests
+    assert event.agent_id == DOCS
+    assert event.issue is None
+    assert event.occurred_at == EPOCH
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_a_push_without_a_pull_request_asks_nobody() -> None:
+    """A branch with no pull request yet has nothing to sign off."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    _, error = await world.call(
+        "push_branch", repo=REPO, branch="tw/x", message="m", cross_scope=True
+    )
+    assert not error
+    assert world.toolset.requests == ()
+
+
+async def test_sign_off_posts_the_verdict_on_the_issue_the_pull_request_names() -> None:
+    """The signer may post on the requester's issue when the pull request names it."""
+    world = World(Autonomy.OBSERVE, manifest=SPLIT, agent_id=DOCS)
+    world.forge.add_pull_request(replace(world.add_pull_request(), title="OMNI-1: Fix it"))
+    world.forge.files[1] = ("src/a.py", "docs/guide.md")
+    text, error = await world.call(
+        "sign_off", repo=REPO, number=1, approve=False, body="Rename it", issue=ISSUE
+    )
+    assert not error
+    assert "review" in json.loads(text)
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body.startswith("**Changes requested** by `project-DOCS` for scopes `docs`")
+    assert comment.body.endswith("Rename it")
+    assert '"agent": "project-DOCS"' in world.forge.reviews[1][0].body
+
+
+async def test_sign_off_on_an_unnamed_outside_issue_is_refused_before_any_review() -> None:
+    """An issue outside the signer's scope that the pull request does not name is refused."""
+    world = World(Autonomy.OBSERVE, manifest=SPLIT, agent_id=DOCS)
+    world.add_pull_request()
+    world.forge.files[1] = ("src/a.py", "docs/guide.md")
+    text, error = await world.call(
+        "sign_off", repo=REPO, number=1, approve=True, body="ok", issue=ISSUE
+    )
+    assert error
+    assert "outside this SME's tracker scope" in text
+    assert world.forge.reviews == {}
+    assert world.tracker.comments[ISSUE] == []
+
+
+@pytest.mark.parametrize(
+    ("title", "head", "named"),
+    [
+        ("OMNI-1: Fix it", "tw/x", True),
+        ("t", "tw/omni-1-fix", True),
+        ("OMNI-12: Other", "tw/omni-12", False),
+        ("XOMNI-1", "tw/x", False),
+    ],
+)
+def test_names_issue_matches_whole_keys(title: str, head: str, *, named: bool) -> None:
+    """The key must stand on its own in the title or head branch."""
+    pull_request = PullRequest(1, title, "u", head, "staging", HEAD, 7, 7, BOT)
+    assert names_issue(pull_request, ISSUE) is named
+
+
+async def test_the_requesting_sme_cannot_sign_off_for_the_other_scope() -> None:
+    """The requester's own sign-off covers only its scopes, so the merge stays closed."""
+    world = World(Autonomy.ACT, manifest=SPLIT)
+    _mergeable(world)
+    _, error = await world.call("sign_off", repo=REPO, number=1, approve=True, body="ok")
+    assert not error
+    assert '"scopes": ["omnissiah"]' in world.forge.reviews[1][0].body
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    assert error
+    assert "scopes `docs` own paths" in text
+    assert world.forge.merges == []
 
 
 OUTSIDE = IssueKey("WEB-9")
