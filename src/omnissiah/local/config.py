@@ -460,17 +460,26 @@ def _flatten(document: Mapping[str, object], problems: list[str]) -> dict[str, s
     return settings
 
 
-def _resolve_path(raw: str, base: Path) -> Path:
+def _resolve_path(key: str, raw: str, base: Path, problems: list[str]) -> Path | None:
     """Expand `~` in a configured path and anchor a relative one.
 
     Args:
+        key: The dotted key the path is set under, to name in a problem.
         raw: The path as configured.
         base: The directory a relative path is relative to.
+        problems: Collects a problem if the path cannot be used.
 
     Returns:
-        The absolute path.
+        The absolute path, or None if it holds a NUL byte or names an unknown home.
     """
-    path = Path(raw).expanduser()
+    if "\0" in raw:
+        problems.append(f"{key}: must not contain a NUL character")
+        return None
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:
+        problems.append(f"{key}: names a home directory that cannot be found")
+        return None
     return path if path.is_absolute() else (base / path).absolute()
 
 
@@ -550,10 +559,10 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             key: The dotted key.
 
         Returns:
-            The absolute path, or None if it is not set.
+            The absolute path, or None if it is not set or cannot be used.
         """
         entry = settings.get(key)
-        return _resolve_path(*entry) if entry else None
+        return _resolve_path(key, *entry, problems) if entry else None
 
     kind_value = value_of("tracker.kind")
     kind = None
@@ -563,7 +572,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         kind = _choice(TrackerKind, "tracker.kind", kind_value, problems)
     mode = _choice(AuthMode, "auth.mode", value_of("auth.mode") or AuthMode.OAUTH, problems)
     manifest = path_of("manifest")
-    if manifest is None:
+    if value_of("manifest") is None:
         problems.append(f"manifest: required (or set {override_variable('manifest')})")
 
     credential_env = value_of("tracker.credential_env")

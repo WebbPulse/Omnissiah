@@ -185,6 +185,28 @@ def test_rejects_a_daily_budget_that_is_not_a_positive_number(tmp_path: Path, va
     assert any(problem.startswith("daily_budget_usd:") for problem in problems)
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "problem"),
+    [
+        (
+            "manifest",
+            "~no-such-user-omnissiah/m.yaml",
+            "names a home directory that cannot be found",
+        ),
+        ("data_dir", "~no-such-user-omnissiah", "names a home directory that cannot be found"),
+        ("manifest", "a\\u0000b.yaml", "must not contain a NUL character"),
+    ],
+)
+def test_rejects_a_path_that_cannot_be_used(
+    tmp_path: Path, key: str, value: str, problem: str
+) -> None:
+    """An unknown `~user` or a NUL byte in a path is a problem, not a crash."""
+    settings = {"manifest": "manifest.yaml", "data_dir": "data", key: value}
+    head = "".join(f'{name} = "{setting}"\n' for name, setting in settings.items())
+    text = head + '[tracker]\nkind = "standupless"\n'
+    assert _problems(_write(tmp_path, text)) == (f"{key}: {problem}",)
+
+
 def test_rejects_bad_credential_env_name(tmp_path: Path) -> None:
     """`tracker.credential_env` must be a variable name, not a token value."""
     text = VALID + f'credential_env = "{SENTINEL}"\n'

@@ -156,6 +156,7 @@ jobs:
       - run: terraform fmt -check -recursive -diff
       - run: terraform init -backend=false -input=false -lockfile=readonly
       - run: terraform validate -no-color
+      - run: terraform test -no-color
       - run: tflint --init
         env:
           GITHUB_TOKEN: ${{ github.token }}
