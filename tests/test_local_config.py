@@ -159,6 +159,32 @@ def test_reports_every_problem(tmp_path: Path) -> None:
     assert any(problem.startswith("manifest:") for problem in problems)
 
 
+def test_daily_budget_is_off_unless_set(tmp_path: Path) -> None:
+    """Without `daily_budget_usd` there is no daily cap."""
+    assert load_config(_write(tmp_path), {}).daily_budget_usd is None
+
+
+@pytest.mark.parametrize("value", ["25", "12.5", '"40"'])
+def test_daily_budget_accepts_numbers_and_numeric_strings(tmp_path: Path, value: str) -> None:
+    """The daily budget may be a TOML number or a numeric string."""
+    config = load_config(_write(tmp_path, f"daily_budget_usd = {value}\n" + VALID), {})
+    assert config.daily_budget_usd == float(value.strip('"'))
+
+
+def test_daily_budget_can_be_overridden_from_the_environment(tmp_path: Path) -> None:
+    """`OMNISSIAH_DAILY_BUDGET_USD` overrides the file."""
+    environ = {override_variable("daily_budget_usd"): "7.5"}
+    config = load_config(_write(tmp_path, "daily_budget_usd = 25\n" + VALID), environ)
+    assert config.daily_budget_usd == 7.5
+
+
+@pytest.mark.parametrize("value", ["0", "-3", '"lots"', '"nan"', '"inf"', "true"])
+def test_rejects_a_daily_budget_that_is_not_a_positive_number(tmp_path: Path, value: str) -> None:
+    """Zero, negative, non-numeric and non-finite budgets are reported."""
+    problems = _problems(_write(tmp_path, f"daily_budget_usd = {value}\n" + VALID))
+    assert any(problem.startswith("daily_budget_usd:") for problem in problems)
+
+
 def test_rejects_bad_credential_env_name(tmp_path: Path) -> None:
     """`tracker.credential_env` must be a variable name, not a token value."""
     text = VALID + f'credential_env = "{SENTINEL}"\n'

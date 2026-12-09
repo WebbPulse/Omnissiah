@@ -40,6 +40,8 @@ default) or an OAuth access token; either way it defaults to the keychain accoun
 app installed as the app actor receives agent sessions, so mentions and delegation wake an
 SME only in `oauth` mode. An optional `[github]` table with `app_id`, `app_slug` and
 `private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
+An optional `daily_budget_usd` caps what every SME together may spend in one UTC day; once
+it is used up no turn starts anywhere until midnight UTC. Without it there is no daily cap.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
@@ -47,6 +49,7 @@ dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
@@ -86,6 +89,7 @@ KNOWN_KEYS = frozenset(
     {
         "manifest",
         "data_dir",
+        "daily_budget_usd",
         "tracker.kind",
         "tracker.credential_env",
         "tracker.workspace_id",
@@ -101,6 +105,7 @@ KNOWN_KEYS = frozenset(
         "github.private_key_file",
     }
 )
+NUMERIC_KEYS = frozenset({"daily_budget_usd"})
 GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
 SECRET_KEY_ALLOWLIST = frozenset({"tracker.credential_env"})
@@ -310,6 +315,8 @@ class LocalConfig:
         tracker: The tracker settings.
         auth: The Claude authentication settings.
         github: The GitHub App for the pull request poller, or None to poll no forge.
+        daily_budget_usd: The global daily spending cap across every SME, in US dollars,
+            or None for no daily cap.
     """
 
     source: Path
@@ -318,6 +325,7 @@ class LocalConfig:
     tracker: TrackerConfig
     auth: AuthConfig
     github: GitHubConfig | None = None
+    daily_budget_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +434,8 @@ def _flatten(document: Mapping[str, object], problems: list[str]) -> dict[str, s
             )
         elif key not in KNOWN_KEYS:
             problems.append(f"{key}: unknown setting")
+        elif key in NUMERIC_KEYS and isinstance(value, int | float) and not isinstance(value, bool):
+            settings[key] = str(value)
         elif not isinstance(value, str):
             problems.append(f"{key}: must be a string")
         else:
@@ -547,6 +557,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         LinearAuth, "tracker.linear_auth", value_of("tracker.linear_auth") or "api_key", problems
     )
     github = _github_config(value_of, path_of, problems)
+    daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
@@ -571,7 +582,30 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             keychain_account=value_of("auth.keychain_account") or DEFAULT_KEYCHAIN_ACCOUNT,
         ),
         github=github,
+        daily_budget_usd=daily_budget_usd,
     )
+
+
+def _daily_budget(raw: str | None, problems: list[str]) -> float | None:
+    """Parse the daily budget setting.
+
+    Args:
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is invalid.
+
+    Returns:
+        The cap in US dollars, or None if it is not set or invalid.
+    """
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        problems.append("daily_budget_usd: must be a positive number of US dollars")
+        return None
+    return value
 
 
 def _github_config(
