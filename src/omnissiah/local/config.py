@@ -21,6 +21,11 @@ Example:
     keychain_account = "claude-oauth-token"
     ```
 
+A Standupless tracker also needs `tracker.workspace_id` to run, and a Linear one takes
+`tracker.linear_auth` to say whether its credential is a personal API key (the default)
+or an OAuth token. An optional `[github]` table with `app_id`, `app_slug` and
+`private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
+
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
 """
@@ -41,7 +46,7 @@ from keyring.errors import KeyringError
 from omnissiah.core.manifest import ManifestError, load_manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 CONFIG_PATH_ENV = "OMNISSIAH_CONFIG"
 ENV_PREFIX = "OMNISSIAH_"
@@ -59,19 +64,27 @@ DEFAULT_KEYCHAIN_SERVICE = "omnissiah"
 DEFAULT_KEYCHAIN_ACCOUNT = "claude-oauth-token"
 REDACTED = "********"
 
-SECTIONS = frozenset({"tracker", "auth"})
+SECTIONS = frozenset({"tracker", "auth", "github"})
 KNOWN_KEYS = frozenset(
     {
         "manifest",
         "data_dir",
         "tracker.kind",
         "tracker.credential_env",
+        "tracker.workspace_id",
+        "tracker.api_url",
+        "tracker.linear_auth",
+        "tracker.keychain_account",
         "auth.mode",
         "auth.aws_region",
         "auth.keychain_service",
         "auth.keychain_account",
+        "github.app_id",
+        "github.app_slug",
+        "github.private_key_file",
     }
 )
+GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
 SECRET_KEY_ALLOWLIST = frozenset({"tracker.credential_env"})
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -88,6 +101,17 @@ DEFAULT_TRACKER_CREDENTIAL_ENV = {
     TrackerKind.LINEAR: "LINEAR_API_KEY",
     TrackerKind.STANDUPLESS: "STANDUPLESS_API_TOKEN",
 }
+DEFAULT_TRACKER_KEYCHAIN_ACCOUNT = {
+    TrackerKind.LINEAR: "linear-api-token",
+    TrackerKind.STANDUPLESS: "standupless-api-token",
+}
+
+
+class LinearAuth(StrEnum):
+    """How a Linear credential is presented: a personal API key or an OAuth access token."""
+
+    API_KEY = "api_key"
+    OAUTH = "oauth"
 
 
 class AuthMode(StrEnum):
@@ -208,11 +232,37 @@ class TrackerConfig:
 
     Attributes:
         kind: The tracker.
-        credential_env: The name of the environment variable that holds the tracker's token.
+        credential_env: The name of the environment variable that holds the tracker's token,
+            read when the keychain has none.
+        keychain_account: The keychain account holding the tracker's token, under
+            `auth.keychain_service`.
+        workspace_id: The Standupless workspace, which `up` needs for a Standupless tracker.
+        api_url: The tracker API's base URL, or None for the tracker's default.
+        linear_auth: How a Linear credential is presented.
     """
 
     kind: TrackerKind
     credential_env: str
+    keychain_account: str = ""
+    workspace_id: str | None = None
+    api_url: str | None = None
+    linear_auth: LinearAuth = LinearAuth.API_KEY
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubConfig:
+    """The GitHub App the pull request poller authenticates as. Holds no secrets.
+
+    Attributes:
+        app_id: The App's ID or client ID.
+        app_slug: The App's slug, so its own changes wake no one.
+        private_key_file: The PEM file holding the App's private key, readable only by its
+            owner.
+    """
+
+    app_id: str
+    app_slug: str
+    private_key_file: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +292,7 @@ class LocalConfig:
         data_dir: Where local state such as sessions and logs is kept.
         tracker: The tracker settings.
         auth: The Claude authentication settings.
+        github: The GitHub App for the pull request poller, or None to poll no forge.
     """
 
     source: Path
@@ -249,6 +300,7 @@ class LocalConfig:
     data_dir: Path
     tracker: TrackerConfig
     auth: AuthConfig
+    github: GitHubConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,12 +310,14 @@ class Credentials:
     Attributes:
         claude_oauth_token: The Claude OAuth token, in OAuth mode when one was found.
         claude_oauth_source: Where the OAuth token came from.
-        tracker_token: The tracker token, when its variable is set.
+        tracker_token: The tracker token, when one was found.
+        tracker_source: Where the tracker token came from.
     """
 
     claude_oauth_token: Secret | None
     claude_oauth_source: TokenSource | None
     tracker_token: Secret | None
+    tracker_source: TokenSource | None = None
 
 
 def default_config_path(environ: Mapping[str, str]) -> Path:
@@ -472,7 +526,12 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
     if credential_env is not None and not ENV_NAME.fullmatch(credential_env):
         problems.append("tracker.credential_env: must be an environment variable name")
 
-    if problems or kind is None or mode is None or manifest is None:
+    linear_auth = _choice(
+        LinearAuth, "tracker.linear_auth", value_of("tracker.linear_auth") or "api_key", problems
+    )
+    github = _github_config(value_of, path_of, problems)
+
+    if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
 
     return LocalConfig(
@@ -480,7 +539,13 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         manifest=manifest,
         data_dir=path_of("data_dir") or default_data_dir(env),
         tracker=TrackerConfig(
-            kind=kind, credential_env=credential_env or DEFAULT_TRACKER_CREDENTIAL_ENV[kind]
+            kind=kind,
+            credential_env=credential_env or DEFAULT_TRACKER_CREDENTIAL_ENV[kind],
+            keychain_account=value_of("tracker.keychain_account")
+            or DEFAULT_TRACKER_KEYCHAIN_ACCOUNT[kind],
+            workspace_id=value_of("tracker.workspace_id"),
+            api_url=value_of("tracker.api_url"),
+            linear_auth=linear_auth,
         ),
         auth=AuthConfig(
             mode=mode,
@@ -488,7 +553,35 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             keychain_service=value_of("auth.keychain_service") or DEFAULT_KEYCHAIN_SERVICE,
             keychain_account=value_of("auth.keychain_account") or DEFAULT_KEYCHAIN_ACCOUNT,
         ),
+        github=github,
     )
+
+
+def _github_config(
+    value_of: Callable[[str], str | None],
+    path_of: Callable[[str], Path | None],
+    problems: list[str],
+) -> GitHubConfig | None:
+    """Read the optional `[github]` table, which is all or nothing.
+
+    Args:
+        value_of: Looks up a merged setting.
+        path_of: Looks up a merged path setting, resolved.
+        problems: The list to append problems to.
+
+    Returns:
+        The GitHub settings, or None if none of them is set or some are missing.
+    """
+    app_id = value_of("github.app_id")
+    app_slug = value_of("github.app_slug")
+    key_file = path_of("github.private_key_file")
+    if app_id is None and app_slug is None and key_file is None:
+        return None
+    if app_id is None or app_slug is None or key_file is None:
+        missing = [key for key in GITHUB_KEYS if value_of(key) is None]
+        problems.extend(f"{key}: required when [github] is configured" for key in missing)
+        return None
+    return GitHubConfig(app_id=app_id, app_slug=app_slug, private_key_file=key_file)
 
 
 def resolve_credentials(
@@ -497,7 +590,8 @@ def resolve_credentials(
     """Resolve the secrets a configuration needs.
 
     In OAuth mode the token comes from the OS keychain first, then from
-    `CLAUDE_CODE_OAUTH_TOKEN`. The tracker token comes from its configured variable.
+    `CLAUDE_CODE_OAUTH_TOKEN`. The tracker token likewise comes from the keychain account
+    `tracker.keychain_account` first, then from its configured variable.
 
     Args:
         config: The loaded configuration.
@@ -507,17 +601,40 @@ def resolve_credentials(
     Returns:
         The resolved credentials, each None when not found.
     """
-    tracker_value = environ.get(config.tracker.credential_env)
-    tracker_token = Secret(tracker_value) if tracker_value else None
+    service = config.auth.keychain_service
+    tracker_token, tracker_source = lookup_secret(
+        keychain, service, config.tracker.keychain_account, environ, config.tracker.credential_env
+    )
     if config.auth.mode is not AuthMode.OAUTH:
-        return Credentials(None, None, tracker_token)
-    stored = keychain.get_password(config.auth.keychain_service, config.auth.keychain_account)
-    if stored and stored.strip():
-        return Credentials(Secret(stored.strip()), TokenSource.KEYCHAIN, tracker_token)
-    from_env = environ.get(OAUTH_VAR, "").strip()
+        return Credentials(None, None, tracker_token, tracker_source)
+    oauth, oauth_source = lookup_secret(
+        keychain, service, config.auth.keychain_account, environ, OAUTH_VAR
+    )
+    return Credentials(oauth, oauth_source, tracker_token, tracker_source)
+
+
+def lookup_secret(
+    keychain: Keychain, service: str, account: str, environ: Mapping[str, str], variable: str
+) -> tuple[Secret | None, TokenSource | None]:
+    """Find one secret in the keychain, falling back to an environment variable.
+
+    Args:
+        keychain: The keychain to read first.
+        service: The keychain service.
+        account: The keychain account.
+        environ: The process environment.
+        variable: The environment variable to read when the keychain has nothing.
+
+    Returns:
+        The secret and where it came from, or None and None if neither has it.
+    """
+    stored = (keychain.get_password(service, account) or "").strip()
+    if stored:
+        return Secret(stored), TokenSource.KEYCHAIN
+    from_env = environ.get(variable, "").strip()
     if from_env:
-        return Credentials(Secret(from_env), TokenSource.ENVIRONMENT, tracker_token)
-    return Credentials(None, None, tracker_token)
+        return Secret(from_env), TokenSource.ENVIRONMENT
+    return None, None
 
 
 def _aws_region(config: LocalConfig, environ: Mapping[str, str]) -> str | None:
@@ -552,8 +669,10 @@ def credential_problems(
     problems: list[str] = []
     if credentials.tracker_token is None:
         problems.append(
-            f"tracker: {config.tracker.credential_env} is not set in the environment "
-            f"({config.tracker.kind} token)"
+            f"tracker: no {config.tracker.kind} token in the keychain "
+            f"(service {config.auth.keychain_service!r}, "
+            f"account {config.tracker.keychain_account!r}) or in "
+            f"{config.tracker.credential_env}"
         )
     match config.auth.mode:
         case AuthMode.OAUTH:
@@ -604,6 +723,29 @@ def data_dir_problems(config: LocalConfig) -> list[str]:
     return []
 
 
+def connection_problems(config: LocalConfig) -> list[str]:
+    """Check the settings the tracker and forge connections need beyond the credentials.
+
+    Args:
+        config: The loaded configuration.
+
+    Returns:
+        One line per problem. Empty if the tracker and, when configured, GitHub can be
+        reached.
+    """
+    problems: list[str] = []
+    if config.tracker.kind is TrackerKind.STANDUPLESS and not config.tracker.workspace_id:
+        problems.append(
+            "tracker.workspace_id: required for a Standupless tracker "
+            f"(or set {override_variable('tracker.workspace_id')})"
+        )
+    if config.github is not None and not config.github.private_key_file.is_file():
+        problems.append(
+            f"github.private_key_file: {config.github.private_key_file} is not a readable file"
+        )
+    return problems
+
+
 def check(config: LocalConfig, environ: Mapping[str, str], credentials: Credentials) -> list[str]:
     """Run every check a loaded configuration can fail at start-up.
 
@@ -618,6 +760,7 @@ def check(config: LocalConfig, environ: Mapping[str, str], credentials: Credenti
     return [
         *manifest_problems(config),
         *data_dir_problems(config),
+        *connection_problems(config),
         *credential_problems(config, environ, credentials),
     ]
 

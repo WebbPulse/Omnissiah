@@ -1,89 +1,367 @@
-"""The Omnissiah Typer application and its commands."""
+"""The Omnissiah Typer application and its commands.
+
+Each command parses its arguments, loads the local config and hands off to a typed
+function in `omnissiah.local.app` or `omnissiah.local.control`.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import os
+import time
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
+
 import typer
 
-from omnissiah.cli.config import config_app
+from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.manifest import manifest_app
+from omnissiah.core.manifest import Autonomy, Manifest, ManifestError, load_manifest
+from omnissiah.core.models import AgentId
+from omnissiah.local import control
+from omnissiah.local.app import UpError, local_workdir, log_path, run_up
+from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.config import (
+    ConfigError,
+    LocalConfig,
+    SystemKeychain,
+    check,
+    load_config,
+    resolve_credentials,
+)
+from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.supervisor import CloudRuntimeError
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
 
-NOT_IMPLEMENTED_HELP = "Not implemented yet."
+ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG_OPTION_HELP)]
+SmeArgument = Annotated[str, typer.Argument(help="The SME's agent ID, as `status` lists it.")]
+TargetArgument = Annotated[str, typer.Argument(help="The SME's agent ID, or `all` for every SME.")]
+
+UP_HELP = "Run the supervisor, pollers and SME turns in the foreground until Ctrl-C."
+STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and last wake."
+WAKE_HELP = "Queue a manual wake for an SME."
+ATTACH_HELP = "Print how to resume an SME's latest session in an interactive Claude Code."
+LOGS_HELP = "Show the structured log, optionally for one SME, optionally following it."
+PAUSE_HELP = "Pause an SME, or all of them, so they take no turns. Wakes stay queued."
+RESUME_HELP = "Resume a paused SME, or all of them."
+AUTONOMY_HELP = (
+    "Override a manifest scope's autonomy (shadow, observe, propose or act) from its "
+    "SME's next turn, or `manifest` to clear the override."
+)
+MANIFEST_LEVEL = "manifest"
+FOLLOW_INTERVAL_SECONDS = 1.0
 
 
-def _not_implemented(command: str) -> None:
-    """Report that a command is not implemented and exit.
-
-    Args:
-        command: The command line to name in the message.
-
-    Raises:
-        typer.Exit: Always, with exit code 2.
-    """
-    typer.echo(f"{command}: not implemented", err=True)
-    raise typer.Exit(code=2)
-
-
-@app.command(help=NOT_IMPLEMENTED_HELP)
-def up() -> None:
-    """Stub for the `up` command.
-
-    Raises:
-        typer.Exit: Always, with exit code 2.
-    """
-    _not_implemented("up")
-
-
-@app.command(help=NOT_IMPLEMENTED_HELP)
-def status() -> None:
-    """Stub for the `status` command.
-
-    Raises:
-        typer.Exit: Always, with exit code 2.
-    """
-    _not_implemented("status")
-
-
-@app.command(help=NOT_IMPLEMENTED_HELP)
-def wake(agent: str) -> None:
-    """Stub for the `wake` command.
+def _fail(message: str) -> None:
+    """Print an error and exit.
 
     Args:
-        agent: The agent to wake.
+        message: The error.
 
     Raises:
-        typer.Exit: Always, with exit code 2.
+        typer.Exit: Always, with exit code 1.
     """
-    _not_implemented(f"wake {agent}")
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code=1)
 
 
-@app.command(help=NOT_IMPLEMENTED_HELP)
-def attach(agent: str) -> None:
-    """Stub for the `attach` command.
+def _load(config: Path | None) -> LocalConfig:
+    """Load the local config, exiting on any problem.
 
     Args:
-        agent: The agent to attach to.
+        config: The config file, if not the default.
+
+    Returns:
+        The config.
 
     Raises:
-        typer.Exit: Always, with exit code 2.
+        typer.Exit: With exit code 1 if the config is invalid.
     """
-    _not_implemented(f"attach {agent}")
+    try:
+        return load_config(config, os.environ)
+    except ConfigError as error:
+        for problem in error.problems:
+            typer.echo(f"error: {problem}", err=True)
+        raise typer.Exit(code=1) from None
 
 
-@app.command(help=NOT_IMPLEMENTED_HELP)
-def logs(agent: str) -> None:
-    """Stub for the `logs` command.
+@contextmanager
+def _stores(config: LocalConfig) -> Generator[tuple[SqliteRegistryStore, SqliteLockQueue]]:
+    """Open the registry and the lock queue in the data directory.
 
     Args:
-        agent: The agent whose logs to show.
+        config: The local config.
+
+    Yields:
+        The registry and the queue, closed on exit.
+    """
+    store = SqliteRegistryStore(config.data_dir)
+    queue = SqliteLockQueue(config.data_dir)
+    try:
+        yield store, queue
+    finally:
+        queue.close()
+        store.close()
+
+
+@app.command(help=UP_HELP)
+def up(config: ConfigOption = None) -> None:
+    """Run local mode in the foreground until interrupted.
+
+    Args:
+        config: The config file, if not the default.
 
     Raises:
-        typer.Exit: Always, with exit code 2.
+        typer.Exit: With exit code 1 if the config, manifest or credentials are not ready.
     """
-    _not_implemented(f"logs {agent}")
+    loaded = _load(config)
+    keychain = SystemKeychain()
+    problems = check(loaded, os.environ, resolve_credentials(loaded, os.environ, keychain))
+    for problem in problems:
+        typer.echo(f"error: {problem}", err=True)
+    if problems:
+        raise typer.Exit(code=1)
+    try:
+        asyncio.run(run_up(loaded, os.environ, keychain))
+    except (UpError, CloudRuntimeError) as error:
+        _fail(str(error))
+
+
+@app.command(help=STATUS_HELP)
+def status(config: ConfigOption = None) -> None:
+    """Print a table of every SME.
+
+    Args:
+        config: The config file, if not the default.
+    """
+    loaded = _load(config)
+    manifest = _manifest(loaded)
+    levels = asyncio.run(_overrides(loaded).levels())
+    with _stores(loaded) as (store, queue):
+        rows = asyncio.run(control.status_rows(store, queue, manifest, levels))
+    if not rows:
+        typer.echo("No SMEs yet: `omnissiah up` creates them from the manifest.")
+        return
+    for line in control.format_rows(rows, datetime.now(UTC)):
+        typer.echo(line)
+    if any(row.overridden for row in rows):
+        typer.echo("* autonomy overridden with `omnissiah autonomy`")
+
+
+@app.command(help=WAKE_HELP)
+def wake(
+    sme: SmeArgument,
+    note: Annotated[str, typer.Option("--note", "-m", help="Why, as the SME will see it.")] = "",
+    config: ConfigOption = None,
+) -> None:
+    """Queue a manual wake.
+
+    Args:
+        sme: The SME to wake.
+        note: Why, which the SME sees.
+        config: The config file, if not the default.
+    """
+    loaded = _load(config)
+    with _stores(loaded) as (store, queue):
+        try:
+            asyncio.run(control.wake(store, queue, AgentId(sme), note=note))
+        except (control.UnknownSmeError, ValueError) as error:
+            _fail(str(error))
+    typer.echo(f"Queued a wake for {sme}.")
+
+
+@app.command(help=ATTACH_HELP)
+def attach(sme: SmeArgument, config: ConfigOption = None) -> None:
+    """Print the command that resumes an SME's latest session.
+
+    Args:
+        sme: The SME.
+        config: The config file, if not the default.
+    """
+    loaded = _load(config)
+    store = SqliteRegistryStore(loaded.data_dir)
+    try:
+        found = asyncio.run(
+            control.attach(
+                store,
+                LocalSessionStore(loaded.data_dir),
+                local_workdir(loaded.data_dir),
+                AgentId(sme),
+            )
+        )
+    except control.UnknownSmeError as error:
+        _fail(str(error))
+        return
+    finally:
+        store.close()
+    if found is None:
+        _fail(f"{sme} has no session yet")
+        return
+    typer.echo(found.command)
+    typer.echo(f"transcript: {found.transcript}")
+
+
+@app.command(help=LOGS_HELP)
+def logs(
+    *,
+    sme: Annotated[str | None, typer.Option("--sme", help="Only this SME's lines.")] = None,
+    lines: Annotated[int, typer.Option("--lines", "-n", help="How many lines to show.")] = 50,
+    follow: Annotated[
+        bool, typer.Option("--follow", "-f", help="Keep printing new lines until Ctrl-C.")
+    ] = False,
+    config: ConfigOption = None,
+) -> None:
+    """Print the structured log's last lines.
+
+    Args:
+        sme: Keep only this SME's lines, if given.
+        lines: The most lines to print.
+        follow: Whether to keep printing lines as they are written.
+        config: The config file, if not the default.
+    """
+    path = log_path(_load(config).data_dir)
+    for line in control.tail(path, lines, sme):
+        typer.echo(line)
+    if follow:
+        _follow(path, sme)
+
+
+def _follow(path: Path, sme: str | None) -> None:
+    """Print lines appended to the log until interrupted.
+
+    Args:
+        path: The log file.
+        sme: Keep only this SME's lines, or None for all.
+    """
+    position = path.stat().st_size if path.exists() else 0
+    try:
+        while True:
+            if path.exists():
+                with path.open(encoding="utf-8", errors="replace") as handle:
+                    handle.seek(position if path.stat().st_size >= position else 0)
+                    for line in handle:
+                        if control.matches(line, sme):
+                            typer.echo(line.rstrip("\n"))
+                    position = handle.tell()
+            time.sleep(FOLLOW_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        return
+
+
+def _set_paused(target: str, config: Path | None, *, paused: bool) -> None:
+    """Pause or resume SMEs and report which changed.
+
+    Args:
+        target: An agent ID, or `all`.
+        config: The config file, if not the default.
+        paused: True to pause, False to resume.
+    """
+    loaded = _load(config)
+    with _stores(loaded) as (store, _):
+        try:
+            changed = asyncio.run(control.set_paused(store, target, paused=paused))
+        except (control.UnknownSmeError, ValueError) as error:
+            _fail(str(error))
+            return
+    verb = "Paused" if paused else "Resumed"
+    if not changed:
+        typer.echo(f"Nothing to change: {target} is already {'paused' if paused else 'live'}.")
+    for sme in changed:
+        typer.echo(f"{verb} {sme.agent_id}.")
+
+
+@app.command(help=PAUSE_HELP)
+def pause(target: TargetArgument, config: ConfigOption = None) -> None:
+    """Pause one SME or all of them.
+
+    Args:
+        target: An agent ID, or `all`.
+        config: The config file, if not the default.
+    """
+    _set_paused(target, config, paused=True)
+
+
+@app.command(help=RESUME_HELP)
+def resume(target: TargetArgument, config: ConfigOption = None) -> None:
+    """Resume one SME or all of them.
+
+    Args:
+        target: An agent ID, or `all`.
+        config: The config file, if not the default.
+    """
+    _set_paused(target, config, paused=False)
+
+
+@app.command(help=AUTONOMY_HELP)
+def autonomy(
+    scope: Annotated[str, typer.Argument(help="The manifest scope id.")],
+    level: Annotated[
+        str, typer.Argument(help="shadow, observe, propose, act, or manifest to clear.")
+    ],
+    config: ConfigOption = None,
+) -> None:
+    """Override a scope's autonomy, or clear the override.
+
+    Args:
+        scope: The manifest scope id.
+        level: The autonomy level, or `manifest`.
+        config: The config file, if not the default.
+    """
+    choices = [choice.value for choice in Autonomy]
+    if level != MANIFEST_LEVEL and level not in choices:
+        _fail(f"autonomy must be one of {', '.join(choices)} or {MANIFEST_LEVEL}")
+    override = None if level == MANIFEST_LEVEL else Autonomy(level)
+    loaded = _load(config)
+    try:
+        now = asyncio.run(
+            control.set_autonomy(_overrides(loaded), _manifest(loaded), scope, override)
+        )
+    except control.UnknownScopeError as error:
+        _fail(str(error))
+        return
+    source = "its manifest level" if override is None else "an override"
+    typer.echo(f"{scope} runs at {now.value} ({source}) from its SME's next turn.")
+
+
+def _manifest(config: LocalConfig) -> Manifest:
+    """Load the manifest the config names, exiting if it is invalid.
+
+    Args:
+        config: The local config.
+
+    Returns:
+        The manifest.
+
+    Raises:
+        typer.Exit: With exit code 1 if the manifest cannot be loaded.
+    """
+    try:
+        return load_manifest(config.manifest)
+    except ManifestError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _overrides(config: LocalConfig) -> FileAutonomyOverrides:
+    """Open the runtime autonomy overrides in the data directory.
+
+    Args:
+        config: The local config.
+
+    Returns:
+        The overrides store.
+    """
+    return FileAutonomyOverrides(overrides_path(config.data_dir))
 
 
 def main() -> None:

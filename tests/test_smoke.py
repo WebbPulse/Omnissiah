@@ -1,9 +1,8 @@
-"""Smoke tests for core import boundaries and the CLI stubs."""
+"""Smoke tests for core import boundaries and the CLI command list."""
 
 import ast
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 import omnissiah.core
@@ -47,16 +46,5 @@ def test_cli_help_lists_commands() -> None:
     """The CLI help lists every command."""
     result = CliRunner().invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("up", "status", "wake", "attach", "logs"):
+    for command in ("up", "status", "wake", "attach", "logs", "pause", "resume", "autonomy"):
         assert command in result.output
-
-
-@pytest.mark.parametrize(
-    "args",
-    [["up"], ["status"], ["wake", "sme"], ["attach", "sme"], ["logs", "sme"]],
-)
-def test_cli_stubs_exit_nonzero(args: list[str]) -> None:
-    """Every stub command exits non-zero and says it is not implemented."""
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code != 0
-    assert "not implemented" in result.output

@@ -1,0 +1,929 @@
+"""Local mode wired together: what `omnissiah up` runs.
+
+`run_up` loads the manifest, opens the SQLite stores in the data directory, syncs the
+registry with the tracker, and runs a `Supervisor` with the Agent SDK runtime, the
+SME toolset, the configured pollers and a periodic registry sync until it is signalled.
+
+Everything lives in the data directory:
+
+- `registry.sqlite3`, `lock_queue.sqlite3` and `sessions/`: the registry, the queue of
+  pending wakes and the mirrored session transcripts.
+- `cursors/`: each poller's cursor.
+- `work/<agent_id>/`: each SME's working directory, which names its session scope.
+- `logs/omnissiah.jsonl`: the structured log, tool audit events included.
+
+Credentials are read from the keychain first and then the environment, before every
+request, so a rotated token needs no restart. Local mode never runs on Bedrock.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, TextIO
+
+import httpx
+from claude_agent_sdk import project_key_for_directory
+
+from omnissiah.adapters.github import (
+    FilePrivateKey,
+    GitHubAppAuth,
+    GitHubPoller,
+    RepoRef,
+    manifest_router,
+)
+from omnissiah.adapters.linear import (
+    FileCursorStore,
+    LinearClient,
+    LinearEventSource,
+    LinearTokenKind,
+    LinearTracker,
+)
+from omnissiah.adapters.linear import PollLoop as LinearPollLoop
+from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
+from omnissiah.adapters.standupless.poller import (
+    CursorFile,
+    PollLoop,
+    StanduplessPoller,
+    lock_queue_sink,
+)
+from omnissiah.core import AuthMode as CoreAuthMode
+from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
+from omnissiah.core.models import RuntimeConfig, Scope
+from omnissiah.core.models import Secret as CoreSecret
+from omnissiah.core.registry import SmeStatus, effective_autonomy, sync_registry
+from omnissiah.core.rewake import schedule_rewake
+from omnissiah.core.turn import registry_profiles
+from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.config import (
+    API_KEY_VAR,
+    OAUTH_VAR,
+    AuthMode,
+    LinearAuth,
+    TrackerKind,
+    lookup_secret,
+)
+from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.supervisor import Poller, Supervisor
+from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
+from omnissiah.runtime.agent_sdk import AgentSdkRuntime
+from omnissiah.tools import SmeToolset, ToolContext
+from omnissiah.verification.runner import SubprocessVerifier
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from omnissiah.core import (
+        CredentialProvider,
+        LockQueue,
+        Runtime,
+        RuntimeStatus,
+        SessionStore,
+        Tracker,
+        TurnResult,
+    )
+    from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
+    from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.models import AgentId, AuditEvent, SessionRef, Wake
+    from omnissiah.core.registry import Sme
+    from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
+    from omnissiah.local.config import Keychain, LocalConfig
+    from omnissiah.local.supervisor import SupervisorConfig
+    from omnissiah.runtime.agent_sdk import WorkdirResolver
+
+logger = logging.getLogger(__name__)
+audit_logger = logging.getLogger("omnissiah.audit")
+
+LOG_FILE = Path("logs") / "omnissiah.jsonl"
+REGISTRY_SYNC_INTERVAL = timedelta(minutes=5)
+FIRST_POLL = timedelta(0)
+
+
+class UpError(Exception):
+    """`omnissiah up` cannot start with this configuration."""
+
+
+def log_path(data_dir: Path) -> Path:
+    """Locate the structured log in a data directory.
+
+    Args:
+        data_dir: The local-mode data directory.
+
+    Returns:
+        The JSON-lines log file.
+    """
+    return data_dir / LOG_FILE
+
+
+def local_workdir(data_dir: Path) -> WorkdirResolver:
+    """Place each SME's working directory under the data directory, creating it on demand.
+
+    Args:
+        data_dir: The local-mode data directory.
+
+    Returns:
+        A resolver from agent ID to `<data_dir>/work/<agent_id>`, which exists once
+        resolved.
+    """
+    root = data_dir.resolve() / "work"
+
+    def workdir(agent_id: AgentId) -> Path:
+        """Resolve and create one SME's working directory.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The directory.
+        """
+        path = root / agent_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    return workdir
+
+
+def local_project_key(workdir: WorkdirResolver) -> ProjectKeyResolver:
+    """Name the session scope of each SME the way the Agent SDK does for its directory.
+
+    Args:
+        workdir: Maps an SME to its working directory.
+
+    Returns:
+        A resolver from agent ID to the SDK project key its sessions live under.
+    """
+    return lambda agent_id: project_key_for_directory(str(workdir(agent_id)))
+
+
+@dataclass(frozen=True, slots=True)
+class KeychainCredentials:
+    """A `CredentialProvider` that reads a keychain entry, then a variable, on every resolve.
+
+    Attributes:
+        mode: How the credential authenticates.
+        keychain: The OS keychain.
+        service: The keychain service.
+        account: The keychain account, or None to read only the variable.
+        variable: The environment variable to fall back to.
+        environ: The process environment.
+    """
+
+    mode: CoreAuthMode
+    keychain: Keychain
+    service: str
+    account: str | None
+    variable: str
+    environ: Mapping[str, str]
+
+    @property
+    def auth_mode(self) -> CoreAuthMode:
+        """How the credential authenticates."""
+        return self.mode
+
+    def lookup(self) -> CoreSecret | None:
+        """Read the credential now.
+
+        Returns:
+            The credential, or None if neither the keychain nor the variable has it.
+        """
+        if self.account is None:
+            value = self.environ.get(self.variable, "").strip()
+            return CoreSecret(value) if value else None
+        found, _ = lookup_secret(
+            self.keychain, self.service, self.account, self.environ, self.variable
+        )
+        return None if found is None else CoreSecret(found.reveal())
+
+    async def resolve(self) -> CoreSecret | None:
+        """Read the credential without blocking the event loop.
+
+        Returns:
+            The credential, or None if neither the keychain nor the variable has it.
+        """
+        return await asyncio.to_thread(self.lookup)
+
+
+def claude_credentials(
+    config: LocalConfig, environ: Mapping[str, str], keychain: Keychain
+) -> KeychainCredentials:
+    """Build the Agent SDK's credential provider from the configured auth mode.
+
+    Args:
+        config: The local configuration.
+        environ: The process environment.
+        keychain: The OS keychain.
+
+    Returns:
+        The provider: the OAuth token from the keychain or `CLAUDE_CODE_OAUTH_TOKEN`, or the
+        API key from `ANTHROPIC_API_KEY`.
+
+    Raises:
+        UpError: If the auth mode is Bedrock, which local mode does not run on.
+    """
+    auth = config.auth
+    if auth.mode is AuthMode.BEDROCK:
+        msg = "local mode runs on the Claude login, not Bedrock: set auth.mode to oauth_token"
+        raise UpError(msg)
+    if auth.mode is AuthMode.API_KEY:
+        return KeychainCredentials(
+            CoreAuthMode.API_KEY, keychain, auth.keychain_service, None, API_KEY_VAR, environ
+        )
+    return KeychainCredentials(
+        CoreAuthMode.SUBSCRIPTION,
+        keychain,
+        auth.keychain_service,
+        auth.keychain_account,
+        OAUTH_VAR,
+        environ,
+    )
+
+
+def tracker_credentials(
+    config: LocalConfig, environ: Mapping[str, str], keychain: Keychain
+) -> KeychainCredentials:
+    """Build the tracker token's provider.
+
+    Args:
+        config: The local configuration.
+        environ: The process environment.
+        keychain: The OS keychain.
+
+    Returns:
+        The provider: `tracker.keychain_account` first, then `tracker.credential_env`.
+    """
+    return KeychainCredentials(
+        CoreAuthMode.API_KEY,
+        keychain,
+        config.auth.keychain_service,
+        config.tracker.keychain_account,
+        config.tracker.credential_env,
+        environ,
+    )
+
+
+class LogAuditSink:
+    """An `AuditSink` that writes each tool call to the structured log."""
+
+    async def record(self, event: AuditEvent) -> None:
+        """Log one attempted action at INFO on the `omnissiah.audit` logger.
+
+        Args:
+            event: The action and its outcome, already redacted.
+        """
+        with log_context(sme_id=event.agent_id):
+            audit_logger.info(
+                "tool %s %s",
+                event.tool,
+                event.outcome.value,
+                extra={
+                    "audit": True,
+                    "tool": event.tool,
+                    "outcome": event.outcome.value,
+                    "target": event.target,
+                    "detail": event.detail,
+                    "attempted_at": event.at.isoformat(),
+                },
+            )
+
+
+class SmeTools:
+    """Builds each turn's `SmeToolset` and keeps it until the turn's follow-up is done.
+
+    The autonomy overrides are read afresh for every turn, so an operator's override
+    applies to the SME's next turn without a restart.
+    """
+
+    def __init__(  # noqa: PLR0913, PLR0917
+        self,
+        registry: RegistryStore,
+        tracker: Tracker,
+        manifest: Manifest,
+        audit: AuditSink,
+        overrides: FileAutonomyOverrides,
+        verifier: Verifier | None = None,
+    ) -> None:
+        """Create the factory.
+
+        Args:
+            registry: The registry to read each SME from.
+            tracker: The tracker the tools act on.
+            manifest: The scope manifest, to route requests and resolve autonomy.
+            audit: Where every tool call is recorded.
+            overrides: The runtime autonomy overrides, by scope id.
+            verifier: Runs a change's required checks before it is pushed, or None to
+                refuse every push, pull request and merge that needs checks.
+        """
+        self._verifier = verifier
+        self._overrides = overrides
+        self._registry = registry
+        self._tracker = tracker
+        self._manifest = manifest
+        self._audit = audit
+        self._open: dict[AgentId, SmeToolset] = {}
+
+    async def __call__(self, agent_id: AgentId) -> SmeToolset:
+        """Build a toolset for one turn of an SME.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The toolset, also kept for `take`.
+        """
+        sme = await self._registry.get(agent_id)
+        context = ToolContext(
+            agent_id=agent_id,
+            autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
+            tracker=self._tracker,
+            manifest=self._manifest,
+            verifier=self._verifier,
+        )
+        toolset = SmeToolset(context, self._audit)
+        self._open[agent_id] = toolset
+        return toolset
+
+    def take(self, agent_id: AgentId) -> SmeToolset | None:
+        """Hand over and forget the toolset an SME's last turn used.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The toolset, or None if no turn built one.
+        """
+        return self._open.pop(agent_id, None)
+
+
+class FollowUpRuntime:
+    """A `Runtime` that settles each turn's tool requests once the turn ends.
+
+    After every turn, the re-wakes the SME asked for are scheduled and its sign-off and
+    advice requests are enqueued as wakes for their targets.
+    """
+
+    def __init__(self, inner: Runtime, tools: SmeTools, queue: LockQueue) -> None:
+        """Wrap a runtime.
+
+        Args:
+            inner: The runtime that runs each turn.
+            tools: The toolset factory the inner runtime was given.
+            queue: The queue to schedule follow-up wakes on.
+        """
+        self._inner = inner
+        self._tools = tools
+        self._queue = queue
+        self._deliver = lock_queue_sink(queue)
+
+    async def preflight(self) -> RuntimeStatus:
+        """Check the inner runtime.
+
+        Returns:
+            The inner runtime's status.
+        """
+        return await self._inner.preflight()
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Run a turn, then schedule what its tools asked for.
+
+        Args:
+            wake: The wake to handle.
+            session: The session to resume, or None to start one.
+
+        Returns:
+            The inner runtime's result.
+        """
+        try:
+            return await self._inner.run_turn(wake, session)
+        finally:
+            toolset = self._tools.take(wake.agent_id)
+            if toolset is not None:
+                for rewake in toolset.rewakes:
+                    await schedule_rewake(self._queue, rewake)
+                if toolset.requests:
+                    await self._deliver(toolset.requests)
+
+
+def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> Manifest:
+    """Apply runtime autonomy overrides to the manifest's scopes.
+
+    Args:
+        manifest: The scope manifest.
+        levels: The overriding level by scope id.
+
+    Returns:
+        The manifest with each overridden scope at its overriding level.
+    """
+    scopes = tuple(
+        replace(scope, autonomy=levels[scope.id]) if scope.id in levels else scope
+        for scope in manifest.scopes
+    )
+    return replace(manifest, scopes=scopes)
+
+
+def overridden_profiles(
+    registry: RegistryStore, manifest: Manifest, overrides: FileAutonomyOverrides
+) -> ProfileResolver:
+    """Resolve each SME's profile with the autonomy overrides in force at its turn.
+
+    The system prompt then describes the same autonomy the tools enforce.
+
+    Args:
+        registry: The SME registry.
+        manifest: The scope manifest.
+        overrides: The runtime autonomy overrides, read afresh for every turn.
+
+    Returns:
+        The profile resolver.
+    """
+
+    async def resolve(agent_id: AgentId) -> TurnProfile:
+        """Resolve one SME's profile.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            Its model and system prompt.
+        """
+        current = overridden_manifest(manifest, await overrides.levels())
+        return await registry_profiles(registry, current)(agent_id)
+
+    return resolve
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeInputs:
+    """Everything local mode hands the runtime it runs turns on.
+
+    Attributes:
+        config: The model and auth mode.
+        credentials: The Agent SDK's credential.
+        sessions: The store transcripts are mirrored into.
+        profiles: Resolves each SME's model and system prompt.
+        workdir: Maps an SME to its working directory.
+        tools: Builds each turn's toolset.
+    """
+
+    config: RuntimeConfig
+    credentials: CredentialProvider
+    sessions: SessionStore
+    profiles: ProfileResolver
+    workdir: WorkdirResolver
+    tools: SmeTools
+
+
+type RuntimeFactory = Callable[[RuntimeInputs], Runtime]
+
+
+def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
+    """Build the Agent SDK runtime, the one `omnissiah up` uses by default.
+
+    Args:
+        inputs: The runtime's configuration and collaborators.
+
+    Returns:
+        The runtime.
+    """
+    return AgentSdkRuntime(
+        inputs.config,
+        inputs.credentials,
+        inputs.sessions,
+        inputs.profiles,
+        workdir=inputs.workdir,
+        tools=inputs.tools,
+    )
+
+
+class LoopPoller:
+    """Adapts a poll loop's step to the supervisor's `Poller`.
+
+    The interval is whatever delay the step last returned, so a loop's backoff and
+    `has_more` draining carry over to the supervisor.
+    """
+
+    def __init__(self, name: str, step: Callable[[], Awaitable[timedelta]]) -> None:
+        """Wrap a step.
+
+        Args:
+            name: What is polled, for logs.
+            step: Polls once and returns how long to wait before the next poll.
+        """
+        self.name = name
+        self._step = step
+        self._interval = FIRST_POLL
+
+    @property
+    def interval(self) -> timedelta:
+        """How long to wait before the next poll, as the last step asked."""
+        return self._interval
+
+    async def poll_once(self) -> None:
+        """Poll once and remember the delay it asked for."""
+        self._interval = await self._step()
+
+
+class RegistrySyncPoller:
+    """Syncs the registry with the tracker and the manifest on an interval."""
+
+    def __init__(
+        self,
+        tracker: Tracker,
+        store: SqliteRegistryStore,
+        manifest: Manifest,
+        interval: timedelta = REGISTRY_SYNC_INTERVAL,
+    ) -> None:
+        """Create the poller.
+
+        Args:
+            tracker: The tracker to list projects and initiatives from.
+            store: The registry, without overrides, so an override is never a change.
+            manifest: The scope manifest.
+            interval: The wait between syncs.
+        """
+        self._tracker = tracker
+        self._store = store
+        self._manifest = manifest
+        self._interval = interval
+
+    @property
+    def interval(self) -> timedelta:
+        """The wait between syncs."""
+        return self._interval
+
+    async def poll_once(self) -> None:
+        """Sync once and log what changed."""
+        await sync_and_log(self._tracker, self._store, self._manifest)
+
+
+async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifest) -> None:
+    """Sync the registry and log its changes and orphaned scopes.
+
+    Args:
+        tracker: The tracker to list projects and initiatives from.
+        store: The registry to update.
+        manifest: The scope manifest.
+    """
+    result = await sync_registry(tracker, store, manifest)
+    logger.info(
+        "registry synced",
+        extra={
+            "smes": len(result.smes),
+            "changes": [change.agent_id for change in result.changes],
+            "orphaned_scopes": list(result.orphaned_scopes),
+        },
+    )
+
+
+def tracker_scopes(smes: Sequence[Sme]) -> dict[AgentId, Scope]:
+    """Give each live SME the slice of the tracker its events are routed by.
+
+    A project's SME owns the project's issues. An initiative's SME owns the issues of its
+    child projects, and owns none while it has no live child.
+
+    Args:
+        smes: The registry's SMEs.
+
+    Returns:
+        Each non-retired SME that owns any issues, with its scope.
+    """
+    live = {sme.agent_id: sme for sme in smes if sme.status is not SmeStatus.RETIRED}
+    scopes: dict[AgentId, Scope] = {}
+    for sme in live.values():
+        if sme.tracker.kind is TrackerScopeKind.PROJECT:
+            projects = frozenset({sme.tracker.id})
+        else:
+            projects = frozenset(
+                live[child].tracker.id
+                for child in sme.children
+                if child in live and live[child].tracker.kind is TrackerScopeKind.PROJECT
+            )
+        if projects:
+            scopes[sme.agent_id] = Scope(project_ids=projects)
+    return scopes
+
+
+def registry_scopes(registry: RegistryStore) -> Callable[[], Awaitable[Mapping[AgentId, Scope]]]:
+    """Read every live SME's tracker scope from the registry, for a poller to route by.
+
+    Args:
+        registry: The SME registry.
+
+    Returns:
+        A provider that reads the registry again on every call.
+    """
+
+    async def scopes() -> Mapping[AgentId, Scope]:
+        """Read the scopes now.
+
+        Returns:
+            Each live SME's scope, by agent ID.
+        """
+        return tracker_scopes(await registry.list_smes())
+
+    return scopes
+
+
+@dataclass(frozen=True, slots=True)
+class PollerInputs:
+    """What `build_pollers` wires the configured pollers to.
+
+    Attributes:
+        config: The local configuration.
+        manifest: The scope manifest.
+        registry: The SME registry, read for routing scopes.
+        queue: The queue events are delivered to.
+        tracker_credentials: The tracker token's provider.
+        linear: The Linear client, when the tracker is Linear.
+        http: The HTTP client for GitHub.
+    """
+
+    config: LocalConfig
+    manifest: Manifest
+    registry: RegistryStore
+    queue: LockQueue
+    tracker_credentials: CredentialProvider
+    linear: LinearClient | None
+    http: httpx.AsyncClient
+
+
+async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
+    """Wire the tracker poller, and the GitHub poller when configured, to the queue.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes each poller's connections when `up` exits.
+
+    Returns:
+        The pollers, each delivering its events to the queue.
+    """
+    config = inputs.config
+    cursors = config.data_dir / "cursors"
+    sink = lock_queue_sink(inputs.queue)
+    scopes = registry_scopes(inputs.registry)
+    pollers: list[Poller] = []
+    if inputs.linear is not None:
+        source = LinearEventSource(inputs.linear, await scopes())
+        linear_loop = LinearPollLoop(source, FileCursorStore(cursors / "linear.cursor"), sink)
+
+        async def linear_step() -> timedelta:
+            """Poll Linear once.
+
+            Returns:
+                The wait before the next poll.
+            """
+            return timedelta(seconds=await linear_loop.run_once())
+
+        pollers.append(LoopPoller("linear", linear_step))
+    else:
+        workspace = config.tracker.workspace_id or ""
+        poller = StanduplessPoller(standupless_config(config), inputs.tracker_credentials, scopes)
+        stack.push_async_callback(poller.aclose)
+        standupless_loop = PollLoop(
+            poller, CursorFile(cursors / f"standupless-{workspace}.cursor"), sink
+        )
+        pollers.append(LoopPoller("standupless", standupless_loop.poll_once))
+    repos = sorted({rule.repo for scope in inputs.manifest.scopes for rule in scope.repos})
+    if config.github is not None and repos:
+        app = GitHubAppAuth(
+            config.github.app_id,
+            FilePrivateKey(config.github.private_key_file),
+            client=inputs.http,
+        )
+        github = GitHubPoller(
+            [RepoRef.parse(repo) for repo in repos],
+            app,
+            app_slug=config.github.app_slug,
+            router=manifest_router(inputs.manifest),
+            client=inputs.http,
+        )
+        github_loop = PollLoop(github, CursorFile(cursors / "github.cursor"), sink)
+        pollers.append(LoopPoller("github", github_loop.poll_once))
+    return pollers
+
+
+def standupless_config(config: LocalConfig) -> StanduplessConfig:
+    """Build the Standupless adapter's configuration.
+
+    Args:
+        config: The local configuration.
+
+    Returns:
+        Where to reach the configured workspace.
+    """
+    workspace = config.tracker.workspace_id or ""
+    if config.tracker.api_url:
+        return StanduplessConfig(workspace_id=workspace, api_url=config.tracker.api_url)
+    return StanduplessConfig(workspace_id=workspace)
+
+
+async def open_tracker(
+    config: LocalConfig, credentials: KeychainCredentials, stack: AsyncExitStack
+) -> tuple[Tracker, LinearClient | None]:
+    """Open the configured tracker.
+
+    Args:
+        config: The local configuration.
+        credentials: The tracker token's provider.
+        stack: Closes the tracker's connections when `up` exits.
+
+    Returns:
+        The tracker, and the Linear client when the tracker is Linear.
+
+    Raises:
+        UpError: If the tracker token cannot be found.
+    """
+    if config.tracker.kind is TrackerKind.STANDUPLESS:
+        tracker = StanduplessTracker(standupless_config(config), credentials)
+        stack.push_async_callback(tracker.aclose)
+        return tracker, None
+    token = await credentials.resolve()
+    if token is None:
+        msg = "no Linear token in the keychain or the environment"
+        raise UpError(msg)
+    kind = (
+        LinearTokenKind.OAUTH
+        if config.tracker.linear_auth is LinearAuth.OAUTH
+        else LinearTokenKind.API_KEY
+    )
+    client = LinearClient(token, token_kind=kind)
+    stack.push_async_callback(client.aclose)
+    return LinearTracker(client), client
+
+
+def start_logging(
+    data_dir: Path, redactor: Redactor, echo: TextIO | None = sys.stderr
+) -> list[logging.Handler]:
+    """Send the structured log to the data directory's log file and, optionally, a stream.
+
+    Args:
+        data_dir: The local-mode data directory.
+        redactor: Masks credential values in every line.
+        echo: Where else to write each line, or None for the file alone.
+
+    Returns:
+        The handlers installed on the root logger.
+    """
+    path = log_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open("a", encoding="utf-8")
+    handlers = [configure_logging(stream=stream, redactor=redactor)]
+    if echo is not None:
+        handler = logging.StreamHandler(echo)
+        handler.setFormatter(JsonFormatter(redactor))
+        logging.getLogger().addHandler(handler)
+        handlers.append(handler)
+    return handlers
+
+
+def stop_logging(handlers: Sequence[logging.Handler]) -> None:
+    """Remove and close the handlers `start_logging` installed.
+
+    Args:
+        handlers: The handlers.
+    """
+    root = logging.getLogger()
+    for handler in handlers:
+        root.removeHandler(handler)
+        handler.close()
+        stream = getattr(handler, "stream", None)
+        if stream is not None and stream not in (sys.stderr, sys.stdout):
+            stream.close()
+
+
+type TrackerOpener = Callable[
+    [LocalConfig, KeychainCredentials, AsyncExitStack],
+    Awaitable[tuple[Tracker, LinearClient | None]],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class UpInputs:
+    """What `assemble` builds local mode from.
+
+    Attributes:
+        config: The local configuration.
+        manifest: The scope manifest.
+        claude: The Agent SDK's credential provider.
+        tracker_token: The tracker token's provider.
+        redactor: Masks credential values in check output.
+        runtime_factory: Builds the runtime turns run on.
+        tracker_opener: Opens the tracker.
+        supervisor_config: The supervisor's scheduling, or None for the defaults.
+    """
+
+    config: LocalConfig
+    manifest: Manifest
+    claude: KeychainCredentials
+    tracker_token: KeychainCredentials
+    redactor: Redactor
+    runtime_factory: RuntimeFactory = agent_sdk_runtime
+    tracker_opener: TrackerOpener = open_tracker
+    supervisor_config: SupervisorConfig | None = None
+
+
+async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
+    """Open the stores and the tracker, sync the registry and wire the supervisor.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The supervisor, ready to serve.
+    """
+    config = inputs.config
+    manifest = inputs.manifest
+    store = SqliteRegistryStore(config.data_dir)
+    stack.callback(store.close)
+    queue = SqliteLockQueue(config.data_dir)
+    stack.callback(queue.close)
+    sessions = LocalSessionStore(config.data_dir)
+    tracker, linear = await inputs.tracker_opener(config, inputs.tracker_token, stack)
+    await sync_and_log(tracker, store, manifest)
+    overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
+    verifier = SubprocessVerifier(redactor=inputs.redactor)
+    tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier)
+    workdir = local_workdir(config.data_dir)
+    inner = inputs.runtime_factory(
+        RuntimeInputs(
+            config=RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode),
+            credentials=inputs.claude,
+            sessions=sessions,
+            profiles=overridden_profiles(store, manifest, overrides),
+            workdir=workdir,
+            tools=tools,
+        )
+    )
+    http = await stack.enter_async_context(httpx.AsyncClient())
+    poller_inputs = PollerInputs(config, manifest, store, queue, inputs.tracker_token, linear, http)
+    pollers = [
+        RegistrySyncPoller(tracker, store, manifest),
+        *await build_pollers(poller_inputs, stack),
+    ]
+    return Supervisor(
+        queue=queue,
+        registry=store,
+        sessions=sessions,
+        runtime=FollowUpRuntime(inner, tools, queue),
+        project_key=local_project_key(workdir),
+        pollers=pollers,
+        config=inputs.supervisor_config,
+    )
+
+
+async def run_up(  # noqa: PLR0913
+    config: LocalConfig,
+    environ: Mapping[str, str],
+    keychain: Keychain,
+    *,
+    runtime_factory: RuntimeFactory = agent_sdk_runtime,
+    tracker_opener: TrackerOpener = open_tracker,
+    supervisor_config: SupervisorConfig | None = None,
+    echo: TextIO | None = sys.stderr,
+) -> None:
+    """Run local mode until SIGINT or SIGTERM.
+
+    Args:
+        config: The local configuration.
+        environ: The process environment.
+        keychain: The OS keychain.
+        runtime_factory: Builds the runtime turns run on. Tests pass a scripted one.
+        tracker_opener: Opens the tracker. Tests pass an in-memory one.
+        supervisor_config: The supervisor's scheduling, or None for the defaults.
+        echo: Where to copy the structured log besides its file, or None.
+
+    Raises:
+        UpError: If local mode cannot start with this configuration.
+    """
+    claude = claude_credentials(config, environ, keychain)
+    tracker_token = tracker_credentials(config, environ, keychain)
+    claude_secret = claude.lookup()
+    if claude_secret is None:
+        msg = "no Claude credential: run `omnissiah config check` to see what is missing"
+        raise UpError(msg)
+    secrets = [claude_secret, tracker_token.lookup()]
+    redactor = Redactor(secret.reveal() for secret in secrets if secret is not None)
+    inputs = UpInputs(
+        config=config,
+        manifest=load_manifest(config.manifest),
+        claude=claude,
+        tracker_token=tracker_token,
+        redactor=redactor,
+        runtime_factory=runtime_factory,
+        tracker_opener=tracker_opener,
+        supervisor_config=supervisor_config,
+    )
+    handlers = start_logging(config.data_dir, redactor, echo)
+    try:
+        async with AsyncExitStack() as stack:
+            supervisor = await assemble(inputs, stack)
+            await supervisor.serve()
+    finally:
+        stop_logging(handlers)
