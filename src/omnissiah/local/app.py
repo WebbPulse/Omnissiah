@@ -751,7 +751,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     scopes = registry_scopes(inputs.registry)
     pollers: list[Poller] = []
     if inputs.linear is not None:
-        source = LinearEventSource(inputs.linear, await scopes())
+        source = LinearEventSource(inputs.linear, scopes)
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""

@@ -69,7 +69,7 @@ def _iso(at: datetime) -> str:
     return at.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _issue_node(key: str, labels: Sequence[str] = ()) -> Json:
+def _issue_node(key: str, labels: Sequence[str] = (), project: str | None = None) -> Json:
     """Build a Linear issue node."""
     return {
         "id": f"uuid-{key}",
@@ -81,7 +81,7 @@ def _issue_node(key: str, labels: Sequence[str] = ()) -> Json:
         "assignee": None,
         "delegate": None,
         "labels": {"nodes": [{"name": label} for label in labels]},
-        "project": None,
+        "project": None if project is None else {"id": project},
         "parent": None,
     }
 
@@ -107,6 +107,7 @@ class FakeLinear:
 
     sessions: list[Json] = field(default_factory=list[Json])
     activities: list[Json] = field(default_factory=list[Json])
+    issues: list[Json] = field(default_factory=list[Json])
     operations: list[str] = field(default_factory=list[str])
     variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
     queued: list[httpx.Response] = field(default_factory=list[httpx.Response])
@@ -148,6 +149,10 @@ class FakeLinear:
             }
         )
 
+    def add_issue(self, key: str, *, project: str | None = None) -> None:
+        """Store an open issue."""
+        self.issues.append(_issue_node(key, project=project))
+
     def handle(self, request: httpx.Request) -> httpx.Response:
         """Answer one GraphQL request."""
         if self.queued:
@@ -164,6 +169,9 @@ class FakeLinear:
             ordered = sorted(self.sessions, key=lambda s: _time(s, "updatedAt"), reverse=True)
             page = _page(ordered, variables.get("after"))
             return httpx.Response(200, json={"data": {"agentSessions": page}})
+        if operation == "Issues":
+            page = _page(self.issues, variables.get("after"))
+            return httpx.Response(200, json={"data": {"issues": page}})
         assert operation == "PromptActivities"
         since = datetime.fromisoformat(field_str(variables, "since"))
         matching = [a for a in self.activities if _time(a, "createdAt") >= since]
@@ -190,6 +198,19 @@ class ManualClock:
         self.now += delta
 
 
+@dataclass
+class Routing:
+    """Routing scopes that a test can change between polls."""
+
+    scopes: dict[AgentId, Scope]
+    reads: int = 0
+
+    async def __call__(self) -> Mapping[AgentId, Scope]:
+        """Return the scopes as they are now."""
+        self.reads += 1
+        return dict(self.scopes)
+
+
 @pytest.fixture
 def linear() -> Iterator[FakeLinear]:
     """Serve a fake Linear workspace at the GraphQL endpoint."""
@@ -212,9 +233,15 @@ def client() -> LinearClient:
 
 
 @pytest.fixture
-def source(client: LinearClient, clock: ManualClock) -> LinearEventSource:
+def routing() -> Routing:
+    """Routing scopes starting at `SCOPES`."""
+    return Routing(dict(SCOPES))
+
+
+@pytest.fixture
+def source(client: LinearClient, clock: ManualClock, routing: Routing) -> LinearEventSource:
     """A poller over the fake workspace with the default hour of lookback."""
-    return LinearEventSource(client, SCOPES, clock=clock)
+    return LinearEventSource(client, routing, clock=clock)
 
 
 def _issue(key: str) -> Issue:
@@ -572,3 +599,111 @@ def test_loop_refuses_an_interval_that_would_exhaust_the_rate_limit(
     """Polling faster than every ten seconds is refused."""
     with pytest.raises(ValueError, match="at least 10s"):
         linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=5)
+
+
+PLATFORM = AgentId("sme-platform")
+PLATFORM_SCOPE = Scope(project_ids=frozenset({"project-platform"}))
+
+
+async def test_loop_routes_a_newly_resumed_agent_from_the_next_poll(
+    linear: FakeLinear, source: LinearEventSource, routing: Routing, tmp_path: Path
+) -> None:
+    """A scope added between polls routes the next session without a restart."""
+    recorder = Recorder()
+    loop = linear_poll_loop(source, CursorFile(tmp_path / "linear.cursor"), recorder)
+    linear.add_session("before", "ENG-1", NOW - timedelta(minutes=2), labels=("platform",))
+    await loop.poll_once()
+    routing.scopes[PLATFORM] = Scope(labels=frozenset({"platform"}))
+    linear.add_session("after", "ENG-2", NOW - timedelta(minutes=1), labels=("platform",))
+
+    await loop.poll_once()
+
+    assert routing.reads == 2
+    assert sorted((e.agent_id, e.agent_session_id) for e in recorder.delivered) == [
+        (ENG, "after"),
+        (ENG, "before"),
+        (PLATFORM, "after"),
+    ]
+
+
+async def test_loop_catches_up_a_newly_routed_project_once(
+    linear: FakeLinear,
+    source: LinearEventSource,
+    routing: Routing,
+    clock: ManualClock,
+    tmp_path: Path,
+) -> None:
+    """Each open issue in a newly routed project wakes its agent once, never again."""
+    recorder = Recorder()
+    loop = linear_poll_loop(source, CursorFile(tmp_path / "linear.cursor"), recorder)
+    linear.add_issue("PLAT-1", project="project-platform")
+    linear.add_issue("PLAT-2", project="project-platform")
+    linear.add_issue("PLAT-3", project="project-platform")
+    linear.add_issue("WEB-1", project="project-web")
+    await loop.poll_once()
+    routing.scopes[PLATFORM] = PLATFORM_SCOPE
+    clock.advance(timedelta(minutes=1))
+
+    await loop.poll_once()
+    await loop.poll_once()
+
+    entered = clock.now.isoformat()
+    assert sorted((e.agent_id, e.issue, e.reason) for e in recorder.delivered) == [
+        (PLATFORM, IssueKey("PLAT-1"), WakeReason.ISSUE_ENTERED_SCOPE),
+        (PLATFORM, IssueKey("PLAT-2"), WakeReason.ISSUE_ENTERED_SCOPE),
+        (PLATFORM, IssueKey("PLAT-3"), WakeReason.ISSUE_ENTERED_SCOPE),
+    ]
+    first = next(e for e in recorder.delivered if e.issue == IssueKey("PLAT-1"))
+    assert first.event_id == event_key(
+        WakeReason.ISSUE_ENTERED_SCOPE, LINEAR_SOURCE, "PLAT-1", PLATFORM, entered
+    )
+    assert first.subject == "Title of PLAT-1"
+    assert first.occurred_at == clock.now
+    assert first.source == LINEAR_SOURCE
+    assert linear.count("Issues") == 2
+
+
+async def test_grown_scope_catches_up_only_the_issues_it_gained(
+    linear: FakeLinear, source: LinearEventSource, routing: Routing
+) -> None:
+    """Issues already inside an agent's old scope are not replayed when the scope grows."""
+    routing.scopes[PLATFORM] = PLATFORM_SCOPE
+    linear.add_issue("PLAT-1", project="project-platform")
+    linear.add_issue("WEB-1", project="project-web")
+    first = await source.poll(None)
+    routing.scopes[PLATFORM] = Scope(project_ids=frozenset({"project-platform", "project-web"}))
+
+    second = await source.poll(first.cursor)
+
+    assert [(e.agent_id, e.issue) for e in second.events] == [(PLATFORM, IssueKey("WEB-1"))]
+
+
+async def test_first_poll_records_scopes_without_a_catch_up(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A fresh install routes from now on and does not wake every agent on every issue."""
+    linear.add_issue("ENG-1")
+
+    page = await source.poll(None)
+
+    assert page.events == ()
+    assert linear.count("Issues") == 0
+    assert page.cursor is not None
+    assert '"scopes"' in page.cursor
+
+
+async def test_cursor_from_before_scopes_were_recorded_is_upgraded_without_a_catch_up(
+    linear: FakeLinear, source: LinearEventSource, routing: Routing
+) -> None:
+    """An older cursor carries no scopes, so its first poll records them and catches nothing up."""
+    mark: Json = {"at": (NOW - timedelta(minutes=5)).isoformat(), "ids": []}
+    legacy = json.dumps({"v": 1, "sessions": mark, "prompts": mark})
+    linear.add_issue("PLAT-1", project="project-platform")
+    routing.scopes[PLATFORM] = PLATFORM_SCOPE
+
+    upgraded = await source.poll(legacy)
+    again = await source.poll(upgraded.cursor)
+
+    assert upgraded.events == ()
+    assert again.events == ()
+    assert linear.count("Issues") == 0
