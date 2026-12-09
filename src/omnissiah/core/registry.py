@@ -3,7 +3,8 @@
 An SME's identity is the tracker project or initiative it stands for, so its agent ID is
 derived from that alone. Manifest scopes attach code ownership, autonomy and model to the
 SME of the tracker scope they report to; a tracker scope that no manifest scope names
-still gets an SME, which runs with the default autonomy and model.
+still gets an SME, which runs with the default autonomy and model but starts paused, so
+only the scopes the manifest names wake until an operator resumes another.
 
 `plan_sync` is pure: given what the tracker holds, the manifest and the current registry,
 it returns the next registry and the changes that lead to it. `sync_registry` wires it to
@@ -12,7 +13,10 @@ a `Tracker` and a `RegistryStore`.
 Field ownership keeps a sync from clobbering a running SME. A sync owns an SME's
 definition (name, scope ids, children, autonomy, model) and its creation, retirement and
 revival. The runner owns the session pointer and last wake, through `record_wake`, and
-moves an SME between dormant, running and paused, through `set_status`.
+moves an SME between dormant, running and paused, through `set_status`. A pause carries
+its origin: a sync owns a manifest pause, which it sets when an SME is created, revived or
+dropped from the manifest and lifts when the manifest names it again; it never touches a
+pause or resume an operator set.
 """
 
 from __future__ import annotations
@@ -99,6 +103,18 @@ class TrackerInitiative:
         return TrackerScope(TrackerScopeKind.INITIATIVE, self.initiative_id)
 
 
+class PauseOrigin(StrEnum):
+    """Why a paused SME is paused.
+
+    Attributes:
+        MANIFEST: No manifest scope names its tracker scope. A sync lifts it once one does.
+        OPERATOR: An operator paused it. Only an operator resumes it.
+    """
+
+    MANIFEST = "manifest"
+    OPERATOR = "operator"
+
+
 class SmeStatus(StrEnum):
     """What an SME is doing.
 
@@ -132,6 +148,7 @@ class Sme:
             project.
         session: The session to resume on the next wake, or None before the first turn.
         last_wake: When the SME last woke, or None if it never has.
+        paused_by: Why the SME is paused, or None unless its status is `PAUSED`.
     """
 
     agent_id: AgentId
@@ -144,6 +161,12 @@ class Sme:
     children: tuple[AgentId, ...] = ()
     session: SessionRef | None = None
     last_wake: datetime | None = None
+    paused_by: PauseOrigin | None = None
+
+    @property
+    def listed(self) -> bool:
+        """Whether any manifest scope is attached to the SME."""
+        return bool(self.scope_ids)
 
     def same_definition(self, other: Sme) -> bool:
         """Report whether two entries agree on every sync-owned field but status.
@@ -169,10 +192,13 @@ class ChangeKind(StrEnum):
     """How a sync changed one SME.
 
     Attributes:
-        CREATED: A new tracker scope got a new dormant SME.
-        UPDATED: The SME's definition changed. Its status is left alone.
+        CREATED: A new tracker scope got a new SME, dormant if the manifest names it and
+            paused by the manifest otherwise.
+        UPDATED: The SME's definition changed. Its status is left alone, except that a
+            manifest pause is set or lifted when the SME leaves or joins the manifest.
         RETIRED: The tracker scope closed, was archived or vanished.
-        REVIVED: A retired SME's tracker scope is open again, so it is dormant again.
+        REVIVED: A retired SME's tracker scope is open again, so it is live again, dormant
+            or paused as a new SME would be.
     """
 
     CREATED = "created"
@@ -336,7 +362,7 @@ def _desired(
     scopes: Sequence[Scope],
     children: tuple[AgentId, ...],
 ) -> Sme:
-    """Build the dormant SME a sync wants for one open tracker scope.
+    """Build the fresh SME a sync wants for one open tracker scope.
 
     Args:
         tracker: The tracker scope.
@@ -345,25 +371,45 @@ def _desired(
         children: Its child project SMEs, for an initiative.
 
     Returns:
-        The SME, dormant and with no session.
+        The SME with no session: dormant if any manifest scope reports to it, and paused
+        by the manifest if none does.
     """
     return Sme(
         agent_id=sme_id(tracker),
         tracker=tracker,
         name=name,
-        status=SmeStatus.DORMANT,
+        status=SmeStatus.DORMANT if scopes else SmeStatus.PAUSED,
         autonomy=combined_autonomy(scopes),
         model=combined_model(scopes),
         scope_ids=tuple(sorted(scope.id for scope in scopes)),
         children=children,
+        paused_by=None if scopes else PauseOrigin.MANIFEST,
     )
+
+
+def _kept_status(desired: Sme, existing: Sme) -> tuple[SmeStatus, PauseOrigin | None]:
+    """Work out the status a definition update leaves a live SME in.
+
+    Args:
+        desired: The fresh SME the sync wants.
+        existing: The SME in the current registry, which is not retired.
+
+    Returns:
+        The existing status and pause origin, with a manifest pause set when a dormant
+        SME leaves the manifest and lifted when a manifest-paused SME joins it.
+    """
+    if existing.listed and not desired.listed and existing.status is SmeStatus.DORMANT:
+        return SmeStatus.PAUSED, PauseOrigin.MANIFEST
+    if desired.listed and existing.paused_by is PauseOrigin.MANIFEST:
+        return SmeStatus.DORMANT, None
+    return existing.status, existing.paused_by
 
 
 def _reconcile(desired: Sme, existing: Sme | None) -> SmeChange | None:
     """Work out how one open tracker scope's SME changes.
 
     Args:
-        desired: The SME the sync wants, dormant and with no session.
+        desired: The fresh SME the sync wants, with no session.
         existing: The SME in the current registry, if any.
 
     Returns:
@@ -376,7 +422,9 @@ def _reconcile(desired: Sme, existing: Sme | None) -> SmeChange | None:
         return SmeChange(ChangeKind.REVIVED, runtime, existing)
     if existing.same_definition(desired):
         return None
-    return SmeChange(ChangeKind.UPDATED, replace(runtime, status=existing.status), existing)
+    status, paused_by = _kept_status(desired, existing)
+    updated = replace(runtime, status=status, paused_by=paused_by)
+    return SmeChange(ChangeKind.UPDATED, updated, existing)
 
 
 def plan_sync(
@@ -387,10 +435,13 @@ def plan_sync(
 ) -> RegistrySync:
     """Derive the next registry from the tracker, the manifest and the current registry.
 
-    Every open project and initiative has exactly one SME. A new one starts dormant. One
-    that is closed, archived or no longer listed is retired, keeping its session pointer
-    so that reopening it revives the same SME. A definition change leaves the SME's
-    status, session and last wake alone.
+    Every open project and initiative has exactly one SME. A new one starts dormant if a
+    manifest scope reports to it, and paused by the manifest if none does. One that is
+    closed, archived or no longer listed is retired, keeping its session pointer so that
+    reopening it revives the same SME. A definition change leaves the SME's session and
+    last wake alone, and its status too, except that a dormant SME dropped from the
+    manifest is paused by it and a manifest-paused SME the manifest names is resumed. A
+    pause or resume an operator set is never changed.
 
     Args:
         projects: Every project the tracker holds. Archived ones may be left out.
@@ -438,7 +489,9 @@ def merge_change(stored: Sme | None, change: SmeChange) -> Sme:
 
     The sync's view of the session pointer and last wake may be stale by the time it is
     applied, so the stored ones always win. A definition update also keeps the stored
-    status, which the runner may have moved since the sync read it.
+    status, which the runner or an operator may have moved since the sync read it, unless
+    it still matches what the sync read, in which case a manifest pause the update sets
+    or lifts takes effect.
 
     Args:
         stored: The SME the store holds now, if any.
@@ -449,12 +502,26 @@ def merge_change(stored: Sme | None, change: SmeChange) -> Sme:
     """
     if stored is None:
         return change.after
-    status = stored.status if change.kind is ChangeKind.UPDATED else change.after.status
-    return replace(change.after, status=status, session=stored.session, last_wake=stored.last_wake)
+    status, paused_by = change.after.status, change.after.paused_by
+    before = change.before
+    if change.kind is ChangeKind.UPDATED and (
+        before is None or (stored.status, stored.paused_by) != (before.status, before.paused_by)
+    ):
+        status, paused_by = stored.status, stored.paused_by
+    return replace(
+        change.after,
+        status=status,
+        paused_by=paused_by,
+        session=stored.session,
+        last_wake=stored.last_wake,
+    )
 
 
 def with_status(sme: Sme, status: SmeStatus) -> Sme:
     """Move a live SME between dormant, running and paused.
+
+    This is how the runner and an operator move an SME, so a pause it sets is the
+    operator's, and moving off paused clears the pause's origin.
 
     Args:
         sme: The SME.
@@ -473,7 +540,8 @@ def with_status(sme: Sme, status: SmeStatus) -> Sme:
     if sme.status is SmeStatus.RETIRED:
         msg = f"SME {sme.agent_id} is retired; only a registry sync revives it"
         raise ValueError(msg)
-    return replace(sme, status=status)
+    paused_by = PauseOrigin.OPERATOR if status is SmeStatus.PAUSED else None
+    return replace(sme, status=status, paused_by=paused_by)
 
 
 def with_wake(sme: Sme, at: datetime, session: SessionRef | None) -> Sme:

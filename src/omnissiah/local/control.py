@@ -16,7 +16,7 @@ from claude_agent_sdk import project_key_for_directory
 
 from omnissiah.core.events import event_key
 from omnissiah.core.models import Event, SessionRef, Wake, WakeReason
-from omnissiah.core.registry import SmeStatus, effective_autonomy
+from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy
 from omnissiah.core.sessions import latest_session
 
 if TYPE_CHECKING:
@@ -58,6 +58,7 @@ class SmeRow:
         agent_id: The SME.
         name: The tracker project or initiative it owns.
         status: Dormant, running, paused or retired.
+        paused_by: Why it is paused, or None unless it is.
         autonomy: The autonomy its turns run at, override included.
         overridden: Whether an operator overrode its autonomy.
         last_wake: When it last woke, or None if never.
@@ -70,6 +71,7 @@ class SmeRow:
     agent_id: AgentId
     name: str
     status: SmeStatus
+    paused_by: PauseOrigin | None
     autonomy: Autonomy
     overridden: bool
     last_wake: datetime | None
@@ -105,6 +107,7 @@ async def status_rows(
                 agent_id=sme.agent_id,
                 name=sme.name,
                 status=sme.status,
+                paused_by=sme.paused_by,
                 autonomy=effective_autonomy(sme, manifest, overrides),
                 overridden=any(scope_id in overrides for scope_id in sme.scope_ids),
                 last_wake=sme.last_wake,
@@ -384,7 +387,7 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
         table.append(
             (
                 row.agent_id,
-                row.status.value,
+                _status_cell(row),
                 row.autonomy.value + ("*" if row.overridden else ""),
                 str(row.pending_events),
                 lease,
@@ -394,6 +397,22 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
         )
     widths = [max(len(line[column]) for line in table) for column in range(len(header) - 1)]
     return [_join(line, widths) for line in table]
+
+
+def _status_cell(row: SmeRow) -> str:
+    """Render a row's status, naming why it is paused.
+
+    Args:
+        row: The row.
+
+    Returns:
+        Such as `dormant`, `paused (operator)` or `paused (unlisted)`.
+    """
+    if row.paused_by is PauseOrigin.MANIFEST:
+        return f"{row.status.value} (unlisted)"
+    if row.paused_by is PauseOrigin.OPERATOR:
+        return f"{row.status.value} (operator)"
+    return row.status.value
 
 
 def _join(cells: Sequence[str], widths: Sequence[int]) -> str:

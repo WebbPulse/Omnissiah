@@ -19,7 +19,9 @@ from omnissiah.core.registry import (
     DEFAULT_AUTONOMY,
     DEFAULT_MODEL,
     ChangeKind,
+    PauseOrigin,
     Sme,
+    SmeChange,
     SmeStatus,
     TrackerInitiative,
     TrackerProject,
@@ -27,6 +29,7 @@ from omnissiah.core.registry import (
     combined_autonomy,
     combined_model,
     effective_autonomy,
+    merge_change,
     plan_sync,
     sme_id,
     sync_registry,
@@ -121,6 +124,22 @@ def _tracker(
     return tracker
 
 
+def _listing(*keys: str) -> Manifest:
+    """Build a manifest with one scope per named tracker project.
+
+    Args:
+        keys: The tracker project ids the manifest names.
+
+    Returns:
+        The manifest.
+    """
+    scopes = tuple(
+        _scope(key.lower(), TrackerScope(TrackerScopeKind.PROJECT, key), Autonomy.OBSERVE)
+        for key in keys
+    )
+    return Manifest(version=1, scopes=scopes)
+
+
 def test_fake_store_satisfies_protocol() -> None:
     """Pyright checks the fake registry store against its Protocol."""
     store: RegistryStore = InMemoryRegistryStore()
@@ -135,14 +154,13 @@ def test_sme_id_is_unique_per_kind_and_id() -> None:
     assert initiative == AgentId("initiative-OMNI")
 
 
-def test_every_open_project_and_initiative_gets_one_dormant_sme() -> None:
-    """Each open tracker scope yields exactly one new dormant SME with safe defaults."""
+def test_every_open_project_and_initiative_gets_one_sme_with_safe_defaults() -> None:
+    """Each open tracker scope yields exactly one new SME with safe defaults."""
     initiative = TrackerInitiative("PLATFORM", "Platform", project_ids=frozenset({"OMNI"}))
     result = plan_sync([_project("OMNI"), _project("WEB")], [initiative], EMPTY, [])
     assert [sme.agent_id for sme in result.smes] == [PLATFORM, OMNI, WEB]
     assert all(change.kind is ChangeKind.CREATED for change in result.changes)
     omni = result.sme(OMNI)
-    assert omni.status is SmeStatus.DORMANT
     assert omni.name == "OMNI project"
     assert omni.autonomy is DEFAULT_AUTONOMY
     assert omni.model is DEFAULT_MODEL
@@ -256,12 +274,13 @@ def test_retired_sme_stays_retired_without_a_change() -> None:
 
 
 def test_reopened_project_revives_its_sme_with_its_session() -> None:
-    """Reopening a project revives the same SME as dormant, keeping its session."""
+    """Reopening a listed project revives the same SME as dormant, keeping its session."""
     session = _session(OMNI)
-    first = plan_sync([_project("OMNI")], [], EMPTY, [])
+    listing = _listing("OMNI")
+    first = plan_sync([_project("OMNI")], [], listing, [])
     woke = [with_wake(first.sme(OMNI), WOKE, session)]
-    retired = plan_sync([], [], EMPTY, woke)
-    revived = plan_sync([_project("OMNI")], [], EMPTY, retired.smes)
+    retired = plan_sync([], [], listing, woke)
+    revived = plan_sync([_project("OMNI")], [], listing, retired.smes)
     (change,) = revived.changes
     assert change.kind is ChangeKind.REVIVED
     omni = revived.sme(OMNI)
@@ -330,12 +349,13 @@ def test_with_wake_rejects_naive_time_and_foreign_session() -> None:
 
 
 async def test_new_tracker_project_yields_dormant_sme_on_next_sync() -> None:
-    """Adding a project to the tracker creates its SME on the next sync."""
+    """Adding a listed project to the tracker creates its dormant SME on the next sync."""
     tracker = _tracker(_project("OMNI"))
     store = InMemoryRegistryStore()
-    await sync_registry(tracker, store, EMPTY)
+    listing = _listing("OMNI", "WEB")
+    await sync_registry(tracker, store, listing)
     tracker.add_project(_project("WEB"))
-    result = await sync_registry(tracker, store, EMPTY)
+    result = await sync_registry(tracker, store, listing)
     assert [change.agent_id for change in result.changes] == [WEB]
     assert (await store.get(WEB)).status is SmeStatus.DORMANT
     assert [sme.agent_id for sme in await store.list_smes()] == [OMNI, WEB]
@@ -409,3 +429,134 @@ def test_effective_autonomy_keeps_the_synced_level_for_unknown_scopes() -> None:
     """An SME whose scopes left the manifest keeps the autonomy it was synced with."""
     sme = plan_sync([_project("OMNI")], [], EMPTY, []).sme(OMNI)
     assert effective_autonomy(sme, EMPTY, {"core": Autonomy.ACT}) is DEFAULT_AUTONOMY
+
+
+async def test_sync_creates_only_manifest_scopes_active() -> None:
+    """Of many discovered scopes, only the one the manifest names is created dormant."""
+    initiative = TrackerInitiative("PLATFORM", "Platform", project_ids=frozenset({"OMNI"}))
+    keys = ("OMNI", "WEB", "CAR", "PORT", "STUP")
+    tracker = _tracker(*(_project(key) for key in keys), initiatives=(initiative,))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, _listing("OMNI"))
+    smes = await store.list_smes()
+    assert len(smes) == len(keys) + 1
+    active = [sme.agent_id for sme in smes if sme.status is not SmeStatus.PAUSED]
+    assert active == [OMNI]
+    assert (await store.get(OMNI)).paused_by is None
+    paused = [sme for sme in smes if sme.agent_id != OMNI]
+    assert all(sme.paused_by is PauseOrigin.MANIFEST for sme in paused)
+
+
+async def test_resync_leaves_operator_resumed_sme_active() -> None:
+    """An unlisted SME an operator resumed stays dormant across later syncs."""
+    tracker = _tracker(_project("OMNI"), _project("WEB"))
+    store = InMemoryRegistryStore()
+    listing = _listing("OMNI")
+    await sync_registry(tracker, store, listing)
+    await store.set_status(WEB, SmeStatus.DORMANT)
+    tracker.add_project(TrackerProject("WEB", "Web renamed"))
+    await sync_registry(tracker, store, listing)
+    await sync_registry(tracker, store, listing)
+    web = await store.get(WEB)
+    assert web.name == "Web renamed"
+    assert web.status is SmeStatus.DORMANT
+    assert web.paused_by is None
+
+
+async def test_resync_leaves_operator_paused_listed_sme_paused() -> None:
+    """A listed SME an operator paused stays paused, by the operator, across syncs."""
+    tracker = _tracker(_project("OMNI"))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, _listing("OMNI"))
+    await store.set_status(OMNI, SmeStatus.PAUSED)
+    await sync_registry(tracker, store, _listing("OMNI"))
+    omni = await store.get(OMNI)
+    assert omni.status is SmeStatus.PAUSED
+    assert omni.paused_by is PauseOrigin.OPERATOR
+
+
+async def test_listing_a_scope_lifts_its_manifest_pause() -> None:
+    """Adding an unlisted scope to the manifest makes its paused SME dormant."""
+    tracker = _tracker(_project("WEB"))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, EMPTY)
+    assert (await store.get(WEB)).paused_by is PauseOrigin.MANIFEST
+    result = await sync_registry(tracker, store, _listing("WEB"))
+    assert [change.kind for change in result.changes] == [ChangeKind.UPDATED]
+    web = await store.get(WEB)
+    assert web.status is SmeStatus.DORMANT
+    assert web.paused_by is None
+
+
+async def test_listing_a_scope_keeps_an_operator_pause() -> None:
+    """Listing a scope an operator paused leaves it paused."""
+    tracker = _tracker(_project("WEB"))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, EMPTY)
+    await store.set_status(WEB, SmeStatus.PAUSED)
+    await sync_registry(tracker, store, _listing("WEB"))
+    web = await store.get(WEB)
+    assert web.status is SmeStatus.PAUSED
+    assert web.paused_by is PauseOrigin.OPERATOR
+
+
+async def test_dropping_a_scope_from_the_manifest_pauses_its_dormant_sme() -> None:
+    """A dormant SME whose last manifest scope is removed is paused by the manifest."""
+    tracker = _tracker(_project("OMNI"))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, _listing("OMNI"))
+    await sync_registry(tracker, store, EMPTY)
+    omni = await store.get(OMNI)
+    assert omni.status is SmeStatus.PAUSED
+    assert omni.paused_by is PauseOrigin.MANIFEST
+
+
+async def test_dropping_a_scope_leaves_a_running_sme_to_finish() -> None:
+    """A sync does not pause an SME mid-turn when its scope leaves the manifest."""
+    tracker = _tracker(_project("OMNI"))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, _listing("OMNI"))
+    await store.set_status(OMNI, SmeStatus.RUNNING)
+    await sync_registry(tracker, store, EMPTY)
+    assert (await store.get(OMNI)).status is SmeStatus.RUNNING
+
+
+async def test_stale_manifest_pause_does_not_override_operator_resume() -> None:
+    """A sync planned before an operator resume does not re-pause the SME."""
+    tracker = _tracker(_project("OMNI"))
+    store = InMemoryRegistryStore()
+    await sync_registry(tracker, store, _listing("OMNI"))
+    stale = await store.list_smes()
+    await store.set_status(OMNI, SmeStatus.PAUSED)
+    await store.set_status(OMNI, SmeStatus.DORMANT)
+    await store.set_status(OMNI, SmeStatus.RUNNING)
+    plan = plan_sync(await tracker.list_projects(), [], EMPTY, stale)
+    await store.apply(plan.changes)
+    assert (await store.get(OMNI)).status is SmeStatus.RUNNING
+
+
+def test_reopened_unlisted_project_revives_paused_by_the_manifest() -> None:
+    """Reopening an unlisted project revives its SME paused by the manifest."""
+    first = plan_sync([_project("WEB")], [], EMPTY, [])
+    retired = plan_sync([], [], EMPTY, first.smes)
+    revived = plan_sync([_project("WEB")], [], EMPTY, retired.smes)
+    web = revived.sme(WEB)
+    assert web.status is SmeStatus.PAUSED
+    assert web.paused_by is PauseOrigin.MANIFEST
+
+
+def test_merge_change_without_before_keeps_stored_status() -> None:
+    """An update with no prior entry to compare keeps what the store holds."""
+    stored = with_status(plan_sync([_project("OMNI")], [], EMPTY, []).sme(OMNI), SmeStatus.RUNNING)
+    listed = plan_sync([_project("OMNI")], [], _listing("OMNI"), []).sme(OMNI)
+    merged = merge_change(stored, SmeChange(ChangeKind.UPDATED, listed))
+    assert merged.status is SmeStatus.RUNNING
+    assert merged.scope_ids == ("omni",)
+
+
+def test_with_status_records_operator_pause_and_clears_it() -> None:
+    """Pausing through `with_status` is the operator's; resuming clears the origin."""
+    sme = plan_sync([_project("OMNI")], [], EMPTY, []).sme(OMNI)
+    paused = with_status(sme, SmeStatus.PAUSED)
+    assert paused.paused_by is PauseOrigin.OPERATOR
+    assert with_status(paused, SmeStatus.DORMANT).paused_by is None

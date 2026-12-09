@@ -16,7 +16,7 @@ from omnissiah.core.manifest import (
     parse_manifest,
 )
 from omnissiah.core.models import AgentId, SessionRef, Wake, WakeReason
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
 from omnissiah.local import control
 from omnissiah.local.app import local_workdir
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
@@ -238,3 +238,35 @@ async def test_snapshot_reports_pending_and_held(
     clock.advance(timedelta(minutes=2))
     [expired] = await queue.snapshot()
     assert expired.holder is None
+
+
+async def test_format_rows_names_why_an_sme_is_paused(
+    tmp_path: Path, queue: SqliteLockQueue, manifest: Manifest
+) -> None:
+    """The status column says whether the manifest or an operator paused an SME."""
+    registry = SqliteRegistryStore(tmp_path / "why")
+    unlisted = Sme(
+        agent_id=WEB,
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "WEB"),
+        name=WEB,
+        status=SmeStatus.PAUSED,
+        autonomy=Autonomy.OBSERVE,
+        model=Model.OPUS,
+        paused_by=PauseOrigin.MANIFEST,
+    )
+    await registry.apply(
+        [
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE, "omnissiah")),
+            SmeChange(kind=ChangeKind.CREATED, after=unlisted),
+        ]
+    )
+    await control.set_paused(registry, CORE, paused=True)
+    rows = await control.status_rows(registry, queue, manifest, {})
+    assert [row.paused_by for row in rows] == [PauseOrigin.OPERATOR, PauseOrigin.MANIFEST]
+    table = control.format_rows(rows, NOW)
+    assert any(CORE in line and "paused (operator)" in line for line in table)
+    assert any(WEB in line and "paused (unlisted)" in line for line in table)
+    await control.set_paused(registry, WEB, paused=False)
+    resumed = control.format_rows(await control.status_rows(registry, queue, manifest, {}), NOW)
+    assert any(WEB in line and "dormant" in line for line in resumed)
+    registry.close()

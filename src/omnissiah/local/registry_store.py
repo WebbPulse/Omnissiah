@@ -18,7 +18,14 @@ from typing import TYPE_CHECKING, cast
 
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
-from omnissiah.core.registry import Sme, SmeStatus, merge_change, with_status, with_wake
+from omnissiah.core.registry import (
+    PauseOrigin,
+    Sme,
+    SmeStatus,
+    merge_change,
+    with_status,
+    with_wake,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -67,6 +74,7 @@ def encode_sme(sme: Sme) -> str:
                 "session_id": session.session_id,
             },
             "last_wake": None if sme.last_wake is None else sme.last_wake.isoformat(),
+            "paused_by": None if sme.paused_by is None else sme.paused_by.value,
         },
         sort_keys=True,
     )
@@ -74,6 +82,9 @@ def encode_sme(sme: Sme) -> str:
 
 def decode_sme(text: str) -> Sme:
     """Decode an SME entry written by `encode_sme`.
+
+    An entry written before pauses carried an origin has no `paused_by`; if it is paused,
+    an operator paused it, since syncs created every SME dormant then.
 
     Args:
         text: The JSON text.
@@ -91,11 +102,15 @@ def decode_sme(text: str) -> Sme:
     tracker = cast("dict[str, str]", body["tracker"])
     session = cast("dict[str, str] | None", body["session"])
     last_wake = cast("str | None", body["last_wake"])
+    status = SmeStatus(cast("str", body["status"]))
+    paused_by = cast("str | None", body.get("paused_by"))
+    if paused_by is None and status is SmeStatus.PAUSED:
+        paused_by = PauseOrigin.OPERATOR.value
     return Sme(
         agent_id=AgentId(cast("str", body["agent_id"])),
         tracker=TrackerScope(kind=TrackerScopeKind(tracker["kind"]), id=tracker["id"]),
         name=cast("str", body["name"]),
-        status=SmeStatus(cast("str", body["status"])),
+        status=status,
         autonomy=Autonomy(cast("str", body["autonomy"])),
         model=Model(cast("str", body["model"])),
         scope_ids=tuple(cast("list[str]", body["scope_ids"])),
@@ -108,6 +123,7 @@ def decode_sme(text: str) -> Sme:
             session_id=session["session_id"],
         ),
         last_wake=None if last_wake is None else datetime.fromisoformat(last_wake),
+        paused_by=None if paused_by is None else PauseOrigin(paused_by),
     )
 
 

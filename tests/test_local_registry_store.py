@@ -1,5 +1,7 @@
 """Tests for the SQLite registry store."""
 
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -7,7 +9,7 @@ import pytest
 
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
 from omnissiah.local.registry_store import SqliteRegistryStore, decode_sme, encode_sme
 
 pytestmark = pytest.mark.anyio
@@ -44,6 +46,7 @@ async def test_store_persists_across_reopen(tmp_path: Path) -> None:
     reopened = SqliteRegistryStore(tmp_path)
     (stored,) = await reopened.list_smes()
     assert stored.status is SmeStatus.PAUSED
+    assert stored.paused_by is PauseOrigin.OPERATOR
     assert stored.session == SessionRef(CORE, "proj", "s-2")
     assert stored.children == (CHILD,)
     reopened.close()
@@ -57,3 +60,21 @@ async def test_unknown_sme_raises(tmp_path: Path) -> None:
     with pytest.raises(KeyError):
         await store.set_status(CHILD, SmeStatus.PAUSED)
     store.close()
+
+
+def test_manifest_pause_round_trips() -> None:
+    """A manifest pause keeps its origin through encoding."""
+    paused = replace(SME, status=SmeStatus.PAUSED, paused_by=PauseOrigin.MANIFEST)
+    assert decode_sme(encode_sme(paused)) == paused
+
+
+@pytest.mark.parametrize(
+    ("status", "origin"), [(SmeStatus.PAUSED, PauseOrigin.OPERATOR), (SmeStatus.DORMANT, None)]
+)
+def test_entry_without_pause_origin_decodes(status: SmeStatus, origin: PauseOrigin | None) -> None:
+    """An entry stored before pauses had an origin reads a pause as the operator's."""
+    body = json.loads(encode_sme(replace(SME, status=status)))
+    del body["paused_by"]
+    decoded = decode_sme(json.dumps(body))
+    assert decoded.status is status
+    assert decoded.paused_by is origin
