@@ -10,22 +10,23 @@ Each call is checked against the SME's autonomy first:
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
 - propose: also move issues, attach links, create and push branches, spawn, message and
-  stop subagents, open pull requests
-  and request reviews.
+  stop subagents, open pull requests, mark its own ready for review and request reviews.
 - act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
   describes.
 
-Pushing a branch, opening a pull request, signing one off and merging one are held to
-scope ownership, as `omnissiah.tools.ownership` describes. A push or pull request may
-change only paths the SME's own scopes own, unless the SME declares it cross-scope; a
-path no scope owns is always refused. Opening a pull request, or pushing a new head to
-one, asks the SME of every other scope that owns a changed path for its sign-off at that
-head: a `signoff_requested` event for that SME, and a comment on the issue when one is
-named. A sign-off needs one of the SME's scopes to own a changed path, and is recorded in
-the review for that SME, its scopes and the pull request's head, and on the issue when
-one is named. A merge needs a recorded sign-off at the head from every other scope that
-owns a changed path, given by that scope's own SME. No model-written forge text may
-contain a sign-off record.
+Pushing a branch, opening a pull request, marking one ready, signing one off and merging
+one are held to scope ownership, as `omnissiah.tools.ownership` describes. A push or pull
+request may change only paths the SME's own scopes own, unless the SME declares it
+cross-scope; a path no scope owns is always refused. Opening a pull request, or pushing a
+new head to one, asks the SME of every other scope that owns a changed path for its
+sign-off at that head: a `signoff_requested` event for that SME, and a comment on the
+issue when one is named. A sign-off needs one of the SME's scopes to own a changed path,
+and is recorded in the review for that SME, its scopes and the pull request's head, and
+on the issue when one is named. A merge needs a recorded sign-off at the head from every
+other scope that owns a changed path, given by that scope's own SME. Only the SME's own
+pull request, opened by Omnissiah and changing a path one of its scopes owns, may be
+marked ready, so that a draft becomes one a merge accepts. No model-written forge text
+may contain a sign-off record.
 
 A merge happens only when every gate of Omnissiah's own holds and the forge also allows
 it: the pull request is the SME's own and not a draft, every other owning scope signed
@@ -86,6 +87,7 @@ from omnissiah.core.models import (
     Issue,
     IssueKey,
     PullRequestDraft,
+    PullRequestState,
     StatusCategory,
     WakeReason,
     combine_checks,
@@ -967,6 +969,15 @@ class SmeToolset:
                 self._request_review,
             ),
             _Tool(
+                "mark_ready_for_review",
+                "Take your own draft pull request out of draft, so reviewers see it and it "
+                "can merge. Only a pull request you opened that changes paths your scopes "
+                "own can be marked ready.",
+                _schema({"repo": REPO, "number": NUMBER}, "repo", "number"),
+                propose,
+                self._mark_ready_for_review,
+            ),
+            _Tool(
                 "merge_pull_request",
                 "Merge your own ready pull request at its current head, once every check has "
                 "passed on the forge, the required checks pass again in its branch's "
@@ -1502,6 +1513,40 @@ class SmeToolset:
         reviewers = strings(arguments, "reviewers")
         await access.forge.request_review(number, reviewers)
         return render({"number": number, "requested": reviewers})
+
+    async def _mark_ready_for_review(self, arguments: Arguments) -> str:
+        """Take the SME's own draft pull request out of draft.
+
+        Args:
+            arguments: `repo` and `number`.
+
+        Returns:
+            The pull request's number and whether it was a draft before the call.
+
+        Raises:
+            ToolDeniedError: If the pull request is not open, or is not the SME's own:
+                opened by another author, from a fork, or changing no path the SME's
+                scopes own.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        repo = text(arguments, "repo")
+        if pull_request.author.actor_id != access.identity.actor_id or pull_request.is_fork:
+            msg = f"only pull requests opened by {access.identity.name} may be marked ready"
+            raise ToolDeniedError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request #{pull_request.number} is {pull_request.state}, not open"
+            raise ToolDeniedError(msg)
+        files = await access.forge.list_files(pull_request.number)
+        if not ownership(self._context.manifest, repo, files, self._scopes).own:
+            msg = (
+                f"pull request #{pull_request.number} changes no path this SME's scopes "
+                "own, so it is another SME's"
+            )
+            raise ToolDeniedError(msg)
+        was_draft = pull_request.draft
+        if was_draft:
+            await access.forge.mark_ready_for_review(pull_request.number)
+        return render({"ready": pull_request.number, "was_draft": was_draft})
 
     async def _merge_pull_request(self, arguments: Arguments) -> str:
         """Merge the SME's own pull request once Omnissiah's gates and the forge allow it.

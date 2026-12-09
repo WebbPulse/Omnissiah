@@ -538,3 +538,79 @@ async def test_merge_blocked_by_branch_protection(
     with pytest.raises(GitHubApiError, match="not mergeable") as raised:
         await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
     assert raised.value.status_code == 405
+
+
+async def test_mark_ready_runs_the_graphql_mutation_on_the_pull_request_node(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A draft is taken out of draft through GraphQL, under the installation token."""
+    draft = {**_pull(), "node_id": "PR_node5"}
+    ready = {**draft, "draft": False}
+    router.get(f"{PULLS}/5").mock(
+        side_effect=[httpx.Response(200, json=draft), httpx.Response(200, json=ready)]
+    )
+    route = router.post("/graphql").respond(
+        200, json={"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}
+    )
+
+    marked = await forge.mark_ready_for_review(5)
+
+    assert not marked.draft
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["variables"] == {"id": "PR_node5"}
+    assert "markPullRequestReadyForReview" in sent["query"]
+    assert route.calls.last.request.headers["Authorization"] == f"Bearer {MINTED}"
+
+
+async def test_mark_ready_leaves_a_ready_pull_request_alone(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request that is not a draft sends no mutation."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "draft": False, "node_id": "PR_n"})
+    route = router.post("/graphql").respond(200, json={})
+
+    marked = await forge.mark_ready_for_review(5)
+
+    assert not marked.draft
+    assert not route.called
+
+
+async def test_mark_ready_refuses_a_fork_or_closed_pull_request(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Forks and closed pull requests are never marked ready."""
+    route = router.post("/graphql").respond(200, json={})
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(head_repo_id=None), "node_id": "n"})
+    router.get(f"{PULLS}/6").respond(200, json={**_pull(6, state="closed"), "node_id": "n"})
+
+    with pytest.raises(PermissionError, match="fork"):
+        await forge.mark_ready_for_review(5)
+    with pytest.raises(ValueError, match="not open"):
+        await forge.mark_ready_for_review(6)
+    assert not route.called
+
+
+async def test_mark_ready_surfaces_graphql_errors(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """GraphQL reports a refusal with a 200; it still fails the call."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "node_id": "PR_n"})
+    router.post("/graphql").respond(
+        200, json={"data": None, "errors": [{"message": "Resource not accessible by integration"}]}
+    )
+
+    with pytest.raises(GitHubApiError, match="Resource not accessible by integration"):
+        await forge.mark_ready_for_review(5)
+
+
+async def test_mark_ready_fails_when_github_leaves_it_a_draft(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A mutation that answers with the pull request still a draft is a failure."""
+    router.get(f"{PULLS}/5").respond(200, json={**_pull(), "node_id": "PR_n"})
+    router.post("/graphql").respond(
+        200, json={"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": True}}}}
+    )
+
+    with pytest.raises(GitHubApiError, match="left pull request 5 a draft"):
+        await forge.mark_ready_for_review(5)
