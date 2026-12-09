@@ -26,7 +26,7 @@ import os
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
@@ -35,6 +35,7 @@ from claude_agent_sdk import project_key_for_directory
 
 from omnissiah.adapters.github import (
     FilePrivateKey,
+    GitCommandError,
     GitHubApiError,
     GitHubAppAuth,
     GitHubForge,
@@ -48,7 +49,7 @@ from omnissiah.adapters.github import (
 )
 from omnissiah.adapters.github._payload import as_object
 from omnissiah.adapters.github.auth import GITHUB_API_URL
-from omnissiah.adapters.github.normalize import user_actor
+from omnissiah.adapters.github.normalize import source_of, user_actor
 from omnissiah.adapters.linear import (
     LinearClient,
     LinearEventSource,
@@ -73,13 +74,15 @@ from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core.budget import usd_to_micro
+from omnissiah.core.events import event_key
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
-from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
+from omnissiah.core.models import Event, RuntimeConfig, Scope, StatusCategory, WakeReason
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.progress import LiveSessions, SessionProgress
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
+from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -87,6 +90,7 @@ from omnissiah.core.traffic import (
     combined_policy,
 )
 from omnissiah.core.turn import registry_profiles
+from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.budget_store import SqliteBudget
 from omnissiah.local.config import (
@@ -113,12 +117,14 @@ from omnissiah.observability import (
     log_context,
 )
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
+from omnissiah.runtime.subagents import AgentSdkSubagentLauncher
 from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
 from omnissiah.tools.ownership import caller_scopes
 from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from datetime import datetime
 
     from omnissiah.adapters.polling import EventSink
     from omnissiah.core import (
@@ -136,13 +142,13 @@ if TYPE_CHECKING:
         Actor,
         AgentId,
         AuditEvent,
-        Event,
         Issue,
         SessionRef,
         Wake,
     )
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
+    from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
@@ -417,11 +423,215 @@ type WorkspaceFactory = Callable[[RepoRef, Path, GitHubAppAuth, GitIdentity], Sy
 type RepoResolver = Callable[[AgentId], Awaitable[Mapping[str, RepoAccess]]]
 
 
+@dataclass(frozen=True, slots=True)
+class LauncherInputs:
+    """What every SME's subagent launcher is built from.
+
+    Attributes:
+        config: The model, auth mode and autocompact window.
+        credentials: Resolves the Agent SDK credential for each subagent.
+        manifest: The scope manifest.
+        audit: Where refused tool calls are recorded.
+    """
+
+    config: RuntimeConfig
+    credentials: CredentialProvider
+    manifest: Manifest
+    audit: AuditSink
+
+
+type LauncherFactory = Callable[[LauncherInputs, AgentId, str], SubagentLauncher]
+
+
+def agent_sdk_launcher(
+    inputs: LauncherInputs, agent_id: AgentId, scope_id: str
+) -> SubagentLauncher:
+    """Build the Agent SDK launcher for one SME's subagents, the one `up` uses by default.
+
+    Args:
+        inputs: What every launcher is built from.
+        agent_id: The SME that owns the subagents.
+        scope_id: The scope the subagents work in.
+
+    Returns:
+        The launcher.
+    """
+    return AgentSdkSubagentLauncher(
+        inputs.config,
+        inputs.credentials,
+        agent_id=agent_id,
+        manifest=inputs.manifest,
+        scope_id=scope_id,
+        audit=inputs.audit,
+    )
+
+
+SUBAGENT_SOURCE = "omnissiah:subagents"
+SUBAGENTS_DIR = ".subagents"
+
+
+class LocalSubagents:
+    """Runs each SME's subagents, one pool per SME and repository.
+
+    A pool's worktrees live under the SME's own worktree directory, in `.subagents`, which
+    no branch name can produce, so the SME can read them. A finished subagent wakes its
+    SME, and a subagent's worktree is released once its pull request merges.
+    """
+
+    def __init__(
+        self,
+        launchers: LauncherFactory,
+        inputs: LauncherInputs,
+        verifier: Verifier,
+        sink: EventSink,
+        clock: Callable[[], datetime] = system_clock,
+    ) -> None:
+        """Configure the pools.
+
+        Args:
+            launchers: Builds the launcher for an SME's subagents in a scope.
+            inputs: What every launcher is built from, including the scope manifest.
+            verifier: Runs each subagent's verification checks.
+            sink: Where each subagent's finished wake is delivered.
+            clock: The current time, for each finished wake's key.
+        """
+        self._launchers = launchers
+        self._inputs = inputs
+        self._verifier = verifier
+        self._sink = sink
+        self._clock = clock
+        self._pools: dict[tuple[AgentId, str], tuple[SubagentPool, GitHubForge]] = {}
+
+    async def pool(
+        self,
+        agent_id: AgentId,
+        repo: RepoRef,
+        clone: SyncingWorkspace,
+        worktrees: Path,
+        forge: GitHubForge,
+    ) -> SubagentPool:
+        """Find or start an SME's pool for one repository.
+
+        Args:
+            agent_id: The SME.
+            repo: The repository.
+            clone: The repository's shared clone, which backs the worktrees.
+            worktrees: The SME's worktree directory for the repository.
+            forge: The repository's forge, to look up merged pull requests.
+
+        Returns:
+            The started pool.
+
+        Raises:
+            KeyError: If none of the SME's scopes names the repository.
+        """
+        key = (agent_id, source_of(repo))
+        cached = self._pools.get(key)
+        if cached is not None:
+            return cached[0]
+        scope = next(
+            (
+                scope
+                for scope in caller_scopes(self._inputs.manifest, agent_id)
+                if any(rule.repo.casefold() == repo.full_name.casefold() for rule in scope.repos)
+            ),
+            None,
+        )
+        if scope is None:
+            msg = f"no scope of {agent_id} names {repo.full_name}"
+            raise KeyError(msg)
+        await clone.sync()
+        manager = WorktreeManager(clone, root=(worktrees / SUBAGENTS_DIR).resolve(), owner=agent_id)
+        pool = SubagentPool(
+            manager,
+            self._launchers(self._inputs, agent_id, scope.id),
+            verifier=self._verifier,
+            snapshots=clone,
+            on_finished=self._waker(agent_id, repo),
+        )
+        await pool.start()
+        self._pools[key] = (pool, forge)
+        return pool
+
+    def _waker(self, agent_id: AgentId, repo: RepoRef) -> FinishedCallback:
+        """Build the callback that wakes an SME when one of its subagents finishes.
+
+        Args:
+            agent_id: The SME.
+            repo: The repository the subagents work in.
+
+        Returns:
+            The callback, which logs rather than raises if the wake cannot be delivered.
+        """
+
+        async def wake(report: SubagentReport) -> None:
+            """Wake the SME with a subagent's outcome.
+
+            Args:
+                report: The finished subagent's report.
+            """
+            moment = self._clock().astimezone(UTC)
+            event = Event(
+                event_id=event_key(
+                    WakeReason.SUBAGENT_FINISHED,
+                    SUBAGENT_SOURCE,
+                    agent_id,
+                    repo.full_name,
+                    report.name,
+                    moment.isoformat(),
+                ),
+                agent_id=agent_id,
+                reason=WakeReason.SUBAGENT_FINISHED,
+                occurred_at=moment,
+                subject=f"Subagent {report.name} in {repo.full_name} is {report.status}",
+                source=SUBAGENT_SOURCE,
+            )
+            try:
+                await self._sink([event])
+            except Exception:
+                logger.exception("cannot wake %s for subagent %s", agent_id, report.name)
+
+        return wake
+
+    async def release_merged(self, events: Sequence[Event]) -> None:
+        """Release the worktree of each subagent whose pull request merged.
+
+        Args:
+            events: Events from the GitHub poller. Only `pr_merged` events matter.
+        """
+        for event in events:
+            if event.reason is not WakeReason.PR_MERGED or event.pull_request is None:
+                continue
+            cached = self._pools.get((event.agent_id, event.source))
+            if cached is None:
+                continue
+            pool, forge = cached
+            try:
+                pull = await forge.get_pull_request(event.pull_request)
+                name = pool.find_branch(pull.head_ref)
+                if name is not None:
+                    await pool.release(name, WorktreeOutcome.MERGED)
+            except (GitHubApiError, httpx.HTTPError, OSError, SubagentFinishedError) as error:
+                logger.warning(
+                    "cannot release the subagent behind %s#%s (%s)",
+                    event.source,
+                    event.pull_request,
+                    error,
+                )
+
+    async def close(self) -> None:
+        """Stop every pool's unfinished subagents."""
+        for pool, _ in self._pools.values():
+            await pool.close()
+        self._pools.clear()
+
+
 class LocalRepos:
     """Gives each SME the repositories its manifest scopes name, acting as the GitHub App.
 
     Every SME shares one clone and one forge per repository. Each SME checks out its
-    branches under its own directory, `worktrees/<owner>/<name>/<agent_id>`.
+    branches under its own directory, `worktrees/<owner>/<name>/<agent_id>`, where its
+    subagents' worktrees live too.
     """
 
     def __init__(  # noqa: PLR0913
@@ -432,6 +642,7 @@ class LocalRepos:
         http: httpx.AsyncClient,
         workspaces: WorkspaceFactory,
         *,
+        subagents: LocalSubagents | None = None,
         api_url: str = GITHUB_API_URL,
     ) -> None:
         """Configure the repositories.
@@ -442,6 +653,7 @@ class LocalRepos:
             app: The App to act as.
             http: The HTTP client to call GitHub with.
             workspaces: Builds the shared clone of each repository.
+            subagents: Runs each SME's subagents, or None to give SMEs none.
             api_url: The GitHub API's base URL.
         """
         self._manifest = manifest
@@ -449,6 +661,7 @@ class LocalRepos:
         self._app = app
         self._http = http
         self._workspaces = workspaces
+        self._subagents = subagents
         self._api_url = api_url
         self._identity: Actor | None = None
         self._clones: dict[str, SyncingWorkspace] = {}
@@ -478,7 +691,7 @@ class LocalRepos:
                 agent_id,
             )
             return {}
-        return {name: self._access(agent_id, RepoRef.parse(name), identity) for name in names}
+        return {name: await self._access(agent_id, RepoRef.parse(name), identity) for name in names}
 
     async def _bot(self, repo: RepoRef) -> Actor:
         """Look up the App's bot user once.
@@ -504,7 +717,7 @@ class LocalRepos:
             self._identity = user_actor(as_object(response.json(), "user"))
         return self._identity
 
-    def _access(self, agent_id: AgentId, repo: RepoRef, identity: Actor) -> RepoAccess:
+    async def _access(self, agent_id: AgentId, repo: RepoRef, identity: Actor) -> RepoAccess:
         """Build an SME's access to one repository.
 
         Args:
@@ -513,7 +726,8 @@ class LocalRepos:
             identity: The App's bot user.
 
         Returns:
-            The repository's shared forge and clone, and the SME's worktree directory.
+            The repository's shared forge and clone, the SME's worktree directory, and
+            the SME's subagents there, if they can be started.
         """
         root = self._github.workspace_dir
         clone = self._clones.get(repo.full_name)
@@ -527,11 +741,21 @@ class LocalRepos:
         if forge is None:
             forge = GitHubForge(repo, self._app, client=self._http, api_url=self._api_url)
             self._forges[repo.full_name] = forge
+        worktrees = root / "worktrees" / repo.owner / repo.name / agent_id
+        pool = None
+        if self._subagents is not None:
+            try:
+                pool = await self._subagents.pool(agent_id, repo, clone, worktrees, forge)
+            except (GitCommandError, GitHubApiError, httpx.HTTPError, OSError) as error:
+                logger.warning(
+                    "cannot start %s's subagents in %s (%s)", agent_id, repo.full_name, error
+                )
         return RepoAccess(
             forge=forge,
             identity=identity,
             workspace=clone,
-            worktrees=root / "worktrees" / repo.owner / repo.name / agent_id,
+            worktrees=worktrees,
+            subagents=pool,
         )
 
 
@@ -971,6 +1195,7 @@ class PollerInputs:
         github_app: The GitHub App to poll as, or None to build one from the config.
         stop: Told of every polled event before it is enqueued, so a human's stop
             cancels the running turn it is for, or None to stop only between turns.
+        github_events: Also sees every GitHub event before it is delivered, or None.
     """
 
     config: LocalConfig
@@ -984,6 +1209,7 @@ class PollerInputs:
     redactor: Redactor | None = None
     github_app: GitHubAppAuth | None = None
     stop: StopBoard | None = None
+    github_events: EventSink | None = None
 
 
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
@@ -1047,8 +1273,32 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             router=manifest_router(inputs.manifest),
             client=inputs.http,
         )
-        pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), sink))
+        github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
+        pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
     return pollers
+
+
+def tee_sink(first: EventSink, then: EventSink) -> EventSink:
+    """Deliver events to one sink and then another.
+
+    Args:
+        first: Sees each batch first.
+        then: Receives each batch after.
+
+    Returns:
+        The combined sink.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Hand a batch to both sinks in turn.
+
+        Args:
+            events: The batch.
+        """
+        await first(events)
+        await then(events)
+
+    return deliver
 
 
 def github_app(
@@ -1266,6 +1516,7 @@ class UpInputs:
         tracker_opener: Opens the tracker.
         supervisor_config: The supervisor's scheduling, or None for the defaults.
         workspace_factory: Builds each repository's shared clone.
+        launcher_factory: Builds the launcher for each SME's subagents.
     """
 
     config: LocalConfig
@@ -1277,6 +1528,7 @@ class UpInputs:
     tracker_opener: TrackerOpener = open_tracker
     supervisor_config: SupervisorConfig | None = None
     workspace_factory: WorkspaceFactory = SyncingWorkspace.for_github
+    launcher_factory: LauncherFactory = agent_sdk_launcher
 
 
 async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
@@ -1309,19 +1561,30 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     )
     http = await stack.enter_async_context(httpx.AsyncClient())
     app = None if config.github is None else github_app(config.github, http, inputs.redactor)
+    runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
+    audit = LogAuditSink()
+    subagents = LocalSubagents(
+        inputs.launcher_factory,
+        LauncherInputs(runtime_config, inputs.claude, manifest, audit),
+        verifier,
+        shaped_sink(shaper),
+    )
+    stack.push_async_callback(subagents.close)
     repos = (
         None
         if config.github is None or app is None
-        else LocalRepos(manifest, config.github, app, http, inputs.workspace_factory)
+        else LocalRepos(
+            manifest, config.github, app, http, inputs.workspace_factory, subagents=subagents
+        )
     )
     live = LiveSessions()
-    mirror = TrackerAuditMirror(LogAuditSink(), tracker, live=live)
+    mirror = TrackerAuditMirror(audit, tracker, live=live)
     stop = StopBoard()
     tools = SmeTools(store, tracker, manifest, mirror, overrides, verifier, inputs.redactor, repos)
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
-            config=RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode),
+            config=runtime_config,
             credentials=inputs.claude,
             sessions=sessions,
             profiles=overridden_profiles(store, manifest, overrides),
@@ -1340,7 +1603,8 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         shaper,
         inputs.redactor,
         app,
-        stop,
+        stop=stop,
+        github_events=subagents.release_merged,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),

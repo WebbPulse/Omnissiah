@@ -3,6 +3,7 @@
 import asyncio
 import json
 import subprocess  # nosec B404
+from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,8 @@ import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from omnissiah.adapters.github import GitHubAppAuth, GitIdentity, RepoRef
+from omnissiah.adapters.github import GitHubAppAuth, GitHubForge, GitIdentity, RepoRef
+from omnissiah.adapters.github.normalize import source_of
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.polling import PollLoop, lock_queue_sink
 from omnissiah.core import Runtime, Tracker
@@ -36,6 +38,7 @@ from omnissiah.core.models import (
     AuditEvent,
     AuditOutcome,
     AuthMode,
+    Event,
     Issue,
     IssueKey,
     RuntimeConfig,
@@ -58,11 +61,14 @@ from omnissiah.core.registry import (
     TrackerProject,
 )
 from omnissiah.core.stop import StopBoard
+from omnissiah.core.subagents import SubagentLauncher, SubagentSpec
 from omnissiah.core.traffic import TrafficPolicy
 from omnissiah.local import control
 from omnissiah.local.app import (
     FollowUpRuntime,
     KeychainCredentials,
+    LauncherInputs,
+    LocalSubagents,
     LogAuditSink,
     PollerInputs,
     RuntimeInputs,
@@ -73,6 +79,7 @@ from omnissiah.local.app import (
     assemble,
     build_pollers,
     check_sandbox,
+    github_app,
     log_path,
     open_tracker,
     overridden_manifest,
@@ -99,16 +106,19 @@ from tests.fakes import (
     InMemoryTracker,
     ManualClock,
     ScriptedRuntime,
+    ScriptedSubagentLauncher,
+    ScriptedVerifier,
     StaticCredentialProvider,
 )
 
 if TYPE_CHECKING:
-    from omnissiah.local.app import WorkspaceFactory
+    from omnissiah.local.app import LauncherFactory, WorkspaceFactory
     from omnissiah.local.supervisor import Supervisor
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
 CORE = AgentId("project-OMNI")
+REPO = "WebbPulse/Omnissiah"
 NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 BOT_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
@@ -176,7 +186,7 @@ async def _tools(tmp_path: Path) -> tuple[SmeTools, FileAutonomyOverrides, Sqlit
     return SmeTools(store, tracker, manifest, InMemoryAuditSink(), overrides), overrides, store
 
 
-async def _call(tools: SmeTools, name: str, **arguments: object) -> str:
+async def _call(tools: SmeTools, name: str, /, **arguments: object) -> str:
     """Build a turn's toolset for the core SME and call one tool the way the SDK does.
 
     Args:
@@ -190,7 +200,7 @@ async def _call(tools: SmeTools, name: str, **arguments: object) -> str:
     return await _call_as(tools, CORE, name, **arguments)
 
 
-async def _call_as(tools: SmeTools, agent_id: AgentId, name: str, **arguments: object) -> str:
+async def _call_as(tools: SmeTools, agent_id: AgentId, name: str, /, **arguments: object) -> str:
     """Build a turn's toolset for an SME and call one tool the way the SDK does.
 
     Args:
@@ -399,6 +409,7 @@ async def _assembled(  # noqa: PLR0913
     manifest: str = MANIFEST,
     redactor: Redactor | None = None,
     origin: Path | None = None,
+    launcher: ScriptedSubagentLauncher | None = None,
 ) -> tuple["Supervisor", RuntimeInputs]:
     """Assemble local mode over an in-memory tracker and a scripted runtime.
 
@@ -409,6 +420,7 @@ async def _assembled(  # noqa: PLR0913
         manifest: The scope manifest's text.
         redactor: Masks credential values, or None for one holding the test token.
         origin: A local repository every clone is made from, or None for GitHub.
+        launcher: Runs every SME's subagents, or None for the Agent SDK.
 
     Returns:
         The supervisor and what its runtime was built from.
@@ -452,9 +464,32 @@ async def _assembled(  # noqa: PLR0913
     )
     if origin is not None:
         inputs = replace(inputs, workspace_factory=_cloning(origin))
+    if launcher is not None:
+        inputs = replace(inputs, launcher_factory=_launching(launcher))
     supervisor = await assemble(inputs, stack)
     (runtime_inputs,) = captured
     return supervisor, runtime_inputs
+
+
+def _launching(launcher: ScriptedSubagentLauncher) -> "LauncherFactory":
+    """Build a launcher factory that hands every SME the same scripted launcher.
+
+    Args:
+        launcher: The launcher.
+
+    Returns:
+        The factory.
+    """
+
+    def factory(_inputs: LauncherInputs, _agent: AgentId, _scope: str) -> SubagentLauncher:
+        """Hand over the scripted launcher.
+
+        Returns:
+            The launcher.
+        """
+        return launcher
+
+    return factory
 
 
 def _cloning(origin: Path) -> "WorkspaceFactory":
@@ -638,6 +673,132 @@ def _app_key(path: Path) -> None:
         )
     )
     path.chmod(0o600)
+
+
+def _installation(github: respx.MockRouter) -> None:
+    """Answer the App's installation lookup and token mint.
+
+    Args:
+        github: The GitHub API mock.
+    """
+    github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
+    github.post("/app/installations/42/access_tokens").respond(
+        201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+    )
+    github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
+
+
+async def test_a_subagent_spawned_through_the_tools_wakes_its_sme_when_it_finishes(
+    tmp_path: Path,
+) -> None:
+    """spawn_subagent runs in the SME's worktree directory and enqueues subagent_finished."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    launcher = ScriptedSubagentLauncher()
+    manifest = PROPOSING_MANIFEST + "    traffic: {debounce_seconds: 0}\n"
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=manifest, origin=origin, launcher=launcher
+            )
+            _app_key(tmp_path / "key.pem")
+            await _call(inputs.tools, "spawn_subagent", repo=REPO, name="omni-1", task="go")
+            queue = SqliteLockQueue(tmp_path / "data")
+            stack.callback(queue.close)
+            lease = None
+            for _ in range(500):
+                lease = await queue.claim("test", timedelta(minutes=1))
+                if lease is not None:
+                    break
+                await anyio.sleep(0.01)
+    assert lease is not None
+    (event,) = lease.wake.events
+    assert (event.agent_id, event.reason) == (CORE, WakeReason.SUBAGENT_FINISHED)
+    assert "omni-1" in event.subject
+    ((_, worktree),) = launcher.launched
+    subagents = tmp_path / "repos" / "worktrees" / "WebbPulse" / "Omnissiah" / CORE
+    assert worktree.path.is_relative_to((subagents / ".subagents").resolve())
+
+
+async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
+    tmp_path: Path,
+) -> None:
+    """A merged pull request from a subagent's branch releases its worktree."""
+    origin = _origin(tmp_path)
+    config = _config(tmp_path)
+    _app_key(tmp_path / "key.pem")
+    assert config.github is not None
+    repo = RepoRef.parse(REPO)
+    woken: list[Event] = []
+
+    async def sink(events: Sequence[Event]) -> None:
+        """Collect each wake the pool delivers.
+
+        Args:
+            events: The events.
+        """
+        woken.extend(events)
+
+    launcher = ScriptedSubagentLauncher()
+    launchers = LauncherInputs(
+        RuntimeConfig(model=Model.OPUS.value, auth_mode=AuthMode.API_KEY),
+        _credentials(),
+        parse_manifest(MANIFEST),
+        InMemoryAuditSink(),
+    )
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with httpx.AsyncClient() as http:
+            app = github_app(config.github, http, None)
+            subagents = LocalSubagents(_launching(launcher), launchers, ScriptedVerifier(), sink)
+            clone = _cloning(origin)(repo, tmp_path / "clone", app, GitIdentity("t", "t@t"))
+            forge = GitHubForge(repo, app, client=http)
+            pool = await subagents.pool(CORE, repo, clone, tmp_path / "worktrees", forge)
+            pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+            report = await pool.wait("omni-1")
+            assert report.worktree is not None
+            github.get("/repos/WebbPulse/Omnissiah/pulls/7").respond(
+                200, json=_merged_pull(7, report.worktree.branch)
+            )
+            merged = Event(
+                event_id="merged-7",
+                agent_id=CORE,
+                reason=WakeReason.PR_MERGED,
+                occurred_at=NOW,
+                subject="merged",
+                source=source_of(repo),
+                pull_request=7,
+            )
+            await subagents.release_merged([merged])
+            assert pool.reports == ()
+            assert not report.worktree.path.exists()
+            await subagents.close()
+    assert [event.reason for event in woken] == [WakeReason.SUBAGENT_FINISHED]
+
+
+def _merged_pull(number: int, head_ref: str) -> dict[str, object]:
+    """Build a merged pull request payload.
+
+    Args:
+        number: Its number.
+        head_ref: The branch it merged from.
+
+    Returns:
+        The payload.
+    """
+    repo = {"id": 1}
+    return {
+        "number": number,
+        "title": "OMNI-1: Subagent work",
+        "html_url": f"https://github.com/{REPO}/pull/{number}",
+        "state": "closed",
+        "merged_at": NOW.isoformat(),
+        "user": BOT_USER,
+        "head": {"ref": head_ref, "sha": "a" * 40, "repo": repo},
+        "base": {"ref": "staging", "repo": repo},
+    }
 
 
 async def test_a_minted_github_token_is_masked_from_tool_writes(tmp_path: Path) -> None:
