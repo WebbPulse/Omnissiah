@@ -4,6 +4,7 @@ import json
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -61,6 +62,7 @@ from omnissiah.local.app import (
     UpInputs,
     assemble,
     build_pollers,
+    check_sandbox,
     log_path,
     open_tracker,
     overridden_manifest,
@@ -79,6 +81,7 @@ from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.tools import SmeToolset
+from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
     InMemoryAuditSink,
     InMemoryLockQueue,
@@ -429,6 +432,54 @@ async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
         assert runtime_inputs.workdir(CORE) == config.data_dir / "work" / CORE
         assert await _call(runtime_inputs.tools, "wake_me_in", duration="1h", reason="r")
         assert supervisor.paused_until is None
+
+
+def _layout(tmp_path: Path) -> SandboxLayout:
+    """Lay out a check run's throwaway directories under a test directory.
+
+    Args:
+        tmp_path: The directory to lay them out in.
+
+    Returns:
+        The layout.
+    """
+    root = tmp_path / "run"
+    return SandboxLayout(root, root / "home", root / "tmp", root / "cache")
+
+
+def test_check_sandbox_hides_the_key_and_data_dir_on_linux(tmp_path: Path) -> None:
+    """Bubblewrap masks the GitHub App key file and the data directory from checks."""
+    config = _config(tmp_path)
+    config.data_dir.mkdir(parents=True)
+    assert config.github is not None
+    key = config.github.private_key_file.resolve()
+    data_dir = config.data_dir.resolve()
+    worktree = tmp_path / "worktree"
+
+    sandbox = check_sandbox(config, {"HOME": str(tmp_path / "home")}, "Linux")
+
+    assert isinstance(sandbox, BubblewrapSandbox)
+    assert {key, data_dir} <= set(sandbox.policy.denied_paths)
+    argv = sandbox.wrap(["true"], worktree=worktree, directory=worktree, layout=_layout(tmp_path))
+    assert ("--ro-bind", "/dev/null", str(key)) in zip(argv, argv[1:], argv[2:], strict=False)
+    assert ("--tmpfs", str(data_dir)) in pairwise(argv)
+
+
+def test_check_sandbox_hides_the_key_and_data_dir_on_macos(tmp_path: Path) -> None:
+    """Seatbelt denies checks any read or write of the key file and the data directory."""
+    config = _config(tmp_path)
+    assert config.github is not None
+    key = config.github.private_key_file.resolve()
+    data_dir = config.data_dir.resolve()
+
+    sandbox = check_sandbox(config, {"HOME": str(tmp_path / "home")}, "Darwin")
+
+    assert isinstance(sandbox, SeatbeltSandbox)
+    profile = sandbox.profile(tmp_path / "worktree", _layout(tmp_path))
+    denials = [line for line in profile.splitlines() if line.startswith("(deny file-")]
+    for path in (key, data_dir):
+        assert any(f'(subpath "{path}")' in line for line in denials if "read" in line)
+        assert any(f'(subpath "{path}")' in line for line in denials if "write" in line)
 
 
 async def test_build_pollers_for_linear_and_github(tmp_path: Path) -> None:
