@@ -1132,6 +1132,7 @@ class TurnResult:
         cost_micro_usd: What the turn cost, in millionths of a US dollar.
         rate_limit: The latest usage-limit state seen during the turn, if any.
         notes: Free-form notes from the turn.
+        summary: The model's final message, when the turn completed with one.
     """
 
     agent_id: AgentId
@@ -1140,6 +1141,7 @@ class TurnResult:
     cost_micro_usd: int
     rate_limit: RateLimit | None = None
     notes: tuple[str, ...] = field(default=())
+    summary: str | None = None
 
 
 def capped(result: TurnResult) -> TurnResult:

@@ -36,7 +36,8 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from omnissiah.core.interfaces import RegistryStore, Runtime, SessionStore, StopSignal
-    from omnissiah.core.models import AgentId, Event, Wake
+    from omnissiah.core.models import AgentId, AgentSessionRef, Event, Wake
+    from omnissiah.core.progress import SessionProgress
     from omnissiah.core.registry import Sme
 
 UNAVAILABLE_STATUSES = frozenset({SmeStatus.PAUSED, SmeStatus.RETIRED})
@@ -312,6 +313,7 @@ async def run_sme_turn(  # noqa: PLR0913
     project_key: ProjectKeyResolver,
     clock: Callable[[], datetime],
     stop: StopSignal | None = None,
+    progress: SessionProgress | None = None,
 ) -> TurnResult:
     """Run one SME turn for a wake.
 
@@ -325,6 +327,10 @@ async def run_sme_turn(  # noqa: PLR0913
     while the runtime runs cancels it; what the runtime persisted so far is resumed by
     the next turn.
 
+    With `progress`, a turn on a tracker with native agent sessions opens or reuses the
+    session its wake concerns, acknowledges it before the model starts, and closes it
+    with exactly one response or error, even if the runtime raises.
+
     Args:
         wake: The wake to handle.
         registry: The SME registry.
@@ -333,6 +339,8 @@ async def run_sme_turn(  # noqa: PLR0913
         project_key: Maps an agent to the store scope its sessions live under.
         clock: Returns the current, timezone-aware time.
         stop: Where stops for a running turn arrive, or None to stop only between turns.
+        progress: Reports the turn into the tracker's agent session, or None to report
+            nothing.
 
     Returns:
         The runtime's result, with a turn that failed at its limits reported as CAPPED.
@@ -348,21 +356,51 @@ async def run_sme_turn(  # noqa: PLR0913
     store_scope = project_key(agent_id)
     session = await resume_point(agent_id, store_scope, sessions)
     remaining = after_last_stop(wake)
+    report = None if progress is None else await progress.open(wake)
     if remaining is None:
         result = _stopped(agent_id, session)
         await registry.record_wake(agent_id, clock(), session)
+        await _close(progress, report, agent_id, result, stopped=True)
         return result
+    if progress is not None and report is not None:
+        await progress.acknowledge(report)
     await registry.set_status(agent_id, SmeStatus.RUNNING)
     try:
         ran = await _run_until_stopped(runtime, remaining, session, stop)
+    except BaseException:
+        await _close(progress, report, agent_id, None)
+        raise
     finally:
         await _finish_running(registry, agent_id)
     if ran is None:
         result = _stopped(agent_id, await resume_point(agent_id, store_scope, sessions))
     else:
         result = ran if remaining is wake else replace(ran, notes=(*ran.notes, STOPPED_NOTE))
+    result = capped(result)
     await registry.record_wake(agent_id, clock(), result.session)
-    return capped(result)
+    await _close(progress, report, agent_id, result, stopped=ran is None)
+    return result
+
+
+async def _close(
+    progress: SessionProgress | None,
+    report: AgentSessionRef | None,
+    agent_id: AgentId,
+    result: TurnResult | None,
+    *,
+    stopped: bool = False,
+) -> None:
+    """Close a turn's agent session, if it reports into one.
+
+    Args:
+        progress: The session reporter, or None.
+        report: The session the turn reports into, or None.
+        agent_id: The agent whose turn ended.
+        result: The turn's result, or None if the turn raised.
+        stopped: Whether a human's stop ended the turn.
+    """
+    if progress is not None and report is not None:
+        await progress.close(agent_id, report, result, stopped=stopped)
 
 
 def _stopped(agent_id: AgentId, session: SessionRef | None) -> TurnResult:
