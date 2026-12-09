@@ -1,0 +1,705 @@
+"""Tests for `GitHubPoller` and the GitHub normalizer, over respx and a manual clock."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from omnissiah.adapters.github import (
+    ChangeKind,
+    GitHubApiError,
+    GitHubAppAuth,
+    GitHubPoller,
+    PollPolicy,
+    RepoRef,
+    change_events,
+    manifest_router,
+)
+from omnissiah.adapters.github.normalize import (
+    check_run_change,
+    closed_change,
+    issue_comment_change,
+    review_change,
+    review_comment_change,
+)
+from omnissiah.core.events import event_key
+from omnissiah.core.manifest import parse_manifest
+from omnissiah.core.models import ActorKind, AgentId, Secret, WakeReason
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator, Sequence
+
+    from omnissiah.core.interfaces import EventSource
+
+pytestmark = pytest.mark.anyio
+
+API = "https://api.github.com"
+REPO = RepoRef("WebbPulse", "omnissiah")
+BASE = "/repos/WebbPulse/omnissiah"
+SOURCE = "github:WebbPulse/omnissiah"
+SLUG = "omnissiah"
+OWNER = AgentId("project-OMNI")
+HEAD = "a" * 40
+BASE_SHA = "c" * 40
+APP_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
+HUMAN_USER: dict[str, object] = {"login": "T-Webb1", "id": 8, "type": "User"}
+APP: dict[str, object] = {"id": 99, "slug": SLUG}
+CI_APP: dict[str, object] = {"id": 15368, "slug": "github-actions"}
+MANIFEST = """\
+version: 1
+scopes:
+  - id: omni
+    tracker: {kind: project, id: OMNI}
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["src/**"]
+    checks: []
+    autonomy: act
+    model: claude-opus-5-5
+"""
+SHARED_MANIFEST = (
+    MANIFEST
+    + """\
+  - id: web
+    tracker: {kind: project, id: WEB}
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["web/**"]
+    checks: []
+    autonomy: act
+    model: claude-opus-5-5
+"""
+)
+CO_OWNER = AgentId("project-WEB")
+
+
+EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+@dataclass(slots=True)
+class ManualClock:
+    """A clock that moves only when a test says.
+
+    Attributes:
+        now: The current time.
+    """
+
+    now: datetime = EPOCH
+
+    def __call__(self) -> datetime:
+        """Return the current time.
+
+        Returns:
+            The current time.
+        """
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        """Move the clock forward.
+
+        Args:
+            delta: How far to move it.
+        """
+        self.now += delta
+
+
+class StaticKey:
+    """A private key source that always returns the same key."""
+
+    def __init__(self, pem: str) -> None:
+        """Hold the key.
+
+        Args:
+            pem: The PEM-encoded private key.
+        """
+        self._key = Secret(pem)
+
+    async def resolve(self) -> Secret | None:
+        """Return the key.
+
+        Returns:
+            The key.
+        """
+        return self._key
+
+
+@pytest.fixture(scope="module")
+def private_pem() -> str:
+    """Generate an RSA private key once for the module.
+
+    Returns:
+        The PEM-encoded key.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+@pytest.fixture
+def github() -> Iterator[respx.MockRouter]:
+    """Intercept every HTTP request, with the App's installation and token routes set up.
+
+    Yields:
+        The router to register GitHub routes on.
+    """
+    with respx.mock(base_url=API, assert_all_called=False) as mocked:
+        mocked.get(f"{BASE}/installation").respond(200, json={"id": 42})
+        mocked.post("/app/installations/42/access_tokens", name="mint").respond(
+            201, json={"token": "ghs_poller", "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        yield mocked
+
+
+@pytest.fixture
+def clock() -> ManualClock:
+    """Make a clock that moves only when a test says.
+
+    Returns:
+        The clock.
+    """
+    return ManualClock()
+
+
+@pytest.fixture
+async def poller(private_pem: str, clock: ManualClock) -> AsyncIterator[GitHubPoller]:
+    """Make a poller on the test repository, routed by the test manifest.
+
+    Args:
+        private_pem: The App's private key.
+        clock: The test clock.
+
+    Yields:
+        The poller.
+    """
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        yield GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(parse_manifest(MANIFEST)),
+            client=client,
+            clock=clock,
+            policy=PollPolicy(min_remaining=10),
+        )
+
+
+def _pull(
+    number: int = 5,
+    *,
+    state: str = "open",
+    merged_at: str | None = None,
+    mergeable: bool | None = True,
+    head_sha: str = HEAD,
+) -> dict[str, object]:
+    """Build a GitHub pull request payload.
+
+    Args:
+        number: The pull request number.
+        state: GitHub's `open` or `closed`.
+        merged_at: When it merged, or None.
+        mergeable: GitHub's mergeability, or None while it computes it.
+        head_sha: The head commit.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "number": number,
+        "state": state,
+        "merged_at": merged_at,
+        "closed_at": merged_at,
+        "merged_by": HUMAN_USER if merged_at else None,
+        "updated_at": "2026-01-01T00:05:00Z",
+        "mergeable": mergeable,
+        "mergeable_state": "dirty" if mergeable is False else "clean",
+        "user": APP_USER,
+        "head": {"ref": "tw/x", "sha": head_sha},
+        "base": {"ref": "staging", "sha": BASE_SHA},
+    }
+
+
+def _review(
+    review_id: int, user: dict[str, object], state: str = "CHANGES_REQUESTED"
+) -> dict[str, object]:
+    """Build a review payload.
+
+    Args:
+        review_id: The review ID.
+        user: Who submitted it.
+        state: Its state.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "id": review_id,
+        "user": user,
+        "state": state,
+        "body": "",
+        "submitted_at": f"2026-01-01T00:0{review_id % 10}:00Z",
+        "commit_id": HEAD,
+    }
+
+
+def _check(
+    run_id: int, conclusion: str | None, app: dict[str, object] = CI_APP
+) -> dict[str, object]:
+    """Build a check run payload.
+
+    Args:
+        run_id: The check run ID.
+        conclusion: Its conclusion, or None while it runs.
+        app: The App that runs it.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "id": run_id,
+        "name": f"check-{run_id}",
+        "status": "in_progress" if conclusion is None else "completed",
+        "conclusion": conclusion,
+        "completed_at": None if conclusion is None else "2026-01-01T00:03:00Z",
+        "app": app,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class Served:
+    """One open pull request, number 5, as the test GitHub serves it.
+
+    Attributes:
+        pull: The pull request payload, or None for an open, mergeable one.
+        head_sha: The head commit the payload names, whose check runs are served.
+        reviews: Its reviews.
+        comments: Its conversation comments.
+        checks: The check runs on its head commit.
+        files: The paths it changes.
+    """
+
+    pull: dict[str, object] | None = None
+    head_sha: str = HEAD
+    reviews: Sequence[object] = ()
+    comments: Sequence[object] = ()
+    checks: Sequence[object] = ()
+    files: Sequence[str] = field(default=("src/omnissiah/x.py",))
+
+
+def _serve(github: respx.MockRouter, served: Served | None = None) -> None:
+    """Serve a pull request with a content ETag on every resource.
+
+    Args:
+        github: The router.
+        served: What to serve, or None for an open pull request with no activity.
+    """
+    spec = served or Served()
+    head_sha = spec.head_sha
+    payload = spec.pull or _pull(head_sha=head_sha)
+    resources: list[tuple[str, object, str]] = [
+        (f"{BASE}/pulls", [payload] if payload["state"] == "open" else [], "list"),
+        (f"{BASE}/pulls/5", payload, "pull"),
+        (f"{BASE}/pulls/5/reviews", list(spec.reviews), "reviews"),
+        (f"{BASE}/issues/5/comments", list(spec.comments), "comments"),
+        (
+            f"{BASE}/commits/{head_sha}/check-runs",
+            {"total_count": len(spec.checks), "check_runs": list(spec.checks)},
+            "checks",
+        ),
+    ]
+    for path, body, name in resources:
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:12]
+        etag = f'W/"{name}-{digest}"'
+        github.get(path, name=name, headers={"If-None-Match": etag}).respond(304)
+        github.get(path, name=f"{name}-fresh").respond(
+            200, json=body, headers={"ETag": etag, "X-RateLimit-Remaining": "4000"}
+        )
+    github.get(f"{BASE}/pulls/5/files", name="files").respond(
+        200, json=[{"filename": path} for path in spec.files]
+    )
+
+
+async def test_poller_satisfies_the_protocol(poller: GitHubPoller) -> None:
+    """`GitHubPoller` is an `EventSource`, which pyright checks through this assignment."""
+    as_protocol: EventSource = poller
+    assert as_protocol is poller
+
+
+async def test_first_poll_reports_reviews_comments_checks_and_conflicts(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """Human reviews, comments, finished checks and conflicts wake the owner, oldest first."""
+    _serve(
+        github,
+        Served(
+            pull=_pull(mergeable=False),
+            reviews=[_review(11, HUMAN_USER), _review(12, APP_USER, "COMMENTED")],
+            comments=[{"id": 21, "user": HUMAN_USER, "created_at": "2026-01-01T00:04:00Z"}],
+            checks=[_check(31, "failure"), _check(32, "success"), _check(33, None)],
+        ),
+    )
+
+    page = await poller.poll(None)
+
+    reasons = [event.reason for event in page.events]
+    assert reasons == [
+        WakeReason.PR_REVIEW,
+        WakeReason.CI_FAILED,
+        WakeReason.CI_PASSED,
+        WakeReason.COMMENT,
+        WakeReason.MERGE_CONFLICT,
+    ]
+    assert {event.agent_id for event in page.events} == {OWNER}
+    assert {event.source for event in page.events} == {SOURCE}
+    assert {event.pull_request for event in page.events} == {5}
+    review = page.events[0]
+    assert review.event_id == event_key(WakeReason.PR_REVIEW, SOURCE, "WebbPulse/omnissiah", 11)
+    assert review.actor is not None
+    assert review.actor.name == "T-Webb1"
+    failed = page.events[1]
+    assert failed.event_id == event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 31)
+    passed = page.events[2]
+    assert passed.event_id == event_key(WakeReason.CI_PASSED, SOURCE, "WebbPulse/omnissiah", 32)
+    conflict = page.events[4]
+    assert conflict.event_id == event_key(
+        WakeReason.MERGE_CONFLICT, SOURCE, "WebbPulse/omnissiah", 5, HEAD, BASE_SHA
+    )
+
+
+async def test_tokens_are_minted_read_only(poller: GitHubPoller, github: respx.MockRouter) -> None:
+    """The poller asks for an installation token that can only read pull requests and checks."""
+    _serve(github)
+
+    await poller.poll(None)
+
+    body = json.loads(github.routes["mint"].calls.last.request.content)
+    assert body["permissions"] == {"pull_requests": "read", "checks": "read"}
+
+
+async def test_next_poll_sends_etags_and_reports_nothing_unchanged(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """Every resource is refetched conditionally, and a 304 reports nothing new."""
+    _serve(github, Served(pull=_pull(mergeable=False), reviews=[_review(11, HUMAN_USER)]))
+    first = await poller.poll(None)
+
+    second = await poller.poll(first.cursor)
+
+    assert second.events == ()
+    for name in ("list", "pull", "reviews", "comments", "checks"):
+        assert github.routes[name].call_count == 1, name
+    assert github.routes["files"].call_count == 1
+
+
+async def test_only_reviews_after_the_cursor_are_reported(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A changed review list reports only the reviews submitted since the last poll."""
+    _serve(github, Served(reviews=[_review(11, HUMAN_USER)]))
+    first = await poller.poll(None)
+    github.routes["reviews"].respond(
+        200,
+        json=[_review(11, HUMAN_USER), _review(14, HUMAN_USER, "APPROVED")],
+        headers={"ETag": '"reviews-2"'},
+    )
+
+    second = await poller.poll(first.cursor)
+
+    assert [event.event_id for event in second.events] == [
+        event_key(WakeReason.PR_REVIEW, SOURCE, "WebbPulse/omnissiah", 14)
+    ]
+
+
+async def test_a_new_head_commit_reports_its_checks_afresh(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A push resets the reported checks, so the new head's failures wake the owner."""
+    _serve(github, Served(checks=[_check(31, "failure")]))
+    first = await poller.poll(None)
+    moved = "b" * 40
+    _serve(github, Served(head_sha=moved, checks=[_check(41, "timed_out")]))
+
+    second = await poller.poll(first.cursor)
+
+    assert [event.event_id for event in second.events] == [
+        event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 41)
+    ]
+
+
+async def test_a_merged_pull_request_wakes_the_owner_and_is_dropped_from_the_cursor(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A merge wakes the owner once and the pull request stops being polled."""
+    _serve(github)
+    first = await poller.poll(None)
+    merged = _pull(state="closed", merged_at="2026-01-01T01:00:00Z")
+    github.routes["list"].respond(200, json=[], headers={"ETag": '"list-2"'})
+    github.routes["pull"].respond(200, json=merged)
+
+    second = await poller.poll(first.cursor)
+
+    (event,) = second.events
+    assert event.reason is WakeReason.PR_MERGED
+    assert event.agent_id == OWNER
+    assert event.pull_request == 5
+    assert event.event_id == event_key(WakeReason.PR_MERGED, SOURCE, "WebbPulse/omnissiah", 5)
+    assert event.occurred_at == datetime(2026, 1, 1, 1, tzinfo=UTC)
+    assert second.cursor is not None
+    assert json.loads(second.cursor)["repos"]["WebbPulse/omnissiah"]["pulls"] == {}
+
+
+async def test_an_unowned_pull_request_wakes_no_one(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A pull request that changes no owned path costs no review, comment or check reads."""
+    _serve(github, Served(files=["README.md"], reviews=[_review(11, HUMAN_USER)]))
+
+    page = await poller.poll(None)
+
+    assert page.events == ()
+    assert github.routes["reviews-fresh"].call_count == 0
+
+
+async def test_a_spent_rate_limit_pauses_until_the_reset(
+    poller: GitHubPoller, github: respx.MockRouter, clock: ManualClock
+) -> None:
+    """A 403 with no quota left returns an empty page and calls nothing until the reset."""
+    reset = EPOCH + timedelta(minutes=30)
+    limited = github.get(f"{BASE}/pulls").respond(
+        403,
+        json={"message": "API rate limit exceeded"},
+        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(reset.timestamp()))},
+    )
+
+    page = await poller.poll(None)
+    calls = len(github.calls)
+    clock.advance(timedelta(minutes=10))
+    paused = await poller.poll(page.cursor)
+
+    assert page.events == ()
+    assert poller.resume_at == reset
+    assert paused.cursor == page.cursor
+    assert len(github.calls) == calls
+
+    clock.advance(timedelta(minutes=25))
+    limited.respond(200, json=[])
+    await poller.poll(page.cursor)
+
+    assert limited.call_count == 2
+    assert poller.resume_at is None
+
+
+async def test_secondary_limits_honor_retry_after(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A 429 with `Retry-After` pauses for exactly that long."""
+    github.get(f"{BASE}/pulls").respond(429, headers={"Retry-After": "120"})
+
+    await poller.poll(None)
+
+    assert poller.resume_at == EPOCH + timedelta(seconds=120)
+
+
+async def test_low_quota_pauses_after_the_current_response(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """Below the policy's floor the poller stops before its next request, keeping progress."""
+    reset = EPOCH + timedelta(hours=1)
+    _serve(github)
+    github.routes["list-fresh"].respond(
+        200,
+        json=[_pull()],
+        headers={
+            "ETag": '"list-low"',
+            "X-RateLimit-Remaining": "3",
+            "X-RateLimit-Reset": str(int(reset.timestamp())),
+        },
+    )
+
+    page = await poller.poll(None)
+
+    assert poller.resume_at == reset
+    assert github.routes["pull-fresh"].call_count == 0
+    assert page.cursor is not None
+    assert json.loads(page.cursor)["repos"]["WebbPulse/omnissiah"]["etag"] == '"list-low"'
+
+
+async def test_server_errors_back_off_exponentially(
+    poller: GitHubPoller, github: respx.MockRouter, clock: ManualClock
+) -> None:
+    """Each GitHub failure in a row doubles the wait, and success resets it."""
+    route = github.get(f"{BASE}/pulls").respond(502)
+
+    await poller.poll(None)
+    first_wait = poller.resume_at
+    clock.advance(timedelta(minutes=1))
+    await poller.poll(None)
+
+    assert first_wait == EPOCH + timedelta(minutes=1)
+    assert poller.resume_at == clock.now + timedelta(minutes=2)
+    assert route.call_count == 2
+
+
+async def test_client_errors_are_raised(poller: GitHubPoller, github: respx.MockRouter) -> None:
+    """A refusal that waiting will not fix, such as a 404, is raised to the caller."""
+    github.get(f"{BASE}/pulls").respond(404, json={"message": "Not Found"})
+
+    with pytest.raises(GitHubApiError):
+        await poller.poll(None)
+
+
+async def test_a_list_longer_than_a_page_keeps_no_etag(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """Every page is read, and a multi-page list is refetched unconditionally next time."""
+    _serve(github)
+    github.routes["reviews-fresh"].respond(
+        200,
+        json=[_review(11, HUMAN_USER)],
+        headers={"ETag": '"reviews-p1"', "Link": f'<{API}{BASE}/reviews-page-2>; rel="next"'},
+    )
+    github.get(f"{BASE}/reviews-page-2").respond(200, json=[_review(12, HUMAN_USER)])
+
+    page = await poller.poll(None)
+
+    assert [event.reason for event in page.events] == [WakeReason.PR_REVIEW] * 2
+    assert page.cursor is not None
+    etags = json.loads(page.cursor)["repos"]["WebbPulse/omnissiah"]["pulls"]["5"]["etags"]
+    assert "reviews" not in etags
+
+
+async def test_a_malformed_cursor_is_rejected(poller: GitHubPoller) -> None:
+    """A cursor the poller did not write is refused rather than silently reset."""
+    with pytest.raises(ValueError, match="cursor"):
+        await poller.poll('{"version": 99, "repos": {}}')
+
+
+def test_review_comments_share_their_reviews_key() -> None:
+    """A webhook's review comment and the polled review coalesce into one event."""
+    review = review_change(REPO, 5, _review(11, HUMAN_USER))
+    comment = review_comment_change(
+        REPO,
+        5,
+        {
+            "id": 900,
+            "pull_request_review_id": 11,
+            "user": HUMAN_USER,
+            "created_at": "2026-01-01T00:01:00Z",
+        },
+    )
+    assert review is not None
+    assert comment is not None
+
+    from_poll = change_events(review, [OWNER], app_slug=SLUG)
+    from_webhook = change_events(comment, [OWNER], app_slug=SLUG)
+
+    assert from_poll[0].event_id == from_webhook[0].event_id
+
+
+def test_comment_keys_follow_the_core_recipe() -> None:
+    """A conversation comment is keyed by its comment ID alone, as core prescribes."""
+    change = issue_comment_change(
+        REPO, 5, {"id": 21, "user": HUMAN_USER, "created_at": "2026-01-01T00:04:00Z"}
+    )
+
+    (event,) = change_events(change, [OWNER], app_slug=SLUG)
+
+    assert event.event_id == event_key(WakeReason.COMMENT, SOURCE, 21)
+
+
+def test_the_apps_own_changes_wake_no_one() -> None:
+    """Reviews by the App's bot user produce no events, so the App cannot wake itself."""
+    change = review_change(REPO, 5, _review(12, APP_USER, "COMMENTED"))
+    assert change is not None
+    assert change.actor is not None
+    assert change.actor.kind is ActorKind.APP
+
+    assert change_events(change, [OWNER], app_slug=SLUG) == ()
+
+
+def test_merges_wake_their_owners() -> None:
+    """A merge normalizes to `MERGED` and yields a `pr_merged` event keyed by its number."""
+    change = closed_change(REPO, _pull(state="closed", merged_at="2026-01-01T01:00:00Z"))
+
+    assert change is not None
+    assert change.kind is ChangeKind.MERGED
+    (event,) = change_events(change, [OWNER], app_slug=SLUG)
+    assert event.reason is WakeReason.PR_MERGED
+    assert event.event_id == event_key(WakeReason.PR_MERGED, SOURCE, "WebbPulse/omnissiah", 5)
+
+
+def test_closes_without_a_merge_wake_their_owners() -> None:
+    """A pull request closed unmerged yields a `pr_closed` event, distinct from a merge."""
+    closed = {**_pull(state="closed"), "closed_at": "2026-01-01T02:00:00Z"}
+    change = closed_change(REPO, closed)
+
+    assert change is not None
+    assert change.kind is ChangeKind.CLOSED
+    (event,) = change_events(change, [OWNER], app_slug=SLUG)
+    assert event.reason is WakeReason.PR_CLOSED
+    assert event.event_id == event_key(WakeReason.PR_CLOSED, SOURCE, "WebbPulse/omnissiah", 5)
+    assert event.event_id != event_key(WakeReason.PR_MERGED, SOURCE, "WebbPulse/omnissiah", 5)
+    assert event.occurred_at == datetime(2026, 1, 1, 2, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("closed", "reason"),
+    [
+        (None, WakeReason.CI_PASSED),
+        (_pull(state="closed", merged_at="2026-01-01T01:00:00Z"), WakeReason.PR_MERGED),
+        ({**_pull(state="closed"), "closed_at": "2026-01-01T02:00:00Z"}, WakeReason.PR_CLOSED),
+    ],
+)
+async def test_passes_merges_and_closes_reach_every_owning_sme(
+    private_pem: str,
+    github: respx.MockRouter,
+    closed: dict[str, object] | None,
+    reason: WakeReason,
+) -> None:
+    """Each new reason reaches every SME owning one of the pull request's files, once each."""
+    checks = [_check(32, "success")] if closed is None else []
+    _serve(github, Served(checks=checks, files=("src/omnissiah/x.py", "web/index.ts")))
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        shared = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(parse_manifest(SHARED_MANIFEST)),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+        )
+        page = await shared.poll(None)
+        if closed is not None:
+            assert page.events == ()
+            github.routes["list"].respond(200, json=[], headers={"ETag": '"list-2"'})
+            github.routes["pull"].respond(200, json=closed)
+            page = await shared.poll(page.cursor)
+
+    assert [(event.agent_id, event.reason) for event in page.events] == [
+        (OWNER, reason),
+        (CO_OWNER, reason),
+    ]
+    assert len({event.event_id for event in page.events}) == 1
+
+
+def test_the_apps_own_passing_checks_wake_no_one() -> None:
+    """A check run the App itself completed produces no `ci_passed` event."""
+    change = check_run_change(REPO, 5, _check(34, "success", APP))
+
+    assert change is not None
+    assert change.kind is ChangeKind.CI_PASSED
+    assert change_events(change, [OWNER], app_slug=SLUG) == ()

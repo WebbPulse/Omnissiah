@@ -1,4 +1,4 @@
-"""Pure scheduling logic: coalescing events into wakes and tracking daily spend."""
+"""Pure scheduling logic: batching events into wakes and tracking daily spend."""
 
 from __future__ import annotations
 
@@ -6,34 +6,54 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from omnissiah.core.models import AgentId, Event, Wake
+from omnissiah.core.events import prefer
+from omnissiah.core.models import AgentId, Event, Wake, WakeReason
+from omnissiah.core.rewake import DEFAULT_REWAKE_SOURCE
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
+    from datetime import datetime
+
+
+def event_order(event: Event) -> tuple[datetime, str, str]:
+    """Give the sort key that orders a wake's events.
+
+    Events sort by upstream time, so each source's events keep that source's order; ties
+    break on source, then idempotency key, so the order never depends on arrival.
+
+    Args:
+        event: The event.
+
+    Returns:
+        The event's time, source and idempotency key.
+    """
+    return (event.occurred_at, event.source, event.event_id)
 
 
 def coalesce(events: Iterable[Event]) -> list[Wake]:
-    """Group events into one wake per agent.
+    """Batch events into one wake per agent, delivering each change once.
 
-    Duplicate event IDs for the same agent keep only the first occurrence. Each wake's
-    events are sorted by time, then ID, and the wakes are sorted by their earliest event,
-    then agent ID.
+    Events that arrive together, such as one poll page or one drained batch of queue
+    messages, become a single wake for each agent. Events with the same agent and
+    idempotency key are one change seen twice, for example by a poll and a webhook, and
+    only one is kept: the first, unless a later one has a more specific reason, as
+    `omnissiah.core.events.prefer` decides. Each wake's events are sorted by
+    `event_order`, and the wakes by their earliest event, then agent ID.
 
     Args:
-        events: The events to group.
+        events: The events to batch.
 
     Returns:
         One wake for each agent that has at least one event.
     """
     grouped: defaultdict[AgentId, dict[str, Event]] = defaultdict(dict)
     for event in events:
-        grouped[event.agent_id].setdefault(event.event_id, event)
+        by_key = grouped[event.agent_id]
+        kept = by_key.get(event.event_id)
+        by_key[event.event_id] = event if kept is None else prefer(kept, event)
     wakes = [
-        Wake(
-            agent_id=agent_id,
-            events=tuple(sorted(by_id.values(), key=lambda e: (e.occurred_at, e.event_id))),
-        )
-        for agent_id, by_id in grouped.items()
+        Wake(agent_id=agent_id, events=tuple(sorted(by_key.values(), key=event_order)))
+        for agent_id, by_key in grouped.items()
     ]
     return sorted(wakes, key=lambda wake: (wake.earliest, wake.agent_id))
 
@@ -55,6 +75,68 @@ def merge_wakes(first: Wake, second: Wake) -> Wake:
         msg = "cannot merge wakes for different agents"
         raise ValueError(msg)
     return coalesce((*first.events, *second.events))[0]
+
+
+def is_rewake_only(wake: Wake) -> bool:
+    """Report whether a wake holds nothing but timed re-wakes.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if every event in the wake is a `timed_rewake`.
+    """
+    return wake.reasons == frozenset({WakeReason.TIMED_REWAKE})
+
+
+def is_default_rewake_only(wake: Wake) -> bool:
+    """Report whether a wake holds nothing but default re-wakes.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if every event in the wake is a `timed_rewake` from `DEFAULT_REWAKE_SOURCE`.
+    """
+    return is_rewake_only(wake) and wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
+
+
+def merged_not_before(
+    pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
+) -> datetime:
+    """Choose when a merged wake becomes claimable.
+
+    A re-wake only guarantees the agent wakes by its due time, so it never holds back
+    upstream events: merged with them, it rides along early. Between wakes that carry
+    upstream events the later time wins, which lets traffic shaping push a burst back.
+    Between a default re-wake and one the agent asked for, the agent's request wins, so a
+    default never pulls it earlier. Between two re-wakes otherwise the earlier wins, so
+    the sooner request is honoured.
+
+    Args:
+        pending: The agent's pending wake.
+        pending_at: When the pending wake becomes claimable.
+        incoming: The wake being merged into it.
+        incoming_at: When the incoming wake asked to become claimable.
+
+    Returns:
+        The merged wake's claimable time.
+    """
+    pending_rewake = is_rewake_only(pending)
+    incoming_rewake = is_rewake_only(incoming)
+    if pending_rewake and incoming_rewake:
+        pending_default = is_default_rewake_only(pending)
+        incoming_default = is_default_rewake_only(incoming)
+        if pending_default and not incoming_default:
+            return incoming_at
+        if incoming_default and not pending_default:
+            return pending_at
+        return min(pending_at, incoming_at)
+    if pending_rewake:
+        return incoming_at
+    if incoming_rewake:
+        return pending_at
+    return max(pending_at, incoming_at)
 
 
 def drop_own_events(events: Iterable[Event], own_actor_ids: Collection[str]) -> list[Event]:

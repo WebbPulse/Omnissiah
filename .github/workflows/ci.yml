@@ -60,7 +60,23 @@ jobs:
         with:
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync pytest
+      - run: uv run --no-sync pytest --cov
+
+  smoke:
+    name: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --no-sync pytest tests/test_up_smoke.py tests/test_smoke.py --durations=0
 
   bandit:
     name: bandit
@@ -116,3 +132,22 @@ jobs:
       - run: uvx zizmor@1.33.1 --format=github .github
         env:
           GH_TOKEN: ${{ github.token }}
+
+  all-checks-passed:
+    name: all-checks-passed
+    if: always()
+    needs: [lint, typecheck, test, smoke, bandit, actionlint, zizmor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every check to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in ${RESULTS}; do
+            if [ "${result}" != "success" ]; then
+              echo "::error::A required check finished as ${result}"
+              exit 1
+            fi
+          done

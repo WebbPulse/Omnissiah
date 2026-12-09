@@ -1,0 +1,483 @@
+"""Tests for `GitHubForge` against a respx-mocked GitHub REST API; no network."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from omnissiah.adapters.github import GitHubApiError, GitHubAppAuth, GitHubForge, RepoRef
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    CheckConclusion,
+    CheckRun,
+    CheckStatus,
+    MergeMethod,
+    PullRequestDraft,
+    PullRequestState,
+    ReviewState,
+    Secret,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator
+
+    from omnissiah.core.interfaces import Forge
+
+pytestmark = pytest.mark.anyio
+
+API = "https://api.github.com"
+REPO = RepoRef("WebbPulse", "omnissiah")
+PULLS = "/repos/WebbPulse/omnissiah/pulls"
+REPO_ID = 1001
+HEAD = "a" * 40
+MOVED = "b" * 40
+MINTED = "ghs_forgeinstallation"
+APP_USER: dict[str, object] = {"login": "omnissiah[bot]", "id": 7, "type": "Bot"}
+HUMAN_USER: dict[str, object] = {"login": "T-Webb1", "id": 8, "type": "User"}
+
+
+class StaticKey:
+    """A private key source that always returns the same key."""
+
+    def __init__(self, pem: str) -> None:
+        """Hold the key.
+
+        Args:
+            pem: The PEM-encoded private key.
+        """
+        self._key = Secret(pem)
+
+    async def resolve(self) -> Secret | None:
+        """Return the key.
+
+        Returns:
+            The key.
+        """
+        return self._key
+
+
+@pytest.fixture(scope="module")
+def private_pem() -> str:
+    """Generate an RSA private key once for the module.
+
+    Returns:
+        The PEM-encoded key.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+@pytest.fixture
+def router() -> Iterator[respx.MockRouter]:
+    """Intercept every HTTP request, with the App's installation and token routes set up.
+
+    Yields:
+        The router to register GitHub routes on.
+    """
+    with respx.mock(base_url=API, assert_all_called=False) as mocked:
+        mocked.get("/repos/WebbPulse/omnissiah/installation").respond(200, json={"id": 42})
+        mocked.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        yield mocked
+
+
+@pytest.fixture
+async def forge(private_pem: str) -> AsyncIterator[GitHubForge]:
+    """Make a forge on the test repository.
+
+    Args:
+        private_pem: The App's private key.
+
+    Yields:
+        The forge.
+    """
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth("123", StaticKey(private_pem), client=client)
+        yield GitHubForge(REPO, app, client=client)
+
+
+def _pull(
+    number: int = 5,
+    *,
+    state: str = "open",
+    merged_at: str | None = None,
+    head_sha: str = HEAD,
+    head_repo_id: int | None = REPO_ID,
+) -> dict[str, object]:
+    """Build a GitHub pull request payload, authored by the App's bot.
+
+    Args:
+        number: The pull request number.
+        state: GitHub's `open` or `closed`.
+        merged_at: When it merged, or None.
+        head_sha: The head commit.
+        head_repo_id: The head repository's ID, or None if it was deleted.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "number": number,
+        "title": "OMNI-36: Forge",
+        "html_url": f"https://github.com/WebbPulse/omnissiah/pull/{number}",
+        "state": state,
+        "merged_at": merged_at,
+        "draft": True,
+        "user": APP_USER,
+        "head": {
+            "ref": "tw/omni-36-forge",
+            "sha": head_sha,
+            "repo": None if head_repo_id is None else {"id": head_repo_id},
+        },
+        "base": {"ref": "staging", "sha": "c" * 40, "repo": {"id": REPO_ID}},
+    }
+
+
+def _body(route: respx.Route) -> object:
+    """Decode the JSON body of a route's last request.
+
+    Args:
+        route: The route.
+
+    Returns:
+        The decoded body.
+    """
+    return json.loads(route.calls.last.request.content)
+
+
+async def test_forge_satisfies_the_protocol(forge: GitHubForge) -> None:
+    """`GitHubForge` is a `Forge`, which pyright checks through this assignment."""
+    as_protocol: Forge = forge
+    assert as_protocol is forge
+
+
+async def test_get_pull_request_maps_fields_and_sends_the_installation_token(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request is read with a repo-scoped bearer token and mapped field by field."""
+    route = router.get(f"{PULLS}/5").respond(200, json=_pull())
+
+    pull_request = await forge.get_pull_request(5)
+
+    headers = route.calls.last.request.headers
+    assert headers["Authorization"] == f"Bearer {MINTED}"
+    assert headers["X-GitHub-Api-Version"] == "2022-11-28"
+    assert pull_request.number == 5
+    assert pull_request.url == "https://github.com/WebbPulse/omnissiah/pull/5"
+    assert (pull_request.head_ref, pull_request.base_ref) == ("tw/omni-36-forge", "staging")
+    assert pull_request.head_sha == HEAD
+    assert pull_request.author == Actor("7", "omnissiah[bot]", ActorKind.APP)
+    assert pull_request.state is PullRequestState.OPEN
+    assert pull_request.draft
+    assert not pull_request.is_fork
+
+
+@pytest.mark.parametrize(
+    ("state", "merged_at", "expected"),
+    [
+        ("closed", "2026-12-08T00:00:00Z", PullRequestState.MERGED),
+        ("closed", None, PullRequestState.CLOSED),
+    ],
+)
+async def test_pull_request_states(
+    forge: GitHubForge,
+    router: respx.MockRouter,
+    state: str,
+    merged_at: str | None,
+    expected: PullRequestState,
+) -> None:
+    """A merged pull request reads as merged and an unmerged closed one as closed."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull(state=state, merged_at=merged_at))
+    assert (await forge.get_pull_request(5)).state is expected
+
+
+async def test_deleted_or_foreign_head_repo_is_a_fork(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request from another or a deleted repository is a fork."""
+    by_human = _pull(head_repo_id=None)
+    by_human["user"] = HUMAN_USER
+    router.get(f"{PULLS}/5").respond(200, json=by_human)
+    router.get(f"{PULLS}/6").respond(200, json=_pull(6, head_repo_id=999))
+
+    deleted = await forge.get_pull_request(5)
+    foreign = await forge.get_pull_request(6)
+
+    assert deleted.is_fork
+    assert foreign.is_fork
+    assert deleted.author.kind is ActorKind.HUMAN
+
+
+async def test_missing_pull_request_raises_key_error(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Reading, commenting on or reviewing a missing pull request raises `KeyError`."""
+    router.get(f"{PULLS}/9").respond(404, json={"message": "Not Found"})
+    router.post("/repos/WebbPulse/omnissiah/issues/9/comments").respond(404, json={})
+    router.get(f"{PULLS}/9/reviews").respond(404, json={})
+
+    with pytest.raises(KeyError):
+        await forge.get_pull_request(9)
+    with pytest.raises(KeyError):
+        await forge.comment_on_pull_request(9, "hi")
+    with pytest.raises(KeyError):
+        await forge.list_reviews(9)
+
+
+async def test_other_errors_carry_status_and_github_message(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A non-404 failure raises `GitHubApiError` with the status and GitHub's message."""
+    router.post(PULLS).respond(422, json={"message": "Validation Failed"})
+
+    with pytest.raises(GitHubApiError, match="Validation Failed") as raised:
+        await forge.open_pull_request(PullRequestDraft("t", "b", "tw/x", "staging"))
+    assert raised.value.status_code == 422
+
+
+async def test_open_pull_request_posts_the_draft(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Opening sends the draft's title, body, branches and draft flag."""
+    route = router.post(PULLS).respond(201, json=_pull())
+    draft = PullRequestDraft("OMNI-36: Forge", "Refs OMNI-36", "tw/omni-36-forge", "staging")
+
+    opened = await forge.open_pull_request(draft)
+
+    assert _body(route) == {
+        "title": "OMNI-36: Forge",
+        "body": "Refs OMNI-36",
+        "head": "tw/omni-36-forge",
+        "base": "staging",
+        "draft": True,
+    }
+    assert opened.number == 5
+
+
+async def test_find_open_pull_request_by_branch(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """The open pull request from a branch is found by `owner:branch`, or None."""
+    route = router.get(PULLS).mock(
+        side_effect=[httpx.Response(200, json=[_pull()]), httpx.Response(200, json=[])]
+    )
+
+    found = await forge.find_open_pull_request("tw/omni-36-forge")
+    absent = await forge.find_open_pull_request("tw/none")
+
+    assert found is not None
+    assert found.number == 5
+    assert absent is None
+    assert route.calls.last.request.url.params["head"] == "WebbPulse:tw/none"
+    assert route.calls.last.request.url.params["state"] == "open"
+
+
+async def test_update_pull_request_sends_only_changed_fields(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Updating sends just the fields given, such as a body with verification evidence."""
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull())
+
+    await forge.update_pull_request(5, body="Verified by CI run 1")
+
+    assert _body(route) == {"body": "Verified by CI run 1"}
+
+
+async def test_comment_on_pull_request(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """A comment is posted on the pull request's conversation."""
+    route = router.post("/repos/WebbPulse/omnissiah/issues/5/comments").respond(201, json={})
+
+    await forge.comment_on_pull_request(5, "Looks good")
+
+    assert _body(route) == {"body": "Looks good"}
+
+
+async def test_submit_review(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """A submitted review is returned as a `Review`."""
+    route = router.post(f"{PULLS}/5/reviews").respond(
+        200,
+        json={
+            "id": 77,
+            "user": APP_USER,
+            "state": "COMMENTED",
+            "body": "Nit",
+            "submitted_at": "2026-12-08T10:00:00Z",
+            "commit_id": HEAD,
+        },
+    )
+
+    review = await forge.submit_review(5, "Nit")
+
+    assert _body(route) == {"body": "Nit", "event": "COMMENT"}
+    assert review.review_id == "77"
+    assert review.state is ReviewState.COMMENTED
+    assert review.submitted_at == datetime(2026, 12, 8, 10, tzinfo=UTC)
+
+
+async def test_list_reviews_follows_pages_and_drops_pending(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Reviews are read across every page, oldest first, without pending ones."""
+
+    def review(review_id: int, state: str) -> dict[str, object]:
+        """Build a review payload.
+
+        Args:
+            review_id: The review's ID.
+            state: GitHub's review state.
+
+        Returns:
+            The payload.
+        """
+        return {
+            "id": review_id,
+            "user": HUMAN_USER,
+            "state": state,
+            "body": None,
+            "submitted_at": "2026-12-08T10:00:00Z",
+            "commit_id": HEAD,
+        }
+
+    next_page = f'<{API}{PULLS}/5/reviews?per_page=100&page=2>; rel="next"'
+    route = router.get(f"{PULLS}/5/reviews").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=[review(1, "CHANGES_REQUESTED"), review(2, "PENDING")],
+                headers={"Link": next_page},
+            ),
+            httpx.Response(200, json=[review(3, "APPROVED")]),
+        ]
+    )
+
+    reviews = await forge.list_reviews(5)
+
+    assert [(r.review_id, r.state) for r in reviews] == [
+        ("1", ReviewState.CHANGES_REQUESTED),
+        ("3", ReviewState.APPROVED),
+    ]
+    assert reviews[0].body == ""
+    assert route.call_count == 2
+    assert route.calls.last.request.url.params["page"] == "2"
+
+
+async def test_pagination_never_sends_the_token_off_the_api(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A `next` link outside the GitHub API is refused instead of followed."""
+    router.get(f"{PULLS}/5/reviews").respond(
+        200, json=[], headers={"Link": '<https://evil.invalid/steal>; rel="next"'}
+    )
+    evil = router.get("https://evil.invalid/steal").respond(200, json=[])
+
+    with pytest.raises(GitHubApiError, match="outside the GitHub API"):
+        await forge.list_reviews(5)
+    assert not evil.called
+
+
+async def test_list_checks_maps_runs(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """Check runs are read with the latest filter and mapped to statuses and conclusions."""
+    route = router.get(f"/repos/WebbPulse/omnissiah/commits/{HEAD}/check-runs").respond(
+        200,
+        json={
+            "total_count": 3,
+            "check_runs": [
+                {"name": "lint", "status": "completed", "conclusion": "success"},
+                {"name": "test", "status": "in_progress", "conclusion": None},
+                {"name": "deploy", "status": "waiting", "conclusion": None},
+            ],
+        },
+    )
+
+    checks = await forge.list_checks(HEAD)
+
+    assert checks == (
+        CheckRun("lint", CheckStatus.COMPLETED, CheckConclusion.SUCCESS),
+        CheckRun("test", CheckStatus.IN_PROGRESS),
+        CheckRun("deploy", CheckStatus.QUEUED),
+    )
+    assert route.calls.last.request.url.params["filter"] == "latest"
+
+
+async def test_request_review(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """Reviewers are requested by login."""
+    route = router.post(f"{PULLS}/5/requested_reviewers").respond(201, json=_pull())
+
+    await forge.request_review(5, ["T-Webb1"])
+
+    assert _body(route) == {"reviewers": ["T-Webb1"]}
+
+
+async def test_merge_passes_the_expected_head_sha(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Merging sends the method and the reviewed head SHA, so GitHub enforces it too."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull())
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True, "sha": "d" * 40})
+
+    await forge.merge(5, method=MergeMethod.SQUASH, expected_head_sha=HEAD)
+
+    assert _body(route) == {"merge_method": "squash", "sha": HEAD}
+
+
+async def test_merge_refuses_a_fork(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """A fork pull request is never merged."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull(head_repo_id=999))
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True})
+
+    with pytest.raises(PermissionError):
+        await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+    assert not route.called
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [_pull(head_sha=MOVED), _pull(state="closed")],
+    ids=["head-moved", "closed"],
+)
+async def test_merge_refuses_a_moved_or_closed_pull_request(
+    forge: GitHubForge, router: respx.MockRouter, payload: dict[str, object]
+) -> None:
+    """A pull request whose head moved, or that is not open, is not merged."""
+    router.get(f"{PULLS}/5").respond(200, json=payload)
+    route = router.put(f"{PULLS}/5/merge").respond(200, json={"merged": True})
+
+    with pytest.raises(ValueError, match="pull request 5"):
+        await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+    assert not route.called
+
+
+async def test_merge_conflict_from_github_means_the_head_moved(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """GitHub's 409 for a stale SHA surfaces as `ValueError`."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull())
+    router.put(f"{PULLS}/5/merge").respond(409, json={"message": "Head branch was modified"})
+
+    with pytest.raises(ValueError, match="head moved"):
+        await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+
+
+async def test_merge_blocked_by_branch_protection(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A merge GitHub refuses, such as for branch protection, raises with the status."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull())
+    router.put(f"{PULLS}/5/merge").respond(405, json={"message": "Pull Request is not mergeable"})
+
+    with pytest.raises(GitHubApiError, match="not mergeable") as raised:
+        await forge.merge(5, method=MergeMethod.MERGE, expected_head_sha=HEAD)
+    assert raised.value.status_code == 405

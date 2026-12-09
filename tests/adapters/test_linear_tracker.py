@@ -1,0 +1,712 @@
+"""Tests for `LinearTracker` against an in-memory Linear GraphQL server served by respx."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, cast
+
+import httpx
+import pytest
+import respx
+
+from omnissiah.adapters.linear import (
+    LINEAR_API_URL,
+    LinearClient,
+    LinearError,
+    LinearRateLimitedError,
+    LinearTokenKind,
+    LinearTracker,
+)
+from omnissiah.adapters.linear.parse import as_object, field_object, field_str
+from omnissiah.core.models import (
+    ActivityKind,
+    Actor,
+    ActorKind,
+    AgentActivity,
+    AgentSessionRef,
+    IssueKey,
+    Scope,
+    Secret,
+    StatusCategory,
+    TrackerCapability,
+)
+from omnissiah.core.registry import TrackerScopeState
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Mapping
+
+    from omnissiah.core.interfaces import Tracker
+
+pytestmark = pytest.mark.anyio
+
+TOKEN = "lin_oauth_test_token_value"  # noqa: S105
+APP_ID = "app-user-1"
+PAGE = 2
+
+type Json = dict[str, object]
+type Handler = Callable[[Mapping[str, object]], Json]
+
+
+def _user(user_id: str, name: str, *, app: bool = False) -> Json:
+    """Build a Linear user node."""
+    return {"id": user_id, "displayName": name, "app": app}
+
+
+def _page(nodes: list[Json], after: object) -> Json:
+    """Slice a connection page of `PAGE` nodes after an index cursor."""
+    start = int(after) if isinstance(after, str) else 0
+    end = start + PAGE
+    return {
+        "nodes": nodes[start:end],
+        "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)},
+    }
+
+
+def _not_found(entity: str) -> Json:
+    """Build Linear's error body for a missing entity."""
+    return {
+        "errors": [
+            {"message": f"Entity not found: {entity}", "extensions": {"code": "INPUT_ERROR"}}
+        ],
+        "data": None,
+    }
+
+
+def _project_refs(initiative: Json) -> list[Json]:
+    """List an initiative's project references as `{id}` nodes."""
+    project_ids = initiative["project_ids"]
+    assert isinstance(project_ids, list)
+    refs: list[Json] = []
+    for project_id in cast("list[object]", project_ids):
+        assert isinstance(project_id, str)
+        refs.append({"id": project_id})
+    return refs
+
+
+@dataclass
+class FakeLinear:
+    """An in-memory Linear workspace that answers the adapter's GraphQL operations."""
+
+    issues: dict[str, Json] = field(default_factory=dict[str, Json])
+    comments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    states: list[Json] = field(default_factory=list[Json])
+    attachments: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
+    sessions: list[Json] = field(default_factory=list[Json])
+    activities: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    projects: list[Json] = field(default_factory=list[Json])
+    initiatives: list[Json] = field(default_factory=list[Json])
+    documents: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    operations: list[str] = field(default_factory=list[str])
+    variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
+    queued: list[httpx.Response] = field(default_factory=list[httpx.Response])
+
+    def add_issue(self, key: str, **overrides: object) -> Json:
+        """Store an issue with sensible defaults."""
+        issue: Json = {
+            "id": f"uuid-{key}",
+            "identifier": key,
+            "title": f"Title of {key}",
+            "description": None,
+            "url": f"https://linear.app/acme/issue/{key}",
+            "state": {"name": "Todo", "type": "unstarted"},
+            "assignee": None,
+            "delegate": None,
+            "labels": {"nodes": []},
+            "project": None,
+            "parent": None,
+            "team_key": key.rpartition("-")[0],
+        }
+        issue.update(overrides)
+        self.issues[key] = issue
+        self.comments.setdefault(key, [])
+        self.attachments.setdefault(key, [])
+        return issue
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """Answer one GraphQL request."""
+        self.requests.append(request)
+        if self.queued:
+            return self.queued.pop(0)
+        payload = as_object(json.loads(request.content), "payload")
+        operation = field_str(payload, "operationName")
+        variables = field_object(payload, "variables")
+        self.operations.append(operation)
+        self.variables.append(variables)
+        handler: Handler = getattr(self, f"_op_{operation}")
+        return httpx.Response(200, json=handler(variables))
+
+    def _issue_for(self, variables: Mapping[str, object]) -> Json | None:
+        """Find the issue an operation names by identifier or UUID."""
+        wanted = variables.get("id")
+        for key, issue in self.issues.items():
+            if wanted in {key, issue["id"]}:
+                return issue
+        return None
+
+    def _public(self, issue: Json) -> Json:
+        """Strip fake-only fields from an issue node."""
+        return {name: value for name, value in issue.items() if name != "team_key"}
+
+    def _op_Viewer(self, _: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `viewer`."""
+        return {"data": {"viewer": _user(APP_ID, "Omnissiah", app=True)}}
+
+    def _op_Issue(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue`."""
+        issue = self._issue_for(variables)
+        return _not_found("Issue") if issue is None else {"data": {"issue": self._public(issue)}}
+
+    def _op_IssueId(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue { id }`."""
+        issue = self._issue_for(variables)
+        return _not_found("Issue") if issue is None else {"data": {"issue": {"id": issue["id"]}}}
+
+    def _op_Issues(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issues`, honoring the team filter."""
+        issue_filter = field_object(variables, "filter")
+        team = issue_filter.get("team")
+        teams = json.dumps(team) if team is not None else ""
+        matching = [
+            self._public(issue)
+            for issue in self.issues.values()
+            if not teams or f'"{issue["team_key"]}"' in teams
+        ]
+        return {"data": {"issues": _page(matching, variables.get("after"))}}
+
+    def _op_IssueComments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue { comments }`."""
+        issue = self._issue_for(variables)
+        if issue is None:
+            return {"data": {"issue": None}}
+        key = field_str(issue, "identifier")
+        page = _page(self.comments[key], variables.get("after"))
+        return {"data": {"issue": {"identifier": key, "comments": page}}}
+
+    def _op_CommentCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `commentCreate`."""
+        comment_input = field_object(variables, "input")
+        issue = self._issue_for({"id": comment_input.get("issueId")})
+        if issue is None:
+            return _not_found("Issue")
+        parent_id = comment_input.get("parentId")
+        key = field_str(issue, "identifier")
+        comment: Json = {
+            "id": f"comment-{len(self.comments[key]) + 1}",
+            "body": comment_input["body"],
+            "createdAt": "2026-12-08T12:00:00.000Z",
+            "parent": None if parent_id is None else {"id": parent_id},
+            "user": _user(APP_ID, "Omnissiah", app=True),
+            "botActor": None,
+            "externalUser": None,
+        }
+        self.comments[key].append(comment)
+        return {"data": {"commentCreate": {"success": True, "comment": comment}}}
+
+    def _op_TeamStates(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue { team { states } }`."""
+        issue = self._issue_for(variables)
+        if issue is None:
+            return {"data": {"issue": None}}
+        team = {"states": {"nodes": self.states}}
+        return {"data": {"issue": {"id": issue["id"], "team": team}}}
+
+    def _op_IssueUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issueUpdate` for a state change."""
+        issue = self._issue_for(variables)
+        if issue is None:
+            return _not_found("Issue")
+        state_id = field_str(field_object(variables, "input"), "stateId")
+        state = next(state for state in self.states if state["id"] == state_id)
+        issue["state"] = {"name": state["name"], "type": state["type"]}
+        return {"data": {"issueUpdate": {"success": True, "issue": self._public(issue)}}}
+
+    def _op_IssueAttachments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue { attachments(filter: url) }`."""
+        issue = self._issue_for(variables)
+        if issue is None:
+            return {"data": {"issue": None}}
+        urls = self.attachments[field_str(issue, "identifier")]
+        nodes = [{"id": f"att-{url}"} for url in urls if url == variables.get("url")]
+        return {"data": {"issue": {"id": issue["id"], "attachments": {"nodes": nodes}}}}
+
+    def _op_AttachmentLinkUrl(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `attachmentLinkURL`."""
+        issue = self._issue_for({"id": variables.get("issueId")})
+        if issue is None:
+            return _not_found("Issue")
+        self.attachments[field_str(issue, "identifier")].append(field_str(variables, "url"))
+        return {"data": {"attachmentLinkURL": {"success": True}}}
+
+    def _documents(self, kind: str, variables: Mapping[str, object]) -> Json:
+        """Answer `project { documents }` or `initiative { documents }`."""
+        entity_id = field_str(variables, "id")
+        entities = self.projects if kind == "project" else self.initiatives
+        if not any(entity["id"] == entity_id for entity in entities):
+            return _not_found(kind.capitalize())
+        page = _page(self.documents.get(entity_id, []), variables.get("after"))
+        return {"data": {kind: {"documents": page}}}
+
+    def _op_ProjectDocuments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `project { documents }`."""
+        return self._documents("project", variables)
+
+    def _op_InitiativeDocuments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `initiative { documents }`."""
+        return self._documents("initiative", variables)
+
+    def _op_Projects(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `projects`."""
+        return {"data": {"projects": _page(self.projects, variables.get("after"))}}
+
+    def _initiative_node(self, initiative: Json) -> Json:
+        """Shape an initiative with the first page of its projects."""
+        projects = _project_refs(initiative)
+        node = {name: value for name, value in initiative.items() if name != "project_ids"}
+        node["projects"] = _page(projects, None)
+        return node
+
+    def _op_Initiatives(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `initiatives`."""
+        nodes = [self._initiative_node(initiative) for initiative in self.initiatives]
+        return {"data": {"initiatives": _page(nodes, variables.get("after"))}}
+
+    def _op_InitiativeProjects(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `initiative { projects }`."""
+        initiative = next(item for item in self.initiatives if item["id"] == variables["id"])
+        projects = _project_refs(initiative)
+        page = _page(projects, variables.get("after"))
+        return {"data": {"initiative": {"projects": page}}}
+
+    def _op_AgentSessions(self, _: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `agentSessions`, most recently created first."""
+        return {"data": {"agentSessions": {"nodes": list(reversed(self.sessions))}}}
+
+    def _op_AgentSessionCreateOnIssue(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `agentSessionCreateOnIssue`."""
+        issue = self._issue_for({"id": field_object(variables, "input").get("issueId")})
+        if issue is None:
+            return _not_found("Issue")
+        session = self.add_session(field_str(issue, "identifier"))
+        return {"data": {"agentSessionCreateOnIssue": {"success": True, "agentSession": session}}}
+
+    def add_session(self, key: str, *, status: str = "active", app_id: str = APP_ID) -> Json:
+        """Store an agent session on an issue."""
+        session: Json = {
+            "id": f"session-{len(self.sessions) + 1}",
+            "status": status,
+            "appUser": {"id": app_id},
+            "issue": {"identifier": key},
+        }
+        self.sessions.append(session)
+        return session
+
+    def _op_AgentActivityCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `agentActivityCreate`."""
+        activity_input = field_object(variables, "input")
+        session_id = field_str(activity_input, "agentSessionId")
+        if not any(session["id"] == session_id for session in self.sessions):
+            return _not_found("AgentSession")
+        self.activities.setdefault(session_id, []).append(dict(activity_input))
+        return {"data": {"agentActivityCreate": {"success": True}}}
+
+
+@pytest.fixture
+def linear() -> Iterator[FakeLinear]:
+    """Serve a fake Linear workspace at the GraphQL endpoint."""
+    fake = FakeLinear()
+    with respx.mock(assert_all_called=False) as router:
+        router.post(LINEAR_API_URL).mock(side_effect=fake.handle)
+        yield fake
+
+
+@pytest.fixture
+def sleeps() -> list[float]:
+    """Record the delays the client waits before retries."""
+    return []
+
+
+@pytest.fixture
+def tracker(sleeps: list[float]) -> LinearTracker:
+    """Make a tracker whose client records its retry delays instead of sleeping."""
+
+    async def record(seconds: float) -> None:
+        """Record a delay."""
+        sleeps.append(seconds)
+
+    client = LinearClient(Secret(TOKEN), http=httpx.AsyncClient(), sleep=record)
+    return LinearTracker(client)
+
+
+def test_linear_tracker_satisfies_the_tracker_protocol(tracker: LinearTracker) -> None:
+    """The adapter type-checks as a `Tracker` and advertises native agent features."""
+    protocol: Tracker = tracker
+    assert protocol.capabilities == {TrackerCapability.AGENT_SESSIONS, TrackerCapability.DELEGATION}
+
+
+async def test_whoami_returns_the_app_user_once(linear: FakeLinear, tracker: LinearTracker) -> None:
+    """The app user is fetched once and reported as an app actor."""
+    first = await tracker.whoami()
+    second = await tracker.whoami()
+    assert first == second == Actor(APP_ID, "Omnissiah", ActorKind.APP)
+    assert linear.operations == ["Viewer"]
+
+
+async def test_requests_carry_an_oauth_bearer_token(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An OAuth token is sent as a bearer token."""
+    await tracker.whoami()
+    assert linear.requests[0].headers["Authorization"] == f"Bearer {TOKEN}"
+
+
+async def test_api_keys_are_sent_bare(linear: FakeLinear) -> None:
+    """A personal API key is sent without a scheme."""
+    client = LinearClient(Secret(TOKEN), token_kind=LinearTokenKind.API_KEY)
+    await LinearTracker(client).whoami()
+    assert linear.requests[0].headers["Authorization"] == TOKEN
+
+
+async def test_get_issue_maps_linear_fields(linear: FakeLinear, tracker: LinearTracker) -> None:
+    """An issue's state, people, labels, project and parent are mapped."""
+    linear.add_issue(
+        "ENG-1",
+        description="Body",
+        state={"name": "Doing", "type": "started"},
+        assignee=_user("u1", "Tyler"),
+        delegate=_user(APP_ID, "Omnissiah", app=True),
+        labels={"nodes": [{"name": "Bug"}]},
+        project={"id": "proj-1"},
+        parent={"identifier": "ENG-0"},
+    )
+    issue = await tracker.get_issue(IssueKey("ENG-1"))
+    assert issue.status.category is StatusCategory.STARTED
+    assert issue.body == "Body"
+    assert issue.assignee == Actor("u1", "Tyler", ActorKind.HUMAN)
+    assert issue.delegate == Actor(APP_ID, "Omnissiah", ActorKind.APP)
+    assert issue.labels == ("Bug",)
+    assert issue.project_id == "proj-1"
+    assert issue.parent == IssueKey("ENG-0")
+
+
+async def test_get_issue_raises_key_error_for_a_missing_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Linear's not-found error becomes a KeyError."""
+    assert not linear.issues
+    with pytest.raises(KeyError, match="Entity not found"):
+        await tracker.get_issue(IssueKey("ENG-404"))
+
+
+async def test_list_scope_filters_open_issues_across_pages(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Every page is read, the filter excludes closed states, and the scope is enforced."""
+    for number in range(1, 4):
+        linear.add_issue(f"ENG-{number}", labels={"nodes": [{"name": "Agent"}]})
+    linear.add_issue("ENG-4")
+    linear.add_issue("OPS-1", labels={"nodes": [{"name": "Agent"}]})
+    issues = await tracker.list_scope(
+        Scope(team_keys=frozenset({"ENG"}), labels=frozenset({"Agent"}))
+    )
+    assert [issue.key for issue in issues] == ["ENG-1", "ENG-2", "ENG-3"]
+    assert linear.operations == ["Issues", "Issues"]
+    sent = field_object(linear.variables[0], "filter")
+    assert sent["state"] == {"type": {"nin": ["completed", "canceled"]}}
+    assert sent["labels"] == {"some": {"name": {"in": ["Agent"]}}}
+
+
+async def test_list_comments_returns_every_page_oldest_first(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Comments from users, bots and external users are read oldest first."""
+    linear.add_issue("ENG-1")
+    linear.comments["ENG-1"] = [
+        {
+            "id": "c3",
+            "body": "third",
+            "createdAt": "2026-12-08T03:00:00.000Z",
+            "parent": {"id": "c1"},
+            "user": None,
+            "botActor": None,
+            "externalUser": {"id": "x1", "displayName": "Slack person"},
+        },
+        {
+            "id": "c1",
+            "body": "first",
+            "createdAt": "2026-12-08T01:00:00.000Z",
+            "parent": None,
+            "user": _user("u1", "Tyler"),
+            "botActor": None,
+            "externalUser": None,
+        },
+        {
+            "id": "c2",
+            "body": "second",
+            "createdAt": "2026-12-08T02:00:00.000Z",
+            "parent": None,
+            "user": None,
+            "botActor": {"id": None, "name": "GitHub"},
+            "externalUser": None,
+        },
+    ]
+    comments = await tracker.list_comments(IssueKey("ENG-1"))
+    assert [comment.body for comment in comments] == ["first", "second", "third"]
+    assert comments[1].author == Actor("GitHub", "GitHub", ActorKind.APP)
+    assert comments[2].author == Actor("x1", "Slack person", ActorKind.HUMAN)
+    assert comments[2].parent_id == "c1"
+    assert linear.operations == ["IssueComments", "IssueComments"]
+
+
+async def test_list_comments_raises_key_error_for_a_missing_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A null issue becomes a KeyError."""
+    assert not linear.issues
+    with pytest.raises(KeyError):
+        await tracker.list_comments(IssueKey("ENG-404"))
+
+
+async def test_comment_posts_a_reply_to_the_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A reply is posted against the issue's UUID and returned."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "On it", parent_id="c1")
+    assert posted.body == "On it"
+    assert posted.parent_id == "c1"
+    assert posted.author.kind is ActorKind.APP
+    assert field_object(linear.variables[-1], "input")["issueId"] == "uuid-ENG-1"
+
+
+async def test_set_status_moves_to_the_first_state_of_the_category(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """The lowest-positioned state of the category wins, and canceled maps to cancelled."""
+    linear.add_issue("ENG-1")
+    linear.states = [
+        {"id": "s-review", "name": "In Review", "type": "started", "position": 3.0},
+        {"id": "s-progress", "name": "In Progress", "type": "started", "position": 2.0},
+        {"id": "s-dup", "name": "Duplicate", "type": "canceled", "position": 9.0},
+    ]
+    started = await tracker.set_status(IssueKey("ENG-1"), StatusCategory.STARTED)
+    assert started.status.name == "In Progress"
+    cancelled = await tracker.set_status(IssueKey("ENG-1"), StatusCategory.CANCELLED)
+    assert cancelled.status.category is StatusCategory.CANCELLED
+
+
+async def test_set_status_rejects_a_category_the_team_lacks(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A team without a triage state cannot move an issue to triage."""
+    linear.add_issue("ENG-1")
+    linear.states = [{"id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0}]
+    with pytest.raises(ValueError, match="triage"):
+        await tracker.set_status(IssueKey("ENG-1"), StatusCategory.TRIAGE)
+
+
+async def test_attach_link_skips_a_link_the_issue_holds(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Attaching the same URL twice creates one attachment."""
+    linear.add_issue("ENG-1")
+    url = "https://github.com/acme/repo/pull/1"
+    await tracker.attach_link(IssueKey("ENG-1"), url, "PR #1")
+    await tracker.attach_link(IssueKey("ENG-1"), url, "PR #1")
+    assert linear.attachments["ENG-1"] == [url]
+    assert linear.operations.count("AttachmentLinkUrl") == 1
+
+
+async def test_list_documents_reads_projects_then_initiatives(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Project documents are read directly and initiative documents by fallback."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.initiatives = [{"id": "init-1"}]
+    linear.documents = {
+        "proj-1": [{"id": f"d{n}", "title": f"Doc {n}", "content": "x"} for n in range(3)],
+        "init-1": [{"id": "d9", "title": "Strategy", "content": None}],
+    }
+    project_documents = await tracker.list_documents("proj-1")
+    assert [document.title for document in project_documents] == ["Doc 0", "Doc 1", "Doc 2"]
+    initiative_documents = await tracker.list_documents("init-1")
+    assert [(document.title, document.content) for document in initiative_documents] == [
+        ("Strategy", "")
+    ]
+    with pytest.raises(KeyError):
+        await tracker.list_documents("nothing")
+
+
+async def test_list_projects_maps_open_closed_and_archived(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Completed and canceled projects are closed, and archived ones are archived."""
+    linear.projects = [
+        {"id": "p1", "name": "Live", "archivedAt": None, "status": {"type": "started"}},
+        {"id": "p2", "name": "Done", "archivedAt": None, "status": {"type": "completed"}},
+        {
+            "id": "p3",
+            "name": "Old",
+            "archivedAt": "2026-01-01T00:00:00.000Z",
+            "status": {"type": "canceled"},
+        },
+    ]
+    projects = await tracker.list_projects()
+    assert [(project.project_id, project.state) for project in projects] == [
+        ("p1", TrackerScopeState.OPEN),
+        ("p2", TrackerScopeState.CLOSED),
+        ("p3", TrackerScopeState.ARCHIVED),
+    ]
+
+
+async def test_list_initiatives_reads_every_project_page(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An initiative's projects are paged past the first page, and states are mapped."""
+    linear.initiatives = [
+        {
+            "id": "i1",
+            "name": "Growth",
+            "archivedAt": None,
+            "status": "Active",
+            "project_ids": ["p1", "p2", "p3"],
+        },
+        {
+            "id": "i2",
+            "name": "Legacy",
+            "archivedAt": None,
+            "status": "Completed",
+            "project_ids": [],
+        },
+    ]
+    initiatives = await tracker.list_initiatives()
+    assert initiatives[0].project_ids == {"p1", "p2", "p3"}
+    assert initiatives[0].state is TrackerScopeState.OPEN
+    assert initiatives[1].state is TrackerScopeState.CLOSED
+    assert "InitiativeProjects" in linear.operations
+
+
+async def test_open_agent_session_reuses_the_apps_open_session(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An open session of this app is reused, while others' and finished ones are not."""
+    linear.add_issue("ENG-1")
+    mine = linear.add_session("ENG-1")
+    linear.add_session("ENG-1", status="complete")
+    linear.add_session("ENG-1", app_id="other-app")
+    session = await tracker.open_agent_session(IssueKey("ENG-1"))
+    assert session == AgentSessionRef(field_str(mine, "id"), IssueKey("ENG-1"))
+    assert "AgentSessionCreateOnIssue" not in linear.operations
+
+
+async def test_open_agent_session_creates_one_and_then_caches_it(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Without an open session one is created, and the next call reuses it."""
+    linear.add_issue("ENG-1")
+    first = await tracker.open_agent_session(IssueKey("ENG-1"))
+    second = await tracker.open_agent_session(IssueKey("ENG-1"))
+    assert first == second
+    assert linear.operations.count("AgentSessionCreateOnIssue") == 1
+    assert len(linear.sessions) == 1
+
+
+async def test_open_agent_session_raises_key_error_for_a_missing_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A session cannot be opened on an issue Linear does not have."""
+    assert not linear.issues
+    with pytest.raises(KeyError):
+        await tracker.open_agent_session(IssueKey("ENG-404"))
+
+
+async def test_post_activity_publishes_native_activities(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Thoughts keep ephemerality, responses drop it, and actions split verb and parameter."""
+    linear.add_issue("ENG-1")
+    session = await tracker.open_agent_session(IssueKey("ENG-1"))
+    await tracker.post_activity(session, AgentActivity(ActivityKind.THOUGHT, "Hmm", ephemeral=True))
+    await tracker.post_activity(session, AgentActivity(ActivityKind.ACTION, "Searching\nsrc/**"))
+    await tracker.post_activity(
+        session, AgentActivity(ActivityKind.RESPONSE, "Done", ephemeral=True)
+    )
+    assert linear.activities[session.session_id] == [
+        {
+            "agentSessionId": session.session_id,
+            "content": {"type": "thought", "body": "Hmm"},
+            "ephemeral": True,
+        },
+        {
+            "agentSessionId": session.session_id,
+            "content": {"type": "action", "action": "Searching", "parameter": "src/**"},
+        },
+        {"agentSessionId": session.session_id, "content": {"type": "response", "body": "Done"}},
+    ]
+
+
+async def test_post_activity_raises_key_error_for_a_missing_session(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Posting into a session Linear does not have is a KeyError."""
+    assert not linear.sessions
+    session = AgentSessionRef("missing", IssueKey("ENG-1"))
+    with pytest.raises(KeyError):
+        await tracker.post_activity(session, AgentActivity(ActivityKind.RESPONSE, "Done"))
+
+
+async def test_rate_limited_requests_wait_for_retry_after(
+    linear: FakeLinear, tracker: LinearTracker, sleeps: list[float]
+) -> None:
+    """A 429 and a RATELIMITED error are both retried after Linear's delay."""
+    limited = {"errors": [{"message": "Rate limited", "extensions": {"code": "RATELIMITED"}}]}
+    linear.queued = [
+        httpx.Response(429, json=limited, headers={"Retry-After": "7"}),
+        httpx.Response(400, json=limited, headers={"Retry-After": "3"}),
+    ]
+    actor = await tracker.whoami()
+    assert actor.actor_id == APP_ID
+    assert sleeps == [7.0, 3.0]
+
+
+async def test_rate_limiting_gives_up_after_the_retry_budget(
+    linear: FakeLinear, sleeps: list[float]
+) -> None:
+    """A request still rate limited after every retry raises with Linear's delay."""
+
+    async def record(seconds: float) -> None:
+        """Record a delay."""
+        sleeps.append(seconds)
+
+    linear.queued = [httpx.Response(429, headers={"Retry-After": "5"}) for _ in range(3)]
+    client = LinearClient(Secret(TOKEN), max_retries=2, sleep=record)
+    with pytest.raises(LinearRateLimitedError) as raised:
+        await LinearTracker(client).whoami()
+    assert raised.value.retry_after == 5.0
+    assert sleeps == [5.0, 5.0]
+
+
+async def test_rate_limiting_falls_back_to_the_reset_header(
+    linear: FakeLinear, sleeps: list[float]
+) -> None:
+    """Without Retry-After the client waits until Linear's reset time."""
+
+    async def record(seconds: float) -> None:
+        """Record a delay."""
+        sleeps.append(seconds)
+
+    linear.queued = [httpx.Response(429, headers={"X-RateLimit-Requests-Reset": "1012000"})]
+    client = LinearClient(Secret(TOKEN), sleep=record, clock=lambda: 1000.0)
+    await LinearTracker(client).whoami()
+    assert sleeps == [12.0]
+
+
+async def test_server_errors_never_reveal_the_token(linear: FakeLinear) -> None:
+    """A failed request raises without the credential in its message."""
+    linear.queued = [httpx.Response(502, text="bad gateway")]
+    client = LinearClient(Secret(TOKEN))
+    with pytest.raises(LinearError) as raised:
+        await LinearTracker(client).whoami()
+    assert TOKEN not in str(raised.value)
+    assert "502" in str(raised.value)

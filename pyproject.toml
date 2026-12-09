@@ -14,8 +14,12 @@ classifiers = [
 ]
 dependencies = [
     "claude-agent-sdk>=0.1.64",
+    "httpx>=0.28",
     "jsonschema>=4.23",
     "keyring>=25",
+    "opentelemetry-api>=1.29",
+    "opentelemetry-sdk>=1.29",
+    "pyjwt[crypto]>=2.10",
     "pyyaml>=6.0.2",
     "typer>=0.15",
 ]
@@ -32,6 +36,8 @@ test = [
     "anyio>=4.6",
     "hypothesis>=6.120",
     "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "respx>=0.22",
 ]
 lint = [
     "bandit>=1.8",
@@ -83,3 +89,12 @@ venv = ".venv"
 testpaths = ["tests"]
 addopts = ["--strict-markers", "--strict-config", "-ra"]
 xfail_strict = true
+
+[tool.coverage.run]
+source = ["omnissiah"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+skip_covered = true

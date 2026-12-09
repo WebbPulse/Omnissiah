@@ -19,6 +19,8 @@ from omnissiah.core import (
     PullRequest,
     PullRequestState,
     Reservation,
+    Review,
+    ReviewState,
     RuntimeStatus,
     Status,
     StatusCategory,
@@ -26,16 +28,22 @@ from omnissiah.core import (
     TurnOutcome,
     TurnResult,
     merge_wakes,
+    merged_not_before,
     unseen_entries,
 )
+from omnissiah.core.registry import merge_change, with_status, with_wake
+from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
+from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
     from omnissiah.core import (
         Actor,
         AgentActivity,
         AgentId,
+        AuditEvent,
         CheckRun,
         CredentialProvider,
         Document,
@@ -44,7 +52,6 @@ if TYPE_CHECKING:
         IssueKey,
         MergeMethod,
         PullRequestDraft,
-        Review,
         RuntimeConfig,
         Scope,
         SdkEnv,
@@ -56,8 +63,18 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
+    from omnissiah.core.manifest import Autonomy, VerificationCheck
+    from omnissiah.core.registry import (
+        Sme,
+        SmeChange,
+        SmeStatus,
+        TrackerInitiative,
+        TrackerProject,
+    )
+    from omnissiah.tools import ReviewVerdict
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+BASE_SHA = "0" * 40
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
 
 
@@ -153,7 +170,25 @@ class InMemoryTracker:
         self.documents: dict[str, list[Document]] = {}
         self.sessions: dict[IssueKey, AgentSessionRef] = {}
         self.activities: dict[str, list[AgentActivity]] = {}
+        self.projects: dict[str, TrackerProject] = {}
+        self.initiatives: dict[str, TrackerInitiative] = {}
         self._ids = itertools.count(1)
+
+    def add_project(self, project: TrackerProject) -> None:
+        """Store or replace a project.
+
+        Args:
+            project: The project to store.
+        """
+        self.projects[project.project_id] = project
+
+    def add_initiative(self, initiative: TrackerInitiative) -> None:
+        """Store or replace an initiative.
+
+        Args:
+            initiative: The initiative to store.
+        """
+        self.initiatives[initiative.initiative_id] = initiative
 
     def add_issue(self, issue: Issue) -> None:
         """Store or replace an issue.
@@ -316,6 +351,22 @@ class InMemoryTracker:
             log.append(activity)
             await self.comment(session.issue, activity.body)
 
+    async def list_projects(self) -> Sequence[TrackerProject]:
+        """List every stored project.
+
+        Returns:
+            The projects, in insertion order.
+        """
+        return tuple(self.projects.values())
+
+    async def list_initiatives(self) -> Sequence[TrackerInitiative]:
+        """List every stored initiative.
+
+        Returns:
+            The initiatives, in insertion order.
+        """
+        return tuple(self.initiatives.values())
+
 
 class InMemoryForge:
     """A single-repository forge held in dictionaries."""
@@ -332,6 +383,7 @@ class InMemoryForge:
         self.heads: dict[str, str] = {}
         self.pull_requests: dict[int, PullRequest] = {}
         self.comments: dict[int, list[str]] = {}
+        self.bodies: dict[int, str] = {}
         self.reviews: dict[int, list[Review]] = {}
         self.checks: dict[str, list[CheckRun]] = {}
         self.requested: dict[int, list[str]] = {}
@@ -394,6 +446,7 @@ class InMemoryForge:
             draft=draft.draft,
         )
         self.pull_requests[number] = opened
+        self.bodies[number] = draft.body
         return opened
 
     async def comment_on_pull_request(self, number: int, body: str) -> None:
@@ -463,6 +516,194 @@ class InMemoryForge:
             raise ValueError(msg)
         self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
         self.merges.append((number, method))
+
+    async def submit_review(
+        self, number: int, body: str, *, event: ReviewVerdict = "COMMENT"
+    ) -> Review:
+        """Record a review by Omnissiah on a pull request's current head.
+
+        Args:
+            number: The pull request number.
+            body: The review's summary.
+            event: Whether to comment, approve or request changes.
+
+        Returns:
+            The submitted review.
+        """
+        pull_request = self._pull_request(number)
+        review = Review(
+            review_id=str(next(self._numbers)),
+            author=self.me,
+            state=_VERDICT_STATES[event],
+            body=body,
+            submitted_at=EPOCH,
+            commit_sha=pull_request.head_sha,
+        )
+        self.reviews.setdefault(number, []).append(review)
+        return review
+
+
+_VERDICT_STATES: dict[ReviewVerdict, ReviewState] = {
+    "COMMENT": ReviewState.COMMENTED,
+    "APPROVE": ReviewState.APPROVED,
+    "REQUEST_CHANGES": ReviewState.CHANGES_REQUESTED,
+}
+
+
+class InMemoryWorkspace:
+    """Local git work simulated in dictionaries, pushing into an `InMemoryForge`."""
+
+    def __init__(self, forge: InMemoryForge) -> None:
+        """Create a workspace for a forge's repository.
+
+        Args:
+            forge: The forge whose branch heads pushes update.
+        """
+        self.forge = forge
+        self.worktrees: dict[Path, str] = {}
+        self.dirty: set[Path] = set()
+        self.commits: dict[Path, str] = {}
+        self.changed: dict[Path, set[str]] = {}
+        self.bases: list[str | None] = []
+        self._shas = itertools.count(1)
+
+    def edit(self, worktree: Path, *paths: str) -> None:
+        """Mark a worktree as having uncommitted changes.
+
+        Args:
+            worktree: The worktree.
+            *paths: The repository-relative files changed, if any are of interest.
+        """
+        self.dirty.add(worktree)
+        self.changed.setdefault(worktree, set()).update(paths)
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Record a new branch's worktree.
+
+        Args:
+            path: Where the worktree would live.
+            branch: The new branch.
+            base: The branch to cut from, or None for the default.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch is protected or already has a worktree.
+        """
+        if branch in {"main", "staging", base} or branch in self.worktrees.values():
+            msg = f"cannot create branch {branch!r}"
+            raise ValueError(msg)
+        self.worktrees[path] = branch
+        return path
+
+    async def commit(self, worktree: Path, message: str) -> str:
+        """Commit a worktree's changes.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message, which must not be empty.
+
+        Returns:
+            The new commit's SHA.
+
+        Raises:
+            ValueError: If the worktree is unknown or has no changes.
+        """
+        if worktree not in self.worktrees or worktree not in self.dirty or not message:
+            msg = "nothing to commit"
+            raise ValueError(msg)
+        self.dirty.discard(worktree)
+        sha = f"{next(self._shas):040x}"
+        self.commits[worktree] = sha
+        return sha
+
+    async def push(self, worktree: Path, branch: str) -> None:
+        """Point the forge's branch at the worktree's last commit, or `BASE_SHA` before one.
+
+        Args:
+            worktree: The worktree.
+            branch: The branch to update.
+        """
+        self.forge.heads[branch] = self.commits.get(worktree, BASE_SHA)
+
+    async def head(self, worktree: Path) -> str:
+        """Read a worktree's last commit.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            Its last commit, or `BASE_SHA` before its first.
+
+        Raises:
+            KeyError: If the worktree is unknown.
+        """
+        if worktree not in self.worktrees:
+            raise KeyError(worktree)
+        return self.commits.get(worktree, BASE_SHA)
+
+    async def changed_paths(self, worktree: Path, base: str | None = None) -> Sequence[str]:
+        """List the files edited in a worktree.
+
+        Args:
+            worktree: The worktree.
+            base: The branch compared against, recorded on `bases`.
+
+        Returns:
+            Every path passed to `edit` for the worktree, sorted.
+
+        Raises:
+            KeyError: If the worktree is unknown.
+        """
+        if worktree not in self.worktrees:
+            raise KeyError(worktree)
+        self.bases.append(base)
+        return tuple(sorted(self.changed.get(worktree, set())))
+
+
+class InMemoryAuditSink:
+    """An audit sink that keeps every event in a list."""
+
+    def __init__(self) -> None:
+        """Create an empty sink."""
+        self.events: list[AuditEvent] = []
+
+    async def record(self, event: AuditEvent) -> None:
+        """Keep one event.
+
+        Args:
+            event: The event.
+        """
+        self.events.append(event)
+
+
+class InMemoryAutonomyOverrides:
+    """Runtime autonomy overrides kept in a dict."""
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.overrides: dict[str, Autonomy] = {}
+
+    async def levels(self) -> Mapping[str, Autonomy]:
+        """Read every override in force.
+
+        Returns:
+            A copy of the overrides by scope id.
+        """
+        return dict(self.overrides)
+
+    async def set_level(self, scope_id: str, level: Autonomy | None) -> None:
+        """Override one scope's level, or clear its override.
+
+        Args:
+            scope_id: The manifest scope id.
+            level: The level to enforce, or None to clear.
+        """
+        if level is None:
+            self.overrides.pop(scope_id, None)
+        else:
+            self.overrides[scope_id] = level
 
 
 type _StoreKey = tuple[str, str, str | None]
@@ -600,6 +841,8 @@ class InMemoryLockQueue:
     def _requeue(self, wake: Wake, not_before: datetime) -> None:
         """Merge a wake into the agent's pending wake.
 
+        The merged wake's claimable time is chosen by `merged_not_before`.
+
         Args:
             wake: The wake to add.
             not_before: The earliest time it may be claimed.
@@ -608,8 +851,10 @@ class InMemoryLockQueue:
         if current is None:
             self.pending[wake.agent_id] = _Pending(wake, not_before)
         else:
+            current.not_before = merged_not_before(
+                current.wake, current.not_before, wake, not_before
+            )
             current.wake = merge_wakes(current.wake, wake)
-            current.not_before = max(current.not_before, not_before)
 
     def _reap_expired(self) -> None:
         """Return the wakes of expired leases to the queue."""
@@ -833,3 +1078,196 @@ class InMemoryBudget:
             The remaining amount.
         """
         return self.ledger.remaining_micro_usd
+
+
+class InMemoryRegistryStore:
+    """An SME registry held in a dictionary."""
+
+    def __init__(self) -> None:
+        """Create an empty registry."""
+        self.smes: dict[AgentId, Sme] = {}
+
+    async def list_smes(self) -> list[Sme]:
+        """List every SME.
+
+        Returns:
+            The SMEs, sorted by agent ID.
+        """
+        return [self.smes[agent_id] for agent_id in sorted(self.smes)]
+
+    async def get(self, agent_id: AgentId) -> Sme:
+        """Fetch one SME.
+
+        Args:
+            agent_id: The SME's agent ID.
+
+        Returns:
+            The SME.
+        """
+        return self.smes[agent_id]
+
+    async def apply(self, changes: Sequence[SmeChange]) -> None:
+        """Apply a sync's changes.
+
+        Args:
+            changes: The changes to apply.
+        """
+        for change in changes:
+            self.smes[change.agent_id] = merge_change(self.smes.get(change.agent_id), change)
+
+    async def set_status(self, agent_id: AgentId, status: SmeStatus) -> Sme:
+        """Move a live SME to another status.
+
+        Args:
+            agent_id: The SME's agent ID.
+            status: The status to move it to.
+
+        Returns:
+            The SME after the move.
+        """
+        self.smes[agent_id] = with_status(self.smes[agent_id], status)
+        return self.smes[agent_id]
+
+    async def record_wake(self, agent_id: AgentId, at: datetime, session: SessionRef | None) -> Sme:
+        """Record a wake and the session to resume next.
+
+        Args:
+            agent_id: The SME's agent ID.
+            at: When it woke.
+            session: The session to resume next time, or None to keep the current one.
+
+        Returns:
+            The SME after the update.
+        """
+        self.smes[agent_id] = with_wake(self.smes[agent_id], at, session)
+        return self.smes[agent_id]
+
+
+class InMemoryWorktreeBackend:
+    """A `WorktreeBackend` that tracks worktrees and branches in memory.
+
+    Attributes:
+        main: The main checkout, always listed first.
+        worktrees: Each worktree's path, mapped to its branch.
+        branches: The local branches, mapped to the base each was cut from.
+        stale: Worktrees whose directories are gone, forgotten by the next prune.
+    """
+
+    def __init__(self, main: Path) -> None:
+        """Start with only the main checkout.
+
+        Args:
+            main: The main checkout's path.
+        """
+        self.main = main
+        self.worktrees: dict[Path, str] = {}
+        self.branches: dict[str, str | None] = {}
+        self.stale: set[Path] = set()
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Record a new worktree on a new branch.
+
+        Args:
+            path: Where the worktree goes.
+            branch: The new branch.
+            base: The branch it is cut from.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the path or branch is already in use.
+        """
+        if path in self.worktrees or branch in self.branches:
+            msg = f"{path} or {branch} already exists"
+            raise ValueError(msg)
+        self.worktrees[path] = branch
+        self.branches[branch] = base
+        return path
+
+    async def remove_worktree(self, path: Path) -> None:
+        """Forget a worktree, keeping its branch.
+
+        Args:
+            path: The worktree.
+
+        Raises:
+            KeyError: If there is no such worktree.
+        """
+        del self.worktrees[path]
+
+    async def list_worktrees(self) -> Sequence[WorktreeEntry]:
+        """List the main checkout and every worktree.
+
+        Returns:
+            The worktrees.
+        """
+        listed = [WorktreeEntry(self.main, "main")]
+        listed += [WorktreeEntry(path, branch) for path, branch in self.worktrees.items()]
+        return listed
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch that no worktree has checked out.
+
+        Args:
+            branch: The branch.
+
+        Raises:
+            ValueError: If a worktree has it checked out.
+            KeyError: If there is no such branch.
+        """
+        if branch in self.worktrees.values():
+            msg = f"{branch} is checked out"
+            raise ValueError(msg)
+        del self.branches[branch]
+
+    async def prune_worktrees(self) -> None:
+        """Forget the worktrees marked stale."""
+        for path in self.stale:
+            self.worktrees.pop(path, None)
+        self.stale.clear()
+
+
+class ScriptedVerifier:
+    """A verifier that reports scripted outcomes instead of running commands."""
+
+    def __init__(self, statuses: Mapping[str, CheckStatus] | None = None) -> None:
+        """Create a verifier.
+
+        Args:
+            statuses: The outcome to report per check name. Unlisted checks pass.
+        """
+        self.statuses = dict(statuses or {})
+        self.calls: list[tuple[tuple[VerificationCheck, ...], Path, str]] = []
+
+    async def verify(
+        self, checks: Sequence[VerificationCheck], worktree: Path, sha: str
+    ) -> VerificationRecord:
+        """Record the call and report each check's scripted outcome.
+
+        Args:
+            checks: The checks to run.
+            worktree: The worktree they would run in.
+            sha: The commit checked out there.
+
+        Returns:
+            One piece of evidence per check, with exit code 0 for a pass and 1 for a
+            failure.
+        """
+        self.calls.append((tuple(checks), worktree, sha))
+        evidence: list[CheckEvidence] = []
+        for check in checks:
+            status = self.statuses.get(check.name, CheckStatus.PASSED)
+            exit_codes = {CheckStatus.PASSED: 0, CheckStatus.FAILED: 1}
+            evidence.append(
+                CheckEvidence(
+                    name=check.name,
+                    command=check.command,
+                    cwd=check.cwd,
+                    status=status,
+                    exit_code=exit_codes.get(status),
+                    duration_seconds=0.0,
+                    output=f"{check.name} {status.value}",
+                )
+            )
+        return VerificationRecord(sha=sha, evidence=tuple(evidence))

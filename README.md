@@ -1,4 +1,4 @@
-# omnissiah
+# Omnissiah
 
 Event-driven SME orchestrator agents. Every tracker project and initiative gets a durable agent that owns a scope of code, delegates its tickets to subagents, fans work out across worktrees, and asks other SMEs to sign off when a change crosses into their scope. Agents are dormant at rest and wake only on events.
 
@@ -13,8 +13,56 @@ Pre-alpha. Nothing here is usable yet.
 - **Durable state:** the tracker itself, plus each SME's resumed and compacted session. Agents keep no hand-written memory files.
 - **Wakes:** an issue entering scope, a comment or mention, PR feedback or CI results, a sign-off request, or a timed re-wake. At most one instance of each SME runs at a time.
 - **Merges:** GitHub decides. Agents act through a GitHub App, and humans remain the required code owners.
-- **Local mode:** polling, a SQLite queue and lock, a CLI (`up`, `status`, `wake`, `attach`, `logs`) and an MCP server.
+- **Local mode:** polling, a SQLite queue and lock, a CLI (`up`, `status`, `wake`, `attach`, `logs`, `pause`, `resume`, `autonomy`) and an MCP server.
 - **Cloud mode:** API Gateway, Lambda and SQS for events; DynamoDB and S3 for state; one Fargate task per agent turn; a single global daily budget.
+
+## Running locally
+
+Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`.
+
+```toml
+manifest = "manifest.yaml"
+
+[tracker]
+kind = "standupless"
+workspace_id = "<workspace id>"
+
+[github]
+app_id = "<app id>"
+app_slug = "<app slug>"
+private_key_file = "~/.config/omnissiah/github-app.pem"
+```
+
+Credentials come from the macOS keychain, under service `omnissiah`:
+
+| Account | Holds | Fallback variable |
+|---|---|---|
+| `claude-oauth-token` | The Claude login token from `claude setup-token` | `CLAUDE_CODE_OAUTH_TOKEN` |
+| `standupless-api-token` | The Standupless API token | `STANDUPLESS_API_TOKEN` |
+| `linear-api-token` | The Linear API key, for a Linear tracker | `LINEAR_API_KEY` |
+
+Add each one without echoing it, and paste the value at the prompt:
+
+```
+security add-generic-password -s omnissiah -a standupless-api-token -w
+```
+
+`tracker.keychain_account` and `auth.keychain_account` change the account names.
+
+| Task | Command |
+|---|---|
+| Check the config and credentials | `omnissiah config check` |
+| Start, in the foreground | `omnissiah up` |
+| Stop | Ctrl-C, or `SIGTERM`. Turns in flight finish first. |
+| See every SME, its queue and lease | `omnissiah status` |
+| Wake an SME now | `omnissiah wake <agent id> -m "why"` |
+| Pause one SME, or all of them | `omnissiah pause <agent id>` or `omnissiah pause all` |
+| Resume | `omnissiah resume <agent id>` or `omnissiah resume all` |
+| Change a scope's autonomy from the next turn | `omnissiah autonomy <scope id> shadow` (or `observe`, `propose`, `act`, `manifest` to clear) |
+| Open an SME's latest session | `omnissiah attach <agent id>` |
+| Read the log, including every tool call | `omnissiah logs --sme <agent id> -f` |
+
+The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every tool an SME calls is written there with `"audit": true`, its outcome and its target.
 
 ## Branches
 

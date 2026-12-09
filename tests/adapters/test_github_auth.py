@@ -1,0 +1,399 @@
+"""Tests for GitHub App authentication: JWTs, repo-scoped installation tokens and caching."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+import httpx
+import jwt
+import pytest
+import respx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from omnissiah.adapters.github import (
+    AppNotInstalledError,
+    FilePrivateKey,
+    GitHubAppAuth,
+    GitHubAuthError,
+    RepoRef,
+)
+from omnissiah.core.models import AuthMode, Secret
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator
+    from pathlib import Path
+
+    from omnissiah.core.interfaces import CredentialProvider
+
+pytestmark = pytest.mark.anyio
+
+API = "https://api.github.com"
+APP_ID = "123456"
+REPO = RepoRef("WebbPulse", "omnissiah")
+OTHER = RepoRef("WebbPulse", "sandbox")
+START = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+MINTED = "ghs_installationtoken0001"
+REMINTED = "ghs_installationtoken0002"
+
+
+@dataclass(slots=True)
+class Clock:
+    """A clock that moves only when told to.
+
+    Attributes:
+        now: The current time.
+    """
+
+    now: datetime = START
+
+    def __call__(self) -> datetime:
+        """Return the current time.
+
+        Returns:
+            The current time.
+        """
+        return self.now
+
+
+@dataclass(frozen=True, slots=True)
+class StaticKey:
+    """A credential provider that always returns the same App key, as a keychain would.
+
+    Attributes:
+        key: The key, or None.
+        auth_mode: Unused by the App auth; present so this is a `CredentialProvider`.
+    """
+
+    key: Secret | None
+    auth_mode: AuthMode = AuthMode.API_KEY
+
+    async def resolve(self) -> Secret | None:
+        """Return the key.
+
+        Returns:
+            The configured key.
+        """
+        return self.key
+
+
+@dataclass(frozen=True, slots=True)
+class KeyPair:
+    """An RSA key pair generated for the tests.
+
+    Attributes:
+        private_pem: The private key, PEM-encoded.
+        public_pem: The public key, PEM-encoded.
+    """
+
+    private_pem: str
+    public_pem: str
+
+
+@pytest.fixture(scope="module")
+def key_pair() -> KeyPair:
+    """Generate an RSA key pair once for the module.
+
+    Returns:
+        The key pair.
+    """
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return KeyPair(
+        private_pem=private.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode(),
+        public_pem=private.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode(),
+    )
+
+
+@pytest.fixture
+def clock() -> Clock:
+    """Make a clock at the test start time.
+
+    Returns:
+        The clock.
+    """
+    return Clock()
+
+
+@pytest.fixture
+def router() -> Iterator[respx.MockRouter]:
+    """Intercept every HTTP request, so no test reaches the network.
+
+    Yields:
+        The router to register GitHub routes on.
+    """
+    with respx.mock(base_url=API, assert_all_called=False) as mocked:
+        yield mocked
+
+
+@pytest.fixture
+async def client() -> AsyncIterator[httpx.AsyncClient]:
+    """Make an HTTP client.
+
+    Yields:
+        The client.
+    """
+    async with httpx.AsyncClient() as http:
+        yield http
+
+
+@pytest.fixture
+def auth(key_pair: KeyPair, client: httpx.AsyncClient, clock: Clock) -> GitHubAppAuth:
+    """Make an App auth over the generated key.
+
+    Args:
+        key_pair: The generated key pair.
+        client: The HTTP client.
+        clock: The test clock.
+
+    Returns:
+        The App auth.
+    """
+    provider: CredentialProvider = StaticKey(Secret(key_pair.private_pem))
+    return GitHubAppAuth(APP_ID, provider, client=client, clock=clock)
+
+
+def _install(router: respx.MockRouter, repo: RepoRef, installation_id: int = 42) -> respx.Route:
+    """Register the installation lookup for a repository.
+
+    Args:
+        router: The router.
+        repo: The repository.
+        installation_id: The installation's ID.
+
+    Returns:
+        The route.
+    """
+    return router.get(f"/repos/{repo.owner}/{repo.name}/installation").respond(
+        200, json={"id": installation_id}
+    )
+
+
+def _mint(
+    router: respx.MockRouter, *tokens: str, installation_id: int = 42, lifetime_hours: int = 1
+) -> respx.Route:
+    """Register the access token endpoint, returning each token in turn.
+
+    Args:
+        router: The router.
+        *tokens: The tokens to return, one per call.
+        installation_id: The installation's ID.
+        lifetime_hours: How long each token is valid from `START`.
+
+    Returns:
+        The route.
+    """
+    expires = (START + timedelta(hours=lifetime_hours)).isoformat().replace("+00:00", "Z")
+    return router.post(f"/app/installations/{installation_id}/access_tokens").mock(
+        side_effect=[
+            httpx.Response(201, json={"token": token, "expires_at": expires}) for token in tokens
+        ]
+    )
+
+
+def _decode(token: str, key_pair: KeyPair) -> dict[str, object]:
+    """Verify and decode an App JWT.
+
+    Args:
+        token: The JWT.
+        key_pair: The key pair it was signed with.
+
+    Returns:
+        The JWT's claims.
+    """
+    return jwt.decode(
+        token,
+        key_pair.public_pem,
+        algorithms=["RS256"],
+        options={"verify_exp": False, "verify_iat": False},
+    )
+
+
+async def test_app_jwt_is_signed_by_the_app_and_short_lived(
+    auth: GitHubAppAuth, key_pair: KeyPair
+) -> None:
+    """The App JWT verifies against the App key, names the App and lives under ten minutes."""
+    claims = _decode((await auth.app_jwt()).reveal(), key_pair)
+    assert claims["iss"] == APP_ID
+    assert claims["iat"] == int((START - timedelta(seconds=60)).timestamp())
+    assert claims["exp"] == int((START + timedelta(minutes=9)).timestamp())
+
+
+async def test_installation_token_is_scoped_to_one_repo(
+    auth: GitHubAppAuth, router: respx.MockRouter, key_pair: KeyPair
+) -> None:
+    """Minting asks GitHub for a token restricted to the repo and the permissions given."""
+    lookup = _install(router, REPO)
+    mint = _mint(router, MINTED)
+
+    token = await auth.installation_token(REPO, permissions={"contents": "write"})
+
+    assert token.token.reveal() == MINTED
+    assert token.expires_at == START + timedelta(hours=1)
+    assert token.repo == REPO
+    assert json.loads(mint.calls.last.request.content) == {
+        "repositories": ["omnissiah"],
+        "permissions": {"contents": "write"},
+    }
+    for route in (lookup, mint):
+        scheme, _, credential = route.calls.last.request.headers["Authorization"].partition(" ")
+        assert scheme == "Bearer"
+        assert _decode(credential, key_pair)["iss"] == APP_ID
+
+
+async def test_installation_token_is_cached_until_near_expiry(
+    auth: GitHubAppAuth, router: respx.MockRouter, clock: Clock
+) -> None:
+    """A token is reused while fresh and minted again five minutes before it expires."""
+    lookup = _install(router, REPO)
+    mint = _mint(router, MINTED, REMINTED)
+
+    first = await auth.installation_token(REPO)
+    clock.now = START + timedelta(minutes=54, seconds=59)
+    assert (await auth.installation_token(REPO)).token.reveal() == MINTED
+    clock.now = START + timedelta(minutes=55)
+    refreshed = await auth.installation_token(REPO)
+
+    assert first.token.reveal() == MINTED
+    assert refreshed.token.reveal() == REMINTED
+    assert mint.call_count == 2
+    assert lookup.call_count == 1
+
+
+async def test_tokens_are_cached_per_repo_and_permission_set(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """Different repos or different permissions never share a token."""
+    _install(router, REPO)
+    _install(router, OTHER)
+    mint = _mint(router, "ghs_a", "ghs_b", "ghs_c")
+
+    narrow = await auth.installation_token(REPO, permissions={"contents": "read"})
+    broad = await auth.installation_token(REPO)
+    other = await auth.installation_token(OTHER)
+
+    assert [t.token.reveal() for t in (narrow, broad, other)] == ["ghs_a", "ghs_b", "ghs_c"]
+    assert json.loads(mint.calls.last.request.content) == {"repositories": ["sandbox"]}
+
+
+async def test_app_not_installed_raises(auth: GitHubAppAuth, router: respx.MockRouter) -> None:
+    """A repo without the App installed raises `AppNotInstalledError`."""
+    router.get("/repos/WebbPulse/omnissiah/installation").respond(404, json={})
+
+    with pytest.raises(AppNotInstalledError) as raised:
+        await auth.installation_token(REPO)
+    assert raised.value.status_code == 404
+
+
+async def test_refused_mint_raises_with_status(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """GitHub refusing to mint raises `GitHubAuthError` carrying the status code."""
+    _install(router, REPO)
+    router.post("/app/installations/42/access_tokens").respond(403, json={"message": "no"})
+
+    with pytest.raises(GitHubAuthError) as raised:
+        await auth.installation_token(REPO, permissions={"administration": "write"})
+    assert raised.value.status_code == 403
+
+
+async def test_missing_private_key_raises(client: httpx.AsyncClient) -> None:
+    """With no private key configured, signing raises `GitHubAuthError`."""
+    auth = GitHubAppAuth(APP_ID, StaticKey(None), client=client)
+    with pytest.raises(GitHubAuthError, match="no GitHub App private key"):
+        await auth.app_jwt()
+
+
+async def test_invalid_private_key_raises_without_echoing_it(client: httpx.AsyncClient) -> None:
+    """A malformed key raises `GitHubAuthError` whose message and cause omit the key."""
+    bogus = "-----BEGIN PRIVATE KEY-----\nnot-a-real-key-material\n-----END PRIVATE KEY-----"
+    auth = GitHubAppAuth(APP_ID, StaticKey(Secret(bogus)), client=client)
+    with pytest.raises(GitHubAuthError) as raised:
+        await auth.app_jwt()
+    assert "not-a-real-key-material" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__
+
+
+async def test_file_private_key_reads_the_current_file(key_pair: KeyPair, tmp_path: Path) -> None:
+    """`FilePrivateKey` reads the file on every resolve, so a rotated key is picked up."""
+    path = tmp_path / "app.pem"
+    source = FilePrivateKey(path)
+    path.write_text(key_pair.private_pem + "\n")
+    first = await source.resolve()
+    path.write_text("rotated")
+    second = await source.resolve()
+
+    assert first is not None
+    assert first.reveal() == key_pair.private_pem.strip()
+    assert second is not None
+    assert second.reveal() == "rotated"
+
+
+async def test_file_private_key_empty_or_missing(tmp_path: Path) -> None:
+    """An empty key file resolves to None and a missing one raises `GitHubAuthError`."""
+    empty = tmp_path / "empty.pem"
+    empty.write_text("\n")
+    assert await FilePrivateKey(empty).resolve() is None
+    with pytest.raises(GitHubAuthError, match="cannot read"):
+        await FilePrivateKey(tmp_path / "missing.pem").resolve()
+
+
+async def test_app_signs_with_a_key_from_a_file(
+    key_pair: KeyPair, tmp_path: Path, client: httpx.AsyncClient, clock: Clock
+) -> None:
+    """A file-backed key signs a JWT the public key verifies."""
+    path = tmp_path / "app.pem"
+    path.write_text(key_pair.private_pem)
+    auth = GitHubAppAuth(APP_ID, FilePrivateKey(path), client=client, clock=clock)
+    assert _decode((await auth.app_jwt()).reveal(), key_pair)["iss"] == APP_ID
+
+
+async def test_httpx_auth_sends_the_installation_token(
+    auth: GitHubAppAuth, router: respx.MockRouter, client: httpx.AsyncClient
+) -> None:
+    """The httpx auth sets the repo's installation token as a bearer credential."""
+    _install(router, REPO)
+    _mint(router, MINTED)
+    pulls = router.get("/repos/WebbPulse/omnissiah/pulls").respond(200, json=[])
+
+    await client.get(f"{API}/repos/WebbPulse/omnissiah/pulls", auth=auth.httpx_auth(REPO))
+
+    assert pulls.calls.last.request.headers["Authorization"] == f"Bearer {MINTED}"
+
+
+async def test_tokens_and_keys_never_reach_logs_or_reprs(
+    auth: GitHubAppAuth,
+    router: respx.MockRouter,
+    key_pair: KeyPair,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Neither the token, the JWT nor the private key appears in logs or reprs."""
+    _install(router, REPO)
+    _mint(router, MINTED)
+    caplog.set_level(logging.DEBUG)
+
+    token = await auth.installation_token(REPO)
+    app_jwt = await auth.app_jwt()
+
+    rendered = caplog.text + repr(token) + str(token) + repr(app_jwt)
+    for secret in (MINTED, app_jwt.reveal(), key_pair.private_pem.splitlines()[1]):
+        assert secret not in rendered
+
+
+def test_repo_ref_parse_and_validation() -> None:
+    """`RepoRef.parse` splits owner and name and rejects unsafe or malformed names."""
+    assert RepoRef.parse("WebbPulse/omnissiah") == REPO
+    assert REPO.full_name == "WebbPulse/omnissiah"
+    for bad in ("omnissiah", "a/b/c", "../x", "a/..", "a/b c", "/x"):
+        with pytest.raises(ValueError, match="owner"):
+            RepoRef.parse(bad)

@@ -1,0 +1,745 @@
+"""The `Tracker` for Standupless, over its public HTTP API.
+
+Standupless has no native agent sessions or delegation, so the adapter advertises no
+capabilities: a session is synthetic, and only final activities reach the tracker, as
+comments on the session's issue.
+
+The credential is a Standupless API key, resolved from a `CredentialProvider` before
+every request so that a rotated key is picked up without a restart. It travels only in
+the request's `Authorization` header and never appears in a log, error or repr.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Self
+from urllib.parse import quote
+
+from omnissiah.adapters.standupless._http import (
+    QueryValue,
+    StanduplessHttp,
+)
+from omnissiah.adapters.standupless._wire import (
+    JsonObject,
+    StanduplessAPIError,
+    StanduplessProtocolError,
+    as_object,
+    flag,
+    integer,
+    objects,
+    optional_string,
+    string,
+    strings,
+    timestamp,
+)
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    AgentSessionRef,
+    Comment,
+    Document,
+    Issue,
+    IssueKey,
+    Status,
+    StatusCategory,
+)
+from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from types import TracebackType
+
+    from omnissiah.core.interfaces import CredentialProvider
+    from omnissiah.core.models import AgentActivity, Scope, TrackerCapability
+
+DEFAULT_API_URL = "https://api.standupless.dev"
+DEFAULT_WEB_URL = "https://standupless.dev"
+DEFAULT_TIMEOUT_SECONDS = 30.0
+PAGE_LIMIT = 100
+TRIAGE_STATUS_ID = "triage"
+TRIAGE_STATUS_NAME = "Triage"
+SERVICE_SUBJECT_PREFIX = "svc#"
+WORKSPACE_KEY_HAS_NO_USER = "WORKSPACE_KEY_HAS_NO_USER"
+SESSION_PREFIX = "standupless-session:"
+CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
+CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
+CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
+
+
+@dataclass(frozen=True, slots=True)
+class StanduplessConfig:
+    """Where the adapter reaches Standupless. Holds no secrets.
+
+    Attributes:
+        workspace_id: The workspace the API key belongs to.
+        api_url: The API's base URL, such as the staging API for e2e runs.
+        web_url: The web app's base URL, used to build issue links.
+        timeout_seconds: The timeout applied to every request.
+    """
+
+    workspace_id: str
+    api_url: str = DEFAULT_API_URL
+    web_url: str = DEFAULT_WEB_URL
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True, slots=True)
+class _TeamStatus:
+    """A status as a team sees it, with the order the team lists it in.
+
+    Attributes:
+        status_id: The status's identifier.
+        status: The status's name and category.
+        position: The status's place in the team's workflow, lowest first.
+        hidden: Whether the team hides the status.
+    """
+
+    status_id: str
+    status: Status
+    position: int
+    hidden: bool
+
+
+class StanduplessTracker:
+    """A `Tracker` backed by one Standupless workspace.
+
+    Teams, statuses, labels and members are read once and cached for the tracker's
+    lifetime, and re-read when an issue names one the cache has not seen. Close the
+    tracker, or use it as an async context manager, to release its connections.
+    """
+
+    def __init__(self, config: StanduplessConfig, credentials: CredentialProvider) -> None:
+        """Create a tracker for one workspace.
+
+        Args:
+            config: Where to reach Standupless.
+            credentials: Resolves the Standupless API key before every request.
+        """
+        self._config = config
+        self._credentials = credentials
+        self._http = StanduplessHttp(
+            config.api_url,
+            config.workspace_id,
+            credentials,
+            timeout_seconds=config.timeout_seconds,
+        )
+        self._workspace_path = self._http.workspace_path
+        self._me: Actor | None = None
+        self._slug: str | None = None
+        self._team_ids_by_key: dict[str, str] | None = None
+        self._statuses: dict[str, dict[str, _TeamStatus]] = {}
+        self._labels: dict[str, dict[str, str]] = {}
+        self._members: dict[str, str] | None = None
+
+    async def __aenter__(self) -> Self:
+        """Enter the tracker's context.
+
+        Returns:
+            The tracker itself.
+        """
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the tracker on leaving its context.
+
+        Args:
+            exc_type: The type of the exception that ended the context, if any.
+            exc: The exception that ended the context, if any.
+            traceback: The exception's traceback, if any.
+        """
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Release the tracker's HTTP connections."""
+        await self._http.aclose()
+
+    @property
+    def http(self) -> StanduplessHttp:
+        """The client the tracker sends its requests through, for the poller to share."""
+        return self._http
+
+    @property
+    def capabilities(self) -> frozenset[TrackerCapability]:
+        """The optional features Standupless supports natively: none."""
+        return frozenset()
+
+    async def whoami(self) -> Actor:
+        """Return the actor the API key acts as.
+
+        A personal key acts as the person who minted it. A workspace key acts as the
+        workspace's service principal, `svc#<workspace_id>`, which is what Standupless
+        stamps as the author of everything the key writes.
+
+        Returns:
+            The person for a personal key, or the workspace's app actor for a
+            workspace key.
+
+        Raises:
+            StanduplessAPIError: If the API refuses the request.
+        """
+        if self._me is None:
+            self._me = await self._resolve_me()
+        return self._me
+
+    async def get_issue(self, key: IssueKey) -> Issue:
+        """Fetch a single issue by its key.
+
+        Args:
+            key: The key of the issue to fetch.
+
+        Returns:
+            The issue.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        return await self.issue_from_wire(await self._read_issue(key))
+
+    async def list_scope(self, scope: Scope) -> Sequence[Issue]:
+        """List the open issues, triage included, inside an agent's scope.
+
+        Teams and projects are filtered by the API; labels are matched by name after
+        the issues are read, since label ids differ between teams.
+
+        Args:
+            scope: The scope to list.
+
+        Returns:
+            Every open issue the scope contains, in key order.
+
+        Raises:
+            StanduplessAPIError: If the API refuses a request.
+        """
+        query: dict[str, QueryValue] = {
+            "include_triage": True,
+            "status_category_not": list(CLOSED_CATEGORIES),
+            "sort": "key_asc",
+            "limit": PAGE_LIMIT,
+        }
+        if scope.team_keys:
+            team_ids = await self._team_ids_by_key_map()
+            wanted = sorted(team_ids[key] for key in scope.team_keys if key in team_ids)
+            if not wanted:
+                return ()
+            query["team_id_in"] = wanted
+        if scope.project_ids:
+            query["project_id"] = sorted(scope.project_ids)
+        issues: list[Issue] = []
+        for raw in await self._http.pages(f"{self._workspace_path}/issues", "issues", query):
+            issue = await self.issue_from_wire(raw)
+            if scope.contains(issue) and issue.status.category not in CLOSED_CATEGORIES:
+                issues.append(issue)
+        return issues
+
+    async def list_comments(self, key: IssueKey) -> Sequence[Comment]:
+        """List an issue's comments, replies included.
+
+        Args:
+            key: The issue whose comments to list.
+
+        Returns:
+            The comments, oldest first.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        issue_id = string(await self._read_issue(key), "id")
+        path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/comments"
+        rows = await self._http.pages(path, "comments", {"limit": PAGE_LIMIT})
+        return [self.comment_from_wire(key, row) for row in rows]
+
+    async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
+        """Post a comment on an issue as the API key's actor.
+
+        Args:
+            key: The key of the issue to comment on.
+            body: The text of the comment, as Markdown.
+            parent_id: The comment to reply to, or None for a top-level comment.
+
+        Returns:
+            The posted comment.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        issue_id = string(await self._read_issue(key), "id")
+        payload: JsonObject = {"body": body}
+        if parent_id is not None:
+            payload["parent_comment_id"] = parent_id
+        path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/comments"
+        posted = await self._http.request("POST", path, json=payload, missing=key)
+        return self.comment_from_wire(key, posted)
+
+    async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
+        """Move an issue to its team's first visible status in a category.
+
+        Triage is not a status row in Standupless; moving to it sends the issue to the
+        team's triage queue.
+
+        Args:
+            key: The issue to move.
+            category: The workflow stage to move it to.
+
+        Returns:
+            The issue after the move.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            ValueError: If the issue's team has no visible status in the category.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        raw = await self._read_issue(key)
+        issue_id = string(raw, "id")
+        if category is StatusCategory.TRIAGE:
+            status_id = TRIAGE_STATUS_ID
+        else:
+            status_id = await self._default_status_id(string(raw, "team_id"), category)
+        path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}"
+        moved = await self._http.request("PATCH", path, json={"status_id": status_id}, missing=key)
+        return await self.issue_from_wire(moved)
+
+    async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
+        """Attach a URL to an issue unless the issue already carries it.
+
+        Args:
+            key: The issue to attach the link to.
+            url: The link's target.
+            title: The link's display text.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        issue_id = string(await self._read_issue(key), "id")
+        attachments = await self._http.pages(
+            f"{self._workspace_path}/attachments",
+            "attachments",
+            {"issue_id": issue_id, "limit": PAGE_LIMIT},
+        )
+        if any(optional_string(attachment, "url") == url for attachment in attachments):
+            return
+        await self._http.request(
+            "POST",
+            f"{self._workspace_path}/attachments/url",
+            json={"issue_id": issue_id, "url": url, "title": title},
+            missing=key,
+        )
+
+    async def list_documents(self, project_id: str) -> Sequence[Document]:
+        """List the documents of a project or initiative, with their content.
+
+        Args:
+            project_id: The project or initiative whose documents to list.
+
+        Returns:
+            The documents, in the order the API lists them.
+
+        Raises:
+            KeyError: If the workspace has no such project or initiative.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        listing = await self._document_listing(project_id)
+        documents: list[Document] = []
+        for summary in objects(listing, "documents"):
+            document_id = string(summary, "document_id")
+            path = f"{self._workspace_path}/documents/{quote(document_id, safe='')}"
+            full = await self._http.request("GET", path, missing=document_id)
+            documents.append(
+                Document(
+                    document_id=document_id,
+                    title=string(full, "title"),
+                    content=string(full, "body"),
+                )
+            )
+        return documents
+
+    async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
+        """Return the synthetic agent session for an issue.
+
+        The session id is derived from the issue's stable id, so reopening a session on
+        the same issue returns the same session, even after the issue changes key.
+
+        Args:
+            key: The issue the session is for.
+
+        Returns:
+            The synthetic session.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        issue_id = string(await self._read_issue(key), "id")
+        return AgentSessionRef(session_id=f"{SESSION_PREFIX}{issue_id}", issue=key)
+
+    async def post_activity(self, session: AgentSessionRef, activity: AgentActivity) -> None:
+        """Post a final activity as a comment on the session's issue; drop the rest.
+
+        Args:
+            session: The session to report into.
+            activity: The progress to report.
+
+        Raises:
+            KeyError: If the session's issue no longer exists.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        if activity.is_final:
+            await self.comment(session.issue, activity.body)
+
+    async def list_projects(self) -> Sequence[TrackerProject]:
+        """List the workspace's projects, archived ones included.
+
+        Returns:
+            The projects, archived ones as archived, and completed or cancelled ones as
+            closed.
+
+        Raises:
+            StanduplessAPIError: If the API refuses a request.
+        """
+        rows = await self._http.pages(
+            f"{self._workspace_path}/projects",
+            "projects",
+            {"include_archived": True, "limit": PAGE_LIMIT},
+        )
+        return [
+            TrackerProject(
+                project_id=string(row, "project_id"),
+                name=string(row, "name"),
+                state=_project_state(row),
+            )
+            for row in rows
+        ]
+
+    async def list_initiatives(self) -> Sequence[TrackerInitiative]:
+        """List the workspace's initiatives with the projects each holds directly.
+
+        A sub-initiative's projects belong to the sub-initiative, not to its parent, so
+        each initiative's SME sees only its own projects.
+
+        Returns:
+            The initiatives, completed ones as closed.
+
+        Raises:
+            StanduplessAPIError: If the API refuses a request.
+        """
+        rows = await self._http.pages(
+            f"{self._workspace_path}/initiatives", "initiatives", {"limit": PAGE_LIMIT}
+        )
+        return [
+            TrackerInitiative(
+                initiative_id=string(row, "initiative_id"),
+                name=string(row, "name"),
+                state=(
+                    TrackerScopeState.CLOSED
+                    if string(row, "status") in CLOSED_INITIATIVE_STATUSES
+                    else TrackerScopeState.OPEN
+                ),
+                project_ids=frozenset(strings(row, "project_ids")),
+            )
+            for row in rows
+        ]
+
+    async def _resolve_me(self) -> Actor:
+        """Ask the API who the API key acts as.
+
+        Returns:
+            The person behind a personal key, or the workspace's app actor.
+
+        Raises:
+            StanduplessAPIError: If the API refuses the request for another reason.
+        """
+        try:
+            me = await self._http.request("GET", "/api/users/me", missing="me")
+        except StanduplessAPIError as error:
+            if error.error_code != WORKSPACE_KEY_HAS_NO_USER:
+                raise
+            workspace = await self._http.request("GET", self._workspace_path, missing="workspace")
+            return Actor(
+                actor_id=f"{SERVICE_SUBJECT_PREFIX}{self._config.workspace_id}",
+                name=string(workspace, "name"),
+                kind=ActorKind.APP,
+            )
+        return Actor(actor_id=string(me, "id"), name=string(me, "display_name"))
+
+    async def _read_issue(self, key: IssueKey) -> JsonObject:
+        """Read an issue's raw representation by key.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue as the API returns it.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+        """
+        path = f"{self._workspace_path}/issues/by-key/{quote(key, safe='')}"
+        return await self._http.request("GET", path, missing=key)
+
+    async def _document_listing(self, project_id: str) -> JsonObject:
+        """Read the document listing of a project, falling back to an initiative.
+
+        Args:
+            project_id: The project or initiative id.
+
+        Returns:
+            The listing as the API returns it.
+
+        Raises:
+            KeyError: If neither a project nor an initiative has the id.
+        """
+        encoded = quote(project_id, safe="")
+        try:
+            return await self._http.request(
+                "GET", f"{self._workspace_path}/projects/{encoded}/documents", missing=project_id
+            )
+        except KeyError:
+            return await self._http.request(
+                "GET",
+                f"{self._workspace_path}/initiatives/{encoded}/documents",
+                missing=project_id,
+            )
+
+    async def issue_from_wire(self, raw: JsonObject) -> Issue:
+        """Convert the API's issue into the domain model.
+
+        Args:
+            raw: The issue as the API returns it.
+
+        Returns:
+            The issue.
+        """
+        key = string(raw, "key")
+        team_id = string(raw, "team_id")
+        assignee_id = optional_string(raw, "assignee_id")
+        parent_key = optional_string(raw, "parent_key")
+        return Issue(
+            key=IssueKey(key),
+            title=string(raw, "title"),
+            status=await self._status_of(raw),
+            body=optional_string(raw, "body") or "",
+            url=await self._issue_url(key),
+            assignee=await self._member(assignee_id) if assignee_id else None,
+            labels=await self._label_names(team_id, strings(raw, "label_ids")),
+            project_id=optional_string(raw, "project_id"),
+            parent=IssueKey(parent_key) if parent_key else None,
+        )
+
+    def comment_from_wire(self, key: IssueKey, raw: JsonObject) -> Comment:
+        """Convert the API's comment into the domain model.
+
+        Args:
+            key: The key of the issue the comment is on.
+            raw: The comment as the API returns it.
+
+        Returns:
+            The comment.
+        """
+        author = as_object(raw.get("author"), "a comment's author")
+        author_id = string(author, "user_id")
+        kind = ActorKind.APP if author_id.startswith(SERVICE_SUBJECT_PREFIX) else ActorKind.HUMAN
+        return Comment(
+            comment_id=string(raw, "comment_id"),
+            issue=key,
+            author=Actor(
+                actor_id=author_id,
+                name=optional_string(author, "display_name") or author_id,
+                kind=kind,
+            ),
+            body=string(raw, "body"),
+            created_at=timestamp(raw, "created_at"),
+            parent_id=optional_string(raw, "parent_comment_id"),
+        )
+
+    async def _status_of(self, raw: JsonObject) -> Status:
+        """Resolve an issue's status, treating the triage queue as the triage category.
+
+        Args:
+            raw: The issue as the API returns it.
+
+        Returns:
+            The issue's status.
+
+        Raises:
+            StanduplessProtocolError: If the issue's team has no such status.
+        """
+        status_id = string(raw, "status_id")
+        if status_id == TRIAGE_STATUS_ID or flag(raw, "in_triage"):
+            return Status(TRIAGE_STATUS_NAME, StatusCategory.TRIAGE)
+        team_id = string(raw, "team_id")
+        statuses = await self._team_statuses(team_id)
+        if status_id not in statuses:
+            statuses = await self._team_statuses(team_id, refresh=True)
+        if status_id not in statuses:
+            msg = f"issue {string(raw, 'key')} names a status its team does not have"
+            raise StanduplessProtocolError(msg)
+        return statuses[status_id].status
+
+    async def _default_status_id(self, team_id: str, category: StatusCategory) -> str:
+        """Pick a team's first visible status in a category.
+
+        Args:
+            team_id: The team whose workflow to use.
+            category: The category to pick from.
+
+        Returns:
+            The id of the lowest-positioned visible status in the category.
+
+        Raises:
+            ValueError: If the team has no visible status in the category.
+        """
+        candidates = [
+            entry
+            for entry in (await self._team_statuses(team_id, refresh=True)).values()
+            if entry.status.category is category and not entry.hidden
+        ]
+        if not candidates:
+            msg = f"team {team_id} has no visible {category.value} status"
+            raise ValueError(msg)
+        return min(candidates, key=lambda entry: entry.position).status_id
+
+    async def _team_statuses(
+        self, team_id: str, *, refresh: bool = False
+    ) -> dict[str, _TeamStatus]:
+        """Read a team's statuses, hidden ones included, from the cache or the API.
+
+        Args:
+            team_id: The team whose statuses to read.
+            refresh: Whether to bypass the cache.
+
+        Returns:
+            The team's statuses by id.
+        """
+        if refresh or team_id not in self._statuses:
+            body = await self._http.request(
+                "GET",
+                f"{self._workspace_path}/teams/{quote(team_id, safe='')}/statuses",
+                params={"include_hidden": True},
+                missing=team_id,
+            )
+            self._statuses[team_id] = {
+                string(row, "id"): _TeamStatus(
+                    status_id=string(row, "id"),
+                    status=Status(string(row, "name"), _category(string(row, "category"))),
+                    position=integer(row, "position"),
+                    hidden=flag(row, "hidden"),
+                )
+                for row in objects(body, "statuses")
+            }
+        return self._statuses[team_id]
+
+    async def _label_names(self, team_id: str, label_ids: tuple[str, ...]) -> tuple[str, ...]:
+        """Resolve label ids to names through the team's effective labels.
+
+        Args:
+            team_id: The team the labelled issue belongs to.
+            label_ids: The issue's label ids.
+
+        Returns:
+            The labels' names, skipping any id the team cannot see.
+        """
+        if not label_ids:
+            return ()
+        labels = self._labels.get(team_id)
+        if labels is None or any(label_id not in labels for label_id in label_ids):
+            body = await self._http.request(
+                "GET",
+                f"{self._workspace_path}/teams/{quote(team_id, safe='')}/labels",
+                params={"include_hidden": True},
+                missing=team_id,
+            )
+            labels = {string(row, "id"): string(row, "name") for row in objects(body, "labels")}
+            self._labels[team_id] = labels
+        return tuple(labels[label_id] for label_id in label_ids if label_id in labels)
+
+    async def _member(self, user_id: str) -> Actor:
+        """Resolve a workspace member to an actor.
+
+        Args:
+            user_id: The member's user id.
+
+        Returns:
+            The member, named by display name, or by id when the workspace no longer
+            lists them.
+        """
+        if self._members is None or user_id not in self._members:
+            body = await self._http.request(
+                "GET", f"{self._workspace_path}/members", missing="members"
+            )
+            self._members = {
+                string(row, "user_id"): string(row, "display_name")
+                for row in objects(body, "members")
+            }
+        return Actor(actor_id=user_id, name=self._members.get(user_id, user_id))
+
+    async def _team_ids_by_key_map(self) -> dict[str, str]:
+        """Read the workspace's teams, mapping each key prefix to its team id.
+
+        Returns:
+            Team ids by key prefix, such as "OMNI".
+        """
+        if self._team_ids_by_key is None:
+            body = await self._http.request("GET", f"{self._workspace_path}/teams", missing="teams")
+            self._team_ids_by_key = {
+                string(row, "key_prefix"): string(row, "id") for row in objects(body, "teams")
+            }
+        return self._team_ids_by_key
+
+    async def _issue_url(self, key: str) -> str:
+        """Build an issue's web URL from the workspace's slug.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue's URL in the web app.
+        """
+        if self._slug is None:
+            workspace = await self._http.request("GET", self._workspace_path, missing="workspace")
+            self._slug = string(workspace, "slug")
+        base = self._config.web_url.rstrip("/")
+        return f"{base}/w/{quote(self._slug, safe='')}/issues/{quote(key, safe='')}"
+
+
+def _project_state(row: JsonObject) -> TrackerScopeState:
+    """Classify a project as open, closed or archived.
+
+    Args:
+        row: The project as the API returns it.
+
+    Returns:
+        Archived when the project is archived, closed when its status is completed or
+        cancelled, and open otherwise.
+    """
+    if optional_string(row, "archived_at") is not None:
+        return TrackerScopeState.ARCHIVED
+    if string(row, "status") in CLOSED_PROJECT_STATUSES:
+        return TrackerScopeState.CLOSED
+    return TrackerScopeState.OPEN
+
+
+def _category(raw: str) -> StatusCategory:
+    """Parse a Standupless status category.
+
+    Args:
+        raw: The category as the API names it.
+
+    Returns:
+        The matching category.
+
+    Raises:
+        StanduplessProtocolError: If the category is unknown.
+    """
+    try:
+        return StatusCategory(raw)
+    except ValueError as error:
+        msg = f"unknown status category {raw!r}"
+        raise StanduplessProtocolError(msg) from error

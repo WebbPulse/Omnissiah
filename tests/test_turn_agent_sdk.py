@@ -1,0 +1,513 @@
+"""Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
+
+from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
+
+import pytest
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    CLIConnectionError,
+    ContextUsageResponse,
+    Message,
+    ProcessError,
+    RateLimitEvent,
+    RateLimitInfo,
+    ResultMessage,
+    SessionKey,
+    SystemMessage,
+    project_key_for_directory,
+)
+
+from omnissiah.core.manifest import Autonomy, Manifest
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    AgentId,
+    AuthMode,
+    Event,
+    RateLimit,
+    RateLimitStatus,
+    RuntimeConfig,
+    Secret,
+    SessionRef,
+    TurnOutcome,
+    Wake,
+    WakeReason,
+)
+from omnissiah.core.turn import TurnProfile, render_wake
+from omnissiah.runtime.agent_sdk import (
+    AgentSdkRuntime,
+    ToolsetFactory,
+    default_client,
+    mirrored_store,
+    sdk_environment,
+)
+from omnissiah.tools import SERVER_NAME, SmeToolset, ToolContext
+from tests.fakes import (
+    EPOCH,
+    InMemoryAuditSink,
+    InMemorySessionStore,
+    InMemoryTracker,
+    StaticCredentialProvider,
+)
+
+pytestmark = pytest.mark.anyio
+
+OMNI = AgentId("omni")
+WORKDIR = PurePosixPath("/work/omni")
+TOKEN = "oauth-token"  # noqa: S105
+PROFILE = TurnProfile(model="claude-opus-5-5", system_prompt="You are the OMNI SME.")
+CONFIG = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
+WAKE = Wake(
+    agent_id=OMNI,
+    events=(Event(event_id="e1", agent_id=OMNI, reason=WakeReason.COMMENT, occurred_at=EPOCH),),
+)
+
+
+class FakeClient:
+    """A stand-in for `ClaudeSDKClient` that replays scripted messages."""
+
+    def __init__(
+        self,
+        options: ClaudeAgentOptions,
+        messages: Sequence[Message],
+        failure: Exception | None = None,
+        fail_on: str = "",
+    ) -> None:
+        """Create the client.
+
+        Args:
+            options: The options the runtime built.
+            messages: The messages to yield for the turn.
+            failure: An SDK error to raise.
+            fail_on: The method that raises it: "connect" or "query".
+        """
+        self.options = options
+        self.messages = list(messages)
+        self.failure = failure
+        self.fail_on = fail_on
+        self.prompts: list[str] = []
+        self.connected = False
+        self.disconnected = False
+
+    def _maybe_fail(self, method: str) -> None:
+        """Raise the scripted failure if this method is the one that fails.
+
+        Args:
+            method: The method being called.
+
+        Raises:
+            Exception: The scripted failure.
+        """
+        if self.failure is not None and self.fail_on == method:
+            raise self.failure
+
+    async def connect(self) -> None:
+        """Record the connection."""
+        self._maybe_fail("connect")
+        self.connected = True
+
+    async def query(self, prompt: str) -> None:
+        """Record the prompt.
+
+        Args:
+            prompt: The message text.
+        """
+        self._maybe_fail("query")
+        self.prompts.append(prompt)
+
+    async def receive_response(self) -> AsyncIterator[Message]:
+        """Yield the scripted messages.
+
+        Yields:
+            Each message in order.
+        """
+        for message in self.messages:
+            yield message
+
+    async def get_context_usage(self) -> ContextUsageResponse:
+        """Report a context window with an autocompact threshold.
+
+        Returns:
+            The usage.
+        """
+        return {
+            "categories": [],
+            "totalTokens": 0,
+            "maxTokens": 186_000,
+            "rawMaxTokens": 1_000_000,
+            "percentage": 0.0,
+            "model": "claude-opus-5-5",
+            "isAutoCompactEnabled": True,
+            "memoryFiles": [],
+            "mcpTools": [],
+            "agents": [],
+            "gridRows": [],
+            "autoCompactThreshold": 185_000,
+        }
+
+    async def disconnect(self) -> None:
+        """Record the disconnection."""
+        self.disconnected = True
+
+
+class Harness:
+    """A runtime wired to stand-in clients, recording every client it creates."""
+
+    def __init__(  # noqa: PLR0913
+        self,
+        messages: Sequence[Message] = (),
+        *,
+        config: RuntimeConfig = CONFIG,
+        environ: dict[str, str] | None = None,
+        failure: Exception | None = None,
+        fail_on: str = "",
+        tools: ToolsetFactory | None = None,
+    ) -> None:
+        """Create the runtime.
+
+        Args:
+            messages: The messages every turn yields.
+            config: The runtime configuration.
+            environ: The inherited environment.
+            failure: An SDK error the client raises.
+            fail_on: The client method that raises it.
+            tools: Builds each turn's toolset, if any.
+        """
+        self.messages = messages
+        self.failure = failure
+        self.fail_on = fail_on
+        self.clients: list[FakeClient] = []
+        self.store = InMemorySessionStore()
+        credential = None if config.auth_mode is AuthMode.BEDROCK else Secret(TOKEN)
+        self.runtime = AgentSdkRuntime(
+            config,
+            StaticCredentialProvider(config.auth_mode, credential),
+            self.store,
+            self.profile,
+            workdir=lambda _: WORKDIR,
+            client_factory=self.client,
+            environ={} if environ is None else environ,
+            tools=tools,
+        )
+
+    async def profile(self, agent_id: AgentId) -> TurnProfile:
+        """Resolve the test profile.
+
+        Args:
+            agent_id: The agent.
+
+        Returns:
+            The profile.
+        """
+        assert agent_id == OMNI
+        return PROFILE
+
+    def client(self, options: ClaudeAgentOptions) -> FakeClient:
+        """Create and record a stand-in client.
+
+        Args:
+            options: The options the runtime built.
+
+        Returns:
+            The client.
+        """
+        client = FakeClient(options, self.messages, self.failure, self.fail_on)
+        self.clients.append(client)
+        return client
+
+
+def _result(**overrides: object) -> ResultMessage:
+    """Build a successful result message.
+
+    Args:
+        overrides: Fields to change.
+
+    Returns:
+        The message.
+    """
+    fields: dict[str, object] = {
+        "subtype": "success",
+        "duration_ms": 1,
+        "duration_api_ms": 1,
+        "is_error": False,
+        "num_turns": 1,
+        "session_id": "s1",
+        "total_cost_usd": 0.0123,
+    }
+    fields.update(overrides)
+    return ResultMessage(**fields)  # pyright: ignore[reportArgumentType]
+
+
+def _rate_limit(status: str, resets_at: int | None = 1_800_000_000) -> RateLimitEvent:
+    """Build a rate-limit event.
+
+    Args:
+        status: The SDK's limit status.
+        resets_at: When the window resets, in Unix seconds.
+
+    Returns:
+        The event.
+    """
+    info = RateLimitInfo(
+        status=status,  # pyright: ignore[reportArgumentType]
+        resets_at=resets_at,
+        rate_limit_type="five_hour",
+        utilization=0.9,
+    )
+    return RateLimitEvent(rate_limit_info=info, uuid="r1", session_id="s1")
+
+
+def _assistant_error(error: str) -> AssistantMessage:
+    """Build an assistant message that carries an API error.
+
+    Args:
+        error: The SDK's error kind.
+
+    Returns:
+        The message.
+    """
+    return AssistantMessage(content=[], model="claude-opus-5-5", error=error)  # pyright: ignore[reportArgumentType]
+
+
+async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
+    """A first turn starts a session in the SME's workdir and mirrors it eagerly."""
+    harness = Harness([SystemMessage(subtype="init", data={}), _result()])
+    result = await harness.runtime.run_turn(WAKE, None)
+    (client,) = harness.clients
+    options = client.options
+    assert options.model == PROFILE.model
+    assert options.system_prompt == PROFILE.system_prompt
+    assert options.cwd == str(WORKDIR)
+    assert options.resume is None
+    assert options.session_store is not None
+    key: SessionKey = {"project_key": "p", "session_id": "s"}
+    await options.session_store.append(key, [{"type": "user", "uuid": "u1"}])
+    assert await harness.store.load(key) == [{"type": "user", "uuid": "u1"}]
+    assert options.session_store_flush == "eager"
+    assert options.setting_sources == []
+    assert options.betas == []
+    assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
+    assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert client.prompts == [render_wake(WAKE)]
+    assert client.connected
+    assert client.disconnected
+    project_key = project_key_for_directory(str(WORKDIR))
+    assert harness.runtime.project_key(OMNI) == project_key
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.session == SessionRef(OMNI, project_key, "s1")
+    assert result.cost_micro_usd == 12_300
+    assert result.rate_limit is None
+    assert result.notes == ()
+
+
+async def test_turn_without_a_toolset_factory_serves_no_tools() -> None:
+    """Without a toolset factory, a turn gets no MCP servers and no pre-approved tools."""
+    harness = Harness([_result()])
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    assert options.mcp_servers == {}
+    assert options.allowed_tools == []
+
+
+async def test_turn_serves_a_fresh_toolset_for_its_sme() -> None:
+    """Each turn builds its SME's toolset and serves it in process, pre-approved."""
+    built: list[SmeToolset] = []
+
+    async def toolset(agent_id: AgentId) -> SmeToolset:
+        """Build an observe-level toolset and remember it.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The toolset.
+        """
+        context = ToolContext(
+            agent_id=agent_id,
+            autonomy=Autonomy.OBSERVE,
+            tracker=InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP)),
+            manifest=Manifest(version=1, scopes=()),
+        )
+        built.append(SmeToolset(context, InMemoryAuditSink()))
+        return built[-1]
+
+    harness = Harness([_result()], tools=toolset)
+    await harness.runtime.run_turn(WAKE, None)
+    await harness.runtime.run_turn(WAKE, None)
+    first, second = built
+    assert first is not second
+    options = harness.clients[0].options
+    assert isinstance(options.mcp_servers, dict)
+    server = options.mcp_servers[SERVER_NAME]
+    assert server.get("type") == "sdk"
+    assert server.get("name") == SERVER_NAME
+    assert options.allowed_tools == first.allowed_tools
+    assert "mcp__omnissiah__wake_me_in" in options.allowed_tools
+
+
+async def test_resume_passes_the_session_id() -> None:
+    """A turn with a session resumes it by ID, with the environment set again."""
+    harness = Harness([_result(total_cost_usd=None)])
+    previous = SessionRef(OMNI, "key", "s0")
+    result = await harness.runtime.run_turn(WAKE, previous)
+    options = harness.clients[0].options
+    assert options.resume == "s0"
+    assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
+    assert result.cost_micro_usd == 0
+
+
+async def test_rejected_limit_parks_until_reset() -> None:
+    """A rejected usage limit is a rate-limited result carrying the reset time."""
+    harness = Harness([_rate_limit("rejected"), _result(is_error=True, subtype="error")])
+    result = await harness.runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.RATE_LIMITED
+    assert result.rate_limit == RateLimit(
+        status=RateLimitStatus.REJECTED,
+        window="five_hour",
+        resets_at=datetime.fromtimestamp(1_800_000_000, UTC),
+        utilization=0.9,
+    )
+
+
+async def test_warning_limit_still_completes() -> None:
+    """A warning does not fail the turn but is reported so workers stop taking new ones."""
+    harness = Harness([_rate_limit("allowed_warning", None), _result()])
+    result = await harness.runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.rate_limit is not None
+    assert result.rate_limit.status is RateLimitStatus.ALLOWED_WARNING
+    assert not result.rate_limit.accepts_new_work
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [_assistant_error("rate_limit"), _result(is_error=True)],
+        [_rate_limit("allowed_warning"), _result(is_error=True, api_error_status=429)],
+    ],
+)
+async def test_rate_limit_error_without_rejection_still_parks(messages: list[Message]) -> None:
+    """A rate-limit error with no rejected event still yields a rejected limit to park on."""
+    result = await Harness(messages).runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.RATE_LIMITED
+    assert result.rate_limit == RateLimit(status=RateLimitStatus.REJECTED)
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [_assistant_error("authentication_failed"), _result(is_error=True)],
+        [_assistant_error("billing_error"), _result(is_error=True)],
+        [_result(is_error=True, api_error_status=401)],
+    ],
+)
+async def test_auth_failure_is_reported(messages: list[Message]) -> None:
+    """A refused credential or account is an auth failure, which needs a human."""
+    result = await Harness(messages).runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.AUTH_FAILED
+
+
+async def test_error_result_fails_with_notes() -> None:
+    """An error result fails the turn, keeps its session and explains why."""
+    harness = Harness(
+        [
+            _assistant_error("server_error"),
+            _result(is_error=True, subtype="error_max_turns", errors=["too many turns"]),
+        ]
+    )
+    result = await harness.runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.FAILED
+    assert result.session is not None
+    assert result.notes == (
+        "assistant error: server_error",
+        "result: error_max_turns",
+        "too many turns",
+    )
+
+
+async def test_turn_without_result_fails_without_a_session() -> None:
+    """A stream that ends before a result fails, and leaves the session pointer alone."""
+    result = await Harness([]).runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.FAILED
+    assert result.session is None
+
+
+async def test_connect_failure_is_reported() -> None:
+    """An SDK error while starting the CLI fails the turn instead of raising."""
+    harness = Harness(failure=CLIConnectionError("no cli"), fail_on="connect")
+    result = await harness.runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.FAILED
+    assert result.notes == ("sdk error: CLIConnectionError",)
+    assert not harness.clients[0].disconnected
+
+
+async def test_query_failure_disconnects() -> None:
+    """An SDK error mid-turn still stops the CLI, and its message is not echoed."""
+    harness = Harness(failure=ProcessError("boom", stderr=TOKEN), fail_on="query")
+    result = await harness.runtime.run_turn(WAKE, None)
+    assert result.outcome is TurnOutcome.FAILED
+    assert result.notes == ("sdk error: ProcessError",)
+    assert harness.clients[0].disconnected
+
+
+async def test_preflight_reads_the_applied_threshold() -> None:
+    """Preflight reports the autocompact threshold the CLI applies, and stops the CLI."""
+    harness = Harness()
+    status = await harness.runtime.preflight()
+    assert status.auth_mode is AuthMode.SUBSCRIPTION
+    assert status.autocompact_threshold_tokens == 185_000
+    (client,) = harness.clients
+    assert client.options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert client.options.setting_sources == []
+    assert client.disconnected
+
+
+def test_environment_blanks_inherited_conflicting_auth() -> None:
+    """Inherited auth variables the mode does not use are blanked, since the SDK merges."""
+    config = RuntimeConfig(
+        model="claude-opus-5-5", auth_mode=AuthMode.BEDROCK, aws_region="us-east-1"
+    )
+    env = sdk_environment(config.sdk_env(None), {"ANTHROPIC_API_KEY": "leaked", "PATH": "/usr/bin"})
+    assert env["ANTHROPIC_API_KEY"] == ""
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert env["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert env["AWS_REGION"] == "us-east-1"
+    assert env["PATH"] == "/usr/bin"
+
+
+async def test_bedrock_runtime_uses_the_aws_chain() -> None:
+    """A Bedrock runtime passes no credential and turns Bedrock on."""
+    config = RuntimeConfig(
+        model="claude-opus-5-5", auth_mode=AuthMode.BEDROCK, aws_region="us-east-1"
+    )
+    harness = Harness([_result()], config=config, environ={"CLAUDE_CODE_OAUTH_TOKEN": "stale"})
+    await harness.runtime.run_turn(WAKE, None)
+    env = harness.clients[0].options.env
+    assert env["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+
+async def test_mirrored_store_delegates_to_the_core_store() -> None:
+    """The SDK-facing store reads and writes the core store."""
+    store = InMemorySessionStore()
+    mirrored = mirrored_store(store)
+    key: SessionKey = {"project_key": "p", "session_id": "s"}
+    sub: SessionKey = {"project_key": "p", "session_id": "s", "subpath": "subagents/a"}
+    await mirrored.append(key, [{"type": "user", "uuid": "u1"}])
+    await mirrored.append(sub, [{"type": "user", "uuid": "u2"}])
+    assert await mirrored.load(key) == [{"type": "user", "uuid": "u1"}]
+    assert [entry["session_id"] for entry in await mirrored.list_sessions("p")] == ["s"]
+    assert await mirrored.list_subkeys({"project_key": "p", "session_id": "s"}) == ["subagents/a"]
+    await mirrored.delete(key)
+    assert await mirrored.load(key) is None
+
+
+def test_default_client_is_the_sdk_client() -> None:
+    """The default factory builds a real, unconnected SDK client."""
+    options = ClaudeAgentOptions(model="claude-opus-5-5")
+    assert isinstance(default_client(options), ClaudeSDKClient)

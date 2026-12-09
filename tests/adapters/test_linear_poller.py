@@ -1,0 +1,574 @@
+"""Tests for the Linear poller against an in-memory Linear GraphQL server served by respx."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+import respx
+
+from omnissiah.adapters.linear import (
+    LINEAR_API_URL,
+    LINEAR_SOURCE,
+    LinearClient,
+    LinearCursorError,
+    LinearEventSource,
+    LinearPrompted,
+    LinearSessionCreated,
+    linear_poll_loop,
+    normalize,
+)
+from omnissiah.adapters.linear.parse import as_object, field_object, field_str
+from omnissiah.adapters.polling import CursorFile, PollLoop, PollTiming
+from omnissiah.core.events import event_key
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    AgentId,
+    Issue,
+    IssueKey,
+    Scope,
+    Secret,
+    Status,
+    StatusCategory,
+    WakeReason,
+)
+from omnissiah.core.scheduling import coalesce
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+    from pathlib import Path
+
+    from omnissiah.core.interfaces import EventSource
+    from omnissiah.core.models import Event
+
+pytestmark = pytest.mark.anyio
+
+TOKEN = "lin_oauth_test_token_value"  # noqa: S105
+APP_ID = "app-user-1"
+OTHER_APP_ID = "app-user-2"
+PAGE = 2
+NOW = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+ENG = AgentId("sme-eng")
+OPS = AgentId("sme-ops")
+SCOPES: Mapping[AgentId, Scope] = {
+    ENG: Scope(team_keys=frozenset({"ENG"})),
+    OPS: Scope(labels=frozenset({"ops"})),
+}
+HUMAN = {"id": "user-1", "displayName": "Ada", "app": False}
+
+type Json = dict[str, object]
+
+
+def _iso(at: datetime) -> str:
+    """Format a time the way Linear does."""
+    return at.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _issue_node(key: str, labels: Sequence[str] = ()) -> Json:
+    """Build a Linear issue node."""
+    return {
+        "id": f"uuid-{key}",
+        "identifier": key,
+        "title": f"Title of {key}",
+        "description": None,
+        "url": f"https://linear.app/acme/issue/{key}",
+        "state": {"name": "Todo", "type": "unstarted"},
+        "assignee": None,
+        "delegate": None,
+        "labels": {"nodes": [{"name": label} for label in labels]},
+        "project": None,
+        "parent": None,
+    }
+
+
+def _page(nodes: list[Json], after: object) -> Json:
+    """Slice a connection page of `PAGE` nodes after an index cursor."""
+    start = int(after) if isinstance(after, str) else 0
+    end = start + PAGE
+    return {
+        "nodes": nodes[start:end],
+        "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)},
+    }
+
+
+def _time(node: Mapping[str, object], key: str) -> datetime:
+    """Parse a node's timestamp field."""
+    return datetime.fromisoformat(field_str(node, key))
+
+
+@dataclass
+class FakeLinear:
+    """An in-memory Linear workspace that answers the poller's GraphQL operations."""
+
+    sessions: list[Json] = field(default_factory=list[Json])
+    activities: list[Json] = field(default_factory=list[Json])
+    operations: list[str] = field(default_factory=list[str])
+    variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
+    queued: list[httpx.Response] = field(default_factory=list[httpx.Response])
+
+    def add_session(  # noqa: PLR0913
+        self,
+        session_id: str,
+        key: str,
+        created_at: datetime,
+        *,
+        updated_at: datetime | None = None,
+        labels: Sequence[str] = (),
+        app_id: str = APP_ID,
+        creator: Json | None = None,
+        comment_id: str | None = None,
+    ) -> Json:
+        """Store an agent session."""
+        session: Json = {
+            "id": session_id,
+            "createdAt": _iso(created_at),
+            "updatedAt": _iso(updated_at or created_at),
+            "appUser": {"id": app_id},
+            "creator": HUMAN if creator is None else creator,
+            "comment": None if comment_id is None else {"id": comment_id},
+            "issue": _issue_node(key, labels),
+        }
+        self.sessions.append(session)
+        return session
+
+    def add_prompt(self, activity_id: str, session: Json, created_at: datetime, body: str) -> None:
+        """Store a prompt activity in a session."""
+        self.activities.append(
+            {
+                "id": activity_id,
+                "createdAt": _iso(created_at),
+                "user": HUMAN,
+                "content": {"body": body},
+                "agentSession": session,
+            }
+        )
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """Answer one GraphQL request."""
+        if self.queued:
+            return self.queued.pop(0)
+        payload = as_object(json.loads(request.content), "payload")
+        operation = field_str(payload, "operationName")
+        variables = field_object(payload, "variables")
+        self.operations.append(operation)
+        self.variables.append(variables)
+        if operation == "Viewer":
+            viewer = {"id": APP_ID, "displayName": "Omnissiah", "app": True}
+            return httpx.Response(200, json={"data": {"viewer": viewer}})
+        if operation == "UpdatedAgentSessions":
+            ordered = sorted(self.sessions, key=lambda s: _time(s, "updatedAt"), reverse=True)
+            page = _page(ordered, variables.get("after"))
+            return httpx.Response(200, json={"data": {"agentSessions": page}})
+        assert operation == "PromptActivities"
+        since = datetime.fromisoformat(field_str(variables, "since"))
+        matching = [a for a in self.activities if _time(a, "createdAt") >= since]
+        page = _page(matching, variables.get("after"))
+        return httpx.Response(200, json={"data": {"agentActivities": page}})
+
+    def count(self, operation: str) -> int:
+        """Count the requests made for an operation."""
+        return self.operations.count(operation)
+
+
+@dataclass
+class ManualClock:
+    """A clock that moves only when told to."""
+
+    now: datetime
+
+    def __call__(self) -> datetime:
+        """Return the current time."""
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        """Move the clock forward."""
+        self.now += delta
+
+
+@pytest.fixture
+def linear() -> Iterator[FakeLinear]:
+    """Serve a fake Linear workspace at the GraphQL endpoint."""
+    fake = FakeLinear()
+    with respx.mock(assert_all_called=False) as router:
+        router.post(LINEAR_API_URL).mock(side_effect=fake.handle)
+        yield fake
+
+
+@pytest.fixture
+def clock() -> ManualClock:
+    """A clock fixed at `NOW`."""
+    return ManualClock(NOW)
+
+
+@pytest.fixture
+def client() -> LinearClient:
+    """A client that gives up on the first rate limit instead of sleeping."""
+    return LinearClient(Secret(TOKEN), http=httpx.AsyncClient(), max_retries=0)
+
+
+@pytest.fixture
+def source(client: LinearClient, clock: ManualClock) -> LinearEventSource:
+    """A poller over the fake workspace with the default hour of lookback."""
+    return LinearEventSource(client, SCOPES, clock=clock)
+
+
+def _issue(key: str) -> Issue:
+    """Build the issue `_issue_node` describes."""
+    return Issue(
+        key=IssueKey(key),
+        title=f"Title of {key}",
+        status=Status("Todo", StatusCategory.UNSTARTED),
+        url=f"https://linear.app/acme/issue/{key}",
+    )
+
+
+def test_poller_satisfies_the_event_source_protocol(source: LinearEventSource) -> None:
+    """The poller type-checks as an `EventSource`."""
+    as_source: EventSource = source
+    assert as_source is source
+
+
+async def test_delegated_session_becomes_a_delegation_event(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A session started without a comment wakes the issue's agent as a delegation."""
+    created = NOW - timedelta(minutes=5)
+    linear.add_session("session-1", "ENG-1", created)
+
+    page = await source.poll(None)
+
+    assert len(page.events) == 1
+    event = page.events[0]
+    assert event.event_id == event_key(WakeReason.DELEGATION, LINEAR_SOURCE, "session-1")
+    assert event.agent_id == ENG
+    assert event.reason is WakeReason.DELEGATION
+    assert event.occurred_at == created
+    assert event.issue == IssueKey("ENG-1")
+    assert event.agent_session_id == "session-1"
+    assert event.subject == "Title of ENG-1"
+    assert event.actor == Actor("user-1", "Ada", ActorKind.HUMAN)
+    assert event.source == LINEAR_SOURCE
+
+
+async def test_mention_session_is_keyed_by_its_comment(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A session started by an @mention is a mention in the comment key family."""
+    linear.add_session("session-1", "ENG-1", NOW - timedelta(minutes=1), comment_id="comment-9")
+
+    page = await source.poll(None)
+
+    assert [e.reason for e in page.events] == [WakeReason.MENTION]
+    assert page.events[0].event_id == event_key(WakeReason.COMMENT, LINEAR_SOURCE, "comment-9")
+
+
+async def test_prompt_becomes_a_comment_keyed_by_the_activity(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A follow-up prompt wakes the agent with its first line as the subject."""
+    session = linear.add_session("session-1", "ENG-1", NOW - timedelta(days=2))
+    linear.add_prompt("activity-1", session, NOW - timedelta(minutes=2), "Rebase it\nplease")
+
+    page = await source.poll(None)
+
+    assert len(page.events) == 1
+    event = page.events[0]
+    assert event.reason is WakeReason.COMMENT
+    assert event.event_id == event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-1")
+    assert event.subject == "Rebase it"
+    assert event.agent_session_id == "session-1"
+
+
+async def test_events_route_to_every_matching_scope_and_drop_the_rest(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """Each agent whose scope holds the issue gets an event; other apps and scopes get none."""
+    at = NOW - timedelta(minutes=1)
+    linear.add_session("both", "ENG-1", at, labels=("ops",))
+    linear.add_session("nobody", "WEB-1", at)
+    linear.add_session("other-app", "ENG-2", at, app_id=OTHER_APP_ID)
+    linear.add_session("own", "ENG-3", at, creator={"id": APP_ID, "displayName": "O", "app": True})
+
+    page = await source.poll(None)
+
+    assert sorted((e.agent_id, e.agent_session_id) for e in page.events) == [
+        (ENG, "both"),
+        (OPS, "both"),
+    ]
+
+
+async def test_events_are_returned_oldest_first(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """Sessions and prompts are merged into one stream ordered by when they happened."""
+    session = linear.add_session("session-1", "ENG-1", NOW - timedelta(minutes=30))
+    linear.add_prompt("activity-1", session, NOW - timedelta(minutes=10), "go")
+    linear.add_session("session-2", "ENG-2", NOW - timedelta(minutes=20))
+
+    page = await source.poll(None)
+
+    assert [e.occurred_at for e in page.events] == sorted(e.occurred_at for e in page.events)
+    assert [e.reason for e in page.events] == [
+        WakeReason.DELEGATION,
+        WakeReason.DELEGATION,
+        WakeReason.COMMENT,
+    ]
+
+
+async def test_first_poll_starts_one_lookback_ago(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A poll without a cursor ignores history older than the lookback."""
+    linear.add_session("old", "ENG-1", NOW - timedelta(hours=3))
+
+    page = await source.poll(None)
+
+    assert page.events == ()
+    assert linear.variables[-1]["since"] == (NOW - timedelta(hours=1)).isoformat()
+
+
+async def test_repolling_with_the_cursor_returns_nothing_twice(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """The cursor skips what was returned, even entities created at the same instant."""
+    at = NOW - timedelta(minutes=1)
+    session = linear.add_session("session-1", "ENG-1", at)
+    linear.add_prompt("activity-1", session, at, "first")
+    first = await source.poll(None)
+
+    clock.advance(timedelta(minutes=1))
+    again = await source.poll(first.cursor)
+    linear.add_session("session-2", "ENG-2", at)
+    linear.add_prompt("activity-2", session, at, "second")
+    later = await source.poll(again.cursor)
+
+    assert len(first.events) == 2
+    assert again.events == ()
+    assert sorted(e.event_id for e in later.events) == sorted(
+        [
+            event_key(WakeReason.DELEGATION, LINEAR_SOURCE, "session-2"),
+            event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-2"),
+        ]
+    )
+
+
+async def test_session_paging_stops_at_the_cursor(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """Sessions last updated before the cursor are never paged through."""
+    for number in range(6):
+        linear.add_session(f"old-{number}", "ENG-1", NOW - timedelta(days=3, minutes=number))
+    linear.add_session("new", "ENG-2", NOW - timedelta(minutes=1))
+
+    page = await source.poll(None)
+
+    assert [e.agent_session_id for e in page.events] == ["new"]
+    assert linear.count("UpdatedAgentSessions") == 1
+
+
+async def test_updated_session_created_before_the_cursor_is_not_replayed(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """A session that only changed since the cursor does not count as new."""
+    linear.add_session(
+        "session-1", "ENG-1", NOW - timedelta(days=1), updated_at=NOW - timedelta(minutes=1)
+    )
+
+    page = await source.poll(None)
+
+    assert page.events == ()
+
+
+async def test_viewer_is_fetched_once(linear: FakeLinear, source: LinearEventSource) -> None:
+    """A steady-state poll costs two requests: one per stream."""
+    first = await source.poll(None)
+    await source.poll(first.cursor)
+
+    assert linear.count("Viewer") == 1
+    assert len(linear.operations) == 5
+
+
+async def test_webhook_and_poll_of_the_same_change_coalesce_to_one_event(
+    linear: FakeLinear, source: LinearEventSource
+) -> None:
+    """Normalizing a webhook-shaped change yields the poller's keys, so switching dedups."""
+    created = NOW - timedelta(minutes=1)
+    session = linear.add_session("session-1", "ENG-1", created)
+    linear.add_prompt("activity-1", session, created, "hi")
+    polled = (await source.poll(None)).events
+    human = Actor("user-1", "Ada", ActorKind.HUMAN)
+    hook_session = LinearSessionCreated("session-1", APP_ID, created, _issue("ENG-1"), human, None)
+    hooked = [
+        *normalize(hook_session, SCOPES),
+        *normalize(LinearPrompted("activity-1", hook_session, created, human, "hi"), SCOPES),
+    ]
+
+    wakes = coalesce([*polled, *hooked])
+
+    assert {e.event_id for e in hooked} == {e.event_id for e in polled}
+    assert len(wakes) == 1
+    assert len(wakes[0].events) == 2
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "not json",
+        "[]",
+        '{"v": 2}',
+        '{"v": 1, "sessions": {"at": "x", "ids": []}, "prompts": {"at": "x", "ids": []}}',
+        '{"v": 1, "sessions": {"at": "2026-01-01T00:00:00+00:00", "ids": [1]}}',
+    ],
+)
+async def test_poll_rejects_a_foreign_cursor(source: LinearEventSource, cursor: str) -> None:
+    """A cursor this poller did not produce is refused."""
+    with pytest.raises(LinearCursorError):
+        await source.poll(cursor)
+
+
+def test_cursor_file_round_trips(tmp_path: Path) -> None:
+    """A saved cursor loads back, and saving None forgets it."""
+    store = CursorFile(tmp_path / "state" / "linear.cursor")
+    assert store.load() is None
+
+    store.save("abc")
+    loaded = store.load()
+    store.save(None)
+
+    assert loaded == "abc"
+    assert store.load() is None
+
+
+@dataclass
+class Recorder:
+    """Collects what a poll loop delivers, optionally failing."""
+
+    delivered: list[Event] = field(default_factory=list["Event"])
+    fail: bool = False
+
+    async def __call__(self, events: Sequence[Event]) -> None:
+        """Record delivered events, or fail if told to."""
+        if self.fail:
+            msg = "queue down"
+            raise RuntimeError(msg)
+        self.delivered.extend(events)
+
+
+async def wait_after(loop: PollLoop) -> float:
+    """Poll once and give the seconds the loop chose to wait before the next poll.
+
+    Args:
+        loop: The loop.
+
+    Returns:
+        The wait, in seconds.
+    """
+    await loop.poll_once()
+    return loop.interval.total_seconds()
+
+
+async def test_loop_delivers_then_saves_the_cursor(
+    linear: FakeLinear, source: LinearEventSource, tmp_path: Path
+) -> None:
+    """A successful poll delivers its events and then persists the cursor."""
+    linear.add_session("session-1", "ENG-1", NOW - timedelta(minutes=1))
+    store = CursorFile(tmp_path / "linear.cursor")
+    recorder = Recorder()
+    loop = linear_poll_loop(source, store, recorder, interval=30)
+
+    delay = await wait_after(loop)
+    second = await wait_after(loop)
+
+    assert delay == 30
+    assert second == 30
+    assert [e.agent_session_id for e in recorder.delivered] == ["session-1"]
+    assert store.load() is not None
+
+
+async def test_loop_keeps_the_cursor_when_delivery_fails(
+    linear: FakeLinear, source: LinearEventSource, tmp_path: Path
+) -> None:
+    """Events that were not delivered are polled again rather than lost."""
+    linear.add_session("session-1", "ENG-1", NOW - timedelta(minutes=1))
+    store = CursorFile(tmp_path / "linear.cursor")
+    recorder = Recorder(fail=True)
+    loop = linear_poll_loop(source, store, recorder)
+
+    with pytest.raises(RuntimeError):
+        await loop.poll_once()
+    recorder.fail = False
+    await loop.poll_once()
+
+    assert store.load() is not None
+    assert len(recorder.delivered) == 1
+
+
+async def test_loop_backs_off_on_errors_and_honors_retry_after(
+    linear: FakeLinear, source: LinearEventSource, tmp_path: Path
+) -> None:
+    """Failures double the wait, a rate limit waits at least Retry-After, success resets."""
+    limited = httpx.Response(429, headers={"Retry-After": "45"}, json={"errors": []})
+    linear.queued = [
+        httpx.Response(500, json={"errors": [{"message": "boom"}]}),
+        httpx.Response(500, json={"errors": [{"message": "boom"}]}),
+        limited,
+        httpx.Response(200, json={"errors": [{"message": "boom"}]}),
+    ]
+    loop = linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=20)
+
+    delays = [await wait_after(loop) for _ in range(5)]
+
+    assert delays == [20, 40, 80, 160, 20]
+
+
+async def test_loop_waits_a_full_minute_for_a_long_retry_after(
+    linear: FakeLinear, source: LinearEventSource, tmp_path: Path
+) -> None:
+    """A Retry-After longer than the backoff is honored."""
+    linear.queued = [httpx.Response(429, headers={"Retry-After": "55"}, json={"errors": []})]
+    loop = linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=10)
+
+    assert await wait_after(loop) == 55
+
+
+async def test_loop_run_sleeps_between_polls(
+    linear: FakeLinear, source: LinearEventSource, tmp_path: Path
+) -> None:
+    """`run` polls, then sleeps for the delay `poll_once` chose."""
+    slept: list[float] = []
+
+    class StopLoopError(Exception):
+        """Ends the loop under test."""
+
+    async def sleep(seconds: float) -> None:
+        """Record a sleep and stop after the second."""
+        slept.append(seconds)
+        if len(slept) == 2:
+            raise StopLoopError
+
+    loop = linear_poll_loop(
+        source,
+        CursorFile(tmp_path / "c"),
+        Recorder(),
+        interval=15,
+        timing=PollTiming(sleep=sleep),
+    )
+
+    with pytest.raises(StopLoopError):
+        await loop.run()
+
+    assert slept == [15, 15]
+    assert linear.count("UpdatedAgentSessions") == 2
+
+
+def test_loop_refuses_an_interval_that_would_exhaust_the_rate_limit(
+    source: LinearEventSource, tmp_path: Path
+) -> None:
+    """Polling faster than every ten seconds is refused."""
+    with pytest.raises(ValueError, match="at least 10s"):
+        linear_poll_loop(source, CursorFile(tmp_path / "c"), Recorder(), interval=5)

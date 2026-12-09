@@ -1,0 +1,609 @@
+"""The local-mode supervisor: pollers, the lock queue and SME turns in one process.
+
+The supervisor is the long-running heart of local mode. It runs every poller on its own
+interval, claims wakes from the `LockQueue` one per-SME lease at a time, and runs each
+claimed wake through `run_sme_turn` on the runtime it was given, which in local mode is
+the Agent SDK on the user's Claude login. It refuses a runtime that authenticates
+through Bedrock, so local mode never depends on a cloud account.
+
+At most `SupervisorConfig.max_concurrent_turns` turns run at once, across all SMEs. The
+queue already guarantees that one SME never runs twice at once. Each turn's lease is
+renewed while the turn runs, and a turn whose lease is lost is abandoned, since another
+holder may now own the SME's session.
+
+A turn's outcome decides what happens to its lease:
+
+- Completed: the lease is completed. If the account's usage limit warned during the
+  turn, no new turns start until the limit resets. If the supervisor was given an
+  `OpenWork` check and the SME still has open work, a default re-wake is scheduled.
+- Rate limited: the wake is released to retry once the limit resets, and no new turns
+  start until then, because the limit belongs to the whole account.
+- Auth failed: the wake is released, and no new turns start for `auth_retry`.
+- Failed, or the turn loop raised: the wake is released to retry after `failure_retry`,
+  doubling with each failure in a row up to `max_failure_retry`. After
+  `max_failed_attempts` failures in a row the wake is abandoned: its lease is completed
+  and the abandonment logged as an error, so a wake that always fails stops spending
+  the account's usage. The count is per SME, kept in memory, and resets when one of
+  its turns completes.
+- The SME is paused or retired: the wake is released to retry after `unavailable_retry`.
+
+`stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
+new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
+after that is cancelled and its wake released, so it runs again on the next start. The
+runtime mirrors each transcript into the `SessionStore` entry by entry as the turn runs,
+so a cancelled turn's session is already saved and the next turn resumes it.
+
+Time comes from an injected clock and sleep, so tests drive the supervisor on virtual
+time without sleeping for real.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import socket
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Protocol
+
+from omnissiah.core import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RATE_LIMIT_BACKOFF,
+    DEFAULT_RETRY_MAX_DELAY,
+    AuthMode,
+    LeaseLostError,
+    RetryPolicy,
+    TurnOutcome,
+    default_rewake,
+    schedule_rewake,
+)
+from omnissiah.core.turn import SmeUnavailableError, run_sme_turn
+from omnissiah.observability import log_context
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+
+    from omnissiah.core import (
+        AgentId,
+        Lease,
+        LockQueue,
+        OpenWork,
+        RateLimit,
+        Runtime,
+        SessionStore,
+        TurnResult,
+    )
+    from omnissiah.core.interfaces import RegistryStore
+    from omnissiah.core.turn import ProjectKeyResolver
+
+logger = logging.getLogger(__name__)
+
+SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+type Sleep = Callable[[timedelta], Awaitable[None]]
+type Clock = Callable[[], datetime]
+
+
+class Poller(Protocol):
+    """Anything the supervisor polls on an interval, such as a tracker or forge poller.
+
+    A poller turns upstream changes into wakes on the lock queue. The supervisor calls
+    `poll_once`, waits `interval`, and repeats until it stops. A poll that raises is
+    logged and retried on the next interval.
+    """
+
+    @property
+    def interval(self) -> timedelta:
+        """How long to wait after one poll before the next."""
+        ...
+
+    async def poll_once(self) -> None:
+        """Poll upstream once and enqueue any wakes it finds."""
+        ...
+
+
+class CloudRuntimeError(Exception):
+    """The runtime authenticates through a cloud provider, which local mode refuses."""
+
+
+async def system_sleep(delay: timedelta) -> None:
+    """Sleep on the event loop's clock.
+
+    Args:
+        delay: How long to sleep. A negative delay returns at once.
+    """
+    await asyncio.sleep(max(delay.total_seconds(), 0.0))
+
+
+def system_clock() -> datetime:
+    """Read the system clock.
+
+    Returns:
+        The current time in UTC.
+    """
+    return datetime.now(UTC)
+
+
+def default_holder() -> str:
+    """Name this process as a lease holder.
+
+    Returns:
+        The host name and process ID, such as "laptop:4242".
+    """
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+@dataclass(frozen=True, slots=True)
+class SupervisorConfig:
+    """How the supervisor schedules turns.
+
+    Attributes:
+        max_concurrent_turns: The most SME turns that run at once, across all SMEs.
+        lease_ttl: How long each lease lasts unless renewed.
+        renew_interval: How often a running turn's lease is renewed. Must be shorter than
+            `lease_ttl`.
+        idle_interval: How long to wait before claiming again when nothing is claimable.
+        shutdown_grace: How long in-flight turns may run after a stop is requested.
+        failure_retry: How long a failed turn's wake waits before its second attempt.
+        max_failure_retry: The longest a failed turn's wake waits as the backoff doubles.
+        max_failed_attempts: How many attempts in a row may fail before the wake is
+            abandoned, counting the first.
+        unavailable_retry: How long a paused or retired SME's wake waits before retrying.
+        auth_retry: How long claims pause after the runtime fails to authenticate.
+        rate_limit_jitter: Added to every usage-limit reset time before claims resume.
+        holder: The name this process claims leases under.
+    """
+
+    max_concurrent_turns: int = 2
+    lease_ttl: timedelta = timedelta(minutes=10)
+    renew_interval: timedelta = timedelta(minutes=3)
+    idle_interval: timedelta = timedelta(seconds=5)
+    shutdown_grace: timedelta = timedelta(minutes=2)
+    failure_retry: timedelta = timedelta(minutes=5)
+    max_failure_retry: timedelta = DEFAULT_RETRY_MAX_DELAY
+    max_failed_attempts: int = DEFAULT_MAX_ATTEMPTS
+    unavailable_retry: timedelta = timedelta(minutes=15)
+    auth_retry: timedelta = timedelta(minutes=15)
+    rate_limit_jitter: timedelta = timedelta(seconds=30)
+    holder: str = field(default_factory=default_holder)
+
+    def __post_init__(self) -> None:
+        """Validate the configuration.
+
+        Raises:
+            ValueError: If the concurrency limit or attempt cap is below one, a duration
+                is not positive, the failure backoff's ceiling is below its start, or
+                leases would expire before they are renewed.
+        """
+        if self.max_concurrent_turns < 1:
+            msg = "max_concurrent_turns must be at least 1"
+            raise ValueError(msg)
+        if self.max_failed_attempts < 1:
+            msg = "max_failed_attempts must be at least 1"
+            raise ValueError(msg)
+        durations = {
+            "lease_ttl": self.lease_ttl,
+            "renew_interval": self.renew_interval,
+            "idle_interval": self.idle_interval,
+            "shutdown_grace": self.shutdown_grace,
+            "failure_retry": self.failure_retry,
+            "unavailable_retry": self.unavailable_retry,
+            "auth_retry": self.auth_retry,
+        }
+        for name, duration in durations.items():
+            if duration <= timedelta(0):
+                msg = f"{name} must be positive"
+                raise ValueError(msg)
+        if self.rate_limit_jitter < timedelta(0):
+            msg = "rate_limit_jitter must not be negative"
+            raise ValueError(msg)
+        if self.renew_interval >= self.lease_ttl:
+            msg = "renew_interval must be shorter than lease_ttl"
+            raise ValueError(msg)
+        if self.max_failure_retry < self.failure_retry:
+            msg = "max_failure_retry must not be shorter than failure_retry"
+            raise ValueError(msg)
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        """The backoff and attempt cap for wakes whose turns fail."""
+        return RetryPolicy(
+            max_attempts=self.max_failed_attempts,
+            base_delay=self.failure_retry,
+            max_delay=self.max_failure_retry,
+        )
+
+
+@dataclass(slots=True)
+class _Held:
+    """A lease the supervisor holds for one running turn.
+
+    Attributes:
+        lease: The latest renewal of the lease.
+        lost: Whether the lease expired or was reclaimed while the turn ran.
+    """
+
+    lease: Lease
+    lost: bool = False
+
+
+async def _first(*awaitables: Awaitable[object]) -> None:
+    """Wait until any one of several awaitables finishes, then cancel the rest.
+
+    Args:
+        *awaitables: The awaitables to race.
+    """
+    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class Supervisor:
+    """Runs pollers and SME turns from the lock queue until stopped."""
+
+    def __init__(  # noqa: PLR0913
+        self,
+        *,
+        queue: LockQueue,
+        registry: RegistryStore,
+        sessions: SessionStore,
+        runtime: Runtime,
+        project_key: ProjectKeyResolver,
+        pollers: Sequence[Poller] = (),
+        config: SupervisorConfig | None = None,
+        open_work: OpenWork | None = None,
+        clock: Clock = system_clock,
+        sleep: Sleep = system_sleep,
+    ) -> None:
+        """Create the supervisor.
+
+        Args:
+            queue: The queue of pending wakes, such as `SqliteLockQueue`.
+            registry: The SME registry.
+            sessions: The store the runtime persists transcripts into.
+            runtime: The runtime that runs each turn, such as `AgentSdkRuntime`.
+            project_key: Maps an agent to the store scope its sessions live under.
+            pollers: The pollers to run.
+            config: The scheduling configuration. Defaults to `SupervisorConfig()`.
+            open_work: Reports whether an SME still has open work after a completed
+                turn, which earns it a default re-wake. None schedules no default
+                re-wakes.
+            clock: Returns the current, timezone-aware time.
+            sleep: Waits for a duration. Tests pass a virtual-time sleep.
+        """
+        self._queue = queue
+        self._registry = registry
+        self._sessions = sessions
+        self._runtime = runtime
+        self._project_key = project_key
+        self._pollers = tuple(pollers)
+        self._config = SupervisorConfig() if config is None else config
+        self._retry = self._config.retry_policy
+        self._open_work = open_work
+        self._clock = clock
+        self._sleep = sleep
+        self._stopping = asyncio.Event()
+        self._turns: set[asyncio.Task[None]] = set()
+        self._paused_until: datetime | None = None
+        self._failures: dict[AgentId, int] = {}
+
+    @property
+    def paused_until(self) -> datetime | None:
+        """When claims resume after a usage limit or auth failure, or None if not paused."""
+        return self._paused_until
+
+    def stop(self) -> None:
+        """Ask the supervisor to shut down gracefully. Safe to call more than once."""
+        if not self._stopping.is_set():
+            logger.info("supervisor stopping")
+        self._stopping.set()
+
+    async def serve(self) -> None:
+        """Run until SIGINT or SIGTERM, or until `stop` is called.
+
+        Raises:
+            CloudRuntimeError: If the runtime authenticates through Bedrock.
+        """
+        loop = asyncio.get_running_loop()
+        for signum in SHUTDOWN_SIGNALS:
+            loop.add_signal_handler(signum, self.stop)
+        try:
+            await self.run()
+        finally:
+            for signum in SHUTDOWN_SIGNALS:
+                loop.remove_signal_handler(signum)
+
+    async def run(self) -> None:
+        """Run pollers and turns until `stop` is called, then shut down gracefully.
+
+        Raises:
+            CloudRuntimeError: If the runtime authenticates through Bedrock. Nothing was
+                polled or claimed.
+        """
+        status = await self._runtime.preflight()
+        if status.auth_mode is AuthMode.BEDROCK:
+            msg = "local mode runs on the Claude login, not Bedrock"
+            raise CloudRuntimeError(msg)
+        logger.info(
+            "supervisor started",
+            extra={
+                "holder": self._config.holder,
+                "max_concurrent_turns": self._config.max_concurrent_turns,
+                "pollers": len(self._pollers),
+            },
+        )
+        pollers = [asyncio.create_task(self._poll_forever(poller)) for poller in self._pollers]
+        try:
+            await self._dispatch()
+        finally:
+            self._stopping.set()
+            await self._drain(pollers)
+        logger.info("supervisor stopped")
+
+    async def _pause(self, delay: timedelta) -> None:
+        """Wait for a duration, or until a stop is requested.
+
+        Args:
+            delay: How long to wait.
+        """
+        await _first(self._sleep(delay), self._stopping.wait())
+
+    async def _poll_forever(self, poller: Poller) -> None:
+        """Poll one poller on its interval until a stop is requested.
+
+        Args:
+            poller: The poller.
+        """
+        name = type(poller).__name__
+        while not self._stopping.is_set():
+            try:
+                await poller.poll_once()
+            except Exception:
+                logger.exception("poll failed", extra={"poller": name})
+            await self._pause(poller.interval)
+
+    async def _dispatch(self) -> None:
+        """Claim wakes and start turns until a stop is requested."""
+        while not self._stopping.is_set():
+            now = self._clock()
+            if self._paused_until is not None:
+                if now < self._paused_until:
+                    await self._pause(self._paused_until - now)
+                    continue
+                logger.info("claims resumed")
+                self._paused_until = None
+            if len(self._turns) >= self._config.max_concurrent_turns:
+                running = asyncio.wait(set(self._turns), return_when=asyncio.FIRST_COMPLETED)
+                await _first(running, self._stopping.wait())
+                continue
+            lease = await self._claim()
+            if lease is None:
+                await self._pause(self._config.idle_interval)
+                continue
+            task = asyncio.create_task(self._handle(lease), name=f"turn:{lease.agent_id}")
+            self._turns.add(task)
+            task.add_done_callback(self._turns.discard)
+
+    async def _claim(self) -> Lease | None:
+        """Claim the next wake, treating a queue failure as nothing claimable.
+
+        Returns:
+            The lease, or None if nothing is claimable or the queue failed.
+        """
+        try:
+            return await self._queue.claim(self._config.holder, self._config.lease_ttl)
+        except Exception:
+            logger.exception("claim failed")
+            return None
+
+    async def _drain(self, pollers: list[asyncio.Task[None]]) -> None:
+        """Let pollers and in-flight turns finish within the grace period, then cancel them.
+
+        Args:
+            pollers: The poller tasks.
+        """
+        tasks = {*pollers, *self._turns}
+        if not tasks:
+            return
+        await _first(asyncio.wait(tasks), self._sleep(self._config.shutdown_grace))
+        unfinished = [task for task in tasks if not task.done()]
+        if unfinished:
+            logger.warning(
+                "cancelling tasks after the shutdown grace", extra={"tasks": len(unfinished)}
+            )
+        for task in unfinished:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _handle(self, lease: Lease) -> None:
+        """Run one claimed wake's turn and end its lease by the outcome.
+
+        Args:
+            lease: The lease on the wake.
+
+        Raises:
+            asyncio.CancelledError: If the supervisor cancelled the turn at shutdown. The
+                lease was released first.
+        """
+        held = _Held(lease)
+        with log_context(sme_id=lease.agent_id):
+            turn = asyncio.create_task(
+                run_sme_turn(
+                    lease.wake,
+                    registry=self._registry,
+                    sessions=self._sessions,
+                    runtime=self._runtime,
+                    project_key=self._project_key,
+                    clock=self._clock,
+                )
+            )
+            keeper = asyncio.create_task(self._keep_alive(held, turn))
+            try:
+                result = await turn
+            except asyncio.CancelledError:
+                if held.lost:
+                    return
+                await asyncio.wait({turn})
+                logger.warning("turn cancelled at shutdown; releasing its wake")
+                await self._release(held, None)
+                raise
+            except SmeUnavailableError as error:
+                logger.info("SME unavailable", extra={"status": error.sme.status.value})
+                await self._release(held, self._clock() + self._config.unavailable_retry)
+                return
+            except Exception:
+                logger.exception("turn raised")
+                await self._fail(held)
+                return
+            finally:
+                keeper.cancel()
+                await asyncio.gather(keeper, return_exceptions=True)
+            await self._settle(held, result)
+
+    async def _keep_alive(self, held: _Held, turn: asyncio.Task[TurnResult]) -> None:
+        """Renew a running turn's lease, and cancel the turn if the lease is lost.
+
+        Args:
+            held: The lease being renewed.
+            turn: The turn the lease covers.
+        """
+        while True:
+            await self._sleep(self._config.renew_interval)
+            try:
+                held.lease = await self._queue.renew(held.lease, self._config.lease_ttl)
+            except LeaseLostError:
+                logger.warning("lease lost; abandoning the turn")
+                held.lost = True
+                turn.cancel()
+                return
+            except Exception:
+                logger.exception("lease renewal failed")
+
+    def _resume_time(self, rate_limit: RateLimit | None, now: datetime) -> datetime:
+        """Decide when work may resume after the account's usage limit warned or rejected.
+
+        Args:
+            rate_limit: The usage-limit state the turn reported, if any.
+            now: The current time.
+
+        Returns:
+            The limit's reset time plus jitter, or now plus the default backoff and jitter
+            if the reset time is unknown or already past.
+        """
+        jitter = self._config.rate_limit_jitter
+        resets_at = None if rate_limit is None else rate_limit.resets_at
+        if resets_at is not None and resets_at > now:
+            return resets_at + jitter
+        return now + DEFAULT_RATE_LIMIT_BACKOFF + jitter
+
+    def _pause_claims(self, until: datetime, reason: str) -> None:
+        """Stop claiming new wakes until a time, keeping any later pause in force.
+
+        Args:
+            until: When claims may resume.
+            reason: Why claims pause, for the log.
+        """
+        if self._paused_until is None or until > self._paused_until:
+            self._paused_until = until
+        logger.warning(
+            "claims paused", extra={"reason": reason, "until": self._paused_until.isoformat()}
+        )
+
+    async def _settle(self, held: _Held, result: TurnResult) -> None:
+        """End a finished turn's lease by its outcome.
+
+        Args:
+            held: The turn's lease.
+            result: What the turn returned.
+        """
+        now = self._clock()
+        rate_limit = result.rate_limit
+        match result.outcome:
+            case TurnOutcome.COMPLETED:
+                self._failures.pop(held.lease.agent_id, None)
+                await self._complete(held)
+                if rate_limit is not None and not rate_limit.accepts_new_work:
+                    self._pause_claims(self._resume_time(rate_limit, now), "usage limit warned")
+                await self._schedule_default_rewake(held.lease.agent_id)
+            case TurnOutcome.RATE_LIMITED:
+                resume = self._resume_time(rate_limit, now)
+                await self._release(held, resume)
+                self._pause_claims(resume, "usage limit reached")
+            case TurnOutcome.AUTH_FAILED:
+                resume = now + self._config.auth_retry
+                await self._release(held, resume)
+                self._pause_claims(resume, "authentication failed")
+            case TurnOutcome.FAILED:
+                logger.warning("turn failed", extra={"notes": list(result.notes)})
+                await self._fail(held)
+
+    async def _fail(self, held: _Held) -> None:
+        """Retry a failed turn's wake after the backoff, or abandon it past the cap.
+
+        Args:
+            held: The failed turn's lease.
+        """
+        agent_id = held.lease.agent_id
+        failures = self._failures.get(agent_id, 0) + 1
+        delay = self._retry.retry_delay(failures)
+        if delay is None:
+            self._failures.pop(agent_id, None)
+            logger.error(
+                "wake abandoned after repeated failures",
+                extra={
+                    "failures": failures,
+                    "event_ids": [event.event_id for event in held.lease.wake.events],
+                },
+            )
+            await self._complete(held)
+            return
+        self._failures[agent_id] = failures
+        await self._release(held, self._clock() + delay)
+
+    async def _schedule_default_rewake(self, agent_id: AgentId) -> None:
+        """Schedule a default re-wake for an SME whose completed turn left open work.
+
+        A failing open-work check or queue is logged, since the turn itself completed.
+
+        Args:
+            agent_id: The SME whose turn completed.
+        """
+        if self._open_work is None:
+            return
+        try:
+            rewake = default_rewake(
+                agent_id, now=self._clock(), open_work=await self._open_work(agent_id)
+            )
+            if rewake is not None:
+                await schedule_rewake(self._queue, rewake)
+        except Exception:
+            logger.exception("default re-wake failed")
+
+    async def _complete(self, held: _Held) -> None:
+        """Complete a lease, logging rather than raising if it was lost.
+
+        Args:
+            held: The lease.
+        """
+        try:
+            await self._queue.complete(held.lease)
+        except LeaseLostError:
+            logger.warning("lease lost before the turn could complete it")
+
+    async def _release(self, held: _Held, retry_at: datetime | None) -> None:
+        """Release a lease's wake back to the queue, logging rather than raising if lost.
+
+        Args:
+            held: The lease.
+            retry_at: The earliest time the wake may run again, or None for now.
+        """
+        try:
+            await self._queue.release(held.lease, retry_at=retry_at)
+        except LeaseLostError:
+            logger.warning("lease lost before the turn could release it")

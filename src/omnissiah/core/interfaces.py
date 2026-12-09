@@ -5,14 +5,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import datetime, timedelta
+    from pathlib import Path
 
+    from omnissiah.core.manifest import Autonomy, VerificationCheck
     from omnissiah.core.models import (
         Actor,
         AgentActivity,
         AgentId,
         AgentSessionRef,
+        AuditEvent,
         AuthMode,
         CheckRun,
         Comment,
@@ -39,6 +42,14 @@ if TYPE_CHECKING:
         TurnResult,
         Wake,
     )
+    from omnissiah.core.registry import (
+        Sme,
+        SmeChange,
+        SmeStatus,
+        TrackerInitiative,
+        TrackerProject,
+    )
+    from omnissiah.core.verification import VerificationRecord
 
 
 class EventSource(Protocol):
@@ -51,9 +62,10 @@ class EventSource(Protocol):
     async def poll(self, cursor: str | None) -> EventPage:
         """Read the events after a cursor.
 
-        Delivery is at least once. Callers deduplicate on `(agent_id, event_id)`, which
-        `coalesce` does, and persist the returned cursor only after the events are
-        enqueued.
+        Delivery is at least once. Each `event_id` is an idempotency key from
+        `omnissiah.core.events.event_key`, so a change seen by both a poll and a webhook
+        carries one key. Callers deduplicate on `(agent_id, event_id)`, which `coalesce`
+        does, and persist the returned cursor only after the events are enqueued.
 
         Args:
             cursor: The cursor from the previous page, or None to start from the
@@ -211,6 +223,28 @@ class Tracker(Protocol):
 
         Raises:
             KeyError: If the tracker has no such session.
+        """
+        ...
+
+    async def list_projects(self) -> Sequence[TrackerProject]:
+        """List the tracker's projects, open and closed.
+
+        Archived projects may be left out. The registry retires the SME of a project that
+        is closed, archived or missing alike.
+
+        Returns:
+            The projects, in any order.
+        """
+        ...
+
+    async def list_initiatives(self) -> Sequence[TrackerInitiative]:
+        """List the tracker's initiatives, open and closed, with their projects.
+
+        Archived initiatives may be left out. The registry retires the SME of an
+        initiative that is closed, archived or missing alike.
+
+        Returns:
+            The initiatives, in any order.
         """
         ...
 
@@ -402,7 +436,7 @@ class LockQueue(Protocol):
         Args:
             wake: The wake to add.
             not_before: The earliest time the wake may be claimed, or None for now. When
-                merging, the later of the two times wins.
+                merging, `merged_not_before` chooses the merged wake's time.
         """
         ...
 
@@ -556,5 +590,138 @@ class Budget(Protocol):
 
         Returns:
             The amount still available, in millionths of a US dollar, never below zero.
+        """
+        ...
+
+
+class AutonomyOverrides(Protocol):
+    """Runtime autonomy levels by manifest scope id, set without editing the manifest.
+
+    An override replaces its scope's manifest level in either direction, so a scope can be
+    promoted or held back without a redeploy. Clearing it returns the scope to its
+    manifest level. `effective_autonomy` applies them at the start of every turn.
+    """
+
+    async def levels(self) -> Mapping[str, Autonomy]:
+        """Read every override in force.
+
+        Returns:
+            The overriding level by scope id.
+        """
+        ...
+
+    async def set_level(self, scope_id: str, level: Autonomy | None) -> None:
+        """Override one scope's level, or clear its override.
+
+        Args:
+            scope_id: The manifest scope id.
+            level: The level to enforce, or None to return to the manifest's level.
+        """
+        ...
+
+
+class RegistryStore(Protocol):
+    """Durable storage for the SME registry.
+
+    A registry sync owns each SME's definition and its creation, retirement and revival;
+    the runner owns its session pointer, last wake and live status. Each method is
+    atomic, and `apply` keeps the runner's fields as stored, so the two never clobber one
+    another. `merge_change`, `with_status` and `with_wake` implement the rules.
+    """
+
+    async def list_smes(self) -> list[Sme]:
+        """List every SME, retired ones included.
+
+        Returns:
+            The SMEs, sorted by agent ID.
+        """
+        ...
+
+    async def get(self, agent_id: AgentId) -> Sme:
+        """Fetch one SME.
+
+        Args:
+            agent_id: The SME's agent ID.
+
+        Returns:
+            The SME.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+        """
+        ...
+
+    async def apply(self, changes: Sequence[SmeChange]) -> None:
+        """Apply a sync's changes in one transaction, each merged by `merge_change`.
+
+        Args:
+            changes: The changes to apply. An empty sequence is a no-op.
+        """
+        ...
+
+    async def set_status(self, agent_id: AgentId, status: SmeStatus) -> Sme:
+        """Move a live SME between dormant, running and paused, as `with_status` does.
+
+        Args:
+            agent_id: The SME's agent ID.
+            status: The status to move it to.
+
+        Returns:
+            The SME after the move.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+            ValueError: If the SME is retired, or `status` is `RETIRED`.
+        """
+        ...
+
+    async def record_wake(self, agent_id: AgentId, at: datetime, session: SessionRef | None) -> Sme:
+        """Record a wake and the session to resume next, as `with_wake` does.
+
+        Args:
+            agent_id: The SME's agent ID.
+            at: When it woke. Must be timezone-aware.
+            session: The session to resume next time, or None to keep the current one.
+
+        Returns:
+            The SME after the update.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+            ValueError: If `at` is naive, or `session` belongs to another agent.
+        """
+        ...
+
+
+class AuditSink(Protocol):
+    """Where the tool layer records every action an agent attempts, allowed or not."""
+
+    async def record(self, event: AuditEvent) -> None:
+        """Record one attempted action.
+
+        Args:
+            event: The action and its outcome. Its detail is already redacted.
+        """
+        ...
+
+
+class Verifier(Protocol):
+    """Runs a change's required checks in a worktree and reports the evidence."""
+
+    async def verify(
+        self, checks: Sequence[VerificationCheck], worktree: Path, sha: str
+    ) -> VerificationRecord:
+        """Run each check in turn and record what it produced.
+
+        A check that fails, times out or cannot start is reported in its evidence, not
+        raised, so one bad check never hides the others.
+
+        Args:
+            checks: The checks to run, from `plan_checks`.
+            worktree: The root of the worktree to run them in.
+            sha: The commit checked out in the worktree, recorded on the evidence.
+
+        Returns:
+            One piece of evidence per check, in the order given.
         """
         ...

@@ -1,0 +1,194 @@
+"""The GraphQL operations the Linear tracker adapter sends."""
+
+from typing import Final
+
+PAGE_SIZE: Final = 50
+
+_USER_FIELDS: Final = "id displayName app"
+
+_ISSUE_FIELDS: Final = f"""
+    id identifier title description url
+    state {{ name type }}
+    assignee {{ {_USER_FIELDS} }}
+    delegate {{ {_USER_FIELDS} }}
+    labels(first: 25) {{ nodes {{ name }} }}
+    project {{ id }}
+    parent {{ identifier }}
+"""
+
+_PAGE_INFO: Final = "pageInfo { hasNextPage endCursor }"
+
+VIEWER: Final = f"query Viewer {{ viewer {{ {_USER_FIELDS} }} }}"
+
+ISSUE: Final = f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_FIELDS} }} }}"
+
+ISSUES: Final = f"""
+query Issues($filter: IssueFilter, $after: String) {{
+  issues(filter: $filter, first: {PAGE_SIZE}, after: $after) {{
+    nodes {{ {_ISSUE_FIELDS} }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
+ISSUE_COMMENTS: Final = f"""
+query IssueComments($id: String!, $after: String) {{
+  issue(id: $id) {{
+    identifier
+    comments(first: {PAGE_SIZE}, after: $after) {{
+      nodes {{
+        id body createdAt
+        parent {{ id }}
+        user {{ {_USER_FIELDS} }}
+        botActor {{ id name }}
+        externalUser {{ id displayName }}
+      }}
+      {_PAGE_INFO}
+    }}
+  }}
+}}
+"""
+
+COMMENT_CREATE: Final = """
+mutation CommentCreate($input: CommentCreateInput!) {
+  commentCreate(input: $input) {
+    success
+    comment {
+      id body createdAt
+      parent { id }
+      user { id displayName app }
+      botActor { id name }
+      externalUser { id displayName }
+    }
+  }
+}
+"""
+
+TEAM_STATES: Final = """
+query TeamStates($id: String!) {
+  issue(id: $id) {
+    id
+    team { states(first: 100) { nodes { id name type position } } }
+  }
+}
+"""
+
+ISSUE_UPDATE: Final = f"""
+mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {{
+  issueUpdate(id: $id, input: $input) {{ success issue {{ {_ISSUE_FIELDS} }} }}
+}}
+"""
+
+ISSUE_ATTACHMENTS: Final = """
+query IssueAttachments($id: String!, $url: String!) {
+  issue(id: $id) { id attachments(first: 1, filter: { url: { eq: $url } }) { nodes { id } } }
+}
+"""
+
+ATTACHMENT_LINK_URL: Final = """
+mutation AttachmentLinkUrl($issueId: String!, $url: String!, $title: String!) {
+  attachmentLinkURL(issueId: $issueId, url: $url, title: $title) { success }
+}
+"""
+
+ISSUE_ID: Final = "query IssueId($id: String!) { issue(id: $id) { id } }"
+
+PROJECT_DOCUMENTS: Final = f"""
+query ProjectDocuments($id: String!, $after: String) {{
+  project(id: $id) {{
+    documents(first: {PAGE_SIZE}, after: $after) {{ nodes {{ id title content }} {_PAGE_INFO} }}
+  }}
+}}
+"""
+
+INITIATIVE_DOCUMENTS: Final = f"""
+query InitiativeDocuments($id: String!, $after: String) {{
+  initiative(id: $id) {{
+    documents(first: {PAGE_SIZE}, after: $after) {{ nodes {{ id title content }} {_PAGE_INFO} }}
+  }}
+}}
+"""
+
+PROJECTS: Final = f"""
+query Projects($after: String) {{
+  projects(first: {PAGE_SIZE}, after: $after) {{
+    nodes {{ id name archivedAt status {{ type }} }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
+INITIATIVES: Final = f"""
+query Initiatives($after: String) {{
+  initiatives(first: {PAGE_SIZE}, after: $after) {{
+    nodes {{
+      id name archivedAt status
+      projects(first: {PAGE_SIZE}) {{ nodes {{ id }} {_PAGE_INFO} }}
+    }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
+INITIATIVE_PROJECTS: Final = f"""
+query InitiativeProjects($id: String!, $after: String) {{
+  initiative(id: $id) {{
+    projects(first: {PAGE_SIZE}, after: $after) {{ nodes {{ id }} {_PAGE_INFO} }}
+  }}
+}}
+"""
+
+AGENT_SESSIONS: Final = f"""
+query AgentSessions {{
+  agentSessions(first: {PAGE_SIZE}, orderBy: updatedAt) {{
+    nodes {{ id status appUser {{ id }} issue {{ identifier }} }}
+  }}
+}}
+"""
+
+AGENT_SESSION_CREATE_ON_ISSUE: Final = """
+mutation AgentSessionCreateOnIssue($input: AgentSessionCreateOnIssue!) {
+  agentSessionCreateOnIssue(input: $input) { success agentSession { id } }
+}
+"""
+
+AGENT_ACTIVITY_CREATE: Final = """
+mutation AgentActivityCreate($input: AgentActivityCreateInput!) {
+  agentActivityCreate(input: $input) { success }
+}
+"""
+
+_SESSION_FIELDS: Final = f"""
+    id createdAt updatedAt
+    appUser {{ id }}
+    creator {{ {_USER_FIELDS} }}
+    comment {{ id }}
+    issue {{ {_ISSUE_FIELDS} }}
+"""
+
+UPDATED_AGENT_SESSIONS: Final = f"""
+query UpdatedAgentSessions($after: String) {{
+  agentSessions(first: {PAGE_SIZE}, after: $after, orderBy: updatedAt) {{
+    nodes {{ {_SESSION_FIELDS} }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+
+PROMPT_ACTIVITIES: Final = f"""
+query PromptActivities($since: DateTimeOrDuration!, $after: String) {{
+  agentActivities(
+    first: {PAGE_SIZE}
+    after: $after
+    filter: {{ type: {{ eq: "prompt" }}, createdAt: {{ gte: $since }} }}
+  ) {{
+    nodes {{
+      id createdAt
+      user {{ {_USER_FIELDS} }}
+      content {{ ... on AgentActivityPromptContent {{ body }} }}
+      agentSession {{ {_SESSION_FIELDS} }}
+    }}
+    {_PAGE_INFO}
+  }}
+}}
+"""

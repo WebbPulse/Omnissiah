@@ -10,7 +10,7 @@ Example:
       - id: omnissiah
         tracker: {kind: project, id: OMNI}
         repos:
-          - repo: WebbPulse/omnissiah
+          - repo: WebbPulse/Omnissiah
             paths: ["**"]
         checks: [ruff, pyright, pytest]
         autonomy: propose
@@ -24,6 +24,10 @@ Example:
         checks: [test]
         autonomy: observe
         model: claude-fable-5-2
+    verification:
+      ruff: {command: [uv, run, ruff, check]}
+      pyright: {command: [uv, run, pyright], timeout_seconds: 900}
+      pytest: {command: [uv, run, pytest, -x]}
     ```
 
 Every scope maps to exactly one tracker project or initiative, so code that belongs to no
@@ -35,6 +39,11 @@ every scope that lists the repository. If several scopes hold matching globs of 
 specificity, the path is co-owned and every one of those scopes is an owner. Resolution
 depends only on the manifest's content, never on the order of scopes, repositories, globs
 or paths.
+
+`verification` says how to run checks locally, by check name, so an SME can verify its
+work in a worktree before it opens a pull request. A repository rule may override a
+definition for its own repository. A required check with no definition anywhere is
+verified on the forge only.
 """
 
 from __future__ import annotations
@@ -61,20 +70,31 @@ MANIFEST_VERSION = 1
 SCHEMA_RESOURCE = "manifest.schema.json"
 WILDCARDS = frozenset("*?")
 RECURSIVE = "**"
+DEFAULT_CHECK_TIMEOUT_SECONDS = 600
 
 
 class Autonomy(StrEnum):
-    """How far a scope's SME may act without a human.
+    """How far a scope's SME may act without a human, least first.
+
+    The levels are the promotion ladder a scope climbs: shadow, comment-only, PR-only and
+    merge-when-allowed.
 
     Attributes:
-        OBSERVE: Read code and the tracker, and comment. No pushes.
-        PROPOSE: Also push branches and open pull requests, but never merge.
-        ACT: Also merge its own pull requests once every required check passes.
+        SHADOW: Read, and attempt anything up to `PROPOSE`, but every write is recorded in
+            the audit log instead of performed.
+        OBSERVE: Comment-only. Read code and the tracker, and comment. No pushes.
+        PROPOSE: PR-only. Also push branches and open pull requests, but never merge.
+        ACT: Merge-when-allowed. Also merge its own pull requests once every required check
+            passes.
     """
 
+    SHADOW = "shadow"
     OBSERVE = "observe"
     PROPOSE = "propose"
     ACT = "act"
+
+
+DEFAULT_AUTONOMY = Autonomy.OBSERVE
 
 
 class Model(StrEnum):
@@ -122,16 +142,35 @@ class TrackerScope:
 
 
 @dataclass(frozen=True, slots=True)
+class VerificationCheck:
+    """How to run one required check locally.
+
+    Attributes:
+        name: The check name, as listed in a scope's `checks`.
+        command: The program and its arguments, run without a shell.
+        timeout_seconds: How long the command may run before it is killed and fails.
+        cwd: The repository-relative directory to run in, or an empty string for the root.
+    """
+
+    name: str
+    command: tuple[str, ...]
+    timeout_seconds: int = DEFAULT_CHECK_TIMEOUT_SECONDS
+    cwd: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RepoRule:
     """The paths a scope owns in one repository.
 
     Attributes:
         repo: The repository as `owner/name`.
         paths: The path globs, as written in the manifest.
+        verification: Check definitions that apply to this repository only, by name order.
     """
 
     repo: str
     paths: tuple[str, ...]
+    verification: tuple[VerificationCheck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +182,8 @@ class Scope:
         tracker: The tracker project or initiative the scope reports to.
         repos: The repositories and paths the scope owns.
         checks: The verification checks required before the scope's changes land.
-        autonomy: How far the scope's SME may act alone.
+        autonomy: How far the scope's SME may act alone. `DEFAULT_AUTONOMY` when the
+            manifest leaves it out.
         model: The model the scope's SME runs on.
         description: A human-readable summary, or an empty string.
     """
@@ -164,10 +204,37 @@ class Manifest:
     Attributes:
         version: The format version.
         scopes: The scopes, in manifest order.
+        verification: The manifest-wide check definitions, in name order.
     """
 
     version: int
     scopes: tuple[Scope, ...]
+    verification: tuple[VerificationCheck, ...] = ()
+
+    def verification_checks(self, scope: Scope, repo: str) -> tuple[VerificationCheck, ...]:
+        """Resolve how to run a scope's required checks locally in one repository.
+
+        Args:
+            scope: The scope whose `checks` are required.
+            repo: The repository as `owner/name`, matched case-insensitively.
+
+        Returns:
+            One definition per required check that has one, in the scope's `checks` order.
+            The scope's own rule for the repository wins over the manifest-wide definition.
+            Checks with no definition are left out: they are verified on the forge only.
+        """
+        target = repo.casefold()
+        local: dict[str, VerificationCheck] = {}
+        for rule in scope.repos:
+            if rule.repo.casefold() == target:
+                local = {check.name: check for check in rule.verification}
+        shared = {check.name: check for check in self.verification}
+        resolved: list[VerificationCheck] = []
+        for name in scope.checks:
+            check = local.get(name) or shared.get(name)
+            if check is not None:
+                resolved.append(check)
+        return tuple(resolved)
 
     def scope(self, scope_id: str) -> Scope:
         """Look up a scope by id.
@@ -460,6 +527,26 @@ def validate(document: Any) -> list[str]:  # noqa: ANN401
     ]
 
 
+def _verification(definitions: dict[str, Any] | None) -> tuple[VerificationCheck, ...]:
+    """Build check definitions from a validated `verification` mapping.
+
+    Args:
+        definitions: The mapping from check name to definition, or None if absent.
+
+    Returns:
+        The definitions, sorted by name.
+    """
+    return tuple(
+        VerificationCheck(
+            name=name,
+            command=tuple(definition["command"]),
+            timeout_seconds=definition.get("timeout_seconds", DEFAULT_CHECK_TIMEOUT_SECONDS),
+            cwd=normalize_path(definition.get("cwd", "")),
+        )
+        for name, definition in sorted((definitions or {}).items())
+    )
+
+
 def _build(document: dict[str, Any]) -> Manifest:
     """Build a manifest from a document that has passed `validate`.
 
@@ -478,16 +565,21 @@ def _build(document: dict[str, Any]) -> Manifest:
                     kind=TrackerScopeKind(scope["tracker"]["kind"]), id=scope["tracker"]["id"]
                 ),
                 repos=tuple(
-                    RepoRule(repo=rule["repo"], paths=tuple(rule["paths"]))
+                    RepoRule(
+                        repo=rule["repo"],
+                        paths=tuple(rule["paths"]),
+                        verification=_verification(rule.get("verification")),
+                    )
                     for rule in scope["repos"]
                 ),
                 checks=tuple(scope["checks"]),
-                autonomy=Autonomy(scope["autonomy"]),
+                autonomy=Autonomy(scope.get("autonomy", DEFAULT_AUTONOMY)),
                 model=Model(scope["model"]),
                 description=scope.get("description", ""),
             )
             for scope in document["scopes"]
         ),
+        verification=_verification(document.get("verification")),
     )
 
 

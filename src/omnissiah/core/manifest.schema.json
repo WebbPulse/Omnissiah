@@ -16,14 +16,15 @@
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/scope" }
-    }
+    },
+    "verification": { "$ref": "#/$defs/verification" }
   },
   "$defs": {
     "scope": {
       "title": "scope",
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "tracker", "repos", "checks", "autonomy", "model"],
+      "required": ["id", "tracker", "repos", "checks", "model"],
       "properties": {
         "id": { "$ref": "#/$defs/scopeId" },
         "description": {
@@ -76,6 +77,10 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/glob" }
+        },
+        "verification": {
+          "description": "Check commands for this repository only. A definition here replaces the manifest-wide one of the same name for this scope and repository.",
+          "$ref": "#/$defs/verification"
         }
       }
     },
@@ -97,10 +102,45 @@
       "type": "string",
       "minLength": 1
     },
+    "verification": {
+      "title": "verification checks",
+      "description": "How to run checks locally, by check name. An SME runs every check its scope requires that has a definition, in its worktree, before it opens or updates a pull request. A required check with no definition is verified on the forge only.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/check" },
+      "additionalProperties": { "$ref": "#/$defs/verificationCheck" }
+    },
+    "verificationCheck": {
+      "title": "verification check",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": {
+          "description": "The program and its arguments, run without a shell.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "timeout_seconds": {
+          "description": "How long the command may run before it is killed and fails.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7200,
+          "default": 600
+        },
+        "cwd": {
+          "title": "working directory",
+          "description": "The repository-relative directory to run in, without wildcards or '.' and '..' segments. Defaults to the repository root.",
+          "type": "string",
+          "pattern": "^(?!\\.\\.?(?:/|$))[^/\\\\*?]+(?:/(?!\\.\\.?(?:/|$))[^/\\\\*?]+)*$"
+        }
+      }
+    },
     "autonomy": {
       "title": "autonomy level",
-      "description": "observe: read and comment only. propose: may push branches and open pull requests, never merge. act: may merge its own pull requests once every required check passes.",
-      "enum": ["observe", "propose", "act"]
+      "description": "shadow: attempts are recorded in the audit log, nothing is written. observe: comment-only, read and comment. propose: PR-only, may push branches and open pull requests, never merge. act: merge-when-allowed, may merge its own pull requests once every required check passes. Defaults to observe.",
+      "enum": ["shadow", "observe", "propose", "act"],
+      "default": "observe"
     },
     "model": {
       "title": "model",

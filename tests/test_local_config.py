@@ -29,6 +29,7 @@ data_dir = "data"
 
 [tracker]
 kind = "standupless"
+workspace_id = "ws-1"
 """
 
 MANIFEST = """\
@@ -37,7 +38,7 @@ scopes:
   - id: omnissiah
     tracker: {kind: project, id: OMNI}
     repos:
-      - repo: WebbPulse/omnissiah
+      - repo: WebbPulse/Omnissiah
         paths: ["**"]
     checks: [pytest]
     autonomy: propose
@@ -340,3 +341,69 @@ def test_credentials_type_has_no_plain_fields() -> None:
     credentials = Credentials(Secret(SENTINEL), TokenSource.ENVIRONMENT, Secret(SENTINEL))
     assert isinstance(credentials.claude_oauth_token, Secret)
     assert isinstance(credentials.tracker_token, Secret)
+
+
+def test_load_reads_tracker_connection_and_github(tmp_path: Path) -> None:
+    """The tracker connection and the GitHub table load, with the key file resolved."""
+    text = VALID + 'api_url = "https://api.example"\nlinear_auth = "oauth"\n'
+    text += '\n[github]\napp_id = "42"\napp_slug = "omni-bot"\nprivate_key_file = "app.pem"\n'
+    config = load_config(_write(tmp_path, text), {})
+    assert config.tracker.workspace_id == "ws-1"
+    assert config.tracker.api_url == "https://api.example"
+    assert config.tracker.linear_auth == "oauth"
+    assert config.github is not None
+    assert config.github.app_slug == "omni-bot"
+    assert config.github.private_key_file == tmp_path / "app.pem"
+
+
+def test_load_rejects_partial_github_table(tmp_path: Path) -> None:
+    """A GitHub table missing a key names every missing key."""
+    text = VALID + '\n[github]\napp_id = "42"\n'
+    with pytest.raises(ConfigError) as caught:
+        load_config(_write(tmp_path, text), {})
+    assert any("github.app_slug" in problem for problem in caught.value.problems)
+    assert any("github.private_key_file" in problem for problem in caught.value.problems)
+
+
+def test_check_needs_workspace_and_key_file(tmp_path: Path) -> None:
+    """A Standupless tracker needs a workspace, and the GitHub key file must exist."""
+    text = VALID.replace('workspace_id = "ws-1"\n', "")
+    text += '\n[github]\napp_id = "42"\napp_slug = "omni-bot"\nprivate_key_file = "app.pem"\n'
+    config = load_config(_write(tmp_path, text), {})
+    credentials = resolve_credentials(config, TRACKER_ENV, STORED)
+    problems = check(config, TRACKER_ENV, credentials)
+    assert any(problem.startswith("tracker.workspace_id") for problem in problems)
+    assert any(problem.startswith("github.private_key_file") for problem in problems)
+
+
+def test_tracker_token_prefers_keychain(tmp_path: Path) -> None:
+    """The tracker token comes from the keychain before the environment."""
+    config = load_config(_write(tmp_path), {})
+    keychain = FakeKeychain({("omnissiah", "standupless-api-token"): "from-keychain"})
+    credentials = resolve_credentials(config, TRACKER_ENV, keychain)
+    assert credentials.tracker_token is not None
+    assert credentials.tracker_token.reveal() == "from-keychain"
+    assert credentials.tracker_source is TokenSource.KEYCHAIN
+
+
+def test_tracker_token_falls_back_to_environment(tmp_path: Path) -> None:
+    """With no keychain entry the tracker token comes from its variable."""
+    config = load_config(_write(tmp_path), {})
+    credentials = resolve_credentials(config, TRACKER_ENV, FakeKeychain())
+    assert credentials.tracker_token is not None
+    assert credentials.tracker_token.reveal() == "tracker-value"
+    assert credentials.tracker_source is TokenSource.ENVIRONMENT
+
+
+def test_tracker_keychain_account_is_configurable(tmp_path: Path) -> None:
+    """`tracker.keychain_account` names the keychain entry, with a per-tracker default."""
+    linear = VALID.replace('kind = "standupless"', 'kind = "linear"')
+    assert load_config(_write(tmp_path, linear), {}).tracker.keychain_account == (
+        "linear-api-token"
+    )
+    custom = VALID + 'keychain_account = "other"\n'
+    config = load_config(_write(tmp_path, custom), {})
+    keychain = FakeKeychain({("omnissiah", "other"): "custom-value"})
+    credentials = resolve_credentials(config, {}, keychain)
+    assert credentials.tracker_token is not None
+    assert credentials.tracker_token.reveal() == "custom-value"

@@ -6,7 +6,6 @@ import claude_agent_sdk
 import pytest
 from claude_agent_sdk.testing import run_session_store_conformance
 
-from fakes import InMemorySessionStore
 from omnissiah.core import (
     AgentId,
     SessionKey,
@@ -15,6 +14,7 @@ from omnissiah.core import (
     latest_session,
     unseen_entries,
 )
+from tests.fakes import InMemorySessionStore
 
 pytestmark = pytest.mark.anyio
 
