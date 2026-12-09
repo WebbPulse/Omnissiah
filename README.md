@@ -1,4 +1,4 @@
-# omnissiah
+# Omnissiah
 
 Event-driven SME orchestrator agents. Every tracker project and initiative gets a durable agent that owns a scope of code, delegates its tickets to subagents, fans work out across worktrees, and asks other SMEs to sign off when a change crosses into their scope. Agents are dormant at rest and wake only on events.
 

@@ -1,4 +1,4 @@
-"""Command-line entry point for omnissiah."""
+"""Command-line entry point for Omnissiah."""
 
 from omnissiah.cli.app import app, main
 
