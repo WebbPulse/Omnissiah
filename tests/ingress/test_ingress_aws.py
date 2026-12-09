@@ -264,14 +264,15 @@ def test_a_message_that_is_not_an_object_is_refused(raw: str | bytes) -> None:
 def test_build_wires_the_environment() -> None:
     """The Lambda entry point wires each client to its configured resource."""
     ssm = FakeSsm(values={f"{PREFIX}/{ORG}/linear": "l" * 32})
-    clients: dict[str, object] = {"ssm": ssm, "dynamodb": FakeDynamo(), "sqs": FakeSqs()}
     handler = build(
         {
             "WEBHOOK_SECRET_PREFIX": PREFIX,
             "REPLAY_TABLE": "replay",
             "INGRESS_QUEUE_URL": "https://sqs.test/q.fifo",
         },
-        lambda service_name: clients[service_name],
+        ssm=ssm,
+        dynamodb=FakeDynamo(),
+        sqs=FakeSqs(),
     )
     response = handler.handle(
         {
@@ -288,4 +289,4 @@ def test_build_wires_the_environment() -> None:
 def test_build_requires_its_configuration() -> None:
     """A missing variable fails at wiring, not on the first request."""
     with pytest.raises(KeyError):
-        build({}, lambda service_name: FakeSsm(values={service_name: ""}))
+        build({}, ssm=FakeSsm(), dynamodb=FakeDynamo(), sqs=FakeSqs())

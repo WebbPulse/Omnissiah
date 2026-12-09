@@ -6,17 +6,18 @@ The function reads its wiring from the environment:
 - `REPLAY_TABLE`: the DynamoDB replay table.
 - `INGRESS_QUEUE_URL`: the FIFO queue the router reads.
 
-It uses the boto3 the Lambda Python runtime ships, imported when the first request
-arrives, so the package keeps no AWS SDK dependency.
+The deploy workflow bundles the locked boto3 into the package, so the function never
+depends on the SDK version the Lambda runtime happens to ship.
 """
 
 from __future__ import annotations
 
-import importlib
 import os
 from datetime import UTC, datetime
 from functools import cache
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING
+
+import boto3
 
 from omnissiah.cloud.ingress.aws import (
     ChangeQueue,
@@ -34,27 +35,20 @@ if TYPE_CHECKING:
     from omnissiah.cloud.ingress.handler import Response
 
 
-class ClientFactory(Protocol):
-    """`boto3.client`, narrowed to what the entry point calls."""
-
-    def __call__(self, service_name: str) -> object:
-        """Create a client.
-
-        Args:
-            service_name: The AWS service.
-
-        Returns:
-            The client.
-        """
-        ...
-
-
-def build(environ: Mapping[str, str], client: ClientFactory) -> IngressHandler:
+def build(
+    environ: Mapping[str, str],
+    *,
+    ssm: SsmClient,
+    dynamodb: DynamoDbClient,
+    sqs: SqsClient,
+) -> IngressHandler:
     """Wire the handler from the environment.
 
     Args:
         environ: The process environment.
-        client: Creates an AWS client for a service.
+        ssm: A Parameter Store client.
+        dynamodb: A DynamoDB client.
+        sqs: An SQS client.
 
     Returns:
         The handler.
@@ -72,17 +66,9 @@ def build(environ: Mapping[str, str], client: ClientFactory) -> IngressHandler:
         return datetime.now(UTC)
 
     return IngressHandler(
-        secrets=SsmSecrets(
-            client=cast("SsmClient", client("ssm")),
-            prefix=environ["WEBHOOK_SECRET_PREFIX"],
-            clock=now,
-        ),
-        replay=DynamoReplayGuard(
-            client=cast("DynamoDbClient", client("dynamodb")), table=environ["REPLAY_TABLE"]
-        ),
-        sink=ChangeQueue(
-            client=cast("SqsClient", client("sqs")), queue_url=environ["INGRESS_QUEUE_URL"]
-        ),
+        secrets=SsmSecrets(client=ssm, prefix=environ["WEBHOOK_SECRET_PREFIX"], clock=now),
+        replay=DynamoReplayGuard(client=dynamodb, table=environ["REPLAY_TABLE"]),
+        sink=ChangeQueue(client=sqs, queue_url=environ["INGRESS_QUEUE_URL"]),
         clock=now,
     )
 
@@ -94,9 +80,12 @@ def _handler() -> IngressHandler:
     Returns:
         The handler.
     """
-    boto3 = importlib.import_module("boto3")
-    factory = cast("ClientFactory", boto3.client)
-    return build(os.environ, factory)
+    return build(
+        os.environ,
+        ssm=boto3.client("ssm"),
+        dynamodb=boto3.client("dynamodb"),
+        sqs=boto3.client("sqs"),
+    )
 
 
 def handler(event: Mapping[str, object], context: object) -> Response:
