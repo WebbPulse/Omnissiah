@@ -26,13 +26,14 @@ from omnissiah.core.registry import (
     TrackerScopeState,
     combined_autonomy,
     combined_model,
+    effective_autonomy,
     plan_sync,
     sme_id,
     sync_registry,
     with_status,
     with_wake,
 )
-from tests.fakes import InMemoryRegistryStore, InMemoryTracker
+from tests.fakes import InMemoryAutonomyOverrides, InMemoryRegistryStore, InMemoryTracker
 
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import RegistryStore
@@ -378,3 +379,33 @@ async def test_initiative_children_follow_the_tracker() -> None:
     tracker.add_project(_project("WEB", TrackerScopeState.CLOSED))
     await sync_registry(tracker, store, EMPTY)
     assert (await store.get(PLATFORM)).children == (OMNI,)
+
+
+def test_overrides_replace_a_scope_level_in_either_direction() -> None:
+    """A runtime override raises or lowers its scope, and the SME takes the least level."""
+    tracker = TrackerScope(TrackerScopeKind.PROJECT, "OMNI")
+    core = _scope("core", tracker, Autonomy.PROPOSE)
+    docs = _scope("docs", tracker, Autonomy.ACT)
+    assert combined_autonomy([core, docs]) is Autonomy.PROPOSE
+    assert combined_autonomy([core, docs], {"core": Autonomy.ACT}) is Autonomy.ACT
+    assert combined_autonomy([core, docs], {"docs": Autonomy.SHADOW}) is Autonomy.SHADOW
+    assert combined_autonomy([core], {"other": Autonomy.SHADOW}) is Autonomy.PROPOSE
+
+
+async def test_effective_autonomy_follows_overrides_without_a_sync() -> None:
+    """An override set after the sync changes the level the next turn enforces."""
+    tracker = TrackerScope(TrackerScopeKind.PROJECT, "OMNI")
+    manifest = Manifest(version=1, scopes=(_scope("core", tracker, Autonomy.PROPOSE),))
+    sme = plan_sync([_project("OMNI")], [], manifest, []).sme(OMNI)
+    overrides = InMemoryAutonomyOverrides()
+    assert effective_autonomy(sme, manifest, await overrides.levels()) is Autonomy.PROPOSE
+    await overrides.set_level("core", Autonomy.SHADOW)
+    assert effective_autonomy(sme, manifest, await overrides.levels()) is Autonomy.SHADOW
+    await overrides.set_level("core", None)
+    assert effective_autonomy(sme, manifest, await overrides.levels()) is Autonomy.PROPOSE
+
+
+def test_effective_autonomy_keeps_the_synced_level_for_unknown_scopes() -> None:
+    """An SME whose scopes left the manifest keeps the autonomy it was synced with."""
+    sme = plan_sync([_project("OMNI")], [], EMPTY, []).sme(OMNI)
+    assert effective_autonomy(sme, EMPTY, {"core": Autonomy.ACT}) is DEFAULT_AUTONOMY

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from omnissiah.core.interfaces import Forge
+from omnissiah.core.manifest import Autonomy
 from omnissiah.core.registry import AUTONOMY_ORDER
 
 if TYPE_CHECKING:
@@ -17,10 +18,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from omnissiah.core.interfaces import Tracker
-    from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Actor, AgentId, Review
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
+
+SHADOW_REACH = Autonomy.PROPOSE
 
 
 class ReviewingForge(Forge, Protocol):
@@ -132,8 +135,15 @@ class ToolContext:
     manifest: Manifest
     repos: Mapping[str, RepoAccess] = field(default_factory=dict[str, RepoAccess])
 
+    @property
+    def shadowed(self) -> bool:
+        """Whether the SME's writes are recorded instead of performed."""
+        return self.autonomy is Autonomy.SHADOW
+
     def allows(self, required: Autonomy) -> bool:
         """Tell whether the SME's autonomy reaches a level.
+
+        A shadow SME reaches as far as `SHADOW_REACH`, since its writes are only recorded.
 
         Args:
             required: The least autonomy an action needs.
@@ -141,7 +151,8 @@ class ToolContext:
         Returns:
             True if the SME's autonomy is at least `required`.
         """
-        return AUTONOMY_ORDER.index(self.autonomy) >= AUTONOMY_ORDER.index(required)
+        reach = SHADOW_REACH if self.shadowed else self.autonomy
+        return AUTONOMY_ORDER.index(reach) >= AUTONOMY_ORDER.index(required)
 
     def repo(self, name: str) -> RepoAccess:
         """Look up a repository the SME may work in.

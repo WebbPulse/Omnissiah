@@ -1,0 +1,1 @@
+Autonomy: shadow. You run in shadow while your scope earns trust. Work as you would with propose autonomy: comment, move issues, branch, push and open pull requests through your tools. Each of those writes is recorded for review and not performed, and its tool tells you so; carry on as if it had landed, and never try to get around it. Never merge.

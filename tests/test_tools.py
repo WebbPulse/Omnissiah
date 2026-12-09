@@ -50,7 +50,7 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
-from omnissiah.tools.toolset import utc_now
+from omnissiah.tools.toolset import SHADOW_DETAIL_LIMIT, utc_now
 from tests.fakes import (
     EPOCH,
     InMemoryAuditSink,
@@ -606,3 +606,62 @@ def test_worktree_path_rejects_names_without_usable_characters() -> None:
 def test_utc_now_is_timezone_aware() -> None:
     """The default clock reads aware UTC time."""
     assert utc_now().tzinfo is UTC
+
+
+async def test_shadow_reads_run_and_writes_are_recorded_not_performed() -> None:
+    """A shadow SME reads and re-wakes for real, and every write is only audited."""
+    world = World(Autonomy.SHADOW)
+    world.add_pull_request()
+    _, error = await world.call("get_issue", issue=ISSUE)
+    assert not error
+    _, error = await world.call("wake_me_in", duration="30m", reason="check CI")
+    assert not error
+    text, error = await world.call("comment_on_issue", issue=ISSUE, body="token ghp_" + "x" * 36)
+    assert not error
+    assert text.startswith("shadow: comment_on_issue was recorded, not performed.")
+    await world.call("set_issue_status", issue=ISSUE, category="started")
+    await world.call("create_branch", repo=REPO, branch="tw/x")
+    await world.call(
+        "open_pull_request", repo=REPO, title="t", body="b", head="tw/x", base="staging"
+    )
+    await world.call("sign_off", repo=REPO, number=1, approve=True, body="ok")
+    await world.call("request_advice", scope="web", issue=ISSUE, question="why?")
+    assert world.tracker.comments[ISSUE] == []
+    assert world.tracker.issues[ISSUE].status.category is StatusCategory.UNSTARTED
+    assert world.workspace.worktrees == {}
+    assert list(world.forge.pull_requests) == [1]
+    assert world.forge.reviews == {}
+    assert world.toolset.requests == ()
+    assert len(world.toolset.rewakes) == 1
+    assert world.outcomes == [
+        ("get_issue", AuditOutcome.DONE),
+        ("wake_me_in", AuditOutcome.DONE),
+        ("comment_on_issue", AuditOutcome.SHADOWED),
+        ("set_issue_status", AuditOutcome.SHADOWED),
+        ("create_branch", AuditOutcome.SHADOWED),
+        ("open_pull_request", AuditOutcome.SHADOWED),
+        ("sign_off", AuditOutcome.SHADOWED),
+        ("request_advice", AuditOutcome.SHADOWED),
+    ]
+    shadowed = world.audit.events[2]
+    assert shadowed.target == ISSUE
+    assert '"issue": "OMNI-1"' in shadowed.detail
+    assert "ghp_" + "x" * 36 not in shadowed.detail
+
+
+async def test_shadow_is_still_refused_a_merge() -> None:
+    """Shadow reaches only as far as propose, so a merge is denied, not shadowed."""
+    world = World(Autonomy.SHADOW)
+    world.add_pull_request()
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    assert error
+    assert text == "denied: merge_pull_request needs act autonomy; this SME has shadow"
+    assert world.forge.merges == []
+    assert world.outcomes == [("merge_pull_request", AuditOutcome.DENIED)]
+
+
+async def test_shadow_detail_is_capped() -> None:
+    """A shadowed call's recorded arguments are cut to the audit limit."""
+    world = World(Autonomy.SHADOW)
+    await world.call("comment_on_issue", issue=ISSUE, body="x" * (SHADOW_DETAIL_LIMIT * 2))
+    assert len(world.audit.events[0].detail) == SHADOW_DETAIL_LIMIT

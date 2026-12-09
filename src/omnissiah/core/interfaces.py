@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import datetime, timedelta
     from pathlib import Path
 
-    from omnissiah.core.manifest import VerificationCheck
+    from omnissiah.core.manifest import Autonomy, VerificationCheck
     from omnissiah.core.models import (
         Actor,
         AgentActivity,
@@ -590,6 +590,32 @@ class Budget(Protocol):
 
         Returns:
             The amount still available, in millionths of a US dollar, never below zero.
+        """
+        ...
+
+
+class AutonomyOverrides(Protocol):
+    """Runtime autonomy levels by manifest scope id, set without editing the manifest.
+
+    An override replaces its scope's manifest level in either direction, so a scope can be
+    promoted or held back without a redeploy. Clearing it returns the scope to its
+    manifest level. `effective_autonomy` applies them at the start of every turn.
+    """
+
+    async def levels(self) -> Mapping[str, Autonomy]:
+        """Read every override in force.
+
+        Returns:
+            The overriding level by scope id.
+        """
+        ...
+
+    async def set_level(self, scope_id: str, level: Autonomy | None) -> None:
+        """Override one scope's level, or clear its override.
+
+        Args:
+            scope_id: The manifest scope id.
+            level: The level to enforce, or None to return to the manifest's level.
         """
         ...
 
