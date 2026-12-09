@@ -10,6 +10,8 @@ so every agent gets an explicit list of them and a permission check over each ca
 - A subagent may read and change files with Read, Glob, Grep, Edit and Write, only inside
   its own worktree. Its SME commits and verifies the work.
 - No agent gets Bash, the web tools, notebook edits or the CLI's own subagents.
+- No file tool may reach a `.git` directory or file, or name one in a pattern, so an
+  agent can neither read a repository's credentials and config nor rewrite its hooks.
 
 Every refused call is audited as denied.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
@@ -38,6 +41,8 @@ DENIED_TOOLS = ("Agent", "Bash", "NotebookEdit", "Task", "WebFetch", "WebSearch"
 PATH_ARGUMENTS = ("file_path", "path")
 EDIT_AUTONOMY = Autonomy.PROPOSE
 GLOB_CHARACTERS = frozenset("*?[{")
+GIT_DIRECTORY = ".git"
+PATTERN_ARGUMENTS = {"Glob": "pattern", "Grep": "glob"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +85,14 @@ class BuiltinPolicy:
             return f"{tool} is not available to this agent"
         roots = self.write_roots if tool in EDIT_TOOLS else self.read_roots
         for target in self.targets(tool, arguments):
-            if not any(_within(target, root) for root in roots):
+            containing = [root for root in roots if _within(target, root)]
+            if not containing:
                 return f"{tool} may not reach {target}"
+            if any(_inside_git(target, root) for root in containing):
+                return f"{tool} may not reach {target}: it is inside a .git path"
+        pattern = arguments.get(PATTERN_ARGUMENTS.get(tool, ""))
+        if isinstance(pattern, str) and _names_git(pattern):
+            return f"{tool} may not match .git paths with {pattern}"
         return None
 
     def targets(self, tool: str, arguments: Mapping[str, object]) -> tuple[Path, ...]:
@@ -136,6 +147,54 @@ def _within(path: Path, root: Path) -> bool:
         True if `path` is `root` or below it.
     """
     return path.is_relative_to(root.resolve())
+
+
+def _is_git(name: str) -> bool:
+    """Tell whether a path component names a git directory or file.
+
+    Args:
+        name: The component.
+
+    Returns:
+        True if it is `.git`, in any case, since macOS and Windows filesystems ignore case.
+    """
+    return name.casefold() == GIT_DIRECTORY
+
+
+def _inside_git(path: Path, root: Path) -> bool:
+    """Tell whether a resolved path inside a root passes through a `.git` component.
+
+    Args:
+        path: The resolved path.
+        root: A directory that holds it.
+
+    Returns:
+        True if any component below `root` is `.git`, which covers a worktree's `.git`
+        file as well as everything under a `.git` directory at any depth.
+    """
+    return any(_is_git(part) for part in path.relative_to(root.resolve()).parts)
+
+
+def _names_git(pattern: str) -> bool:
+    """Tell whether a glob pattern can name a `.git` component explicitly.
+
+    A component that starts with a dot and matches `.git`, such as `.git`, `.g*` or
+    `.[g]it`, names one, and so does a brace alternation that spells it out. Leading
+    wildcards like `*` and `**` are left alone: they do not match dot-names.
+
+    Args:
+        pattern: The pattern.
+
+    Returns:
+        True if some component of the pattern can match `.git`.
+    """
+    for part in PurePath(pattern).parts:
+        folded = part.casefold()
+        if folded.startswith(".") and fnmatchcase(GIT_DIRECTORY, folded):
+            return True
+        if "{" in folded and GIT_DIRECTORY in folded:
+            return True
+    return False
 
 
 def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinPolicy:
