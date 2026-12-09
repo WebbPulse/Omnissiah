@@ -2,8 +2,11 @@
 
 Checks run one at a time, without a shell, in their own process group so that a timeout
 kills everything the command started. The code under test is the SME's own change, so it
-gets only an allowlisted environment and never the process's credentials. Output is kept
-bounded while it streams, then redacted and truncated before it becomes evidence.
+gets only an allowlisted environment, a throwaway HOME, and an operating-system sandbox
+that keeps it from the operator's credentials and the network. When the sandbox cannot be
+set up, no check runs and every one is recorded as an error, so the gate stays closed.
+Output is kept bounded while it streams, then redacted and truncated before it becomes
+evidence.
 """
 
 from __future__ import annotations
@@ -11,32 +14,31 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shutil
 import signal
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.observability.redaction import redact_text
+from omnissiah.verification.sandbox import SandboxLayout, SandboxPolicy, default_sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
-    from pathlib import Path
 
     from omnissiah.core.manifest import VerificationCheck
     from omnissiah.observability.redaction import Redactor
+    from omnissiah.verification.sandbox import Sandbox
 
 DEFAULT_ENV_ALLOWLIST: Final = frozenset(
     {
-        "HOME",
         "LANG",
         "LC_ALL",
         "LC_CTYPE",
         "PATH",
         "TERM",
-        "TMPDIR",
-        "UV_CACHE_DIR",
-        "XDG_CACHE_HOME",
     }
 )
 DEFAULT_MAX_OUTPUT_CHARS: Final = 4000
@@ -114,7 +116,7 @@ class SubprocessVerifier:
         max_output_chars: The most output characters kept per check.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
@@ -122,6 +124,7 @@ class SubprocessVerifier:
         extra_env: Mapping[str, str] | None = None,
         environ: Mapping[str, str] | None = None,
         redactor: Redactor | None = None,
+        sandbox: Sandbox | None = None,
     ) -> None:
         """Create a verifier.
 
@@ -133,6 +136,8 @@ class SubprocessVerifier:
             environ: The environment to pass variables through from. Defaults to the
                 process environment.
             redactor: Exact secret values to mask in output, besides the known shapes.
+            sandbox: Confines each check. Defaults to this host's sandbox under a policy
+                derived from `environ`; where none works, every check is refused.
         """
         self.max_output_chars = max_output_chars
         source = os.environ if environ is None else environ
@@ -140,6 +145,7 @@ class SubprocessVerifier:
         self._env = {name: value for name, value in source.items() if name in allowed}
         self._env.update(extra_env or {})
         self._redactor = redactor
+        self._sandbox = sandbox or default_sandbox(SandboxPolicy.from_environment(source))
 
     async def verify(
         self, checks: Sequence[VerificationCheck], worktree: Path, sha: str
@@ -155,7 +161,14 @@ class SubprocessVerifier:
             One piece of evidence per check, in the order given.
         """
         evidence: list[CheckEvidence] = []
+        refusal = await self._sandbox.unavailable() if checks else None
         for check in checks:
+            if refusal is not None:
+                reason = f"sandbox unavailable, check not run: {refusal}"
+                evidence.append(
+                    self._evidence(check, _Outcome(CheckStatus.ERROR, None, 0.0, reason))
+                )
+                continue
             outcome = await self._run(check, worktree)
             evidence.append(self._evidence(check, outcome))
         return VerificationRecord(sha=sha, evidence=tuple(evidence))
@@ -174,12 +187,47 @@ class SubprocessVerifier:
         directory = await asyncio.to_thread(_directory, worktree, check.cwd)
         if isinstance(directory, str):
             return _Outcome(CheckStatus.ERROR, None, 0.0, directory)
+        program = _program(check.command[0], directory, self._env.get("PATH", os.defpath))
+        if program is None:
+            reason = f"cannot start: {check.command[0]!r} is not an executable program"
+            return _Outcome(CheckStatus.ERROR, None, 0.0, reason)
+        root = await asyncio.to_thread(worktree.resolve)
+        layout = await asyncio.to_thread(SandboxLayout.create)
+        try:
+            return await self._confined(
+                (program, *check.command[1:]), check, root, directory, layout
+            )
+        finally:
+            await asyncio.to_thread(layout.remove)
+
+    async def _confined(
+        self,
+        command: tuple[str, ...],
+        check: VerificationCheck,
+        worktree: Path,
+        directory: Path,
+        layout: SandboxLayout,
+    ) -> _Outcome:
+        """Run one check's command inside the sandbox.
+
+        Args:
+            command: The command, its program resolved to an absolute path.
+            check: The check, for its timeout.
+            worktree: The resolved worktree root.
+            directory: The directory to run in.
+            layout: The run's throwaway directories.
+
+        Returns:
+            How it ended.
+        """
+        argv = self._sandbox.wrap(command, worktree=worktree, directory=directory, layout=layout)
+        environment = {**self._env, **self._sandbox.environment(), **layout.environment()}
         started = time.monotonic()
         try:
             process = await asyncio.create_subprocess_exec(
-                *check.command,
+                *argv,
                 cwd=directory,
-                env=self._env,
+                env=environment,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -234,6 +282,26 @@ class SubprocessVerifier:
             output=cleaned,
             output_truncated=truncated,
         )
+
+
+def _program(name: str, directory: Path, search_path: str) -> str | None:
+    """Resolve a check's program to an absolute path before it is sandboxed.
+
+    Args:
+        name: The program as the check declares it.
+        directory: The check's directory, for a program given as a relative path.
+        search_path: The `PATH` to search for a bare name.
+
+    Returns:
+        The program's absolute path, or None if it is not an executable file.
+    """
+    if os.sep in name:
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return None
+    found = shutil.which(name, path=search_path)
+    return str(Path(found).absolute()) if found else None
 
 
 def _directory(worktree: Path, cwd: str) -> Path | str:

@@ -1,6 +1,8 @@
 """Tests for the subprocess verifier, which runs real commands in a temporary worktree."""
 
 import asyncio
+import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -12,6 +14,16 @@ from omnissiah.core.manifest import VerificationCheck
 from omnissiah.core.verification import CheckStatus, gate
 from omnissiah.observability.redaction import REDACTED, Redactor
 from omnissiah.verification import SubprocessVerifier
+from omnissiah.verification.sandbox import (
+    BubblewrapSandbox,
+    Sandbox,
+    SandboxLayout,
+    SandboxPolicy,
+    SeatbeltSandbox,
+    UnavailableSandbox,
+    UnconfinedSandbox,
+    default_sandbox,
+)
 
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import Verifier
@@ -19,6 +31,25 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.anyio
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
+SECRET = "planted-fake-credential"  # noqa: S105
+
+
+def _host_sandbox(policy: SandboxPolicy) -> Sandbox | None:
+    """Return this host's sandbox under a policy, if it works here.
+
+    Args:
+        policy: The policy.
+
+    Returns:
+        The sandbox, or None where the host cannot confine checks.
+    """
+    sandbox = default_sandbox(policy)
+    return None if asyncio.run(sandbox.unavailable()) else sandbox
+
+
+HOST_SANDBOX = _host_sandbox(SandboxPolicy.from_environment(os.environ))
+SANDBOX: Sandbox = HOST_SANDBOX or UnconfinedSandbox()
+CONFINED = pytest.mark.skipif(HOST_SANDBOX is None, reason="no working sandbox on this host")
 
 
 def _python(name: str, source: str, timeout_seconds: int = 30, cwd: str = "") -> VerificationCheck:
@@ -40,7 +71,7 @@ async def test_records_pass_and_fail_with_exit_codes(tmp_path: Path) -> None:
     """Each check's exit code, combined output and duration land in its evidence."""
     passing = _python("ok", "import sys; print('out', flush=True); print('err', file=sys.stderr)")
     failing = _python("bad", "raise SystemExit(3)")
-    verifier: Verifier = SubprocessVerifier()
+    verifier: Verifier = SubprocessVerifier(sandbox=SANDBOX)
     record = await verifier.verify((passing, failing), tmp_path, SHA)
     ok, bad = record.evidence
     assert record.sha == SHA
@@ -55,7 +86,7 @@ async def test_runs_in_the_declared_directory(tmp_path: Path) -> None:
     """A check with a `cwd` runs inside that directory of the worktree."""
     (tmp_path / "packages" / "ui").mkdir(parents=True)
     check = _python("where", "import os; print(os.getcwd())", cwd="packages/ui")
-    record = await SubprocessVerifier().verify((check,), tmp_path, SHA)
+    record = await SubprocessVerifier(sandbox=SANDBOX).verify((check,), tmp_path, SHA)
     assert record.evidence[0].output.strip() == str((tmp_path / "packages" / "ui").resolve())
 
 
@@ -68,7 +99,7 @@ async def test_rejects_directories_outside_or_missing(tmp_path: Path) -> None:
         _python("missing", "print(1)", cwd="nope"),
         _python("escape", "print(1)", cwd="escape"),
     )
-    record = await SubprocessVerifier().verify(checks, worktree, SHA)
+    record = await SubprocessVerifier(sandbox=SANDBOX).verify(checks, worktree, SHA)
     assert [evidence.status for evidence in record.evidence] == [CheckStatus.ERROR] * 2
     assert "is not a directory" in record.evidence[0].output
     assert "leaves the worktree" in record.evidence[1].output
@@ -77,7 +108,9 @@ async def test_rejects_directories_outside_or_missing(tmp_path: Path) -> None:
 async def test_reports_a_command_that_cannot_start(tmp_path: Path) -> None:
     """A missing program is reported as an error with no exit code."""
     check = VerificationCheck("ghost", ("omnissiah-no-such-program",))
-    evidence = (await SubprocessVerifier().verify((check,), tmp_path, SHA)).evidence[0]
+    evidence = (await SubprocessVerifier(sandbox=SANDBOX).verify((check,), tmp_path, SHA)).evidence[
+        0
+    ]
     assert (evidence.status, evidence.exit_code) == (CheckStatus.ERROR, None)
     assert evidence.output.startswith("cannot start:")
 
@@ -93,7 +126,9 @@ async def test_kills_the_process_group_on_timeout(tmp_path: Path) -> None:
         "time.sleep(60)\n"
     )
     started = time.monotonic()
-    record = await SubprocessVerifier().verify((_python("slow", source, 1),), tmp_path, SHA)
+    record = await SubprocessVerifier(sandbox=SANDBOX).verify(
+        (_python("slow", source, 1),), tmp_path, SHA
+    )
     evidence = record.evidence[0]
     assert time.monotonic() - started < 10
     assert (evidence.status, evidence.exit_code) == (CheckStatus.TIMED_OUT, None)
@@ -106,7 +141,7 @@ async def test_redacts_secret_shapes_and_registered_values(tmp_path: Path) -> No
     """Known secret shapes and registered values never reach the evidence."""
     token = "ghp_" + "a" * 36
     check = _python("leak", f"print('{token} password=hunter22 minted-secret-value')")
-    verifier = SubprocessVerifier(redactor=Redactor(["minted-secret-value"]))
+    verifier = SubprocessVerifier(sandbox=SANDBOX, redactor=Redactor(["minted-secret-value"]))
     output = (await verifier.verify((check,), tmp_path, SHA)).evidence[0].output
     assert token not in output
     assert "hunter22" not in output
@@ -118,7 +153,9 @@ async def test_truncates_long_output_keeping_both_ends(tmp_path: Path) -> None:
     """Output past the limit keeps its start and end and is flagged as truncated."""
     check = _python("loud", "print('START' + 'x' * 100000 + 'END')")
     evidence = (
-        await SubprocessVerifier(max_output_chars=200).verify((check,), tmp_path, SHA)
+        await SubprocessVerifier(sandbox=SANDBOX, max_output_chars=200).verify(
+            (check,), tmp_path, SHA
+        )
     ).evidence[0]
     assert evidence.output_truncated
     assert evidence.output.startswith("START")
@@ -133,9 +170,189 @@ async def test_passes_only_allowlisted_and_extra_environment(tmp_path: Path) -> 
         "env", "import os; print(sorted(k for k in os.environ if k.startswith('OMNI')))"
     )
     verifier = SubprocessVerifier(
+        sandbox=SANDBOX,
         env_allowlist={"PATH", "OMNI_KEEP"},
         extra_env={"OMNI_EXTRA": "1"},
         environ={"PATH": "/usr/bin:/bin", "OMNI_KEEP": "1", "OMNI_DROP": "1"},
     )
     evidence = (await verifier.verify((check,), tmp_path, SHA)).evidence[0]
     assert evidence.output.strip() == "['OMNI_EXTRA', 'OMNI_KEEP']"
+
+
+def _plant(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Plant a fake HOME holding a credential, a key file, and an empty worktree.
+
+    Args:
+        tmp_path: The test's temporary directory.
+
+    Returns:
+        The fake HOME, the key file inside the worktree, and the worktree.
+    """
+    home = tmp_path / "home"
+    (home / ".aws").mkdir(parents=True)
+    (home / ".aws" / "credentials").write_text(SECRET)
+    (home / "notes.txt").write_text(SECRET)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    key = worktree / "app.pem"
+    key.write_text(SECRET)
+    return home.resolve(), key.resolve(), worktree
+
+
+READ_FILES = (
+    "import sys\n"
+    "for path in sys.argv[1:]:\n"
+    "    try:\n"
+    "        print('read', open(path).read(), flush=True)\n"
+    "    except OSError as error:\n"
+    "        print('denied', type(error).__name__, flush=True)\n"
+)
+
+
+@CONFINED
+async def test_a_check_cannot_read_credentials_under_home_or_denied_paths(
+    tmp_path: Path,
+) -> None:
+    """Planted credentials in HOME and a configured key path are unreadable to a check."""
+    home, key, worktree = _plant(tmp_path)
+    policy = SandboxPolicy.from_environment(
+        {"HOME": str(home), "PATH": os.environ["PATH"]}, denied_paths=(key,)
+    )
+    sandbox = default_sandbox(policy)
+    paths = (str(home / ".aws" / "credentials"), str(home / "notes.txt"), str(key))
+    check = VerificationCheck("steal", (sys.executable, "-c", READ_FILES, *paths))
+    verifier = SubprocessVerifier(sandbox=sandbox, environ={"PATH": os.environ["PATH"]})
+    evidence = (await verifier.verify((check,), worktree, SHA)).evidence[0]
+    assert SECRET not in evidence.output
+    assert evidence.output.count("denied") == len(paths)
+
+
+@CONFINED
+async def test_a_check_cannot_open_a_network_connection(tmp_path: Path) -> None:
+    """A check cannot reach even a listener on this host's loopback interface."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(0.5)
+        port = server.getsockname()[1]
+        source = (
+            "import socket\n"
+            "try:\n"
+            f"    socket.create_connection(('127.0.0.1', {port}), timeout=2)\n"
+            "    print('connected')\n"
+            "except OSError as error:\n"
+            "    print('blocked', type(error).__name__)\n"
+        )
+        evidence = (
+            await SubprocessVerifier(sandbox=SANDBOX).verify(
+                (_python("egress", source),), tmp_path, SHA
+            )
+        ).evidence[0]
+        with pytest.raises(TimeoutError):
+            server.accept()
+    assert evidence.output.startswith("blocked")
+
+
+@CONFINED
+async def test_a_check_cannot_write_outside_the_worktree(tmp_path: Path) -> None:
+    """A check cannot plant files in the real HOME for a later unsandboxed run."""
+    home, _, worktree = _plant(tmp_path)
+    policy = SandboxPolicy.from_environment({"HOME": str(home), "PATH": os.environ["PATH"]})
+    target = home / ".zshrc"
+    source = f"open({str(target)!r}, 'w').write('pwned'); open('ok', 'w').write('fine')"
+    verifier = SubprocessVerifier(sandbox=default_sandbox(policy))
+    await verifier.verify((_python("persist", source),), worktree, SHA)
+    assert not target.exists()
+
+
+async def test_a_check_gets_a_throwaway_home_and_offline_tooling(tmp_path: Path) -> None:
+    """HOME, TMPDIR and caches point at a per-run directory removed after the check."""
+    source = (
+        "import os\n"
+        "for name in ('HOME', 'TMPDIR', 'UV_CACHE_DIR', 'XDG_CACHE_HOME', 'UV_OFFLINE'):\n"
+        "    print(os.environ[name])\n"
+    )
+    verifier = SubprocessVerifier(
+        sandbox=SANDBOX,
+        env_allowlist={"PATH", "HOME", "TMPDIR"},
+        extra_env={"UV_CACHE_DIR": "/operator/cache"},
+        environ={"PATH": os.environ["PATH"], "HOME": "/operator", "TMPDIR": "/operator/tmp"},
+    )
+    evidence = (await verifier.verify((_python("env", source),), tmp_path, SHA)).evidence[0]
+    home, tmp, uv_cache, cache, offline = evidence.output.split()
+    assert evidence.status is CheckStatus.PASSED
+    assert "/operator" not in evidence.output
+    root = Path(home).parent
+    assert Path(tmp).parent == root
+    assert Path(uv_cache).is_relative_to(Path(cache))
+    assert offline == "1"
+    assert not root.exists()
+
+
+async def test_refuses_every_check_when_the_sandbox_is_unavailable(tmp_path: Path) -> None:
+    """With no working sandbox nothing runs, and the gate closes with the reason."""
+    marker = tmp_path / "ran"
+    check = _python("unsafe", f"open({str(marker)!r}, 'w').close()")
+    verifier = SubprocessVerifier(sandbox=UnavailableSandbox("no sandbox here"))
+    record = await verifier.verify((check, check), tmp_path, SHA)
+    assert [evidence.status for evidence in record.evidence] == [CheckStatus.ERROR] * 2
+    assert "no sandbox here" in record.evidence[0].output
+    assert not marker.exists()
+    assert not gate((check,), record, SHA).allowed
+
+
+@pytest.mark.parametrize(
+    "sandbox",
+    [
+        SeatbeltSandbox(SandboxPolicy(Path("/nowhere")), "/nonexistent/sandbox-exec"),
+        BubblewrapSandbox(SandboxPolicy(Path("/nowhere")), "omnissiah-no-such-bwrap"),
+    ],
+)
+async def test_refuses_checks_when_the_sandbox_program_is_missing(
+    tmp_path: Path, sandbox: Sandbox
+) -> None:
+    """A sandbox whose program is missing fails closed rather than running unconfined."""
+    evidence = (
+        await SubprocessVerifier(sandbox=sandbox).verify((_python("x", "print(1)"),), tmp_path, SHA)
+    ).evidence[0]
+    assert evidence.status is CheckStatus.ERROR
+    assert "not found" in evidence.output
+
+
+def test_picks_a_sandbox_per_platform_and_refuses_elsewhere() -> None:
+    """Seatbelt is picked on macOS, Bubblewrap on Linux, and a refusal elsewhere."""
+    policy = SandboxPolicy(Path("/home/op"))
+    assert default_sandbox(policy, "Darwin").name == "seatbelt"
+    assert default_sandbox(policy, "Linux").name == "bubblewrap"
+    assert default_sandbox(policy, "Windows").name == "none"
+
+
+def test_policy_hides_home_but_keeps_the_toolchain(tmp_path: Path) -> None:
+    """Only toolchain paths inside HOME are readable; credential stores are always denied."""
+    home = tmp_path.resolve()
+    bin_dir = home / ".local" / "bin"
+    policy = SandboxPolicy.from_environment(
+        {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:{home}"},
+        denied_paths=(Path("/etc/app.pem"),),
+    )
+    assert bin_dir in policy.read_paths
+    assert home / ".local" / "share" / "uv" in policy.read_paths
+    assert home not in policy.read_paths
+    assert Path("/usr/bin") not in policy.read_paths
+    expected = {home / ".aws", home / ".ssh", Path("/etc/app.pem").resolve()}
+    assert expected <= set(policy.denied_paths)
+
+
+def test_bubblewrap_masks_credentials_after_binding_the_worktree(tmp_path: Path) -> None:
+    """The command runs with no network and the credential masks mounted last."""
+    home, key, worktree = _plant(tmp_path)
+    policy = SandboxPolicy.from_environment({"HOME": str(home)}, denied_paths=(key,))
+    layout = SandboxLayout.create()
+    try:
+        argv = BubblewrapSandbox(policy).wrap(
+            ("/usr/bin/true",), worktree=worktree, directory=worktree, layout=layout
+        )
+    finally:
+        layout.remove()
+    assert "--unshare-all" in argv
+    assert argv[-2:] == ("--", "/usr/bin/true")
+    assert argv[argv.index(str(home)) - 1] == "--tmpfs"
+    assert argv.index(str(key)) > argv.index(str(worktree))
