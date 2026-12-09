@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.models import AgentId
-    from omnissiah.core.registry import Sme
+    from omnissiah.core.registry import KillSwitchState, Sme
     from omnissiah.core.traffic import TrafficStore
     from omnissiah.local.autonomy import FileAutonomyOverrides
     from omnissiah.local.lock_queue import SqliteLockQueue
@@ -234,6 +234,23 @@ async def set_paused(store: SqliteRegistryStore, target: str, *, paused: bool) -
             continue
         changed.append(await store.set_status(sme.agent_id, status))
     return changed
+
+
+def kill_switch_line(state: KillSwitchState | None, now: datetime) -> str:
+    """Describe the global kill switch in one line.
+
+    Args:
+        state: The switch's state if it is engaged, or None.
+        now: The current time, for how long it has been engaged.
+
+    Returns:
+        Such as `kill switch: off`, or when it was engaged and why.
+    """
+    if state is None:
+        return "kill switch: off"
+    reason = state.reason or "no reason given"
+    when = _relative(state.engaged_at, now)
+    return f"KILL SWITCH ON since {when}: {reason}. No SME runs until `omnissiah kill-switch off`."
 
 
 class UnknownScopeError(LookupError):
