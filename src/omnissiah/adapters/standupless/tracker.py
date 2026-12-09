@@ -12,19 +12,18 @@ the request's `Authorization` header and never appears in a log, error or repr.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
 
-import httpx
-
+from omnissiah.adapters.standupless._http import (
+    QueryValue,
+    StanduplessHttp,
+)
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
-    StanduplessError,
     StanduplessProtocolError,
     as_object,
-    error_code,
     flag,
     integer,
     objects,
@@ -47,7 +46,7 @@ from omnissiah.core.models import (
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from types import TracebackType
 
     from omnissiah.core.interfaces import CredentialProvider
@@ -65,13 +64,6 @@ SESSION_PREFIX = "standupless-session:"
 CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
 CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
-
-type QueryValue = str | int | bool | list[str]
-type Query = Mapping[str, QueryValue]
-
-
-class MissingCredentialError(StanduplessError):
-    """The credential provider returned no Standupless API key."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,8 +117,13 @@ class StanduplessTracker:
         """
         self._config = config
         self._credentials = credentials
-        self._client = httpx.AsyncClient(base_url=config.api_url, timeout=config.timeout_seconds)
-        self._workspace_path = f"/api/workspaces/{quote(config.workspace_id, safe='')}"
+        self._http = StanduplessHttp(
+            config.api_url,
+            config.workspace_id,
+            credentials,
+            timeout_seconds=config.timeout_seconds,
+        )
+        self._workspace_path = self._http.workspace_path
         self._me: Actor | None = None
         self._slug: str | None = None
         self._team_ids_by_key: dict[str, str] | None = None
@@ -159,7 +156,12 @@ class StanduplessTracker:
 
     async def aclose(self) -> None:
         """Release the tracker's HTTP connections."""
-        await self._client.aclose()
+        await self._http.aclose()
+
+    @property
+    def http(self) -> StanduplessHttp:
+        """The client the tracker sends its requests through, for the poller to share."""
+        return self._http
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
@@ -197,7 +199,7 @@ class StanduplessTracker:
             KeyError: If the workspace has no such issue.
             StanduplessAPIError: If the API refuses the request.
         """
-        return await self._to_issue(await self._read_issue(key))
+        return await self.issue_from_wire(await self._read_issue(key))
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues, triage included, inside an agent's scope.
@@ -229,8 +231,8 @@ class StanduplessTracker:
         if scope.project_ids:
             query["project_id"] = sorted(scope.project_ids)
         issues: list[Issue] = []
-        for raw in await self._pages(f"{self._workspace_path}/issues", "issues", query):
-            issue = await self._to_issue(raw)
+        for raw in await self._http.pages(f"{self._workspace_path}/issues", "issues", query):
+            issue = await self.issue_from_wire(raw)
             if scope.contains(issue) and issue.status.category not in CLOSED_CATEGORIES:
                 issues.append(issue)
         return issues
@@ -250,8 +252,8 @@ class StanduplessTracker:
         """
         issue_id = string(await self._read_issue(key), "id")
         path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/comments"
-        rows = await self._pages(path, "comments", {"limit": PAGE_LIMIT})
-        return [self._to_comment(key, row) for row in rows]
+        rows = await self._http.pages(path, "comments", {"limit": PAGE_LIMIT})
+        return [self.comment_from_wire(key, row) for row in rows]
 
     async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
         """Post a comment on an issue as the API key's actor.
@@ -273,8 +275,8 @@ class StanduplessTracker:
         if parent_id is not None:
             payload["parent_comment_id"] = parent_id
         path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/comments"
-        posted = await self._request("POST", path, json=payload, missing=key)
-        return self._to_comment(key, posted)
+        posted = await self._http.request("POST", path, json=payload, missing=key)
+        return self.comment_from_wire(key, posted)
 
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first visible status in a category.
@@ -301,8 +303,8 @@ class StanduplessTracker:
         else:
             status_id = await self._default_status_id(string(raw, "team_id"), category)
         path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}"
-        moved = await self._request("PATCH", path, json={"status_id": status_id}, missing=key)
-        return await self._to_issue(moved)
+        moved = await self._http.request("PATCH", path, json={"status_id": status_id}, missing=key)
+        return await self.issue_from_wire(moved)
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a URL to an issue unless the issue already carries it.
@@ -317,14 +319,14 @@ class StanduplessTracker:
             StanduplessAPIError: If the API refuses a request.
         """
         issue_id = string(await self._read_issue(key), "id")
-        attachments = await self._pages(
+        attachments = await self._http.pages(
             f"{self._workspace_path}/attachments",
             "attachments",
             {"issue_id": issue_id, "limit": PAGE_LIMIT},
         )
         if any(optional_string(attachment, "url") == url for attachment in attachments):
             return
-        await self._request(
+        await self._http.request(
             "POST",
             f"{self._workspace_path}/attachments/url",
             json={"issue_id": issue_id, "url": url, "title": title},
@@ -349,7 +351,7 @@ class StanduplessTracker:
         for summary in objects(listing, "documents"):
             document_id = string(summary, "document_id")
             path = f"{self._workspace_path}/documents/{quote(document_id, safe='')}"
-            full = await self._request("GET", path, missing=document_id)
+            full = await self._http.request("GET", path, missing=document_id)
             documents.append(
                 Document(
                     document_id=document_id,
@@ -402,7 +404,7 @@ class StanduplessTracker:
         Raises:
             StanduplessAPIError: If the API refuses a request.
         """
-        rows = await self._pages(
+        rows = await self._http.pages(
             f"{self._workspace_path}/projects",
             "projects",
             {"include_archived": True, "limit": PAGE_LIMIT},
@@ -428,7 +430,7 @@ class StanduplessTracker:
         Raises:
             StanduplessAPIError: If the API refuses a request.
         """
-        rows = await self._pages(
+        rows = await self._http.pages(
             f"{self._workspace_path}/initiatives", "initiatives", {"limit": PAGE_LIMIT}
         )
         return [
@@ -455,11 +457,11 @@ class StanduplessTracker:
             StanduplessAPIError: If the API refuses the request for another reason.
         """
         try:
-            me = await self._request("GET", "/api/users/me", missing="me")
+            me = await self._http.request("GET", "/api/users/me", missing="me")
         except StanduplessAPIError as error:
             if error.error_code != WORKSPACE_KEY_HAS_NO_USER:
                 raise
-            workspace = await self._request("GET", self._workspace_path, missing="workspace")
+            workspace = await self._http.request("GET", self._workspace_path, missing="workspace")
             return Actor(
                 actor_id=f"{SERVICE_SUBJECT_PREFIX}{self._config.workspace_id}",
                 name=string(workspace, "name"),
@@ -480,7 +482,7 @@ class StanduplessTracker:
             KeyError: If the workspace has no such issue.
         """
         path = f"{self._workspace_path}/issues/by-key/{quote(key, safe='')}"
-        return await self._request("GET", path, missing=key)
+        return await self._http.request("GET", path, missing=key)
 
     async def _document_listing(self, project_id: str) -> JsonObject:
         """Read the document listing of a project, falling back to an initiative.
@@ -496,17 +498,17 @@ class StanduplessTracker:
         """
         encoded = quote(project_id, safe="")
         try:
-            return await self._request(
+            return await self._http.request(
                 "GET", f"{self._workspace_path}/projects/{encoded}/documents", missing=project_id
             )
         except KeyError:
-            return await self._request(
+            return await self._http.request(
                 "GET",
                 f"{self._workspace_path}/initiatives/{encoded}/documents",
                 missing=project_id,
             )
 
-    async def _to_issue(self, raw: JsonObject) -> Issue:
+    async def issue_from_wire(self, raw: JsonObject) -> Issue:
         """Convert the API's issue into the domain model.
 
         Args:
@@ -531,7 +533,7 @@ class StanduplessTracker:
             parent=IssueKey(parent_key) if parent_key else None,
         )
 
-    def _to_comment(self, key: IssueKey, raw: JsonObject) -> Comment:
+    def comment_from_wire(self, key: IssueKey, raw: JsonObject) -> Comment:
         """Convert the API's comment into the domain model.
 
         Args:
@@ -617,7 +619,7 @@ class StanduplessTracker:
             The team's statuses by id.
         """
         if refresh or team_id not in self._statuses:
-            body = await self._request(
+            body = await self._http.request(
                 "GET",
                 f"{self._workspace_path}/teams/{quote(team_id, safe='')}/statuses",
                 params={"include_hidden": True},
@@ -648,7 +650,7 @@ class StanduplessTracker:
             return ()
         labels = self._labels.get(team_id)
         if labels is None or any(label_id not in labels for label_id in label_ids):
-            body = await self._request(
+            body = await self._http.request(
                 "GET",
                 f"{self._workspace_path}/teams/{quote(team_id, safe='')}/labels",
                 params={"include_hidden": True},
@@ -669,7 +671,9 @@ class StanduplessTracker:
             lists them.
         """
         if self._members is None or user_id not in self._members:
-            body = await self._request("GET", f"{self._workspace_path}/members", missing="members")
+            body = await self._http.request(
+                "GET", f"{self._workspace_path}/members", missing="members"
+            )
             self._members = {
                 string(row, "user_id"): string(row, "display_name")
                 for row in objects(body, "members")
@@ -683,7 +687,7 @@ class StanduplessTracker:
             Team ids by key prefix, such as "OMNI".
         """
         if self._team_ids_by_key is None:
-            body = await self._request("GET", f"{self._workspace_path}/teams", missing="teams")
+            body = await self._http.request("GET", f"{self._workspace_path}/teams", missing="teams")
             self._team_ids_by_key = {
                 string(row, "key_prefix"): string(row, "id") for row in objects(body, "teams")
             }
@@ -699,116 +703,10 @@ class StanduplessTracker:
             The issue's URL in the web app.
         """
         if self._slug is None:
-            workspace = await self._request("GET", self._workspace_path, missing="workspace")
+            workspace = await self._http.request("GET", self._workspace_path, missing="workspace")
             self._slug = string(workspace, "slug")
         base = self._config.web_url.rstrip("/")
         return f"{base}/w/{quote(self._slug, safe='')}/issues/{quote(key, safe='')}"
-
-    async def _pages(self, path: str, field: str, query: Query) -> list[JsonObject]:
-        """Read every page of a cursor-paged listing.
-
-        Args:
-            path: The listing's path.
-            field: The field that holds each page's items.
-            query: The query parameters for every page.
-
-        Returns:
-            The items of every page, in order.
-        """
-        items: list[JsonObject] = []
-        cursor: str | None = None
-        while True:
-            params: dict[str, QueryValue] = dict(query)
-            if cursor is not None:
-                params["cursor"] = cursor
-            body = await self._request("GET", path, params=params, missing=path)
-            items.extend(objects(body, field))
-            cursor = optional_string(body, "next_cursor")
-            if cursor is None:
-                return items
-
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        missing: str,
-        params: Query | None = None,
-        json: JsonObject | None = None,
-    ) -> JsonObject:
-        """Send an authenticated request and decode its JSON object body.
-
-        Args:
-            method: The HTTP method.
-            path: The path under the API's base URL.
-            missing: What to name in the `KeyError` when the API answers 404.
-            params: The query parameters, if any.
-            json: The JSON body, if any.
-
-        Returns:
-            The response's JSON object.
-
-        Raises:
-            KeyError: If the API answers 404.
-            MissingCredentialError: If the credential provider returns no key.
-            StanduplessAPIError: If the API answers any other non-success status.
-        """
-        secret = await self._credentials.resolve()
-        if secret is None:
-            msg = "the credential provider returned no Standupless API key"
-            raise MissingCredentialError(msg)
-        response = await self._client.request(
-            method,
-            path,
-            params=_encode(params) if params else None,
-            json=json,
-            headers={"Authorization": f"Bearer {secret.reveal()}"},
-        )
-        if response.status_code == HTTPStatus.NOT_FOUND:
-            raise KeyError(missing)
-        if response.is_error:
-            code = error_code(_decode(response))
-            msg = f"Standupless answered {method} {path} with {response.status_code}"
-            if code:
-                msg = f"{msg} ({code})"
-            raise StanduplessAPIError(response.status_code, code, msg)
-        return as_object(_decode(response), f"the body of {method} {path}")
-
-
-def _decode(response: httpx.Response) -> object:
-    """Decode a response body as JSON, or None when it is not JSON.
-
-    Args:
-        response: The response to decode.
-
-    Returns:
-        The decoded body, or None.
-    """
-    try:
-        decoded: object = response.json()
-    except ValueError:
-        return None
-    return decoded
-
-
-def _encode(params: Query) -> tuple[tuple[str, str], ...]:
-    """Encode query parameters, repeating a key once per value of a list.
-
-    Args:
-        params: The parameters to encode.
-
-    Returns:
-        The parameters as key and value pairs.
-    """
-    pairs: list[tuple[str, str]] = []
-    for name, value in params.items():
-        if isinstance(value, list):
-            pairs.extend((name, item) for item in value)
-        elif isinstance(value, bool):
-            pairs.append((name, "true" if value else "false"))
-        else:
-            pairs.append((name, str(value)))
-    return tuple(pairs)
 
 
 def _project_state(row: JsonObject) -> TrackerScopeState:
