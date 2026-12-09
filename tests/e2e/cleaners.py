@@ -96,7 +96,7 @@ def _json(response: httpx.Response) -> object:
 
 
 class StanduplessCleaner:
-    """Removes tagged issues, projects and labels from the Standupless e2e team."""
+    """Archives tagged issues and projects, and deletes tagged labels, in the Standupless team."""
 
     def __init__(self, http: httpx.AsyncClient, workspace_id: str, team_id: str) -> None:
         """Create a cleaner.
@@ -148,9 +148,7 @@ class StanduplessCleaner:
         issues = await self._pages(
             "/issues", "issues", {"team_id": self._team_id, "content": TAG_PREFIX, "limit": limit}
         )
-        projects = await self._pages(
-            "/projects", "projects", {"include_archived": "true", "limit": limit}
-        )
+        projects = await self._pages("/projects", "projects", {"limit": limit})
         labels = as_object(
             _json(
                 await self._http.get(f"{self._base}/teams/{quote(self._team_id, safe='')}/labels")
@@ -185,18 +183,21 @@ class StanduplessCleaner:
         return [leftover for leftover in found if leftover is not None]
 
     async def remove(self, leftover: Leftover) -> None:
-        """Delete one tagged object; a deleted issue waits in the team's trash.
+        """Archive a tagged issue or project, or delete a tagged label.
+
+        Archiving hides an object from every listing, and needs only write access to
+        the team, where deleting an issue or project needs a team administrator.
 
         Args:
             leftover: The object.
         """
         ident = quote(leftover.ident, safe="")
-        paths = {
-            LeftoverKind.ISSUE: f"/issues/{ident}",
-            LeftoverKind.PROJECT: f"/projects/{ident}",
-            LeftoverKind.LABEL: f"/teams/{quote(self._team_id, safe='')}/labels/{ident}",
-        }
-        response = await self._http.delete(f"{self._base}{paths[leftover.kind]}")
+        if leftover.kind is LeftoverKind.LABEL:
+            path = f"{self._base}/teams/{quote(self._team_id, safe='')}/labels/{ident}"
+            response = await self._http.delete(path)
+        else:
+            collection = "issues" if leftover.kind is LeftoverKind.ISSUE else "projects"
+            response = await self._http.post(f"{self._base}/{collection}/{ident}/archive")
         if response.status_code != 404:
             response.raise_for_status()
 

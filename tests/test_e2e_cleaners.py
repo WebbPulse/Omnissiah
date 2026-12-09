@@ -81,6 +81,8 @@ class StanduplessServer:
         assert request.headers["Authorization"] == "Bearer sl-key"
         if request.method == "DELETE":
             return self._delete(path)
+        if request.method == "POST":
+            return self._archive(path)
         if path == "/issues":
             return self._issues(request.url.params)
         if path == "/projects":
@@ -109,22 +111,34 @@ class StanduplessServer:
         cursor = str(end) if end < len(matching) else None
         return httpx.Response(200, json={"issues": matching[start:end], "next_cursor": cursor})
 
+    def _archive(self, path: str) -> httpx.Response:
+        """Archive an issue or project, hiding it from listings.
+
+        Args:
+            path: The object's archive path.
+
+        Returns:
+            200, or 404 if it does not exist.
+        """
+        kind, _, ident = path.removesuffix("/archive").rpartition("/")
+        store = {"/issues": self.issues, "/projects": self.projects}[kind]
+        if store.pop(ident, None) is None:
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(200, json={})
+
     def _delete(self, path: str) -> httpx.Response:
-        """Delete an issue, project or label.
+        """Delete a label; deleting an issue or project needs an administrator.
 
         Args:
             path: The object's path.
 
         Returns:
-            204, or 404 if it is already gone.
+            204, 403 for an issue or project, or 404 if the label is already gone.
         """
         kind, _, ident = path.rpartition("/")
-        store = {
-            "/issues": self.issues,
-            "/projects": self.projects,
-            f"/teams/{TEAM}/labels": self.labels,
-        }[kind]
-        if store.pop(ident, None) is None:
+        if kind != f"/teams/{TEAM}/labels":
+            return httpx.Response(403, json={"detail": "team administrators only"})
+        if self.labels.pop(ident, None) is None:
             return httpx.Response(404, json={"detail": "not found"})
         return httpx.Response(204)
 
@@ -185,7 +199,9 @@ async def test_sweeping_standupless_by_age_spares_fresh_runs_and_untagged_object
     assert server.issues == {"i2": FRESH.title("b"), "i5": "a real ticket"}
     assert server.projects == {"p2": "Roadmap"}
     assert server.labels == {}
-    assert server.seen.index("DELETE /issues/i1") < server.seen.index("DELETE /projects/p1")
+    assert server.seen.index("POST /issues/i1/archive") < server.seen.index(
+        "POST /projects/p1/archive"
+    )
 
 
 async def test_standupless_removal_of_an_already_gone_object_succeeds() -> None:
@@ -200,10 +216,10 @@ async def test_standupless_removal_of_an_already_gone_object_succeeds() -> None:
 
 
 async def test_standupless_server_errors_are_reported_not_raised() -> None:
-    """A rejected deletion lands in the report's failures."""
+    """A refused archive lands in the report's failures."""
 
     def refuse(request: httpx.Request) -> httpx.Response:
-        """Serve one tagged issue and refuse every deletion.
+        """Serve one tagged issue and refuse to archive it.
 
         Args:
             request: The request.
@@ -211,7 +227,7 @@ async def test_standupless_server_errors_are_reported_not_raised() -> None:
         Returns:
             The response.
         """
-        if request.method == "DELETE":
+        if request.method == "POST":
             return httpx.Response(403, json={"detail": "forbidden"})
         return httpx.Response(
             200,
