@@ -24,7 +24,6 @@ with every event enqueued meanwhile.
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import threading
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -40,15 +39,16 @@ from omnissiah.core import (
     merged_not_before,
 )
 from omnissiah.core.events import PREFERENCE
+from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable
     from pathlib import Path
 
     from omnissiah.core import Wake
 
 DATABASE_NAME = "lock_queue.sqlite3"
-BUSY_TIMEOUT = timedelta(seconds=30)
 PENDING = 0
 LEASED = 1
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -212,14 +212,7 @@ class SqliteLockQueue:
         self.path = data_dir / DATABASE_NAME
         self._clock = clock
         self._lock = threading.Lock()
-        self._connection = sqlite3.connect(
-            self.path,
-            timeout=BUSY_TIMEOUT.total_seconds(),
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.execute("PRAGMA synchronous=FULL")
+        self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
 
     def close(self) -> None:

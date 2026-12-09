@@ -1,6 +1,8 @@
 """Tests for the SQLite registry store."""
 
 import json
+import sqlite3
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +12,12 @@ import pytest
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
 from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
-from omnissiah.local.registry_store import SqliteRegistryStore, decode_sme, encode_sme
+from omnissiah.local.registry_store import (
+    DATABASE_NAME,
+    SqliteRegistryStore,
+    decode_sme,
+    encode_sme,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -78,3 +85,18 @@ def test_entry_without_pause_origin_decodes(status: SmeStatus, origin: PauseOrig
     decoded = decode_sme(json.dumps(body))
     assert decoded.status is status
     assert decoded.paused_by is origin
+
+
+async def test_store_opens_while_another_connection_creates_the_database(tmp_path: Path) -> None:
+    """A first open that races another writer on a fresh database waits instead of failing."""
+    other = sqlite3.connect(tmp_path / DATABASE_NAME, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.2, lambda: other.execute("COMMIT"))
+    release.start()
+    try:
+        store = SqliteRegistryStore(tmp_path)
+    finally:
+        release.join()
+        other.close()
+    assert await store.list_smes() == []
+    store.close()

@@ -49,7 +49,7 @@ from omnissiah.adapters.standupless import StanduplessConfig, StanduplessTracker
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
-from omnissiah.core.models import RuntimeConfig, Scope
+from omnissiah.core.models import RuntimeConfig, Scope, StatusCategory
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
 from omnissiah.core.rewake import schedule_rewake
@@ -86,8 +86,9 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
-    from omnissiah.core.models import AgentId, AuditEvent, SessionRef, Wake
+    from omnissiah.core.models import Actor, AgentId, AuditEvent, Issue, SessionRef, Wake
     from omnissiah.core.registry import Sme
+    from omnissiah.core.rewake import OpenWork
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import Keychain, LocalConfig
     from omnissiah.local.supervisor import SupervisorConfig
@@ -601,6 +602,56 @@ def registry_scopes(registry: RegistryStore) -> Callable[[], Awaitable[Mapping[A
     return scopes
 
 
+def holds_open_work(issue: Issue, actor: Actor) -> bool:
+    """Report whether an issue is started work assigned or delegated to an actor.
+
+    Args:
+        issue: The issue.
+        actor: The actor Omnissiah acts as on the tracker.
+
+    Returns:
+        True if the issue is in a started status and its assignee or delegate is the actor.
+    """
+    holders = {held.actor_id for held in (issue.assignee, issue.delegate) if held is not None}
+    return issue.status.category is StatusCategory.STARTED and actor.actor_id in holders
+
+
+def tracker_open_work(tracker: Tracker, registry: RegistryStore) -> OpenWork:
+    """Check the tracker for an SME's open work, for the supervisor's default re-wake.
+
+    A project's SME has open work while an issue in its project is started and assigned
+    or delegated to Omnissiah's tracker actor. An initiative's SME owns no issues of its
+    own, so it never has open work: its child projects' SMEs are re-woken for theirs.
+    A retired SME, or one paused by the manifest, has none either.
+
+    Args:
+        tracker: The tracker to read issues and Omnissiah's actor from.
+        registry: The SME registry, read afresh on every check.
+
+    Returns:
+        The open-work check.
+    """
+
+    async def open_work(agent_id: AgentId) -> bool:
+        """Check one SME now.
+
+        Args:
+            agent_id: The SME whose turn completed.
+
+        Returns:
+            True if the SME still holds started work.
+        """
+        smes = await registry.list_smes()
+        projects = [sme for sme in smes if sme.tracker.kind is TrackerScopeKind.PROJECT]
+        scope = tracker_scopes(projects).get(agent_id)
+        if scope is None:
+            return False
+        actor = await tracker.whoami()
+        return any(holds_open_work(issue, actor) for issue in await tracker.list_scope(scope))
+
+    return open_work
+
+
 @dataclass(frozen=True, slots=True)
 class PollerInputs:
     """What `build_pollers` wires the configured pollers to.
@@ -833,6 +884,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         project_key=local_project_key(workdir),
         pollers=pollers,
         config=inputs.supervisor_config,
+        open_work=tracker_open_work(tracker, store),
     )
 
 

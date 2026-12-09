@@ -4,12 +4,13 @@ import json
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
 
 from omnissiah.adapters.linear import LinearClient
+from omnissiah.adapters.polling import lock_queue_sink
 from omnissiah.core import Runtime, Tracker
 from omnissiah.core.manifest import (
     Autonomy,
@@ -26,9 +27,17 @@ from omnissiah.core.models import (
     AuditEvent,
     AuditOutcome,
     AuthMode,
+    Issue,
+    IssueKey,
     RuntimeConfig,
+    RuntimeStatus,
     Secret,
+    SessionRef,
+    Status,
+    StatusCategory,
+    TurnResult,
     Wake,
+    WakeReason,
 )
 from omnissiah.core.registry import (
     ChangeKind,
@@ -57,12 +66,15 @@ from omnissiah.local.app import (
     run_up,
     start_logging,
     stop_logging,
+    tracker_open_work,
     tracker_scopes,
 )
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import LocalConfig, load_config
+from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.observability import Redactor
+from omnissiah.tools import SmeToolset
 from tests.fakes import (
     InMemoryAuditSink,
     InMemoryLockQueue,
@@ -71,6 +83,9 @@ from tests.fakes import (
     ScriptedRuntime,
     StaticCredentialProvider,
 )
+
+if TYPE_CHECKING:
+    from omnissiah.local.supervisor import Supervisor
 
 pytestmark = pytest.mark.anyio
 
@@ -453,3 +468,304 @@ async def test_run_up_refuses_without_a_claude_credential(tmp_path: Path) -> Non
     with pytest.raises(UpError, match="no Claude credential"):
         await run_up(config, {}, DictKeychain({}), echo=None)
     assert not config.data_dir.exists()
+
+
+STARTED = Status("In Progress", StatusCategory.STARTED)
+OTHER = Actor("user-1", "someone")
+INITIATIVE = AgentId("initiative-PLAT")
+
+
+def _issue(
+    number: int,
+    status: Status = STARTED,
+    *,
+    assignee: Actor | None = BOT,
+    delegate: Actor | None = None,
+) -> Issue:
+    """Build an issue in the core SME's project.
+
+    Args:
+        number: Its number in the OMNI team.
+        status: Its status.
+        assignee: Who it is assigned to.
+        delegate: The app it is delegated to.
+
+    Returns:
+        The issue.
+    """
+    return Issue(
+        key=IssueKey(f"OMNI-{number}"),
+        title="work",
+        status=status,
+        assignee=assignee,
+        delegate=delegate,
+        project_id="OMNI",
+    )
+
+
+async def _open_work(tmp_path: Path, *issues: Issue) -> dict[AgentId, bool]:
+    """Run the tracker open-work check for a project SME and its initiative.
+
+    Args:
+        tmp_path: The data directory.
+        *issues: The tracker's issues.
+
+    Returns:
+        Each SME's answer.
+    """
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply(
+        [
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE)),
+            SmeChange(
+                kind=ChangeKind.CREATED,
+                after=_sme(INITIATIVE, TrackerScopeKind.INITIATIVE, children=(CORE,)),
+            ),
+        ]
+    )
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    for issue in issues:
+        tracker.add_issue(issue)
+    check = tracker_open_work(tracker, store)
+    answers = {agent_id: await check(agent_id) for agent_id in (CORE, INITIATIVE)}
+    store.close()
+    return answers
+
+
+async def test_open_work_is_started_work_held_by_omnissiah(tmp_path: Path) -> None:
+    """A started issue assigned or delegated to Omnissiah is the project SME's open work."""
+    assert await _open_work(tmp_path, _issue(1)) == {CORE: True, INITIATIVE: False}
+    delegated = _issue(2, assignee=OTHER, delegate=BOT)
+    assert (await _open_work(tmp_path, delegated))[CORE]
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        _issue(1, assignee=None),
+        _issue(1, assignee=OTHER),
+        _issue(1, Status("Todo", StatusCategory.UNSTARTED)),
+        _issue(1, Status("Done", StatusCategory.COMPLETED)),
+    ],
+)
+async def test_open_work_ignores_unheld_or_unstarted_issues(tmp_path: Path, issue: Issue) -> None:
+    """Unassigned, someone else's, unstarted or finished issues leave no open work."""
+    assert await _open_work(tmp_path, issue) == {CORE: False, INITIATIVE: False}
+
+
+class StopAfterTurn:
+    """A `Runtime` that runs one scripted turn and then stops the supervisor."""
+
+    def __init__(self, inner: Runtime) -> None:
+        """Wrap a runtime.
+
+        Args:
+            inner: The runtime that runs the turn.
+        """
+        self._inner = inner
+        self.stop: list[Supervisor] = []
+
+    async def preflight(self) -> RuntimeStatus:
+        """Check the inner runtime.
+
+        Returns:
+            The inner runtime's status.
+        """
+        return await self._inner.preflight()
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Run the turn, then ask the supervisor to stop.
+
+        Args:
+            wake: The wake to handle.
+            session: The session to resume, or None to start one.
+
+        Returns:
+            The inner runtime's result.
+        """
+        result = await self._inner.run_turn(wake, session)
+        for supervisor in self.stop:
+            supervisor.stop()
+        return result
+
+
+OFFLINE_CONFIG = """\
+manifest = "manifest.yaml"
+data_dir = "data"
+
+[tracker]
+kind = "standupless"
+workspace_id = "ws-1"
+api_url = "http://127.0.0.1:9"
+"""
+
+
+async def _pending_after_one_turn(tmp_path: Path, assignee: Actor | None) -> list[QueueEntry]:
+    """Run `omnissiah up` wiring for one turn of the core SME over one started issue.
+
+    Args:
+        tmp_path: The directory to write the config and data into.
+        assignee: Who the started issue is assigned to.
+
+    Returns:
+        The queue's agents with a pending wake once the supervisor has stopped.
+    """
+    (tmp_path / "manifest.yaml").write_text(MANIFEST)
+    path = tmp_path / "config.toml"
+    path.write_text(OFFLINE_CONFIG)
+    config = load_config(path, {})
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_issue(_issue(1, assignee=assignee))
+    runtimes: list[StopAfterTurn] = []
+
+    async def opener(
+        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    def factory(inputs: RuntimeInputs) -> Runtime:
+        """Run one scripted turn, then stop.
+
+        Args:
+            inputs: What the runtime is built from.
+
+        Returns:
+            The runtime.
+        """
+        runtime = StopAfterTurn(ScriptedRuntime(inputs.config, inputs.credentials))
+        runtimes.append(runtime)
+        return runtime
+
+    config.data_dir.mkdir(parents=True)
+    seed = SqliteLockQueue(config.data_dir)
+    await seed.enqueue(Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW),)))
+    seed.close()
+    inputs = UpInputs(
+        config=config,
+        manifest=parse_manifest(MANIFEST),
+        claude=_credentials(),
+        tracker_token=_credentials(),
+        redactor=Redactor(["t"]),
+        runtime_factory=factory,
+        tracker_opener=opener,
+    )
+    async with AsyncExitStack() as stack:
+        supervisor = await assemble(inputs, stack)
+        (runtime,) = runtimes
+        runtime.stop.append(supervisor)
+        await supervisor.run()
+    queue = SqliteLockQueue(config.data_dir)
+    pending = [entry for entry in await queue.snapshot() if entry.pending_events]
+    queue.close()
+    return pending
+
+
+async def test_up_rewakes_an_sme_left_with_open_work(tmp_path: Path) -> None:
+    """A turn that leaves started work on Omnissiah gets a re-wake an hour out."""
+    started = datetime.now(UTC)
+    (entry,) = await _pending_after_one_turn(tmp_path, BOT)
+    assert entry.agent_id == CORE
+    assert entry.not_before is not None
+    assert timedelta(minutes=59) <= entry.not_before - started <= timedelta(hours=1, minutes=2)
+
+
+async def test_up_leaves_an_sme_without_open_work_asleep(tmp_path: Path) -> None:
+    """A turn that leaves no work held by Omnissiah queues no re-wake."""
+    assert await _pending_after_one_turn(tmp_path, None) == []
+
+
+PLATFORM = AgentId("project-PLAT")
+TWO_SCOPES = (
+    MANIFEST
+    + """\
+  - id: platform
+    tracker: {kind: project, id: PLAT}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["terraform/**"]
+    checks: [pytest]
+    autonomy: observe
+    model: claude-opus-5-5
+"""
+)
+
+
+async def _requesting_turn(
+    tmp_path: Path, name: str, **arguments: object
+) -> tuple[SqliteLockQueue, SmeToolset]:
+    """Run one turn of the core SME that calls a request tool, through `FollowUpRuntime`.
+
+    Args:
+        tmp_path: The data directory.
+        name: The request tool to call.
+        **arguments: The model's arguments.
+
+    Returns:
+        The local queue the turn's follow-up enqueued into, and the turn's toolset.
+    """
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_issue(_issue(1))
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    manifest = parse_manifest(TWO_SCOPES)
+    tools = SmeTools(store, tracker, manifest, InMemoryAuditSink(), overrides)
+    queue = SqliteLockQueue(tmp_path)
+    config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
+    inner = ScriptedRuntime(config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")))
+    runtime = FollowUpRuntime(inner, tools, queue)
+    toolset = await tools(CORE)
+    (tool,) = [tool for tool in toolset.tools if tool.name == name]
+    await tool.handler(dict(arguments))
+    await runtime.run_turn(Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW),)), None)
+    store.close()
+    return queue, toolset
+
+
+async def test_a_signoff_request_wakes_the_target_scopes_sme(tmp_path: Path) -> None:
+    """A sign-off asked for during a turn wakes the owning scope's SME once the turn ends."""
+    queue, _ = await _requesting_turn(
+        tmp_path, "request_signoff", scope="platform", issue="OMNI-1", summary="touches infra"
+    )
+    lease = await queue.claim("worker", timedelta(minutes=1))
+    assert lease is not None
+    assert lease.agent_id == PLATFORM
+    (event,) = lease.wake.events
+    assert event.reason is WakeReason.SIGNOFF_REQUESTED
+    assert event.issue == IssueKey("OMNI-1")
+    assert event.subject == "touches infra"
+    queue.close()
+
+
+async def test_an_advice_request_wakes_the_target_scopes_sme(tmp_path: Path) -> None:
+    """A question asked during a turn wakes the owning scope's SME once the turn ends."""
+    queue, _ = await _requesting_turn(
+        tmp_path, "request_advice", scope="platform", issue="OMNI-1", question="which role?"
+    )
+    lease = await queue.claim("worker", timedelta(minutes=1))
+    assert lease is not None
+    assert lease.agent_id == PLATFORM
+    (event,) = lease.wake.events
+    assert event.reason is WakeReason.ADVICE_REQUESTED
+    assert event.subject == "which role?"
+    queue.close()
+
+
+async def test_enqueuing_the_same_requests_twice_wakes_the_target_once(tmp_path: Path) -> None:
+    """Delivering a turn's requests again, as a retry would, adds no second wake or event."""
+    queue, toolset = await _requesting_turn(
+        tmp_path, "request_advice", scope="platform", issue="OMNI-1", question="which role?"
+    )
+    await lock_queue_sink(queue)(toolset.requests)
+    lease = await queue.claim("worker", timedelta(minutes=1))
+    assert lease is not None
+    assert len(lease.wake.events) == 1
+    await queue.complete(lease)
+    assert await queue.claim("worker", timedelta(minutes=1)) is None
+    queue.close()
