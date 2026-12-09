@@ -37,16 +37,22 @@ class Actor:
 
 
 class WakeReason(StrEnum):
-    """Why an event wakes an agent."""
+    """Why an event wakes an agent: the normalized event type.
 
-    ISSUE_IN_SCOPE = "issue_in_scope"
+    Pollers and webhook ingress map every upstream change onto one of these, so the same
+    change yields the same event whichever way it was seen.
+    """
+
+    ISSUE_ENTERED_SCOPE = "issue_entered_scope"
     COMMENT = "comment"
     MENTION = "mention"
     DELEGATION = "delegation"
-    PR_FEEDBACK = "pr_feedback"
-    CI_RESULT = "ci_result"
-    SIGN_OFF_REQUEST = "sign_off_request"
-    TIMER = "timer"
+    PR_REVIEW = "pr_review"
+    CI_FAILED = "ci_failed"
+    MERGE_CONFLICT = "merge_conflict"
+    SIGNOFF_REQUESTED = "signoff_requested"
+    ADVICE_REQUESTED = "advice_requested"
+    TIMED_REWAKE = "timed_rewake"
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,15 +60,21 @@ class Event:
     """Something that happened and should wake an agent.
 
     Attributes:
-        event_id: The event's identifier, unique per agent.
+        event_id: The event's idempotency key, derived with `omnissiah.core.events.event_key`
+            from the upstream change alone, so a poll and a webhook that see the same change
+            produce the same key. Unique per agent.
         agent_id: The agent the event is for.
         reason: Why the event wakes the agent.
-        occurred_at: When the event happened.
+        occurred_at: When the change happened upstream, as the upstream reports it, never
+            when it was observed. Must be timezone-aware.
         subject: What the event is about, or an empty string.
         actor: Who caused the event, if known.
         issue: The tracker issue the event concerns, if any.
         pull_request: The forge pull request number the event concerns, if any.
         agent_session_id: The tracker agent session the event belongs to, if any.
+        source: The upstream stream the change came from, such as
+            `github:WebbPulse/omnissiah` or `standupless:OMNI`, named the same by the
+            poller and the webhook. Events are ordered within a source.
     """
 
     event_id: str
@@ -74,6 +86,7 @@ class Event:
     issue: IssueKey | None = None
     pull_request: int | None = None
     agent_session_id: str | None = None
+    source: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +129,31 @@ class Wake:
             ValueError: If the wake has no events.
         """
         return min(event.occurred_at for event in self.events)
+
+    @property
+    def latest(self) -> datetime:
+        """The time of the wake's latest event.
+
+        Raises:
+            ValueError: If the wake has no events.
+        """
+        return max(event.occurred_at for event in self.events)
+
+    @property
+    def sources(self) -> frozenset[str]:
+        """The distinct sources across the wake's events."""
+        return frozenset(event.source for event in self.events)
+
+    def from_source(self, source: str) -> tuple[Event, ...]:
+        """Select the wake's events from one source, in order.
+
+        Args:
+            source: The source to select.
+
+        Returns:
+            The events whose source is `source`, in the order the wake holds them.
+        """
+        return tuple(event for event in self.events if event.source == source)
 
 
 @dataclass(frozen=True, slots=True)

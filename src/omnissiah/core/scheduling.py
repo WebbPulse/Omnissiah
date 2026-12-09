@@ -1,4 +1,4 @@
-"""Pure scheduling logic: coalescing events into wakes and tracking daily spend."""
+"""Pure scheduling logic: batching events into wakes and tracking daily spend."""
 
 from __future__ import annotations
 
@@ -6,34 +6,53 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from omnissiah.core.events import prefer
 from omnissiah.core.models import AgentId, Event, Wake
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
+    from datetime import datetime
+
+
+def event_order(event: Event) -> tuple[datetime, str, str]:
+    """Give the sort key that orders a wake's events.
+
+    Events sort by upstream time, so each source's events keep that source's order; ties
+    break on source, then idempotency key, so the order never depends on arrival.
+
+    Args:
+        event: The event.
+
+    Returns:
+        The event's time, source and idempotency key.
+    """
+    return (event.occurred_at, event.source, event.event_id)
 
 
 def coalesce(events: Iterable[Event]) -> list[Wake]:
-    """Group events into one wake per agent.
+    """Batch events into one wake per agent, delivering each change once.
 
-    Duplicate event IDs for the same agent keep only the first occurrence. Each wake's
-    events are sorted by time, then ID, and the wakes are sorted by their earliest event,
-    then agent ID.
+    Events that arrive together, such as one poll page or one drained batch of queue
+    messages, become a single wake for each agent. Events with the same agent and
+    idempotency key are one change seen twice, for example by a poll and a webhook, and
+    only one is kept: the first, unless a later one has a more specific reason, as
+    `omnissiah.core.events.prefer` decides. Each wake's events are sorted by
+    `event_order`, and the wakes by their earliest event, then agent ID.
 
     Args:
-        events: The events to group.
+        events: The events to batch.
 
     Returns:
         One wake for each agent that has at least one event.
     """
     grouped: defaultdict[AgentId, dict[str, Event]] = defaultdict(dict)
     for event in events:
-        grouped[event.agent_id].setdefault(event.event_id, event)
+        by_key = grouped[event.agent_id]
+        kept = by_key.get(event.event_id)
+        by_key[event.event_id] = event if kept is None else prefer(kept, event)
     wakes = [
-        Wake(
-            agent_id=agent_id,
-            events=tuple(sorted(by_id.values(), key=lambda e: (e.occurred_at, e.event_id))),
-        )
-        for agent_id, by_id in grouped.items()
+        Wake(agent_id=agent_id, events=tuple(sorted(by_key.values(), key=event_order)))
+        for agent_id, by_key in grouped.items()
     ]
     return sorted(wakes, key=lambda wake: (wake.earliest, wake.agent_id))
 
