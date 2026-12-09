@@ -1,4 +1,4 @@
-"""GitHub adapter: App authentication, the GitHub `Forge`, and git work as the App."""
+"""GitHub adapter: App authentication, the GitHub `Forge`, git work and the event poller."""
 
 from omnissiah.adapters.github._payload import GitHubApiError
 from omnissiah.adapters.github.auth import (
@@ -19,22 +19,31 @@ from omnissiah.adapters.github.git import (
     NothingToCommitError,
     TokenSource,
 )
+from omnissiah.adapters.github.normalize import ChangeKind, GitHubChange, change_events
+from omnissiah.adapters.github.poller import GitHubPoller, PollPolicy, Router, manifest_router
 
 __all__ = [
     "AppNotInstalledError",
+    "ChangeKind",
     "FilePrivateKey",
     "GitCommandError",
     "GitHubApiError",
     "GitHubAppAuth",
     "GitHubAuthError",
+    "GitHubChange",
     "GitHubForge",
+    "GitHubPoller",
     "GitIdentity",
     "GitWorkspace",
     "InstallationToken",
     "NothingToCommitError",
     "PermissionLevel",
+    "PollPolicy",
     "PrivateKeySource",
     "RepoRef",
     "ReviewEvent",
+    "Router",
     "TokenSource",
+    "change_events",
+    "manifest_router",
 ]
