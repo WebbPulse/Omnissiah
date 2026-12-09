@@ -9,6 +9,7 @@ from hypothesis import strategies as st
 from omnissiah.core import (
     DEFAULT_REWAKE_DELAY,
     DEFAULT_REWAKE_NOTE,
+    DEFAULT_REWAKE_SOURCE,
     MAX_REWAKE_DELAY,
     MIN_REWAKE_DELAY,
     REWAKE_SOURCE,
@@ -20,6 +21,7 @@ from omnissiah.core import (
     default_rewake,
     due_time,
     event_key,
+    is_default_rewake_only,
     is_rewake_only,
     merged_not_before,
     schedule_rewake,
@@ -187,3 +189,29 @@ def test_merged_not_before_lets_upstream_events_through(first: datetime, second:
     assert merged_not_before(comment, first, rewake, second) == first
     assert merged_not_before(comment, first, _comment(EPOCH, "c2"), second) == max(first, second)
     assert merged_not_before(rewake, first, rewake, second) == min(first, second)
+
+
+def test_default_rewake_carries_the_default_source() -> None:
+    """A default re-wake is keyed and sourced apart from one the agent asked for."""
+    default = default_rewake(AGENT, now=EPOCH, open_work=True)
+    assert default is not None
+    asked = wake_me_in(AGENT, DEFAULT_REWAKE_DELAY, DEFAULT_REWAKE_NOTE, now=EPOCH)
+    assert default.event.source == DEFAULT_REWAKE_SOURCE
+    assert asked.event.source == REWAKE_SOURCE
+    assert default.event.event_id != asked.event.event_id
+    assert is_default_rewake_only(default.wake)
+    assert not is_default_rewake_only(asked.wake)
+    assert not is_default_rewake_only(Wake(AGENT, (*default.wake.events, *asked.wake.events)))
+
+
+@given(first=times, second=times)
+def test_a_default_rewake_never_pulls_a_requested_one_earlier(
+    first: datetime, second: datetime
+) -> None:
+    """Merged with the agent's own re-wake, a default re-wake takes the agent's time."""
+    default = default_rewake(AGENT, now=EPOCH, open_work=True)
+    assert default is not None
+    asked = wake_me_in(AGENT, timedelta(hours=3), "check CI", now=EPOCH).wake
+    assert merged_not_before(default.wake, first, asked, second) == second
+    assert merged_not_before(asked, first, default.wake, second) == first
+    assert merged_not_before(default.wake, first, default.wake, second) == min(first, second)

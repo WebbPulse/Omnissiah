@@ -14,11 +14,17 @@ holder may now own the SME's session.
 A turn's outcome decides what happens to its lease:
 
 - Completed: the lease is completed. If the account's usage limit warned during the
-  turn, no new turns start until the limit resets.
+  turn, no new turns start until the limit resets. If the supervisor was given an
+  `OpenWork` check and the SME still has open work, a default re-wake is scheduled.
 - Rate limited: the wake is released to retry once the limit resets, and no new turns
   start until then, because the limit belongs to the whole account.
 - Auth failed: the wake is released, and no new turns start for `auth_retry`.
-- Failed, or the turn loop raised: the wake is released to retry after `failure_retry`.
+- Failed, or the turn loop raised: the wake is released to retry after `failure_retry`,
+  doubling with each failure in a row up to `max_failure_retry`. After
+  `max_failed_attempts` failures in a row the wake is abandoned: its lease is completed
+  and the abandonment logged as an error, so a wake that always fails stops spending
+  the account's usage. The count is per SME, kept in memory, and resets when one of
+  its turns completes.
 - The SME is paused or retired: the wake is released to retry after `unavailable_retry`.
 
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
@@ -42,7 +48,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
-from omnissiah.core import DEFAULT_RATE_LIMIT_BACKOFF, AuthMode, LeaseLostError, TurnOutcome
+from omnissiah.core import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RATE_LIMIT_BACKOFF,
+    DEFAULT_RETRY_MAX_DELAY,
+    AuthMode,
+    LeaseLostError,
+    RetryPolicy,
+    TurnOutcome,
+    default_rewake,
+    schedule_rewake,
+)
 from omnissiah.core.turn import SmeUnavailableError, run_sme_turn
 from omnissiah.observability import log_context
 
@@ -50,8 +66,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from omnissiah.core import (
+        AgentId,
         Lease,
         LockQueue,
+        OpenWork,
         RateLimit,
         Runtime,
         SessionStore,
@@ -128,7 +146,10 @@ class SupervisorConfig:
             `lease_ttl`.
         idle_interval: How long to wait before claiming again when nothing is claimable.
         shutdown_grace: How long in-flight turns may run after a stop is requested.
-        failure_retry: How long a failed turn's wake waits before it may run again.
+        failure_retry: How long a failed turn's wake waits before its second attempt.
+        max_failure_retry: The longest a failed turn's wake waits as the backoff doubles.
+        max_failed_attempts: How many attempts in a row may fail before the wake is
+            abandoned, counting the first.
         unavailable_retry: How long a paused or retired SME's wake waits before retrying.
         auth_retry: How long claims pause after the runtime fails to authenticate.
         rate_limit_jitter: Added to every usage-limit reset time before claims resume.
@@ -141,6 +162,8 @@ class SupervisorConfig:
     idle_interval: timedelta = timedelta(seconds=5)
     shutdown_grace: timedelta = timedelta(minutes=2)
     failure_retry: timedelta = timedelta(minutes=5)
+    max_failure_retry: timedelta = DEFAULT_RETRY_MAX_DELAY
+    max_failed_attempts: int = DEFAULT_MAX_ATTEMPTS
     unavailable_retry: timedelta = timedelta(minutes=15)
     auth_retry: timedelta = timedelta(minutes=15)
     rate_limit_jitter: timedelta = timedelta(seconds=30)
@@ -150,11 +173,15 @@ class SupervisorConfig:
         """Validate the configuration.
 
         Raises:
-            ValueError: If the concurrency limit is below one, a duration is not
-                positive, or leases would expire before they are renewed.
+            ValueError: If the concurrency limit or attempt cap is below one, a duration
+                is not positive, the failure backoff's ceiling is below its start, or
+                leases would expire before they are renewed.
         """
         if self.max_concurrent_turns < 1:
             msg = "max_concurrent_turns must be at least 1"
+            raise ValueError(msg)
+        if self.max_failed_attempts < 1:
+            msg = "max_failed_attempts must be at least 1"
             raise ValueError(msg)
         durations = {
             "lease_ttl": self.lease_ttl,
@@ -175,6 +202,18 @@ class SupervisorConfig:
         if self.renew_interval >= self.lease_ttl:
             msg = "renew_interval must be shorter than lease_ttl"
             raise ValueError(msg)
+        if self.max_failure_retry < self.failure_retry:
+            msg = "max_failure_retry must not be shorter than failure_retry"
+            raise ValueError(msg)
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        """The backoff and attempt cap for wakes whose turns fail."""
+        return RetryPolicy(
+            max_attempts=self.max_failed_attempts,
+            base_delay=self.failure_retry,
+            max_delay=self.max_failure_retry,
+        )
 
 
 @dataclass(slots=True)
@@ -218,6 +257,7 @@ class Supervisor:
         project_key: ProjectKeyResolver,
         pollers: Sequence[Poller] = (),
         config: SupervisorConfig | None = None,
+        open_work: OpenWork | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -231,6 +271,9 @@ class Supervisor:
             project_key: Maps an agent to the store scope its sessions live under.
             pollers: The pollers to run.
             config: The scheduling configuration. Defaults to `SupervisorConfig()`.
+            open_work: Reports whether an SME still has open work after a completed
+                turn, which earns it a default re-wake. None schedules no default
+                re-wakes.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -241,11 +284,14 @@ class Supervisor:
         self._project_key = project_key
         self._pollers = tuple(pollers)
         self._config = SupervisorConfig() if config is None else config
+        self._retry = self._config.retry_policy
+        self._open_work = open_work
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
         self._turns: set[asyncio.Task[None]] = set()
         self._paused_until: datetime | None = None
+        self._failures: dict[AgentId, int] = {}
 
     @property
     def paused_until(self) -> datetime | None:
@@ -413,7 +459,7 @@ class Supervisor:
                 return
             except Exception:
                 logger.exception("turn raised")
-                await self._release(held, self._clock() + self._config.failure_retry)
+                await self._fail(held)
                 return
             finally:
                 keeper.cancel()
@@ -480,9 +526,11 @@ class Supervisor:
         rate_limit = result.rate_limit
         match result.outcome:
             case TurnOutcome.COMPLETED:
+                self._failures.pop(held.lease.agent_id, None)
                 await self._complete(held)
                 if rate_limit is not None and not rate_limit.accepts_new_work:
                     self._pause_claims(self._resume_time(rate_limit, now), "usage limit warned")
+                await self._schedule_default_rewake(held.lease.agent_id)
             case TurnOutcome.RATE_LIMITED:
                 resume = self._resume_time(rate_limit, now)
                 await self._release(held, resume)
@@ -493,7 +541,49 @@ class Supervisor:
                 self._pause_claims(resume, "authentication failed")
             case TurnOutcome.FAILED:
                 logger.warning("turn failed", extra={"notes": list(result.notes)})
-                await self._release(held, now + self._config.failure_retry)
+                await self._fail(held)
+
+    async def _fail(self, held: _Held) -> None:
+        """Retry a failed turn's wake after the backoff, or abandon it past the cap.
+
+        Args:
+            held: The failed turn's lease.
+        """
+        agent_id = held.lease.agent_id
+        failures = self._failures.get(agent_id, 0) + 1
+        delay = self._retry.retry_delay(failures)
+        if delay is None:
+            self._failures.pop(agent_id, None)
+            logger.error(
+                "wake abandoned after repeated failures",
+                extra={
+                    "failures": failures,
+                    "event_ids": [event.event_id for event in held.lease.wake.events],
+                },
+            )
+            await self._complete(held)
+            return
+        self._failures[agent_id] = failures
+        await self._release(held, self._clock() + delay)
+
+    async def _schedule_default_rewake(self, agent_id: AgentId) -> None:
+        """Schedule a default re-wake for an SME whose completed turn left open work.
+
+        A failing open-work check or queue is logged, since the turn itself completed.
+
+        Args:
+            agent_id: The SME whose turn completed.
+        """
+        if self._open_work is None:
+            return
+        try:
+            rewake = default_rewake(
+                agent_id, now=self._clock(), open_work=await self._open_work(agent_id)
+            )
+            if rewake is not None:
+                await schedule_rewake(self._queue, rewake)
+        except Exception:
+            logger.exception("default re-wake failed")
 
     async def _complete(self, held: _Held) -> None:
         """Complete a lease, logging rather than raising if it was lost.

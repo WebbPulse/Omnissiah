@@ -9,13 +9,15 @@ import inspect
 import itertools
 import os
 import signal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 
 from omnissiah.core import (
+    DEFAULT_REWAKE_DELAY,
+    DEFAULT_REWAKE_SOURCE,
     AgentId,
     AuthMode,
     Event,
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
 
-    from omnissiah.core import Lease, LockQueue, SessionRef
+    from omnissiah.core import Lease, LockQueue, OpenWork, SessionRef
 
 pytestmark = pytest.mark.anyio
 
@@ -132,6 +134,7 @@ class GatedRuntime:
         cancelled: The agents whose turns were cancelled.
         gates: Each running agent's gate.
         raises: Agents whose turns raise.
+        failing: Agents whose turns always fail.
         turn_started: Set when any turn starts.
     """
 
@@ -142,6 +145,7 @@ class GatedRuntime:
     cancelled: list[AgentId] = field(default_factory=list[AgentId])
     gates: dict[AgentId, asyncio.Event] = field(default_factory=dict[AgentId, asyncio.Event])
     raises: set[AgentId] = field(default_factory=set[AgentId])
+    failing: set[AgentId] = field(default_factory=set[AgentId])
     turn_started: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def preflight(self) -> RuntimeStatus:
@@ -186,6 +190,8 @@ class GatedRuntime:
         if agent_id in self.raises:
             msg = "runtime crashed"
             raise RuntimeError(msg)
+        if agent_id in self.failing:
+            return TurnResult(agent_id, TurnOutcome.FAILED, session, cost_micro_usd=0)
         default = TurnResult(agent_id, TurnOutcome.COMPLETED, session, cost_micro_usd=0)
         return self.outcomes.pop(agent_id, default)
 
@@ -387,6 +393,7 @@ def harness(
     runtime: GatedRuntime | None = None,
     pollers: tuple[CountingPoller, ...] = (),
     config: SupervisorConfig = CONFIG,
+    open_work: OpenWork | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -395,6 +402,7 @@ def harness(
         runtime: The runtime, or a default completing one.
         pollers: The pollers.
         config: The supervisor configuration.
+        open_work: The open-work check, if any.
 
     Returns:
         The harness.
@@ -414,6 +422,7 @@ def harness(
         project_key=lambda agent_id: f"work-{agent_id}",
         pollers=pollers,
         config=config,
+        open_work=open_work,
         clock=clock,
         sleep=time.sleep,
     )
@@ -655,6 +664,113 @@ async def test_a_runtime_crash_releases_the_wake_and_keeps_running() -> None:
     await h.shutdown()
 
 
+async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() -> None:
+    """Each failure doubles the wait, and the capped attempt's failure drops the wake."""
+    h = harness(ALPHA, runtime=GatedRuntime(failing={ALPHA}))
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    waits = [CONFIG.failure_retry * 2**n for n in range(CONFIG.max_failed_attempts - 1)]
+    for attempt, wait in enumerate(waits, start=1):
+        assert len(h.runtime.started) == attempt
+        assert h.queue.pending[ALPHA].not_before == h.clock.now + wait
+        await h.time.advance(wait)
+    assert len(h.runtime.started) == CONFIG.max_failed_attempts
+    assert ALPHA not in h.queue.pending
+    assert not h.queue.leases
+    await h.time.advance(timedelta(days=1))
+    assert len(h.runtime.started) == CONFIG.max_failed_attempts
+    await h.shutdown()
+
+
+async def test_the_failure_backoff_stops_doubling_at_its_ceiling() -> None:
+    """The wait between attempts never exceeds max_failure_retry."""
+    config = replace(CONFIG, max_failed_attempts=10, max_failure_retry=timedelta(minutes=12))
+    h = harness(ALPHA, runtime=GatedRuntime(raises={ALPHA}), config=config)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    for wait in (timedelta(minutes=5), timedelta(minutes=10), timedelta(minutes=12)):
+        assert h.queue.pending[ALPHA].not_before == h.clock.now + wait
+        await h.time.advance(wait)
+    assert h.queue.pending[ALPHA].not_before == h.clock.now + timedelta(minutes=12)
+    await h.shutdown()
+
+
+async def test_a_completed_turn_resets_the_failure_count() -> None:
+    """After a turn completes, the SME's next failure starts the backoff afresh."""
+    config = replace(CONFIG, max_failed_attempts=2)
+    runtime = GatedRuntime(raises={ALPHA})
+    h = harness(ALPHA, runtime=runtime, config=config)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    runtime.raises.clear()
+    await h.time.advance(CONFIG.failure_retry)
+    assert len(runtime.started) == 2
+    assert ALPHA not in h.queue.pending
+    runtime.raises.add(ALPHA)
+    await h.queue.enqueue(wake(ALPHA, "e2"))
+    await h.time.advance(CONFIG.idle_interval)
+    assert len(runtime.started) == 3
+    assert h.queue.pending[ALPHA].not_before == h.clock.now + CONFIG.failure_retry
+    await h.shutdown()
+
+
+async def test_a_turn_that_leaves_open_work_gets_a_default_rewake() -> None:
+    """A completed turn with open work queues a default re-wake an hour out."""
+    checked: list[AgentId] = []
+
+    async def open_work(agent_id: AgentId) -> bool:
+        """Report open work for every SME."""
+        checked.append(agent_id)
+        return True
+
+    h = harness(ALPHA, open_work=open_work)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert checked == [ALPHA]
+    pending = h.queue.pending[ALPHA]
+    assert pending.not_before == EPOCH + DEFAULT_REWAKE_DELAY
+    assert pending.wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
+    await h.shutdown()
+
+
+async def test_a_turn_without_open_work_gets_no_default_rewake() -> None:
+    """A completed turn with no open work, or no open-work check, queues nothing."""
+
+    async def no_open_work(agent_id: AgentId) -> bool:
+        """Report no open work."""
+        del agent_id
+        return False
+
+    for open_work in (no_open_work, None):
+        h = harness(ALPHA, open_work=open_work)
+        await h.queue.enqueue(wake(ALPHA))
+        await h.start()
+        assert ALPHA not in h.queue.pending
+        await h.shutdown()
+
+
+async def test_a_failing_open_work_check_is_logged_not_raised() -> None:
+    """An open-work check that raises leaves the supervisor running."""
+
+    async def broken(agent_id: AgentId) -> bool:
+        """Fail the check.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        msg = f"tracker down for {agent_id}"
+        raise RuntimeError(msg)
+
+    h = harness(ALPHA, BETA, open_work=broken)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    await h.queue.enqueue(wake(BETA))
+    await h.time.advance(CONFIG.idle_interval)
+    assert h.runtime.started == [ALPHA, BETA]
+    assert not h.queue.pending
+    await h.shutdown()
+
+
 async def test_a_paused_sme_is_released_without_running() -> None:
     """A paused SME's wake goes back on the queue and no turn runs."""
     h = harness(ALPHA)
@@ -784,6 +900,8 @@ def test_has_no_cloud_dependency() -> None:
         ({"idle_interval": timedelta(0)}, "idle_interval must be positive"),
         ({"rate_limit_jitter": timedelta(seconds=-1)}, "rate_limit_jitter"),
         ({"renew_interval": timedelta(minutes=10)}, "renew_interval must be shorter"),
+        ({"max_failed_attempts": 0}, "max_failed_attempts"),
+        ({"max_failure_retry": timedelta(minutes=1)}, "max_failure_retry"),
     ],
 )
 def test_rejects_an_invalid_config(changes: dict[str, object], message: str) -> None:
