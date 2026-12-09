@@ -13,6 +13,13 @@ Each call is checked against the SME's autonomy first:
   and request reviews.
 - act: also merge its own pull requests once every check, and every required one, passed.
 
+Pushing a branch, opening a pull request and merging one also pass a verification gate.
+The tool finds the scopes that own the changed paths, runs their declared checks in the
+branch's worktree through the context's `Verifier`, and refuses the action unless every
+check passed on the commit at stake. An allowed push or pull request carries the
+evidence on the pull request and the ticket, and every gate decision is audited under
+`GATE_TOOL`.
+
 Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refused or
 failed call returns an error result whose text is redacted, and no result ever carries a
 credential: the tracker, forge and git workspace hold those.
@@ -48,6 +55,13 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.registry import sme_id
 from omnissiah.core.rewake import wake_me_in
+from omnissiah.core.verification import (
+    GateDecision,
+    VerificationRecord,
+    gate,
+    plan_checks,
+    render_evidence,
+)
 from omnissiah.observability.redaction import redact_text
 from omnissiah.tools.arguments import (
     Arguments,
@@ -68,12 +82,14 @@ if TYPE_CHECKING:
     from claude_agent_sdk import McpSdkServerConfig
 
     from omnissiah.core.interfaces import AuditSink
+    from omnissiah.core.manifest import VerificationCheck
     from omnissiah.core.models import PullRequest
     from omnissiah.core.rewake import Rewake
     from omnissiah.tools.context import RepoAccess, ToolContext
 
 type Clock = Callable[[], datetime]
 type ToolResult = dict[str, Any]
+type _EvidenceKey = tuple[str, str, tuple[VerificationCheck, ...]]
 
 SERVER_NAME = "omnissiah"
 SERVER_VERSION = "1.0.0"
@@ -81,6 +97,8 @@ SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
 TARGET_KEYS = ("repo", "number", "issue", "branch", "scope", "project_id")
 SHADOW_DETAIL_LIMIT = 4000
+GATE_TOOL = "verification_gate"
+PR_BODY_LIMIT = 65536
 
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -108,6 +126,45 @@ def tool_name(name: str) -> str:
 
 class ToolDeniedError(Exception):
     """A gate other than autonomy, such as required checks, refused an action."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Change:
+    """A change in a worktree that an action would publish or merge.
+
+    Attributes:
+        repo: The repository as `owner/name`.
+        access: The repository's access.
+        worktree: The worktree holding the change.
+        base: The branch the change merges into, or None for the repository's base.
+        worktree_sha: The commit checked out in the worktree.
+        head_sha: The commit the action would publish or merge.
+    """
+
+    repo: str
+    access: RepoAccess
+    worktree: Path
+    base: str | None
+    worktree_sha: str
+    head_sha: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Verified:
+    """An open verification gate and the evidence it opened on.
+
+    Attributes:
+        record: The evidence, or None when the change requires no check.
+        decision: The gate's decision.
+    """
+
+    record: VerificationRecord | None
+    decision: GateDecision
+
+    @property
+    def evidence(self) -> str | None:
+        """The rendered evidence block, or None when nothing was verified."""
+        return None if self.record is None else render_evidence(self.record, self.decision)
 
 
 def _schema(properties: dict[str, object], *required: str) -> dict[str, object]:
@@ -294,6 +351,7 @@ class SmeToolset:
         self._clock = clock
         self._rewakes: list[Rewake] = []
         self._requests: list[Event] = []
+        self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._tools = self._define()
 
     @property
@@ -562,12 +620,19 @@ class SmeToolset:
             ),
             _Tool(
                 "push_branch",
-                "Commit every change in a branch's worktree and push the branch.",
+                "Commit every change in a branch's worktree, run the checks its scopes "
+                "require there, and push the branch only if they all pass. With nothing "
+                "new to commit, verifies and pushes the worktree's current commit.",
                 _schema(
                     {
                         "repo": REPO,
                         "branch": _string("The branch made with create_branch"),
                         "message": _string("The commit message"),
+                        "number": {
+                            **NUMBER,
+                            "description": "The open pull request this branch updates, if any",
+                        },
+                        "issue": _string("The issue the work is for, to post the evidence on"),
                     },
                     "repo",
                     "branch",
@@ -578,10 +643,13 @@ class SmeToolset:
             ),
             _Tool(
                 "open_pull_request",
-                "Open a pull request from a pushed branch.",
+                "Run the checks the branch's scopes require in its worktree, then open a "
+                "pull request from the pushed branch only if they all pass. The evidence "
+                "is appended to the body and posted on the issue.",
                 _schema(
                     {
                         "repo": REPO,
+                        "issue": ISSUE,
                         "title": _string("The title"),
                         "body": BODY,
                         "head": _string("The branch the changes come from"),
@@ -589,6 +657,7 @@ class SmeToolset:
                         "draft": {"type": "boolean", "description": "Open as a draft"},
                     },
                     "repo",
+                    "issue",
                     "title",
                     "body",
                     "head",
@@ -620,7 +689,8 @@ class SmeToolset:
             ),
             _Tool(
                 "merge_pull_request",
-                "Merge your own pull request at its current head, once every check has passed.",
+                "Merge your own pull request at its current head, once every check has passed "
+                "on the forge and the required checks pass again in its branch's worktree.",
                 _schema(
                     {
                         "repo": REPO,
@@ -903,40 +973,99 @@ class SmeToolset:
         return render({"branch": branch, "worktree": str(path)})
 
     async def _push_branch(self, arguments: Arguments) -> str:
-        """Commit and push a branch's worktree.
+        """Commit a branch's worktree, verify the commit and push it.
+
+        A worktree with nothing new to commit is verified and pushed at its current
+        commit, so a push refused by the gate can be retried.
 
         Args:
-            arguments: `repo`, `branch` and `message`.
+            arguments: `repo`, `branch`, `message`, and optionally `number` and `issue`.
 
         Returns:
-            The branch and the pushed commit.
+            The branch, the pushed commit and the evidence, if any was gathered.
         """
         access = self._repo(arguments)
+        repo = text(arguments, "repo")
         branch = text(arguments, "branch")
         path = worktree_path(access.worktrees, branch)
-        sha = await access.workspace.commit(path, text(arguments, "message"))
+        try:
+            sha = await access.workspace.commit(path, text(arguments, "message"))
+        except ValueError:
+            sha = await access.workspace.head(path)
+        verified = await self._verify(
+            "push_branch",
+            _Change(
+                repo=repo,
+                access=access,
+                worktree=path,
+                base=None,
+                worktree_sha=sha,
+                head_sha=sha,
+            ),
+        )
         await access.workspace.push(path, branch)
-        return render({"branch": branch, "sha": sha})
+        evidence = verified.evidence
+        if evidence is not None:
+            if "number" in arguments:
+                await access.forge.comment_on_pull_request(integer(arguments, "number"), evidence)
+            issue = optional_text(arguments, "issue")
+            if issue is not None:
+                await self._context.tracker.comment(IssueKey(issue), evidence)
+        return render({"branch": branch, "sha": sha, "evidence": evidence})
 
     async def _open_pull_request(self, arguments: Arguments) -> str:
-        """Open a pull request.
+        """Verify a branch's worktree, then open a pull request carrying the evidence.
 
         Args:
-            arguments: `repo`, `title`, `body`, `head`, `base` and optionally `draft`.
+            arguments: `repo`, `issue`, `title`, `body`, `head`, `base` and optionally
+                `draft`.
 
         Returns:
             The opened pull request.
+
+        Raises:
+            ToolDeniedError: If the body with the evidence appended is too long for the
+                forge.
         """
         access = self._repo(arguments)
+        repo = text(arguments, "repo")
+        issue = IssueKey(text(arguments, "issue"))
+        head = text(arguments, "head")
+        base = text(arguments, "base")
+        path = worktree_path(access.worktrees, head)
+        sha = await access.workspace.head(path)
+        verified = await self._verify(
+            "open_pull_request",
+            _Change(
+                repo=repo,
+                access=access,
+                worktree=path,
+                base=base,
+                worktree_sha=sha,
+                head_sha=sha,
+            ),
+        )
+        body = text(arguments, "body")
+        evidence = verified.evidence
+        if evidence is not None:
+            body = f"{body.rstrip()}\n\n{evidence}"
+        if len(body) > PR_BODY_LIMIT:
+            msg = (
+                f"the body with its evidence is {len(body)} characters, "
+                f"over the forge's limit of {PR_BODY_LIMIT}"
+            )
+            raise ToolDeniedError(msg)
         opened = await access.forge.open_pull_request(
             PullRequestDraft(
                 title=text(arguments, "title"),
-                body=text(arguments, "body"),
-                head_ref=text(arguments, "head"),
-                base_ref=text(arguments, "base"),
+                body=body,
+                head_ref=head,
+                base_ref=base,
                 draft=flag(arguments, "draft", default=True),
             )
         )
+        if evidence is not None:
+            await self._context.tracker.comment(issue, evidence)
         return render(opened)
 
     async def _request_review(self, arguments: Arguments) -> str:
@@ -965,7 +1094,8 @@ class SmeToolset:
 
         Raises:
             ToolDeniedError: If the pull request is not the SME's own, a check has not
-                passed, or a required check is missing.
+                passed, a required check is missing, or the verification gate is closed
+                for the pull request's head.
         """
         access, pull_request = await self._pull_request(arguments)
         method = choice(arguments, "method", MergeMethod)
@@ -981,10 +1111,104 @@ class SmeToolset:
         if missing:
             msg = f"required checks have not run: {', '.join(sorted(missing))}"
             raise ToolDeniedError(msg)
+        path = worktree_path(access.worktrees, pull_request.head_ref)
+        await self._verify(
+            "merge_pull_request",
+            _Change(
+                repo=text(arguments, "repo"),
+                access=access,
+                worktree=path,
+                base=pull_request.base_ref,
+                worktree_sha=await access.workspace.head(path),
+                head_sha=pull_request.head_sha,
+            ),
+        )
         await access.forge.merge(
             pull_request.number, method=method, expected_head_sha=pull_request.head_sha
         )
         return render({"merged": pull_request.number, "sha": pull_request.head_sha})
+
+    async def _verify(self, action: str, change: _Change) -> _Verified:
+        """Run the checks a change requires and pass it through the verification gate.
+
+        The checks run only when the worktree is at `head_sha`; otherwise the gate closes
+        on the stale evidence without running anything. Passing evidence is reused within
+        the turn for the same repository, commit and checks. The decision is audited.
+
+        Args:
+            action: The tool that asked, for the audit trail.
+            change: The change to verify.
+
+        Returns:
+            The evidence and the open gate's decision.
+
+        Raises:
+            ToolDeniedError: If the gate is closed, listing its problems and the evidence.
+        """
+        repo, head_sha = change.repo, change.head_sha
+        paths = await change.access.workspace.changed_paths(change.worktree, change.base)
+        manifest = self._context.manifest
+        scopes = manifest.owners(repo, paths)
+        plan = plan_checks(manifest, scopes, repo)
+        record = None
+        if plan:
+            record = await self._evidence(change, plan)
+        decision = gate(plan, record, head_sha)
+        detail = json.dumps(
+            {
+                "action": action,
+                "scopes": sorted(scope.id for scope in scopes),
+                "sha": head_sha,
+                "allowed": decision.allowed,
+                "problems": list(decision.problems),
+            },
+            sort_keys=True,
+        )
+        await self._audit.record(
+            AuditEvent(
+                agent_id=self._context.agent_id,
+                tool=GATE_TOOL,
+                outcome=AuditOutcome.DONE if decision.allowed else AuditOutcome.DENIED,
+                at=self._clock(),
+                target=f"{repo} {head_sha}",
+                detail=redact_text(detail),
+            )
+        )
+        if not decision.allowed:
+            lines = ["the verification gate is closed:"]
+            lines.extend(f"- {problem}" for problem in decision.problems)
+            if record is not None and record.evidence:
+                lines.extend(["", render_evidence(record, decision)])
+            raise ToolDeniedError("\n".join(lines))
+        return _Verified(record, decision)
+
+    async def _evidence(
+        self, change: _Change, plan: tuple[VerificationCheck, ...]
+    ) -> VerificationRecord | None:
+        """Gather the evidence for a plan, reusing passing evidence from this turn.
+
+        Failing evidence is not reused, so a retry after a flaky check runs it again.
+
+        Args:
+            change: The change to verify.
+            plan: The checks to run.
+
+        Returns:
+            The evidence, an empty record for the worktree's commit when it is not
+            `head_sha`, or None when the context has no verifier.
+        """
+        if change.worktree_sha != change.head_sha:
+            return VerificationRecord(sha=change.worktree_sha, evidence=())
+        verifier = self._context.verifier
+        if verifier is None:
+            return None
+        key = (change.repo.casefold(), change.worktree_sha, plan)
+        record = self._records.get(key)
+        if record is None:
+            record = await verifier.verify(plan, change.worktree, change.worktree_sha)
+            if gate(plan, record, change.worktree_sha).allowed:
+                self._records[key] = record
+        return record
 
     async def _route(
         self,

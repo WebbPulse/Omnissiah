@@ -14,10 +14,10 @@ from omnissiah.core.manifest import Autonomy
 from omnissiah.core.registry import AUTONOMY_ORDER
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-    from omnissiah.core.interfaces import Tracker
+    from omnissiah.core.interfaces import Tracker, Verifier
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Actor, AgentId, Review
 
@@ -94,6 +94,29 @@ class BranchWorkspace(Protocol):
         """
         ...
 
+    async def head(self, worktree: Path) -> str:
+        """Read the commit checked out in a worktree.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The SHA of the worktree's HEAD.
+        """
+        ...
+
+    async def changed_paths(self, worktree: Path, base: str | None = None) -> Sequence[str]:
+        """List the files a worktree's HEAD changes since it forked from a base branch.
+
+        Args:
+            worktree: The worktree.
+            base: The branch the changes merge into, or None for the repository's base.
+
+        Returns:
+            Repository-relative paths, each once. A rename lists both its old and new path.
+        """
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class RepoAccess:
@@ -127,6 +150,8 @@ class ToolContext:
         manifest: The scope manifest, to route sign-off and advice requests.
         repos: The repositories the SME may work in, by `owner/name`. Empty for an SME
             that writes no code.
+        verifier: Runs the checks a change requires before a pull request is opened,
+            updated or merged. With None, any change that requires a check is refused.
     """
 
     agent_id: AgentId
@@ -134,6 +159,7 @@ class ToolContext:
     tracker: Tracker
     manifest: Manifest
     repos: Mapping[str, RepoAccess] = field(default_factory=dict[str, RepoAccess])
+    verifier: Verifier | None = None
 
     @property
     def shadowed(self) -> bool:

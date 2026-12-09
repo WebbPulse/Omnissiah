@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, timedelta
 from pathlib import Path
@@ -30,6 +31,7 @@ from omnissiah.core import (
     event_key,
 )
 from omnissiah.core.manifest import Autonomy, parse_manifest
+from omnissiah.core.verification import CheckStatus as VerificationStatus
 from omnissiah.tools import (
     ADVICE_SOURCE,
     SERVER_NAME,
@@ -50,14 +52,16 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
-from omnissiah.tools.toolset import SHADOW_DETAIL_LIMIT, utc_now
+from omnissiah.tools.toolset import GATE_TOOL, PR_BODY_LIMIT, SHADOW_DETAIL_LIMIT, utc_now
 from tests.fakes import (
+    BASE_SHA,
     EPOCH,
     InMemoryAuditSink,
     InMemoryForge,
     InMemoryTracker,
     InMemoryWorkspace,
     ManualClock,
+    ScriptedVerifier,
 )
 
 if TYPE_CHECKING:
@@ -90,6 +94,8 @@ scopes:
     checks: [test]
     autonomy: observe
     model: claude-opus-5-5
+verification:
+  pytest: {command: [uv, run, pytest]}
 """
 )
 
@@ -105,11 +111,13 @@ class World:
         forge: The forge.
         workspace: The git workspace.
         audit: The audit sink.
+        verifier: The verifier, or None to build the toolset without one.
         toolset: The toolset under test.
     """
 
     autonomy: Autonomy
     clock: ManualClock = field(default_factory=ManualClock)
+    verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
     tracker: InMemoryTracker = field(init=False)
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
@@ -137,6 +145,7 @@ class World:
             tracker=self.tracker,
             manifest=MANIFEST,
             repos={REPO: access},
+            verifier=self.verifier,
         )
         self.toolset = SmeToolset(context, self.audit, clock=self.clock)
 
@@ -178,6 +187,28 @@ class World:
         result: dict[str, Any] = await tool.handler(dict(arguments))
         (content,) = result["content"]
         return content["text"], bool(result.get("is_error", False))
+
+    def check_out(self, branch: str = "tw/x", sha: str = HEAD, *paths: str) -> Path:
+        """Give a branch a worktree at a commit, with changed files.
+
+        Args:
+            branch: The branch.
+            sha: The commit checked out in its worktree.
+            *paths: The files the branch changes.
+
+        Returns:
+            The worktree's path.
+        """
+        path = worktree_path(ROOT, branch)
+        self.workspace.worktrees[path] = branch
+        self.workspace.commits[path] = sha
+        self.workspace.changed[path] = set(paths)
+        return path
+
+    @property
+    def gates(self) -> list[dict[str, Any]]:
+        """Each audited gate decision's detail, in order."""
+        return [json.loads(event.detail) for event in self.audit.events if event.tool == GATE_TOOL]
 
     @property
     def outcomes(self) -> list[tuple[str, AuditOutcome]]:
@@ -380,9 +411,11 @@ async def test_propose_branches_pushes_and_opens_a_pull_request() -> None:
     assert not error
     sha = world.forge.heads["tw/omni-1-fix"]
     assert sha in pushed
+    assert '"evidence": null' in pushed
     opened, _ = await world.call(
         "open_pull_request",
         repo=REPO,
+        issue=ISSUE,
         title="OMNI-1: Fix it",
         body="Fixes OMNI-1",
         head="tw/omni-1-fix",
@@ -394,15 +427,27 @@ async def test_propose_branches_pushes_and_opens_a_pull_request() -> None:
     await world.call("request_review", repo=REPO, number=pull_request.number, reviewers=["a"])
     assert world.forge.requested[pull_request.number] == ["a"]
     assert {outcome for _, outcome in world.outcomes} == {AuditOutcome.DONE}
+    assert [gate["action"] for gate in world.gates] == ["push_branch", "open_pull_request"]
+    assert all(gate["scopes"] == [] for gate in world.gates)
+    assert world.forge.comments == {}
+    assert world.tracker.comments[ISSUE] == []
 
 
-async def test_push_with_nothing_to_commit_fails() -> None:
-    """Pushing a branch with no changes fails and pushes nothing."""
+async def test_push_with_nothing_to_commit_pushes_the_current_head() -> None:
+    """Pushing a branch with no new changes verifies and pushes its current commit."""
     world = World(Autonomy.PROPOSE)
     await world.call("create_branch", repo=REPO, branch="tw/x", base="main")
     text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    assert not error
+    assert BASE_SHA in text
+    assert world.forge.heads == {"tw/x": BASE_SHA}
+
+
+async def test_push_to_an_unknown_worktree_fails() -> None:
+    """Pushing a branch that has no worktree fails and pushes nothing."""
+    world = World(Autonomy.PROPOSE)
+    _, error = await world.call("push_branch", repo=REPO, branch="tw/none", message="m")
     assert error
-    assert "nothing to commit" in text
     assert world.forge.heads == {}
 
 
@@ -421,6 +466,7 @@ async def test_act_merges_its_own_passing_pull_request_at_the_checked_head() -> 
     """An acting SME merges its own PR once every check, and every required one, passed."""
     world = World(Autonomy.ACT)
     world.add_pull_request()
+    world.check_out("tw/x", HEAD, "src/a.py")
     world.forge.checks[HEAD] = [_passing("pytest"), _passing("ruff")]
     merged, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
     assert not error
@@ -460,6 +506,7 @@ async def test_merge_of_a_fork_fails_in_the_forge() -> None:
     """The forge's own fork refusal surfaces as a failure."""
     world = World(Autonomy.ACT)
     world.forge.add_pull_request(replace(world.add_pull_request(), head_repo_id=8))
+    world.check_out()
     world.forge.checks[HEAD] = [_passing("pytest")]
     text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="rebase")
     assert error
@@ -665,3 +712,211 @@ async def test_shadow_detail_is_capped() -> None:
     world = World(Autonomy.SHADOW)
     await world.call("comment_on_issue", issue=ISSUE, body="x" * (SHADOW_DETAIL_LIMIT * 2))
     assert len(world.audit.events[0].detail) == SHADOW_DETAIL_LIMIT
+
+
+async def _open(world: World, body: str = "Fixes OMNI-1") -> tuple[str, bool]:
+    """Open a pull request from `tw/x` into `staging` for `ISSUE`.
+
+    Args:
+        world: The world.
+        body: The pull request body.
+
+    Returns:
+        The result's text, and whether it is an error.
+    """
+    return await world.call(
+        "open_pull_request",
+        repo=REPO,
+        issue=ISSUE,
+        title="OMNI-1: Fix it",
+        body=body,
+        head="tw/x",
+        base="staging",
+    )
+
+
+async def test_open_pull_request_runs_the_owning_scopes_checks_and_carries_evidence() -> None:
+    """An allowed PR body ends with the evidence, and the ticket gets the same block."""
+    world = World(Autonomy.PROPOSE)
+    path = world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.heads["tw/x"] = HEAD
+    text, error = await _open(world)
+    assert not error
+    assert world.verifier is not None
+    ((plan, worktree, sha),) = world.verifier.calls
+    assert [check.name for check in plan] == ["pytest"]
+    assert (worktree, sha) == (path, HEAD)
+    assert world.workspace.bases == ["staging"]
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body.startswith("### Verification evidence")
+    assert f"Gate passed for commit `{HEAD[:12]}`." in comment.body
+    assert "`uv run pytest`" in comment.body
+    assert '"number": 1' in text
+    assert world.gates == [
+        {
+            "action": "open_pull_request",
+            "allowed": True,
+            "problems": [],
+            "scopes": ["omnissiah"],
+            "sha": HEAD,
+        }
+    ]
+    gate_event = world.audit.events[0]
+    assert (gate_event.outcome, gate_event.target) == (AuditOutcome.DONE, f"{REPO} {HEAD}")
+
+
+async def test_open_pull_request_body_ends_with_the_evidence() -> None:
+    """The forge receives the SME's body followed by the evidence block."""
+    world = World(Autonomy.PROPOSE)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    await _open(world, body="Fixes OMNI-1\n\n")
+    body = world.forge.bodies[1]
+    (comment,) = world.tracker.comments[ISSUE]
+    assert body == f"Fixes OMNI-1\n\n{comment.body}"
+
+
+@pytest.mark.parametrize(
+    ("verifier", "problem"),
+    [
+        (
+            ScriptedVerifier({"pytest": VerificationStatus.FAILED}),
+            "pytest: failed with exit code 1",
+        ),
+        (None, "no verification evidence was gathered"),
+    ],
+)
+async def test_open_pull_request_is_refused_when_a_check_fails_or_is_missing(
+    verifier: ScriptedVerifier | None, problem: str
+) -> None:
+    """A closed gate lists its problems, opens nothing, and is audited as denied."""
+    world = World(Autonomy.PROPOSE, verifier=verifier)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    text, error = await _open(world)
+    assert error
+    assert text.startswith("denied: the verification gate is closed:")
+    assert f"- {problem}" in text
+    assert world.forge.pull_requests == {}
+    assert world.tracker.comments[ISSUE] == []
+    assert world.outcomes == [
+        (GATE_TOOL, AuditOutcome.DENIED),
+        ("open_pull_request", AuditOutcome.DENIED),
+    ]
+    assert world.gates[0]["problems"] == [problem]
+    assert world.gates[0]["allowed"] is False
+
+
+async def test_a_refused_gate_shows_the_failing_output() -> None:
+    """The refusal carries the evidence block, so the SME sees why a check failed."""
+    world = World(
+        Autonomy.PROPOSE, verifier=ScriptedVerifier({"pytest": VerificationStatus.FAILED})
+    )
+    world.check_out("tw/x", HEAD, "src/a.py")
+    text, _ = await _open(world)
+    assert "Gate blocked for commit" in text
+    assert "pytest failed" in text
+    assert "pytest failed" not in "".join(gate["problems"][0] for gate in world.gates)
+
+
+async def test_open_pull_request_refuses_a_body_too_long_for_the_forge() -> None:
+    """A body that would pass the forge's limit with its evidence is refused."""
+    world = World(Autonomy.PROPOSE)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    text, error = await _open(world, body="x" * PR_BODY_LIMIT)
+    assert error
+    assert f"over the forge's limit of {PR_BODY_LIMIT}" in text
+    assert world.forge.pull_requests == {}
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_a_refused_push_pushes_nothing_and_can_be_retried() -> None:
+    """A failing check stops the push; once it passes, the same commit is pushed."""
+    verifier = ScriptedVerifier({"pytest": VerificationStatus.FAILED})
+    world = World(Autonomy.PROPOSE, verifier=verifier)
+    await world.call("create_branch", repo=REPO, branch="tw/x")
+    path = worktree_path(ROOT, "tw/x")
+    world.workspace.edit(path, "src/a.py")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    assert error
+    assert "pytest: failed with exit code 1" in text
+    assert world.forge.heads == {}
+    sha = world.workspace.commits[path]
+    verifier.statuses.clear()
+    _, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    assert not error
+    assert world.forge.heads == {"tw/x": sha}
+    assert [gate["allowed"] for gate in world.gates] == [False, True]
+
+
+async def test_push_to_an_open_pull_request_posts_the_evidence_there_and_on_the_ticket() -> None:
+    """A push naming its pull request and issue posts the evidence block on both."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    await world.call("create_branch", repo=REPO, branch="tw/x")
+    world.workspace.edit(worktree_path(ROOT, "tw/x"), "src/a.py")
+    text, error = await world.call(
+        "push_branch", repo=REPO, branch="tw/x", message="m", number=1, issue=ISSUE
+    )
+    assert not error
+    (posted,) = world.forge.comments[1]
+    assert posted.startswith("### Verification evidence")
+    assert [comment.body for comment in world.tracker.comments[ISSUE]] == [posted]
+    assert json.loads(text)["evidence"] == posted
+
+
+async def test_passing_evidence_is_reused_within_the_turn() -> None:
+    """Pushing and then opening the same commit runs the checks once."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("create_branch", repo=REPO, branch="tw/x")
+    world.workspace.edit(worktree_path(ROOT, "tw/x"), "src/a.py")
+    await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    _, error = await _open(world)
+    assert not error
+    assert world.verifier is not None
+    assert len(world.verifier.calls) == 1
+    assert [gate["allowed"] for gate in world.gates] == [True, True]
+
+
+async def test_merge_is_refused_when_the_evidence_is_for_an_older_head() -> None:
+    """A worktree behind the PR head blocks the merge, even with green forge checks."""
+    world = World(Autonomy.ACT)
+    world.add_pull_request()
+    world.check_out("tw/x", "b" * 40, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    assert error
+    assert f"evidence is for {'b' * 12}, not the head commit {HEAD[:12]}" in text
+    assert world.forge.merges == []
+    assert world.verifier is not None
+    assert world.verifier.calls == []
+    assert world.outcomes == [
+        (GATE_TOOL, AuditOutcome.DENIED),
+        ("merge_pull_request", AuditOutcome.DENIED),
+    ]
+    assert world.gates[0]["action"] == "merge_pull_request"
+
+
+async def test_merge_reruns_the_checks_at_the_head_and_refuses_a_failure() -> None:
+    """Merging verifies the PR head again, and a failing check blocks it."""
+    verifier = ScriptedVerifier({"pytest": VerificationStatus.TIMED_OUT})
+    world = World(Autonomy.ACT, verifier=verifier)
+    world.add_pull_request()
+    path = world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, method="squash")
+    assert error
+    assert "pytest: timed out after 0s" in text
+    assert [(worktree, sha) for _, worktree, sha in verifier.calls] == [(path, HEAD)]
+    assert world.forge.merges == []
+
+
+async def test_changes_outside_every_scope_need_no_checks() -> None:
+    """Paths no scope owns plan no checks, so the gate opens without evidence."""
+    world = World(Autonomy.PROPOSE)
+    world.check_out("tw/x", HEAD)
+    _, error = await _open(world)
+    assert not error
+    assert world.verifier is not None
+    assert world.verifier.calls == []
+    assert world.forge.bodies[1] == "Fixes OMNI-1"
+    assert world.tracker.comments[ISSUE] == []
+    assert world.gates[0]["scopes"] == []

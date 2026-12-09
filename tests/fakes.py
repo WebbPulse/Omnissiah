@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from omnissiah.tools import ReviewVerdict
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+BASE_SHA = "0" * 40
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
 
 
@@ -382,6 +383,7 @@ class InMemoryForge:
         self.heads: dict[str, str] = {}
         self.pull_requests: dict[int, PullRequest] = {}
         self.comments: dict[int, list[str]] = {}
+        self.bodies: dict[int, str] = {}
         self.reviews: dict[int, list[Review]] = {}
         self.checks: dict[str, list[CheckRun]] = {}
         self.requested: dict[int, list[str]] = {}
@@ -444,6 +446,7 @@ class InMemoryForge:
             draft=draft.draft,
         )
         self.pull_requests[number] = opened
+        self.bodies[number] = draft.body
         return opened
 
     async def comment_on_pull_request(self, number: int, body: str) -> None:
@@ -560,15 +563,19 @@ class InMemoryWorkspace:
         self.worktrees: dict[Path, str] = {}
         self.dirty: set[Path] = set()
         self.commits: dict[Path, str] = {}
+        self.changed: dict[Path, set[str]] = {}
+        self.bases: list[str | None] = []
         self._shas = itertools.count(1)
 
-    def edit(self, worktree: Path) -> None:
+    def edit(self, worktree: Path, *paths: str) -> None:
         """Mark a worktree as having uncommitted changes.
 
         Args:
             worktree: The worktree.
+            *paths: The repository-relative files changed, if any are of interest.
         """
         self.dirty.add(worktree)
+        self.changed.setdefault(worktree, set()).update(paths)
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
         """Record a new branch's worktree.
@@ -612,13 +619,47 @@ class InMemoryWorkspace:
         return sha
 
     async def push(self, worktree: Path, branch: str) -> None:
-        """Point the forge's branch at the worktree's last commit.
+        """Point the forge's branch at the worktree's last commit, or `BASE_SHA` before one.
 
         Args:
             worktree: The worktree.
             branch: The branch to update.
         """
-        self.forge.heads[branch] = self.commits[worktree]
+        self.forge.heads[branch] = self.commits.get(worktree, BASE_SHA)
+
+    async def head(self, worktree: Path) -> str:
+        """Read a worktree's last commit.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            Its last commit, or `BASE_SHA` before its first.
+
+        Raises:
+            KeyError: If the worktree is unknown.
+        """
+        if worktree not in self.worktrees:
+            raise KeyError(worktree)
+        return self.commits.get(worktree, BASE_SHA)
+
+    async def changed_paths(self, worktree: Path, base: str | None = None) -> Sequence[str]:
+        """List the files edited in a worktree.
+
+        Args:
+            worktree: The worktree.
+            base: The branch compared against, recorded on `bases`.
+
+        Returns:
+            Every path passed to `edit` for the worktree, sorted.
+
+        Raises:
+            KeyError: If the worktree is unknown.
+        """
+        if worktree not in self.worktrees:
+            raise KeyError(worktree)
+        self.bases.append(base)
+        return tuple(sorted(self.changed.get(worktree, set())))
 
 
 class InMemoryAuditSink:
