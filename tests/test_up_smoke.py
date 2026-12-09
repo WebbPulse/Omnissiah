@@ -248,8 +248,10 @@ class StubLinearApi(LoopbackApi):
                 data = {"agentSessions": _connection([self._session()])}
             case "PromptActivities":
                 data = {"agentActivities": _connection([])}
-            case "Issues":
+            case "Issues" | "UpdatedIssues":
                 data = {"issues": _connection([])}
+            case "NewComments":
+                data = {"comments": _connection([])}
             case _:
                 error = {"message": f"the stub does not answer {operation}"}
                 return json.dumps({"errors": [error]}).encode()
@@ -501,7 +503,7 @@ async def test_up_on_linear_wakes_for_a_delegated_session_and_shuts_down_cleanly
     assert [(e.reason, e.subject, e.agent_session_id) for e in wake.events] == [
         (WakeReason.DELEGATION, LINEAR_SUBJECT, LINEAR_SESSION)
     ]
-    assert api.operations <= LINEAR_POLLED | {"Issues"}
+    assert api.operations <= LINEAR_POLLED | {"Issues", "UpdatedIssues", "NewComments"}
     assert api.authorizations == {f"Bearer {LINEAR_TOKEN}"}
     await _assert_clean_shutdown(config, runtime, before, LINEAR_ENVIRON)
 

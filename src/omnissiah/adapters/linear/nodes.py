@@ -8,12 +8,21 @@ from omnissiah.adapters.linear.parse import (
     LinearResponseError,
     connection_nodes,
     field_bool,
+    field_datetime,
     field_object,
     field_optional_object,
     field_optional_str,
     field_str,
 )
-from omnissiah.core.models import Actor, ActorKind, Issue, IssueKey, Status, StatusCategory
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    Comment,
+    Issue,
+    IssueKey,
+    Status,
+    StatusCategory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -137,3 +146,46 @@ def scope_filter(scope: Scope) -> dict[str, object]:
     if scope.labels:
         issue_filter["labels"] = {"some": {"name": {"in": sorted(scope.labels)}}}
     return issue_filter
+
+
+def comment_author(node: Mapping[str, object]) -> Actor:
+    """Work out who wrote a comment.
+
+    Args:
+        node: The comment node.
+
+    Returns:
+        The user, else the integration bot, else the external user who wrote it.
+    """
+    user = optional_actor(node, "user")
+    if user is not None:
+        return user
+    bot = field_optional_object(node, "botActor")
+    if bot is not None:
+        name = field_optional_str(bot, "name") or "bot"
+        return Actor(actor_id=field_optional_str(bot, "id") or name, name=name, kind=ActorKind.APP)
+    external = field_optional_object(node, "externalUser")
+    if external is not None:
+        return Actor(actor_id=field_str(external, "id"), name=field_str(external, "displayName"))
+    return Actor(actor_id="unknown", name="unknown")
+
+
+def comment_from_node(key: IssueKey, node: Mapping[str, object]) -> Comment:
+    """Convert a comment node.
+
+    Args:
+        key: The issue the comment is on.
+        node: The comment node.
+
+    Returns:
+        The comment.
+    """
+    parent = field_optional_object(node, "parent")
+    return Comment(
+        comment_id=field_str(node, "id"),
+        issue=key,
+        author=comment_author(node),
+        body=field_str(node, "body"),
+        created_at=field_datetime(node, "createdAt"),
+        parent_id=None if parent is None else field_str(parent, "id"),
+    )
