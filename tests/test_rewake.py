@@ -17,6 +17,7 @@ from omnissiah.core import (
     Event,
     Wake,
     WakeReason,
+    any_open_work,
     coalesce,
     default_rewake,
     due_time,
@@ -215,3 +216,43 @@ def test_a_default_rewake_never_pulls_a_requested_one_earlier(
     assert merged_not_before(default.wake, first, asked, second) == second
     assert merged_not_before(asked, first, default.wake, second) == first
     assert merged_not_before(default.wake, first, default.wake, second) == min(first, second)
+
+
+async def _has_work(agent_id: AgentId) -> bool:
+    """Find open work for any agent."""
+    del agent_id
+    return True
+
+
+async def _no_work(agent_id: AgentId) -> bool:
+    """Find no open work for any agent."""
+    del agent_id
+    return False
+
+
+async def _unreachable(agent_id: AgentId) -> bool:
+    """Fail as an unreachable source would."""
+    msg = f"source down for {agent_id}"
+    raise RuntimeError(msg)
+
+
+@pytest.mark.anyio
+async def test_any_open_work_finds_work_in_any_check() -> None:
+    """Open work in either source counts, and none in all of them does not."""
+    assert await any_open_work(_no_work, _has_work)(AGENT)
+    assert await any_open_work(_has_work, _no_work)(AGENT)
+    assert not await any_open_work(_no_work, _no_work)(AGENT)
+    assert not await any_open_work()(AGENT)
+
+
+@pytest.mark.anyio
+async def test_any_open_work_looks_past_a_failing_check() -> None:
+    """A failing source does not hide open work another source sees."""
+    assert await any_open_work(_unreachable, _has_work)(AGENT)
+
+
+@pytest.mark.anyio
+async def test_any_open_work_raises_when_nothing_found_and_a_check_failed() -> None:
+    """With no work found, a failure is raised rather than read as no work."""
+    with pytest.raises(RuntimeError, match="source down"):
+        await any_open_work(_no_work, _unreachable)(AGENT)

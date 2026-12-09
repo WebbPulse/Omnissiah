@@ -20,6 +20,7 @@ from omnissiah.adapters.github.git import (
     TokenSource,
 )
 from omnissiah.adapters.github.normalize import ChangeKind, GitHubChange, change_events
+from omnissiah.adapters.github.open_work import GitHubOpenPullRequests
 from omnissiah.adapters.github.poller import GitHubPoller, PollPolicy, Router, manifest_router
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "GitHubAuthError",
     "GitHubChange",
     "GitHubForge",
+    "GitHubOpenPullRequests",
     "GitHubPoller",
     "GitIdentity",
     "GitWorkspace",
