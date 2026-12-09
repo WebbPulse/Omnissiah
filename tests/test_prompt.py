@@ -164,8 +164,35 @@ def test_prompts_are_deterministic(manifest: Manifest) -> None:
 def test_version_can_be_pinned(manifest: Manifest) -> None:
     """Pinning the latest version renders the same text as the default."""
     assert LATEST_PROMPT_VERSION in PromptVersion
-    pinned = build_sme_prompt(manifest, "omnissiah", PromptVersion.V1)
+    pinned = build_sme_prompt(manifest, "omnissiah", PromptVersion.V2)
     assert pinned == build_sme_prompt(manifest, "omnissiah")
+
+
+def test_earlier_version_still_renders_its_own_text(manifest: Manifest) -> None:
+    """A published version keeps its wording after a newer one ships."""
+    earlier = build_sme_prompt(manifest, "omnissiah", PromptVersion.V1)
+    assert "Your built-in tools" not in earlier
+    assert earlier != build_sme_prompt(manifest, "omnissiah")
+
+
+def test_sme_prompt_documents_its_built_in_tools(manifest: Manifest) -> None:
+    """Each SME prompt lists the built-ins its autonomy allows and what it lacks."""
+    propose = build_sme_prompt(manifest, "omnissiah")
+    observe = build_sme_prompt(manifest, "watcher")
+    assert "Read, Glob and Grep" in propose
+    assert "Edit and Write, only inside the worktrees" in propose
+    assert "no shell and no web access" in propose
+    assert "Read, Glob and Grep" in observe
+    assert "no shell, no web access and no file edits" in observe
+    assert "Edit and Write" not in observe
+
+
+def test_subagent_prompt_documents_its_tools(manifest: Manifest) -> None:
+    """A subagent's prompt lists its worktree-confined tools and that its SME commits."""
+    prompt = build_subagent_prompt(manifest, "omnissiah")
+    assert "Read, Glob, Grep, Edit and Write, only inside your worktree" in prompt
+    assert "no shell, no web access and no subagents" in prompt
+    assert "Your SME commits your work" in prompt
 
 
 def test_unknown_scope_raises(manifest: Manifest) -> None:

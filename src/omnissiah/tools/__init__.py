@@ -1,6 +1,13 @@
 """The SME's tools: gated, audited in-process MCP tools over the tracker and forge."""
 
 from omnissiah.tools.arguments import parse_duration
+from omnissiah.tools.builtins import (
+    BuiltinGuard,
+    BuiltinPolicy,
+    no_builtins,
+    sme_policy,
+    subagent_policy,
+)
 from omnissiah.tools.context import (
     BranchWorkspace,
     RepoAccess,
@@ -23,13 +30,18 @@ __all__ = [
     "SERVER_NAME",
     "SIGNOFF_SOURCE",
     "BranchWorkspace",
+    "BuiltinGuard",
+    "BuiltinPolicy",
     "RepoAccess",
     "ReviewVerdict",
     "ReviewingForge",
     "SmeToolset",
     "ToolContext",
     "ToolDeniedError",
+    "no_builtins",
     "parse_duration",
+    "sme_policy",
+    "subagent_policy",
     "tool_name",
     "worktree_path",
 ]
