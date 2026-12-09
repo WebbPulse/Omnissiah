@@ -582,6 +582,21 @@ def test_the_apps_own_changes_wake_no_one() -> None:
     assert change_events(change, [OWNER], app_slug=SLUG) == ()
 
 
+def test_the_apps_own_comments_and_merges_wake_no_one() -> None:
+    """The App's comments and merges yield no events; its merge tool releases worktrees."""
+    comment = issue_comment_change(
+        REPO, 5, {"id": 22, "user": APP_USER, "created_at": "2026-01-01T00:04:00Z"}
+    )
+    merged = closed_change(
+        REPO, {**_pull(state="closed", merged_at="2026-01-01T01:00:00Z"), "merged_by": APP_USER}
+    )
+
+    assert merged is not None
+    assert merged.kind is ChangeKind.MERGED
+    assert change_events(comment, [OWNER], app_slug=SLUG) == ()
+    assert change_events(merged, [OWNER], app_slug=SLUG) == ()
+
+
 def test_merges_wake_their_owners() -> None:
     """A merge normalizes to `MERGED` and yields a `pr_merged` event keyed by its number."""
     change = closed_change(REPO, _pull(state="closed", merged_at="2026-01-01T01:00:00Z"))
