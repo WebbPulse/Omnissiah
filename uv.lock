@@ -591,7 +591,7 @@ dev = [
     { name = "pytest-cov" },
     { name = "respx" },
     { name = "ruff" },
-    { name = "types-boto3-lite", extra = ["kms", "secretsmanager"] },
+    { name = "types-boto3-lite", extra = ["dynamodb", "kms", "secretsmanager", "sqs", "ssm"] },
     { name = "types-jsonschema" },
     { name = "types-pyyaml" },
     { name = "zizmor" },
@@ -600,7 +600,7 @@ lint = [
     { name = "bandit" },
     { name = "pyright" },
     { name = "ruff" },
-    { name = "types-boto3-lite", extra = ["kms", "secretsmanager"] },
+    { name = "types-boto3-lite", extra = ["dynamodb", "kms", "secretsmanager", "sqs", "ssm"] },
     { name = "types-jsonschema" },
     { name = "types-pyyaml" },
     { name = "zizmor" },
@@ -637,7 +637,7 @@ dev = [
     { name = "pytest-cov", specifier = ">=6.0" },
     { name = "respx", specifier = ">=0.22" },
     { name = "ruff", specifier = ">=0.8" },
-    { name = "types-boto3-lite", extras = ["kms", "secretsmanager"], specifier = ">=1.35" },
+    { name = "types-boto3-lite", extras = ["dynamodb", "kms", "secretsmanager", "sqs", "ssm"], specifier = ">=1.35" },
     { name = "types-jsonschema", specifier = ">=4.23" },
     { name = "types-pyyaml", specifier = ">=6.0.12" },
     { name = "zizmor", specifier = ">=1.33.1" },
@@ -646,7 +646,7 @@ lint = [
     { name = "bandit", specifier = ">=1.8" },
     { name = "pyright", specifier = ">=1.1.390" },
     { name = "ruff", specifier = ">=0.8" },
-    { name = "types-boto3-lite", extras = ["kms", "secretsmanager"], specifier = ">=1.35" },
+    { name = "types-boto3-lite", extras = ["dynamodb", "kms", "secretsmanager", "sqs", "ssm"], specifier = ">=1.35" },
     { name = "types-jsonschema", specifier = ">=4.23" },
     { name = "types-pyyaml", specifier = ">=6.0.12" },
     { name = "zizmor", specifier = ">=1.33.1" },
@@ -1100,6 +1100,15 @@ wheels = [
 ]
 
 [[package]]
+name = "types-boto3-dynamodb"
+version = "1.44.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/6d/76/94730f1bac076ff019fb9d7f8abbd66363fc278d1d111ab2b6a015e4fc56/types_boto3_dynamodb-1.44.0.tar.gz", hash = "sha256:0afc3871224d215ebd570a1c1e3cf63d39c8f8025b0952851f2c27b068e8e772", size = 52668, upload-time = "2026-11-10T22:44:40.997Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/63/d3/6516cddc7014d43136cdad2796804f22c4734e3389a396ef5b247b7e1f37/types_boto3_dynamodb-1.44.0-py3-none-any.whl", hash = "sha256:38853e4e37c10d3cdf5ee820edcd6bcc4d08370a3381c559914816579a56163d", size = 63294, upload-time = "2026-11-10T22:44:38.97Z" },
+]
+
+[[package]]
 name = "types-boto3-kms"
 version = "1.44.4"
 source = { registry = "https://pypi.org/simple" }
@@ -1122,11 +1131,20 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+dynamodb = [
+    { name = "types-boto3-dynamodb" },
+]
 kms = [
     { name = "types-boto3-kms" },
 ]
 secretsmanager = [
     { name = "types-boto3-secretsmanager" },
+]
+sqs = [
+    { name = "types-boto3-sqs" },
+]
+ssm = [
+    { name = "types-boto3-ssm" },
 ]
 
 [[package]]
@@ -1136,6 +1154,24 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/76/8f/e72ad73262ac1923eb3b2eb24f9cb0d3f9547a97df0334d5ab6bb37b3b0c/types_boto3_secretsmanager-1.44.2.tar.gz", hash = "sha256:f7591a30d5c6b0b483fdd900c63d1767cd7f9b29f05505be9943de15200152ad", size = 20991, upload-time = "2026-11-13T01:28:02.975Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c6/c9/bf461fbb0107615d3c94315275efc4f8024908ba5040d243e6355af07de3/types_boto3_secretsmanager-1.44.2-py3-none-any.whl", hash = "sha256:73c27533aa292ff1a240be4274abd1fccc7b1dff056ed1f833f8a552736810d4", size = 28964, upload-time = "2026-11-13T01:27:59.678Z" },
+]
+
+[[package]]
+name = "types-boto3-sqs"
+version = "1.44.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4b/7f/28d0dc2ecbf21f1c3faac501364729770f48777429244ff8f7352b972831/types_boto3_sqs-1.44.0.tar.gz", hash = "sha256:a352a79796c3e07bb2a41790a5758b9edf887caef400332e191d3708806e2f16", size = 23435, upload-time = "2026-11-10T22:50:24Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/69/8e/6d7d2ddfa04c6c8f4c63fbd610569a741d6f8baace1cc73753641ca5d720/types_boto3_sqs-1.44.0-py3-none-any.whl", hash = "sha256:7de7c82037f67bbe98977d1e1ed7799238ea390af427b5fdba865f9514b6507d", size = 33561, upload-time = "2026-11-10T22:50:21.872Z" },
+]
+
+[[package]]
+name = "types-boto3-ssm"
+version = "1.44.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/18/9783ac6adeafa3742f905676f35b19b7f1f4ade9b258a3793953c7b7b870/types_boto3_ssm-1.44.3.tar.gz", hash = "sha256:43a798928a3c1ac2ba3f4dcf57eed2ad76eabb3b9ee3b7d2d1c349b238906391", size = 99095, upload-time = "2026-11-13T22:19:22.731Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/17/08/8eab2c64bb0c8e78c5b697d24e051230b6640e1340ca12443f2befa2df48/types_boto3_ssm-1.44.3-py3-none-any.whl", hash = "sha256:94ed5ceee3becbccd8ece7845e877a637a5c909e146cf8f67e1dd273c054b807", size = 100830, upload-time = "2026-11-13T22:19:20.382Z" },
 ]
 
 [[package]]

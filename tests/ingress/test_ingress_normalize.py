@@ -1,0 +1,401 @@
+"""Tests for normalizing verified webhook payloads into ingress changes.
+
+The keys must equal the pollers' keys for the same upstream change, so a change seen by
+both wakes an agent once; and hostile payloads must either normalize or raise
+`PayloadError`, never anything else.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Final, cast
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from omnissiah.adapters.github.normalize import (
+    change_events,
+    check_run_change,
+    closed_change,
+    conflict_change,
+    issue_comment_change,
+    review_change,
+    review_comment_change,
+)
+from omnissiah.adapters.linear.normalize import (
+    LinearCommented,
+    change_key,
+    comment_events,
+    comment_from_stream_node,
+    prompt_from_node,
+    session_from_node,
+)
+from omnissiah.adapters.standupless.poller import (
+    _comment_events as standupless_comment_events,  # pyright: ignore[reportPrivateUsage]
+)
+from omnissiah.adapters.standupless.poller import (
+    _flatten as flatten,  # pyright: ignore[reportPrivateUsage]
+)
+from omnissiah.adapters.standupless.poller import (
+    _Tracked as Tracked,  # pyright: ignore[reportPrivateUsage]
+)
+from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, decode_change, encode_change
+from omnissiah.cloud.ingress.normalize import PayloadError, normalize
+from omnissiah.cloud.ingress.signatures import Provider, VerifiedDelivery
+from omnissiah.core.models import Actor, ActorKind, AgentId, IssueKey, WakeReason
+from tests.adapters.test_normalizer_fuzz import (
+    FUZZ,
+    LINEAR_COMMENT,
+    LINEAR_PROMPT,
+    LINEAR_SESSION,
+    REPO,
+    SCOPES,
+    STANDUPLESS_COMMENT,
+    mutations,
+    parse_standupless_comment,
+)
+from tests.ingress.support import (
+    NOW,
+    ORG,
+    github_payload,
+    linear_payload,
+    standupless_payload,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from omnissiah.adapters.github.normalize import GitHubChange
+    from omnissiah.core.models import Comment
+
+AGENT: Final = AgentId("owner")
+ME: Final = Actor("app-1", "Omnissiah", ActorKind.APP)
+OTHER_APP: Final = "someone-else"
+
+
+def delivery(
+    provider: Provider, payload: Mapping[str, object], event: str = ""
+) -> VerifiedDelivery:
+    """Wrap a payload as if its signature held.
+
+    Args:
+        provider: The provider.
+        payload: The body.
+        event: GitHub's event name.
+
+    Returns:
+        The delivery.
+    """
+    return VerifiedDelivery(
+        provider=provider, signature="0" * 64, payload=payload, event_name=event, delivery_id="d-1"
+    )
+
+
+def changes_of(
+    provider: Provider, payload: Mapping[str, object], event: str = ""
+) -> list[IngressChange]:
+    """Normalize a payload for `ORG` at `NOW`.
+
+    Args:
+        provider: The provider.
+        payload: The body.
+        event: GitHub's event name.
+
+    Returns:
+        The changes.
+    """
+    return normalize(delivery(provider, payload, event), ORG, NOW)
+
+
+def only(changes: list[IngressChange]) -> IngressChange:
+    """Require exactly one change.
+
+    Args:
+        changes: The changes.
+
+    Returns:
+        The change.
+    """
+    assert len(changes) == 1
+    return changes[0]
+
+
+def poller_key(change: GitHubChange | None) -> str:
+    """Key a GitHub change the way the poller's `change_events` does.
+
+    Args:
+        change: The change.
+
+    Returns:
+        The event ID.
+    """
+    assert change is not None
+    events = change_events(change, [AGENT], app_slug=OTHER_APP)
+    return events[0].event_id
+
+
+GITHUB_EQUIVALENTS: Final = (
+    "issue_comment",
+    "pull_request",
+    "pull_request_closed",
+    "pull_request_review",
+    "pull_request_review_comment",
+)
+
+
+def poller_change(event: str, payload: Mapping[str, object]) -> GitHubChange | None:
+    """Build the change the poller builds from the REST object a webhook embeds.
+
+    Args:
+        event: The seed's event name.
+        payload: The webhook body.
+
+    Returns:
+        The poller's change.
+    """
+
+    def part(name: str) -> Mapping[str, object]:
+        """Read an embedded object.
+
+        Args:
+            name: Its key.
+
+        Returns:
+            The object.
+        """
+        value = payload[name]
+        assert isinstance(value, dict)
+        return cast("Mapping[str, object]", value)
+
+    match event:
+        case "pull_request_review":
+            return review_change(REPO, 5, part("review"))
+        case "pull_request_review_comment":
+            return review_comment_change(REPO, 5, part("comment"))
+        case "issue_comment":
+            return issue_comment_change(REPO, 5, part("comment"))
+        case "pull_request":
+            return conflict_change(REPO, part("pull_request"))
+        case _:
+            return closed_change(REPO, part("pull_request"))
+
+
+@pytest.mark.parametrize("event", GITHUB_EQUIVALENTS)
+def test_github_keys_match_the_poller(event: str) -> None:
+    """A GitHub webhook's change has the key the poller derives for the same change."""
+    payload = github_payload(event)
+    header = event.removesuffix("_closed")
+    change = only(changes_of(Provider.GITHUB, payload, header))
+    assert change.event_id == poller_key(poller_change(event, payload))
+    assert change.kind is ChangeKind.PULL_REQUEST
+    assert change.repo == "WebbPulse/omnissiah"
+    assert change.pull_request == 5
+    assert change.source == "github:WebbPulse/omnissiah"
+    assert change.origin.org_id == ORG
+    assert change.origin.delivery_id == "d-1"
+
+
+def test_a_check_run_yields_one_change_per_pull_request() -> None:
+    """A completed check run wakes each pull request it checked, keyed as the poller keys it."""
+    payload = github_payload("check_run")
+    found = changes_of(Provider.GITHUB, payload, "check_run")
+    assert [change.pull_request for change in found] == [5, 6]
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    expected = [poller_key(check_run_change(REPO, number, check_run)) for number in (5, 6)]
+    assert [change.event_id for change in found] == expected
+    assert {change.reason for change in found} == {WakeReason.CI_FAILED}
+
+
+def test_a_comment_on_a_plain_issue_is_dropped() -> None:
+    """GitHub's `issue_comment` on an issue that is not a pull request carries nothing."""
+    payload = github_payload("issue_comment")
+    payload["issue"] = {"number": 5}
+    assert changes_of(Provider.GITHUB, payload, "issue_comment") == []
+
+
+@pytest.mark.parametrize(
+    ("event", "action"),
+    [
+        ("ping", None),
+        ("push", None),
+        ("pull_request_review", "dismissed"),
+        ("check_run", "created"),
+    ],
+)
+def test_github_events_without_a_reason_are_dropped(event: str, action: str | None) -> None:
+    """Events Omnissiah does not act on normalize to nothing."""
+    payload = {"action": action, "zen": "Keep it simple.", "repository": {"full_name": "a/b"}}
+    assert changes_of(Provider.GITHUB, payload, event) == []
+
+
+def test_a_github_comment_carries_its_body() -> None:
+    """A pull request comment carries its text, so the router can spot a mention."""
+    change = only(changes_of(Provider.GITHUB, github_payload("issue_comment"), "issue_comment"))
+    assert change.body == "hi"
+    assert change.reason is WakeReason.COMMENT
+
+
+def test_a_linear_session_key_matches_the_poller() -> None:
+    """A mention session has the key the poller's `change_key` derives."""
+    change = only(changes_of(Provider.LINEAR, linear_payload("session")))
+    session = session_from_node(LINEAR_SESSION)
+    assert session is not None
+    assert (change.reason, change.event_id) == change_key(session)
+    assert change.kind is ChangeKind.SESSION
+    assert change.app_user_id == "app-1"
+    assert change.agent_session_id == "session-1"
+    assert change.issue == "ENG-1"
+
+
+def test_a_delegated_linear_session_is_keyed_by_its_id() -> None:
+    """A session no comment opened is a delegation keyed as the poller keys it."""
+    payload = linear_payload("session")
+    session_payload = payload["agentSession"]
+    assert isinstance(session_payload, dict)
+    payload["agentSession"] = {**session_payload, "comment": None}
+    change = only(changes_of(Provider.LINEAR, payload))
+    session = session_from_node({**LINEAR_SESSION, "comment": None})
+    assert session is not None
+    assert (change.reason, change.event_id) == change_key(session)
+    assert change.reason is WakeReason.DELEGATION
+
+
+@pytest.mark.parametrize("signal", [None, "stop"])
+def test_a_linear_prompt_key_matches_the_poller(signal: str | None) -> None:
+    """A prompt, or a stop, has the key the poller derives."""
+    payload = linear_payload("prompt")
+    activity = payload["agentActivity"]
+    assert isinstance(activity, dict)
+    payload["agentActivity"] = {**activity, "signal": signal}
+    change = only(changes_of(Provider.LINEAR, payload))
+    prompt = prompt_from_node({**LINEAR_PROMPT, "signal": signal})
+    assert prompt is not None
+    assert (change.reason, change.event_id) == change_key(prompt)
+    assert change.body == "Please look"
+
+
+def test_a_linear_comment_key_matches_the_poller() -> None:
+    """A comment has the key `comment_events` derives, mention or not."""
+    change = only(changes_of(Provider.LINEAR, linear_payload("comment")))
+    node = {**LINEAR_COMMENT, "parent": None}
+    commented = comment_from_stream_node(node)
+    assert commented is not None
+    events = comment_events(
+        LinearCommented(commented.comment, commented.issue, frozenset()), SCOPES, ME
+    )
+    assert [event.event_id for event in events] == [change.event_id]
+    assert change.issue == "ENG-1"
+    assert change.parent_id == "root"
+
+
+def test_a_standupless_comment_key_matches_the_poller() -> None:
+    """A Standupless comment has the key the poller derives."""
+    change = only(changes_of(Provider.STANDUPLESS, standupless_payload("comment")))
+    comment: Comment = parse_standupless_comment(STANDUPLESS_COMMENT)  # pyright: ignore[reportAssignmentType]
+    tracked = Tracked(key=IssueKey("OMNI-1"), title="t", agents=(AGENT,))
+    events = flatten(standupless_comment_events(tracked, (comment, {}), ME))
+    assert [event.event_id for event in events] == [change.event_id]
+    assert change.source == "standupless:OMNI"
+    assert change.issue == "OMNI-1"
+
+
+@pytest.mark.parametrize(
+    ("provider", "payload", "key", "source"),
+    [
+        (Provider.LINEAR, linear_payload("issue"), "ENG-1", "linear"),
+        (Provider.STANDUPLESS, standupless_payload("issue"), "OMNI-1", "standupless:OMNI"),
+    ],
+)
+def test_an_issue_change_leaves_the_key_to_the_router(
+    provider: Provider, payload: Mapping[str, object], key: str, source: str
+) -> None:
+    """An issue update has no key yet: whether it entered a scope depends on the agent."""
+    change = only(changes_of(provider, payload))
+    assert change.kind is ChangeKind.ISSUE
+    assert change.event_id is None
+    assert change.reason is WakeReason.ISSUE_ENTERED_SCOPE
+    assert change.issue == key
+    assert change.source == source
+
+
+@pytest.mark.parametrize("provider", [Provider.LINEAR, Provider.STANDUPLESS])
+@pytest.mark.parametrize(
+    ("kind", "action"),
+    [("Issue", "remove"), ("Project", "create"), ("Comment", "update"), (None, None)],
+)
+def test_tracker_events_without_a_reason_are_dropped(
+    provider: Provider, kind: str | None, action: str | None
+) -> None:
+    """Removals, edits and other resource types normalize to nothing."""
+    assert changes_of(provider, {"type": kind, "action": action, "data": {}}) == []
+
+
+def test_a_long_body_is_clipped_and_flagged() -> None:
+    """A huge comment is cut to fit a queue message, and the cut is flagged."""
+    payload = standupless_payload("comment")
+    data = payload["data"]
+    assert isinstance(data, dict)
+    payload["data"] = {**data, "body": "x" * 100_000}
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+    assert change.truncated
+    assert len(change.body) < 100_000
+
+
+@pytest.mark.parametrize("identifier", ["OMNI", "-1", "OMNI-", ""])
+def test_a_standupless_key_without_a_team_is_refused(identifier: str) -> None:
+    """A Standupless identifier must name its team, which the source is built from."""
+    payload = standupless_payload("comment")
+    data = payload["data"]
+    assert isinstance(data, dict)
+    payload["data"] = {**data, "issueIdentifier": identifier}
+    with pytest.raises(PayloadError):
+        changes_of(Provider.STANDUPLESS, payload)
+
+
+SEEDS: Final = (
+    [
+        (Provider.GITHUB, event.removesuffix("_closed"), github_payload(event))
+        for event in (*GITHUB_EQUIVALENTS, "check_run")
+    ]
+    + [
+        (Provider.LINEAR, "", linear_payload(kind))
+        for kind in ("session", "prompt", "comment", "issue")
+    ]
+    + [(Provider.STANDUPLESS, "", standupless_payload(kind)) for kind in ("comment", "issue")]
+)
+
+
+@pytest.mark.parametrize(("provider", "event", "seed"), SEEDS)
+@FUZZ
+@given(data=st.data())
+def test_hostile_payloads_normalize_or_raise_payload_error(
+    provider: Provider, event: str, seed: dict[str, object], data: st.DataObject
+) -> None:
+    """Mutated payloads either normalize to encodable changes or raise `PayloadError`."""
+    payload = data.draw(mutations(seed))  # pyright: ignore[reportArgumentType]
+    try:
+        found = changes_of(provider, payload, event)
+    except PayloadError:
+        return
+    for change in found:
+        assert change.occurred_at.tzinfo is not None
+        assert change.event_id is not None or change.kind is ChangeKind.ISSUE
+        assert decode_change(encode_change(change)) == change
+
+
+def test_the_seeds_normalize() -> None:
+    """Every seed yields at least one change, so the fuzzing starts from valid input."""
+    for provider, event, seed in SEEDS:
+        assert changes_of(provider, seed, event), (provider, event)
+
+
+def test_times_are_utc() -> None:
+    """Tracker times are converted to UTC."""
+    payload = standupless_payload("comment")
+    data = payload["data"]
+    assert isinstance(data, dict)
+    payload["data"] = {**data, "createdAt": "2026-01-01T02:00:00+02:00"}
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+    assert change.occurred_at == datetime(2026, 1, 1, tzinfo=UTC)
