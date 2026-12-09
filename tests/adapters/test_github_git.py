@@ -17,8 +17,16 @@ from omnissiah.adapters.github import (
     GitWorkspace,
     NothingToCommitError,
 )
+from omnissiah.core.manifest import VerificationCheck
 from omnissiah.core.models import AgentId, Secret
-from omnissiah.core.worktrees import WorktreeBackend, WorktreeManager, WorktreeOutcome
+from omnissiah.core.subagents import SubagentPool, SubagentSpec, SubagentStatus
+from omnissiah.core.worktrees import (
+    Worktree,
+    WorktreeBackend,
+    WorktreeManager,
+    WorktreeOutcome,
+)
+from tests.fakes import ScriptedSubagentSession, ScriptedVerifier
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -28,6 +36,32 @@ pytestmark = pytest.mark.anyio
 GIT = shutil.which("git") or "git"
 MINTED = "ghs_gitinstallation"
 APP = GitIdentity.for_app("omnissiah", 7)
+
+
+@dataclass(frozen=True, slots=True)
+class WritingLauncher:
+    """A launcher whose subagents write one file in their worktree, without committing.
+
+    Attributes:
+        workspace: The workspace that commits.
+    """
+
+    workspace: GitWorkspace
+
+    async def launch(self, spec: SubagentSpec, worktree: Worktree) -> ScriptedSubagentSession:
+        """Write a file named for the subagent, then start its scripted session.
+
+        Args:
+            spec: The subagent's task.
+            worktree: Its worktree.
+
+        Returns:
+            Its session.
+        """
+        (worktree.path / f"{spec.name}.txt").write_text(spec.prompt)
+        session = ScriptedSubagentSession(spec.name, (), hold=False)
+        await session.send(spec.prompt)
+        return session
 
 
 @dataclass(slots=True)
@@ -236,6 +270,22 @@ async def test_commit_with_no_changes_raises(setup: Setup) -> None:
         await setup.workspace.commit(path, "nothing")
 
 
+async def test_snapshot_commits_changes_and_keeps_a_clean_head(setup: Setup) -> None:
+    """A snapshot commits pending edits, and on a clean worktree just reads HEAD."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/snap")
+    base = await setup.workspace.head(path)
+    (path / "work.txt").write_text("done\n")
+
+    sha = await setup.workspace.snapshot(path, "omni-1: subagent work")
+    again = await setup.workspace.snapshot(path, "unused")
+
+    assert sha != base
+    assert again == sha
+    assert _git(path, "log", "-1", "--format=%s") == "omni-1: subagent work"
+    assert _git(path, "status", "--porcelain") == ""
+
+
 @pytest.mark.parametrize("branch", ["staging", "main", "bad..name", "-x"])
 async def test_protected_or_invalid_branches_are_refused(setup: Setup, branch: str) -> None:
     """Agents can neither cut nor push protected or malformed branch names."""
@@ -376,3 +426,39 @@ async def test_manager_over_git_sweeps_a_crashed_runs_worktrees(setup: Setup) ->
     branches = _git(setup.workspace.clone_dir, "branch", "--format=%(refname:short)").split()
     assert leftover.branch in branches
     assert merged.branch not in branches
+
+
+async def test_pool_over_git_commits_and_verifies_each_subagents_work(setup: Setup) -> None:
+    """The pool commits each subagent's edits and verifies that commit."""
+    await setup.workspace.sync()
+    root = (setup.tmp_path / "worktrees").resolve()
+    manager = WorktreeManager(setup.workspace, root=root, owner=AgentId("project-1"))
+    verifier = ScriptedVerifier()
+    pool = SubagentPool(
+        manager,
+        WritingLauncher(setup.workspace),
+        verifier=verifier,
+        snapshots=setup.workspace,
+        limit=1,
+    )
+    check = VerificationCheck(name="lint", command=("ruff", "check"))
+    await pool.start()
+
+    for name in ("omni-1", "omni-2"):
+        pool.spawn(SubagentSpec(name=name, prompt=name, base="staging", checks=(check,)))
+    reports = [await pool.wait(name) for name in ("omni-1", "omni-2")]
+
+    assert [report.status for report in reports] == [SubagentStatus.DONE] * 2
+    for report, (_, path, sha) in zip(reports, verifier.calls, strict=True):
+        assert report.worktree is not None
+        assert path == report.worktree.path
+        assert sha == _git(path, "rev-parse", "HEAD")
+        assert _git(path, "status", "--porcelain") == ""
+        assert sha != _git(setup.origin, "rev-parse", "staging")
+        assert (path / f"{report.name}.txt").read_text() == report.name
+    first = reports[0].worktree
+    assert first is not None
+    await pool.release("omni-1", WorktreeOutcome.MERGED)
+    branches = _git(setup.workspace.clone_dir, "branch", "--format=%(refname:short)").split()
+    assert first.branch not in branches
+    assert not first.path.exists()
