@@ -83,7 +83,13 @@ from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import Poller, Supervisor
 from omnissiah.local.traffic_store import SqliteTrafficStore
-from omnissiah.observability import JsonFormatter, Redactor, configure_logging, log_context
+from omnissiah.observability import (
+    JsonFormatter,
+    Redactor,
+    TrackerAuditMirror,
+    configure_logging,
+    log_context,
+)
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.tools import SmeToolset, ToolContext
 from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
@@ -325,6 +331,9 @@ class LogAuditSink:
                     "outcome": event.outcome.value,
                     "target": event.target,
                     "detail": event.detail,
+                    "writes": event.writes,
+                    "issue": event.issue,
+                    "cause": list(event.cause),
                     "attempted_at": event.at.isoformat(),
                 },
             )
@@ -401,21 +410,27 @@ class SmeTools:
 class FollowUpRuntime:
     """A `Runtime` that settles each turn's tool requests once the turn ends.
 
-    After every turn, the re-wakes the SME asked for are scheduled and its sign-off and
-    advice requests are enqueued as wakes for their targets.
+    Each turn runs inside the audit mirror, so its side effects are attributed to the wake
+    and posted to the affected issues when it ends. After every turn, the re-wakes the SME
+    asked for are scheduled and its sign-off and advice requests are enqueued as wakes for
+    their targets.
     """
 
-    def __init__(self, inner: Runtime, tools: SmeTools, queue: LockQueue) -> None:
+    def __init__(
+        self, inner: Runtime, tools: SmeTools, queue: LockQueue, mirror: TrackerAuditMirror
+    ) -> None:
         """Wrap a runtime.
 
         Args:
             inner: The runtime that runs each turn.
             tools: The toolset factory the inner runtime was given.
             queue: The queue to schedule follow-up wakes on.
+            mirror: The audit sink the tools record into, which mirrors each turn.
         """
         self._inner = inner
         self._tools = tools
         self._queue = queue
+        self._mirror = mirror
         self._deliver = lock_queue_sink(queue)
 
     async def preflight(self) -> RuntimeStatus:
@@ -427,7 +442,7 @@ class FollowUpRuntime:
         return await self._inner.preflight()
 
     async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
-        """Run a turn, then schedule what its tools asked for.
+        """Run a turn inside the audit mirror, then schedule what its tools asked for.
 
         Args:
             wake: The wake to handle.
@@ -437,7 +452,8 @@ class FollowUpRuntime:
             The inner runtime's result.
         """
         try:
-            return await self._inner.run_turn(wake, session)
+            async with self._mirror.turn(wake):
+                return await self._inner.run_turn(wake, session)
         finally:
             toolset = self._tools.take(wake.agent_id)
             if toolset is not None:
@@ -949,7 +965,8 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
     )
-    tools = SmeTools(store, tracker, manifest, LogAuditSink(), overrides, verifier)
+    mirror = TrackerAuditMirror(LogAuditSink(), tracker)
+    tools = SmeTools(store, tracker, manifest, mirror, overrides, verifier)
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
@@ -973,7 +990,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         queue=ShapedLockQueue(queue, shaper),
         registry=store,
         sessions=sessions,
-        runtime=FollowUpRuntime(inner, tools, queue),
+        runtime=FollowUpRuntime(inner, tools, queue, mirror),
         project_key=local_project_key(workdir),
         pollers=pollers,
         config=inputs.supervisor_config,

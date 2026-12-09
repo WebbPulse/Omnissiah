@@ -79,7 +79,7 @@ from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.traffic_store import SqliteTrafficStore
-from omnissiah.observability import Redactor
+from omnissiah.observability import Redactor, TrackerAuditMirror
 from omnissiah.tools import SmeToolset
 from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
@@ -230,7 +230,8 @@ async def test_follow_up_runtime_schedules_rewakes(tmp_path: Path) -> None:
     queue = InMemoryLockQueue(clock)
     config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
     inner = ScriptedRuntime(config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")))
-    runtime = FollowUpRuntime(inner, tools, queue)
+    mirror = TrackerAuditMirror(InMemoryAuditSink(), InMemoryTracker(BOT, clock=clock))
+    runtime = FollowUpRuntime(inner, tools, queue, mirror)
     assert "due_at" in await _call(tools, "wake_me_in", duration="1h", reason="check CI")
     wake = Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW),))
     await runtime.run_turn(wake, None)
@@ -271,6 +272,9 @@ async def test_audit_sink_writes_masked_json(tmp_path: Path) -> None:
                 at=NOW,
                 target="OMNI-1",
                 detail="token sk-secret-value",
+                writes=True,
+                issue=IssueKey("OMNI-1"),
+                cause=("comment:1",),
             )
         )
     finally:
@@ -280,6 +284,9 @@ async def test_audit_sink_writes_masked_json(tmp_path: Path) -> None:
     assert record["sme_id"] == CORE
     assert record["tool"] == "set_issue_status"
     assert record["outcome"] == "denied"
+    assert record["writes"] is True
+    assert record["issue"] == "OMNI-1"
+    assert record["cause"] == ["comment:1"]
     assert "sk-secret-value" not in line
 
 
@@ -721,6 +728,122 @@ async def _pending_after_one_turn(tmp_path: Path, assignee: Actor | None) -> lis
     return pending
 
 
+class StartsIssue:
+    """A `Runtime` whose turn moves OMNI-1 to started through the SME's tools."""
+
+    def __init__(self, inner: Runtime, tools: SmeTools) -> None:
+        """Wrap a runtime.
+
+        Args:
+            inner: The runtime that returns the turn's result.
+            tools: The toolset factory the runtime was given.
+        """
+        self._inner = inner
+        self._tools = tools
+
+    async def preflight(self) -> RuntimeStatus:
+        """Check the inner runtime.
+
+        Returns:
+            The inner runtime's status.
+        """
+        return await self._inner.preflight()
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Call `set_issue_status` the way the SDK does, then finish the turn.
+
+        Args:
+            wake: The wake to handle.
+            session: The session to resume, or None to start one.
+
+        Returns:
+            The inner runtime's result.
+        """
+        toolset = await self._tools(wake.agent_id)
+        (tool,) = [tool for tool in toolset.tools if tool.name == "set_issue_status"]
+        await tool.handler({"issue": "OMNI-1", "category": "started"})
+        return await self._inner.run_turn(wake, session)
+
+
+async def _tracker_after_acting_turn(tmp_path: Path, autonomy: str) -> InMemoryTracker:
+    """Run `omnissiah up` wiring for one turn in which the core SME moves OMNI-1.
+
+    Args:
+        tmp_path: The directory to write the config and data into.
+        autonomy: The core scope's autonomy in the manifest.
+
+    Returns:
+        The tracker once the supervisor has stopped.
+    """
+    manifest = MANIFEST.replace("autonomy: observe", f"autonomy: {autonomy}")
+    (tmp_path / "manifest.yaml").write_text(manifest)
+    path = tmp_path / "config.toml"
+    path.write_text(OFFLINE_CONFIG)
+    config = load_config(path, {})
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_issue(_issue(1, Status("Todo", StatusCategory.UNSTARTED)))
+    runtimes: list[StopAfterTurn] = []
+
+    async def opener(
+        _config: LocalConfig, _token: KeychainCredentials, _stack: AsyncExitStack
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    def factory(inputs: RuntimeInputs) -> Runtime:
+        """Run one turn that moves OMNI-1, then stop.
+
+        Args:
+            inputs: What the runtime is built from.
+
+        Returns:
+            The runtime.
+        """
+        scripted = ScriptedRuntime(inputs.config, inputs.credentials)
+        runtime = StopAfterTurn(StartsIssue(scripted, inputs.tools))
+        runtimes.append(runtime)
+        return runtime
+
+    config.data_dir.mkdir(parents=True)
+    seed = SqliteLockQueue(config.data_dir)
+    await seed.enqueue(Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW),)))
+    seed.close()
+    inputs = UpInputs(
+        config=config,
+        manifest=parse_manifest(manifest),
+        claude=_credentials(),
+        tracker_token=_credentials(),
+        redactor=Redactor(["t"]),
+        runtime_factory=factory,
+        tracker_opener=opener,
+    )
+    async with AsyncExitStack() as stack:
+        supervisor = await assemble(inputs, stack)
+        (runtime,) = runtimes
+        runtime.stop.append(supervisor)
+        await supervisor.run()
+    return tracker
+
+
+async def test_up_mirrors_a_turns_writes_onto_the_issue(tmp_path: Path) -> None:
+    """A turn through `assemble` posts one audit comment listing its writes on the issue."""
+    tracker = await _tracker_after_acting_turn(tmp_path, "propose")
+    (comment,) = tracker.comments[IssueKey("OMNI-1")]
+    assert comment.body.startswith(f"**Omnissiah audit** for `{CORE}`")
+    assert "`set_issue_status` done (OMNI-1)" in comment.body
+
+
+async def test_up_mirrors_nothing_for_a_shadow_sme(tmp_path: Path) -> None:
+    """A shadow SME's turn through `assemble` leaves no comment on the tracker."""
+    tracker = await _tracker_after_acting_turn(tmp_path, "shadow")
+    assert not tracker.comments.get(IssueKey("OMNI-1"))
+
+
 async def test_up_rewakes_an_sme_left_with_open_work(tmp_path: Path) -> None:
     """A turn that leaves started work on Omnissiah gets a re-wake an hour out."""
     started = datetime.now(UTC)
@@ -811,7 +934,7 @@ async def _requesting_turn(
     queue = SqliteLockQueue(tmp_path)
     config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
     inner = ScriptedRuntime(config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")))
-    runtime = FollowUpRuntime(inner, tools, queue)
+    runtime = FollowUpRuntime(inner, tools, queue, TrackerAuditMirror(InMemoryAuditSink(), tracker))
     toolset = await tools(CORE)
     (tool,) = [tool for tool in toolset.tools if tool.name == name]
     await tool.handler(dict(arguments))
