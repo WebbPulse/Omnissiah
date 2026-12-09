@@ -20,6 +20,7 @@ from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.manifest import manifest_app
 from omnissiah.core.manifest import Autonomy, Manifest, ManifestError, load_manifest
 from omnissiah.core.models import AgentId
+from omnissiah.core.registry import PauseOrigin
 from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path, run_up
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
@@ -156,6 +157,8 @@ def status(config: ConfigOption = None) -> None:
         typer.echo(line)
     if any(row.overridden for row in rows):
         typer.echo("* autonomy overridden with `omnissiah autonomy`")
+    if any(row.paused_by is PauseOrigin.MANIFEST for row in rows):
+        typer.echo("(unlisted): not in the manifest; `omnissiah resume <sme>` runs it anyway")
 
 
 @app.command(help=WAKE_HELP)

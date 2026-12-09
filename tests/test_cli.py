@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from omnissiah.cli import app
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.registry_store import SqliteRegistryStore
 
@@ -168,3 +168,24 @@ def test_attach_prints_the_resume_command(tmp_path: Path) -> None:
     assert code == 0
     assert "claude --resume s-1" in output
     assert "transcript:" in output
+
+
+def test_status_explains_unlisted_pauses(tmp_path: Path) -> None:
+    """Status marks an SME paused for being outside the manifest and says how to run it."""
+    config = str(_setup(tmp_path))
+    store = SqliteRegistryStore(tmp_path / "data")
+    web = Sme(
+        agent_id=AgentId("project-WEB"),
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "WEB"),
+        name="Web",
+        status=SmeStatus.PAUSED,
+        autonomy=Autonomy.OBSERVE,
+        model=Model.OPUS,
+        paused_by=PauseOrigin.MANIFEST,
+    )
+    asyncio.run(store.apply([SmeChange(kind=ChangeKind.CREATED, after=web)]))
+    store.close()
+    code, output = _invoke("status", "-c", config)
+    assert code == 0
+    assert "paused (unlisted)" in output
+    assert "omnissiah resume" in output
