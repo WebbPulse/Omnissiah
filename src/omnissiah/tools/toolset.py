@@ -74,6 +74,7 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
+from omnissiah.tools.builtins import BuiltinGuard, sme_policy
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -373,6 +374,19 @@ class SmeToolset:
     def allowed_tools(self) -> list[str]:
         """Every tool's name as `allowed_tools` refers to it, so none needs a prompt."""
         return [tool_name(spec.name) for spec in self._tools]
+
+    def builtin_guard(self, workdir: Path) -> BuiltinGuard:
+        """Build the check over the CLI's built-in tools for this SME's turn.
+
+        Args:
+            workdir: The directory the turn runs in.
+
+        Returns:
+            A guard over the SME's built-in tools that audits each refusal to this
+            toolset's sink.
+        """
+        policy = sme_policy(self._context, workdir, tool_name(""))
+        return BuiltinGuard(policy, self._context.agent_id, self._audit, self._clock)
 
     def server(self) -> McpSdkServerConfig:
         """Build the in-process MCP server for the SDK's `mcp_servers` option.
