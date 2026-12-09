@@ -30,7 +30,15 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
-from omnissiah.core import AgentId, Lease, LeaseLostError, coalesce, decode_event, encode_event
+from omnissiah.core import (
+    AgentId,
+    Lease,
+    LeaseLostError,
+    coalesce,
+    decode_event,
+    encode_event,
+    merged_not_before,
+)
 from omnissiah.core.events import PREFERENCE
 
 if TYPE_CHECKING:
@@ -227,7 +235,7 @@ class SqliteLockQueue:
 
         When a key is both pending and leased, the pending event stays unless the leased
         one has a more specific reason, as `merge_wakes` decides. The pending wake's
-        `not_before` becomes the later of its own and the given time.
+        `not_before` is chosen by `merged_not_before`.
 
         Args:
             connection: The connection, inside a transaction.
@@ -235,7 +243,9 @@ class SqliteLockQueue:
             not_before: The earliest time the returned wake may be claimed, in
                 microseconds.
         """
-        SqliteLockQueue._merge_not_before(connection, agent_id, not_before)
+        returned = SqliteLockQueue._stored_wake(connection, agent_id, LEASED)
+        if returned is not None:
+            SqliteLockQueue._merge_not_before(connection, returned, not_before)
         connection.execute(RETURN_LEASED_EVENTS, (PENDING, agent_id, LEASED))
         connection.execute(
             "DELETE FROM events WHERE agent_id = ? AND leased = ?", (agent_id, LEASED)
@@ -243,24 +253,51 @@ class SqliteLockQueue:
         SqliteLockQueue._clear_lease(connection, agent_id)
 
     @staticmethod
-    def _merge_not_before(connection: sqlite3.Connection, agent_id: str, not_before: int) -> None:
-        """Set the pending wake's `not_before`, keeping the later time if one is pending.
+    def _stored_wake(connection: sqlite3.Connection, agent_id: str, leased: int) -> Wake | None:
+        """Read an agent's pending or leased events back as one wake.
 
         Args:
             connection: The connection, inside a transaction.
             agent_id: The agent.
-            not_before: The new earliest claim time, in microseconds.
+            leased: `PENDING` or `LEASED`.
+
+        Returns:
+            The wake, or None if the agent has no such events.
         """
-        has_pending = connection.execute(
-            "SELECT EXISTS (SELECT 1 FROM events WHERE agent_id = ? AND leased = ?)",
-            (agent_id, PENDING),
-        ).fetchone()[0]
+        payloads = connection.execute(
+            "SELECT payload FROM events WHERE agent_id = ? AND leased = ?", (agent_id, leased)
+        ).fetchall()
+        wakes = coalesce(decode_event(cast("bytes", payload)) for (payload,) in payloads)
+        return wakes[0] if wakes else None
+
+    @staticmethod
+    def _merge_not_before(connection: sqlite3.Connection, incoming: Wake, not_before: int) -> None:
+        """Set the pending wake's `not_before` for a wake about to merge into it.
+
+        With nothing pending the incoming time is used as is; otherwise
+        `merged_not_before` chooses between the pending and incoming times.
+
+        Args:
+            connection: The connection, inside a transaction, before the incoming
+                wake's events are stored as pending.
+            incoming: The wake being merged into the agent's pending wake.
+            not_before: The incoming wake's earliest claim time, in microseconds.
+        """
+        agent_id = incoming.agent_id
+        merged = not_before
+        pending = SqliteLockQueue._stored_wake(connection, agent_id, PENDING)
+        if pending is not None:
+            row = connection.execute(
+                "SELECT not_before FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            pending_at = _from_micros(cast("int", row[0]))
+            merged = _micros(
+                merged_not_before(pending, pending_at, incoming, _from_micros(not_before))
+            )
         connection.execute(
             "INSERT INTO agents (agent_id, not_before) VALUES (?, ?) "
-            "ON CONFLICT (agent_id) DO UPDATE SET not_before = "
-            "CASE WHEN ? THEN max(not_before, excluded.not_before) "
-            "ELSE excluded.not_before END",
-            (agent_id, not_before, has_pending),
+            "ON CONFLICT (agent_id) DO UPDATE SET not_before = excluded.not_before",
+            (agent_id, merged),
         )
 
     @staticmethod
@@ -321,7 +358,7 @@ class SqliteLockQueue:
         Args:
             wake: The wake to add.
             not_before: The earliest time it may be claimed, or None for now. When merging,
-                the later of the two times wins.
+                `merged_not_before` chooses the merged wake's time.
         """
         rows = [
             (
@@ -343,7 +380,7 @@ class SqliteLockQueue:
                 connection: The connection, inside a transaction.
                 now: The current time, in microseconds.
             """
-            self._merge_not_before(connection, wake.agent_id, now if earliest is None else earliest)
+            self._merge_not_before(connection, wake, now if earliest is None else earliest)
             connection.executemany(INSERT_EVENT, rows)
 
         await self._run(operation)
