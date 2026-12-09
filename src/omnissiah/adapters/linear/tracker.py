@@ -10,6 +10,7 @@ from omnissiah.adapters.linear.nodes import (
     actor_from_node,
     issue_from_node,
     optional_actor,
+    scope_filter,
     state_category,
 )
 from omnissiah.adapters.linear.parse import (
@@ -43,7 +44,6 @@ if TYPE_CHECKING:
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.core.models import AgentActivity, Scope
 
-CLOSED_STATE_TYPES: Final = ("completed", "canceled")
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
@@ -114,7 +114,7 @@ class LinearTracker:
             Every issue in the scope whose state is neither completed nor canceled.
         """
         nodes = await self._paginate(
-            "Issues", queries.ISSUES, {"filter": _scope_filter(scope)}, _root, "issues"
+            "Issues", queries.ISSUES, {"filter": scope_filter(scope)}, _root, "issues"
         )
         issues = [self._issue(node) for node in nodes]
         return [issue for issue in issues if scope.contains(issue)]
@@ -525,25 +525,6 @@ def _issue_of(key: IssueKey) -> Locate:
         A function that returns the issue's object.
     """
     return _child("issue", key)
-
-
-def _scope_filter(scope: Scope) -> dict[str, object]:
-    """Build the Linear issue filter for a scope's open issues.
-
-    Args:
-        scope: The scope to filter by.
-
-    Returns:
-        An `IssueFilter` value.
-    """
-    issue_filter: dict[str, object] = {"state": {"type": {"nin": list(CLOSED_STATE_TYPES)}}}
-    if scope.team_keys:
-        issue_filter["team"] = {"key": {"in": sorted(scope.team_keys)}}
-    if scope.project_ids:
-        issue_filter["project"] = {"id": {"in": sorted(scope.project_ids)}}
-    if scope.labels:
-        issue_filter["labels"] = {"some": {"name": {"in": sorted(scope.labels)}}}
-    return issue_filter
 
 
 def _comment_author(node: Mapping[str, object]) -> Actor:

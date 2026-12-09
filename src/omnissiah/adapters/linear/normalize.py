@@ -1,13 +1,19 @@
-"""Normalize Linear agent-session changes into core events, for the poller and webhooks.
+"""Normalize Linear changes into core events, for the poller and webhooks.
 
-Both the local-mode poller and cloud webhook ingress turn the same two Linear changes
-into events, through `normalize`:
+Both the local-mode poller and cloud webhook ingress turn the same Linear changes into
+events. Agent-session changes go through `normalize`:
 
 - A new agent session (`AgentSessionEvent` `created`). A session started by an @mention
   is a `mention` keyed by its comment ID; any other session, such as one started by
   delegating the issue, is a `delegation` keyed by its session ID.
 - A follow-up prompt in a session (`AgentSessionEvent` `prompted`), a `comment` keyed by
   the prompt activity's ID.
+
+Issue creates and updates (`Issue` `create` and `update`) go through `issue_entered`,
+which needs the agents whose scope held the issue before the change. Each agent whose
+scope newly holds an open issue, because it was created there, moved there by a team,
+project or label change, or reopened, gets an `issue_entered_scope` keyed by the issue's
+key, the agent and the issue's `updatedAt`.
 
 Keys come from Linear's own identifiers alone, so a change seen by a poll and by a
 webhook yields one event.
@@ -16,9 +22,10 @@ webhook yields one event.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC
 from typing import TYPE_CHECKING, Final
 
-from omnissiah.adapters.linear.nodes import issue_from_node, optional_actor
+from omnissiah.adapters.linear.nodes import is_open, issue_from_node, optional_actor
 from omnissiah.adapters.linear.parse import (
     field_datetime,
     field_object,
@@ -30,7 +37,7 @@ from omnissiah.core.events import event_key
 from omnissiah.core.models import Event, WakeReason
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
     from datetime import datetime
 
     from omnissiah.core.models import Actor, AgentId, Issue, Scope
@@ -79,6 +86,89 @@ class LinearPrompted:
 
 
 type LinearChange = LinearSessionCreated | LinearPrompted
+
+
+@dataclass(frozen=True, slots=True)
+class LinearIssueUpdated:
+    """A Linear issue was created or changed.
+
+    Attributes:
+        issue_id: The issue's UUID, which survives a move to another team.
+        issue: The issue as it is after the change.
+        updated_at: When Linear last updated the issue.
+    """
+
+    issue_id: str
+    issue: Issue
+    updated_at: datetime
+
+
+def issue_update_from_node(node: Mapping[str, object]) -> LinearIssueUpdated:
+    """Read an issue node that carries its `updatedAt`.
+
+    Args:
+        node: The issue node.
+
+    Returns:
+        The issue's latest change.
+
+    Raises:
+        LinearResponseError: If the node is malformed.
+    """
+    return LinearIssueUpdated(
+        issue_id=field_str(node, "id"),
+        issue=issue_from_node(node),
+        updated_at=field_datetime(node, "updatedAt"),
+    )
+
+
+def holders(issue: Issue, scopes: Mapping[AgentId, Scope]) -> list[AgentId]:
+    """List the agents whose scope holds an issue while it is open.
+
+    Args:
+        issue: The issue.
+        scopes: Each agent's scope.
+
+    Returns:
+        The agents, in a stable order, or none if the issue is completed or canceled.
+    """
+    return route(issue, scopes) if is_open(issue) else []
+
+
+def issue_entered(
+    update: LinearIssueUpdated,
+    held_before: Collection[AgentId],
+    scopes: Mapping[AgentId, Scope],
+    source: str = LINEAR_SOURCE,
+) -> list[Event]:
+    """Turn an issue change into one event per agent whose scope it newly entered.
+
+    Args:
+        update: The issue's change.
+        held_before: The agents whose scope held the issue before the change.
+        scopes: Each agent's scope.
+        source: The upstream stream name, as on `Event.source`.
+
+    Returns:
+        One `issue_entered_scope` event per agent that holds the open issue now and did
+        not before, empty for a change that moved it out of scope or closed it.
+    """
+    reason = WakeReason.ISSUE_ENTERED_SCOPE
+    at = update.updated_at.astimezone(UTC)
+    issue = update.issue
+    return [
+        Event(
+            event_id=event_key(reason, source, issue.key, agent_id, at.isoformat()),
+            agent_id=agent_id,
+            reason=reason,
+            occurred_at=at,
+            subject=issue.title,
+            issue=issue.key,
+            source=source,
+        )
+        for agent_id in holders(issue, scopes)
+        if agent_id not in held_before
+    ]
 
 
 def session_from_node(node: Mapping[str, object]) -> LinearSessionCreated | None:
