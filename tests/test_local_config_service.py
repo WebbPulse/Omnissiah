@@ -33,6 +33,7 @@ from omnissiah.local.config_service import (
     ScopeEnabled,
 )
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.reload import ReloadState, write_reload_state
 from tests.fakes import ManualClock
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
@@ -219,6 +220,22 @@ async def test_kill_switch_engage_twice_then_release(tmp_path: Path) -> None:
     assert (await service.status()).kill_switch is not None
     assert await service.release_kill_switch() is not None
     assert await service.kill_switch() is None
+
+
+async def test_status_shows_a_refused_config_edit_and_a_pending_rebuild(
+    tmp_path: Path,
+) -> None:
+    """A reload state recorded by `up` reaches status, and the CLI names it."""
+    service = await _ready(tmp_path)
+    assert (await service.status()).reload is None
+    recorded = ReloadState(applied_at=NOW, error="manifest: bad", failed_at=NOW, pending=True)
+    write_reload_state(tmp_path / "data", recorded)
+    assert (await service.status()).reload == recorded
+    assert service.reload_state() == recorded
+    code, output = await asyncio.to_thread(_invoke, "status", "-c", str(tmp_path / "config.toml"))
+    assert code == 0, output
+    assert "CONFIG EDIT REFUSED" in output
+    assert "rebuilds once running turns finish" in output
 
 
 async def test_reads_fail_on_an_invalid_config(tmp_path: Path) -> None:
