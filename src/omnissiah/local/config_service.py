@@ -492,7 +492,8 @@ class LocalConfigService:
             ManifestError: If the manifest is invalid.
             UnknownScopeError: If the manifest has no such scope.
             ConfigWriteError: If the manifest cannot be edited safely, such as a scope
-                written in flow style. The file is unchanged.
+                written in flow style, or the filesystem refuses the write. The file is
+                unchanged.
         """
         path = self.load().manifest
         manifest = load_manifest(path)
@@ -1169,11 +1170,15 @@ def _replace_checked(path: Path, text: str, check: Callable[[Path], None]) -> No
         check: Raises `ConfigWriteError` if the temporary file is not acceptable.
 
     Raises:
-        ConfigWriteError: If the check fails. The temporary file is removed and the file
+        ConfigWriteError: If the check fails, or the filesystem refuses the write, such
+            as a read-only file or directory. The temporary file is removed and the file
             is unchanged.
     """
-    mode = stat.S_IMODE(path.stat().st_mode)
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    except OSError as error:
+        raise _write_refused(path, error) from None
     temporary = Path(name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -1183,5 +1188,21 @@ def _replace_checked(path: Path, text: str, check: Callable[[Path], None]) -> No
         temporary.chmod(mode)
         check(temporary)
         temporary.replace(path)
+    except OSError as error:
+        raise _write_refused(path, error) from None
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _write_refused(path: Path, error: OSError) -> ConfigWriteError:
+    """Explain a write the filesystem refused.
+
+    Args:
+        path: The file being written.
+        error: What the filesystem raised.
+
+    Returns:
+        The refusal, naming the file and the filesystem's reason.
+    """
+    reason = error.strerror or type(error).__name__
+    return ConfigWriteError([f"cannot write {path}: {reason}; check its permissions"])
