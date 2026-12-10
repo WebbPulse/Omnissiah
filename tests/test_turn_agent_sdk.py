@@ -49,6 +49,7 @@ from omnissiah.runtime.agent_sdk import (
     ENV_ALLOWLIST,
     AgentSdkRuntime,
     ToolsetFactory,
+    TurnInbox,
     default_client,
     mirrored_store,
     sdk_environment,
@@ -175,6 +176,7 @@ class Harness:
         fail_on: str = "",
         tools: ToolsetFactory | None = None,
         profile: TurnProfile = PROFILE,
+        inbox: TurnInbox | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -186,6 +188,7 @@ class Harness:
             fail_on: The client method that raises it.
             tools: Builds each turn's toolset, if any.
             profile: The profile every turn runs.
+            inbox: Hands the turn events that arrive while it runs, if any.
         """
         self.messages = messages
         self.turn_profile = profile
@@ -203,6 +206,7 @@ class Harness:
             client_factory=self.client,
             environ={} if environ is None else environ,
             tools=tools,
+            inbox=inbox,
         )
 
     async def profile(self, agent_id: AgentId) -> TurnProfile:
@@ -229,6 +233,37 @@ class Harness:
         client = FakeClient(options, self.messages, self.failure, self.fail_on)
         self.clients.append(client)
         return client
+
+
+class ScriptedInbox:
+    """Hands out scripted wakes, one per call, then nothing.
+
+    Attributes:
+        wakes: The wakes still to hand out.
+        calls: How many times the runtime asked.
+    """
+
+    def __init__(self, *wakes: Wake) -> None:
+        """Script the wakes.
+
+        Args:
+            wakes: The wakes, in order.
+        """
+        self.wakes = list(wakes)
+        self.calls = 0
+
+    async def take(self, agent_id: AgentId) -> Wake | None:
+        """Hand out the next wake.
+
+        Args:
+            agent_id: The agent whose turn is running.
+
+        Returns:
+            The next wake, or None once none are left.
+        """
+        assert agent_id == OMNI
+        self.calls += 1
+        return self.wakes.pop(0) if self.wakes else None
 
 
 def _result(**overrides: object) -> ResultMessage:
@@ -713,3 +748,33 @@ def test_bedrock_environment_keeps_the_aws_chain() -> None:
     assert env["STANDUPLESS_API_TOKEN"] == ""
     assert env["GH_TOKEN"] == ""
     assert env["ANTHROPIC_API_KEY"] == ""
+
+
+async def test_events_arriving_mid_turn_are_put_to_the_same_session() -> None:
+    """Each event taken after a result is sent as a follow-up, and every result costs."""
+    late = Wake(
+        agent_id=OMNI,
+        events=(Event(event_id="e2", agent_id=OMNI, reason=WakeReason.COMMENT, occurred_at=EPOCH),),
+    )
+    inbox = ScriptedInbox(late)
+    harness = Harness([_result()], inbox=inbox)
+
+    result = await harness.runtime.run_turn(WAKE, None)
+
+    (client,) = harness.clients
+    assert client.prompts == [render_wake(WAKE), render_wake(late)]
+    assert inbox.calls == 2
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.cost_micro_usd == 24_600
+
+
+async def test_a_turn_that_fails_takes_no_more_events() -> None:
+    """Once a result fails the turn, nothing more is taken from the queue."""
+    inbox = ScriptedInbox(WAKE)
+    harness = Harness([_result(is_error=True, subtype="error_max_turns")], inbox=inbox)
+
+    result = await harness.runtime.run_turn(WAKE, None)
+
+    assert result.outcome is TurnOutcome.FAILED
+    assert inbox.calls == 0
+    assert harness.clients[0].prompts == [render_wake(WAKE)]
