@@ -334,10 +334,10 @@ resource "aws_ecs_task_definition" "turn" {
 
   container_definitions = jsonencode([
     {
-      name      = local.turn_container
-      image     = "${aws_ecr_repository.turn_runtime.repository_url}:${var.turn_image_tag}"
-      essential = true
-      command   = ["python", "-m", "omnissiah.cloud.turn_task.entrypoint"]
+      name       = local.turn_container
+      image      = "${aws_ecr_repository.turn_runtime.repository_url}:${var.turn_image_tag}"
+      essential  = true
+      entryPoint = ["python", "-m", "omnissiah.cloud.turn_task.entrypoint"]
       environment = [
         { name = "SESSIONS_BUCKET", value = aws_s3_bucket.sessions.id },
         { name = "LEASE_TABLE", value = aws_dynamodb_table.leases.name },
