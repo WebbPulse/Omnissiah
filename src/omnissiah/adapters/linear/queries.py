@@ -291,3 +291,27 @@ mutation AttachmentCreate($input: AttachmentCreateInput!) {
   attachmentCreate(input: $input) { success }
 }
 """
+
+_DIRECTIVE_FIELDS: Final = "id url updatedAt content documentContent { id updatedAt }"
+
+PROJECT_DIRECTIVE: Final = (
+    f"query ProjectDirective($id: String!) {{ project(id: $id) {{ {_DIRECTIVE_FIELDS} }} }}"
+)
+
+INITIATIVE_DIRECTIVE: Final = (
+    f"query InitiativeDirective($id: String!) {{ initiative(id: $id) {{ {_DIRECTIVE_FIELDS} }} }}"
+)
+
+DOCUMENT_CONTENT_HISTORY: Final = """
+query DocumentContentHistory($id: String!) {
+  documentContentHistory(id: $id) { success history { actorIds contentDataSnapshotAt } }
+}
+"""
+
+DIRECTIVE_AUTHORS: Final = f"""
+query DirectiveAuthors($ids: [ID!]) {{
+  users(filter: {{ id: {{ in: $ids }} }}, includeDisabled: true, first: {PAGE_SIZE}) {{
+    nodes {{ id app guest active }}
+  }}
+}}
+"""

@@ -91,6 +91,7 @@ from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.charter import SecretStore
+from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import (
@@ -182,6 +183,7 @@ if TYPE_CHECKING:
         Tracker,
         TurnResult,
     )
+    from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.models import (
@@ -961,7 +963,10 @@ def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> M
 
 
 def overridden_profiles(
-    registry: RegistryStore, manifest: Manifest, overrides: FileAutonomyOverrides
+    registry: RegistryStore,
+    manifest: Manifest,
+    overrides: FileAutonomyOverrides,
+    directives: DirectiveResolver | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile with the autonomy overrides in force at its turn.
 
@@ -971,6 +976,8 @@ def overridden_profiles(
         registry: The SME registry.
         manifest: The scope manifest.
         overrides: The runtime autonomy overrides, read afresh for every turn.
+        directives: Reads each SME's directive from the tracker for every turn, or None
+            to use the manifest descriptions.
 
     Returns:
         The profile resolver.
@@ -986,7 +993,7 @@ def overridden_profiles(
             Its model and system prompt.
         """
         current = overridden_manifest(manifest, await overrides.levels())
-        return await registry_profiles(registry, current)(agent_id)
+        return await registry_profiles(registry, current, directives=directives)(agent_id)
 
     return resolve
 
@@ -1886,7 +1893,12 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
             config=runtime_config,
             credentials=inputs.claude,
             sessions=sessions,
-            profiles=overridden_profiles(store, manifest, overrides),
+            profiles=overridden_profiles(
+                store,
+                manifest,
+                overrides,
+                tracker_directives(tracker, clock=system_clock, audit=audit),
+            ),
             workdir=workdir,
             tools=tools,
         )

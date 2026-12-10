@@ -27,6 +27,8 @@ from omnissiah.adapters.linear.parse import (
     field_optional_str,
     field_str,
 )
+from omnissiah.core.directive import directive_from_description, extract_directive
+from omnissiah.core.manifest import TrackerScopeKind
 from omnissiah.core.models import (
     ActivityKind,
     Actor,
@@ -47,8 +49,10 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from omnissiah.adapters.linear.client import LinearClient
+    from omnissiah.core.manifest import TrackerScope
     from omnissiah.core.models import (
         AgentActivity,
+        Directive,
         FileUpload,
         IssueDraft,
         PlanStep,
@@ -56,6 +60,14 @@ if TYPE_CHECKING:
         SessionLink,
     )
 
+DIRECTIVE_QUERIES: Final = {
+    TrackerScopeKind.PROJECT: ("ProjectDirective", queries.PROJECT_DIRECTIVE, "project"),
+    TrackerScopeKind.INITIATIVE: (
+        "InitiativeDirective",
+        queries.INITIATIVE_DIRECTIVE,
+        "initiative",
+    ),
+}
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
@@ -383,6 +395,97 @@ class LinearTracker:
         )
         _succeeded("attachmentCreate", attached)
         return asset_url
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the directive in a project's or initiative's long-form description.
+
+        Its authors are the actors of the newest entry in the description's content
+        history. They count as human only if that entry is at least as new as the
+        description's last edit and every actor is an active, non-guest user that is not
+        an app; an edit the history does not yet show leaves the author unknown.
+
+        Args:
+            scope: The project or initiative.
+
+        Returns:
+            The directive, or None if the scope is ad hoc or the description has no
+            non-empty `Agent directive` section.
+
+        Raises:
+            KeyError: If Linear has no such project or initiative.
+        """
+        if scope.kind not in DIRECTIVE_QUERIES:
+            return None
+        operation, query, field = DIRECTIVE_QUERIES[scope.kind]
+        data = await self._client.execute(operation, query, {"id": scope.id})
+        node = _child(field, scope.id)(data)
+        content = field_optional_object(node, "documentContent")
+        updated_at = (
+            field_datetime(node, "updatedAt")
+            if content is None
+            else field_datetime(content, "updatedAt")
+        )
+        description = field_optional_str(node, "content")
+        authors: tuple[str, ...] = ()
+        human = False
+        if content is not None and extract_directive(description) is not None:
+            authors = await self._latest_editors(field_id(content, "id"), updated_at)
+            human = bool(authors) and await self._all_human(authors)
+        return directive_from_description(
+            description,
+            updated_at=updated_at,
+            author_ids=authors,
+            author_is_human=human,
+            url=field_str(node, "url"),
+        )
+
+    async def _latest_editors(self, content_id: str, updated_at: datetime) -> tuple[str, ...]:
+        """Name the users whose edits made a description's current content.
+
+        Args:
+            content_id: The description's document content.
+            updated_at: When the description was last edited.
+
+        Returns:
+            The actors of the newest history entry, or empty if the history has none or
+            does not yet include the last edit.
+        """
+        data = await self._client.execute(
+            "DocumentContentHistory", queries.DOCUMENT_CONTENT_HISTORY, {"id": content_id}
+        )
+        history = as_list(
+            _succeeded("documentContentHistory", data).get("history"), "a content history"
+        )
+        if not history:
+            return ()
+        newest = as_object(history[0], "a content history entry")
+        if field_datetime(newest, "contentDataSnapshotAt") < updated_at:
+            return ()
+        return tuple(
+            str(actor) for actor in as_list(newest.get("actorIds"), "a history entry's actors")
+        )
+
+    async def _all_human(self, user_ids: tuple[str, ...]) -> bool:
+        """Check that users are all active, non-guest human members of the workspace.
+
+        Args:
+            user_ids: The users.
+
+        Returns:
+            Whether every one is a user Linear knows that is active, not a guest and not
+            an app.
+        """
+        data = await self._client.execute(
+            "DirectiveAuthors", queries.DIRECTIVE_AUTHORS, {"ids": list(user_ids)}
+        )
+        humans = {
+            field_id(user, "id")
+            for user in connection_nodes(data, "users")
+            if field_bool(user, "active")
+            and not field_bool(user, "app")
+            and not field_bool(user, "guest")
+        }
+        return humans >= set(user_ids)
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List the documents of a project, or of an initiative if no project matches.
