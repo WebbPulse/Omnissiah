@@ -41,12 +41,6 @@ mock_provider "aws" {
     }
   }
 
-  mock_resource "aws_kms_key" {
-    defaults = {
-      arn = "arn:aws:kms:us-west-2:123456789012:key/00000000-0000-0000-0000-000000000000"
-    }
-  }
-
   mock_resource "aws_iam_role" {
     defaults = {
       arn = "arn:aws:iam::123456789012:role/omnissiah-turn-execution"
@@ -183,18 +177,13 @@ run "the_sessions_bucket_follows_the_sessions_decision" {
   }
 
   assert {
-    condition     = one(aws_s3_bucket_server_side_encryption_configuration.sessions.rule).bucket_key_enabled && one(one(aws_s3_bucket_server_side_encryption_configuration.sessions.rule).apply_server_side_encryption_by_default).sse_algorithm == "aws:kms"
-    error_message = "Sessions are encrypted with the tenant CMK behind an S3 bucket key."
+    condition     = one(one(aws_s3_bucket_server_side_encryption_configuration.sessions.rule).apply_server_side_encryption_by_default).sse_algorithm == "AES256"
+    error_message = "Sessions are encrypted with free SSE-S3, not a paid customer-managed KMS key."
   }
 
   assert {
     condition     = one(one(aws_s3_bucket_lifecycle_configuration.sessions.rule).noncurrent_version_expiration).noncurrent_days == 30 && one(one(aws_s3_bucket_lifecycle_configuration.sessions.rule).abort_incomplete_multipart_upload).days_after_initiation == 1
     error_message = "Old session versions expire after 30 days and abandoned uploads after a day."
-  }
-
-  assert {
-    condition     = aws_kms_alias.tenant.name == "alias/omnissiah-staging/tenant" && aws_kms_key.tenant.enable_key_rotation
-    error_message = "The pooled tenant key is named per environment and rotates."
   }
 }
 
@@ -219,6 +208,11 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   assert {
     condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "AgentSecrets"]) == toset(["arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/standupless-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/linear-AbCdEf"])
     error_message = "A turn reads the GitHub App key and each tracker credential, and no other secret."
+  }
+
+  assert {
+    condition     = alltrue(flatten([for statement in data.aws_iam_policy_document.turn_org.statement : [for action in statement.actions : !startswith(action, "kms:")]]))
+    error_message = "Turn roles need no KMS grant: sessions use SSE-S3, not a customer-managed key."
   }
 
   assert {

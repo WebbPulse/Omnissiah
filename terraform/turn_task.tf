@@ -29,17 +29,6 @@ data "aws_subnets" "default" {
   }
 }
 
-resource "aws_kms_key" "tenant" {
-  description             = "Pooled tenant key for ${var.name_prefix} ${var.environment}; every use carries an org_id encryption context or goes through S3."
-  enable_key_rotation     = true
-  deletion_window_in_days = 30
-}
-
-resource "aws_kms_alias" "tenant" {
-  name          = "alias/${var.name_prefix}-${var.environment}/tenant"
-  target_key_id = aws_kms_key.tenant.key_id
-}
-
 resource "aws_s3_bucket" "sessions" {
   bucket = "${var.name_prefix}-sessions-${local.account_id}"
 }
@@ -64,11 +53,8 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "sessions" {
   bucket = aws_s3_bucket.sessions.id
 
   rule {
-    bucket_key_enabled = true
-
     apply_server_side_encryption_by_default {
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = aws_kms_key.tenant.arn
+      sse_algorithm = "AES256"
     }
   }
 }
@@ -202,18 +188,6 @@ data "aws_iam_policy_document" "turn_org" {
       test     = "StringLike"
       variable = "s3:prefix"
       values   = ["orgs/$${aws:PrincipalTag/${local.turn_org_tag}}/sessions/*"]
-    }
-  }
-
-  statement {
-    sid       = "SessionKeyViaS3"
-    actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
-    resources = [aws_kms_key.tenant.arn]
-
-    condition {
-      test     = "StringEquals"
-      variable = "kms:ViaService"
-      values   = ["s3.${var.aws_region}.amazonaws.com"]
     }
   }
 

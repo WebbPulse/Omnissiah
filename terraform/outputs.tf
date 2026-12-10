@@ -82,8 +82,3 @@ output "sessions_bucket" {
   description = "Bucket that holds each org's SME sessions under orgs/<org_id>/sessions/."
   value       = aws_s3_bucket.sessions.id
 }
-
-output "tenant_key_arn" {
-  description = "ARN of the pooled tenant KMS key that encrypts the sessions bucket."
-  value       = aws_kms_key.tenant.arn
-}
