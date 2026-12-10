@@ -1,4 +1,4 @@
-extend = "../../../pyproject.toml"
+extend = "../ruff.toml"
 
 [lint]
 extend-select = ["TID251", "TID252"]
@@ -13,3 +13,5 @@ ban-relative-imports = "all"
 "omnissiah.cli".msg = "core must not import the CLI"
 "claude_agent_sdk".msg = "core must not import the Agent SDK; mirror the shape in core.models"
 "opentelemetry".msg = "core must not import OpenTelemetry; instrument from omnissiah.observability outside core"
+"webbpulse".msg = "omnissiah must not import WebbPulse packages; it installs from pypi.org alone"
+"omnissiah_saas".msg = "omnissiah must not import the SaaS layer; the SaaS layer depends on omnissiah, never the reverse"

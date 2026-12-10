@@ -4,13 +4,13 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Tracked in Standup
 
 ## Architecture
 
-- `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `LockQueue`, `CredentialProvider`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling and session logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so both deployment modes share it. Enforced by banned-api rules in `src/omnissiah/core/ruff.toml` and again by `tests/test_smoke.py`.
+- `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `LockQueue`, `CredentialProvider`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling and session logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so both deployment modes share it. Enforced by banned-api rules in `src/omnissiah/core/ruff.toml`, by the `core-layering` import-linter contract in `pyproject.toml`, and again by `tests/test_smoke.py`.
 - `tests/fakes.py`: in-memory implementations of every core Protocol, type-checked against them by pyright. Use them in tests instead of mocks.
 - `adapters/`: concrete trackers and forges. `local/` and `cloud/`: the two deployment modes, wiring adapters to core. `cli/`: the `omnissiah` entry point.
 
 ## Invariants
 
-- No WebbPulse packages or modules, and no private indexes. The project will be productionized elsewhere, so `uv.lock` must resolve from `pypi.org` alone.
+- No WebbPulse packages or modules, and no private indexes. Nothing under `src/omnissiah` may import `webbpulse` or the SaaS layer `omnissiah_saas`: the `saas-boundary` import-linter contract (the `import-boundary` CI job) and the banned-api in `src/omnissiah/ruff.toml` fail the build on it. The project will be productionized elsewhere, so `uv.lock` must resolve from `pypi.org` alone.
 - The license is proprietary; the repo is public for viewing only. Keep `license = "LicenseRef-Proprietary"` and the `License :: Other/Proprietary License` classifier. Never add an OSI license, SPDX open-source identifier or third-party license header.
 - The version comment after a pinned action SHA (`# vX.Y.Z`) is load-bearing: Dependabot reads it.
 - Typer reads a command's docstring as its help text, so give each command an explicit `help=`.
