@@ -25,6 +25,15 @@ UNKNOWN_NUMBER: Final = 987_654_321
 STALE_SHA: Final = "f" * 40
 
 
+async def _mergeability_is_immediate(number: int) -> None:
+    """Return at once, for a forge that knows mergeability as soon as it opens.
+
+    Args:
+        number: The pull request number, unused.
+    """
+    del number
+
+
 @dataclass(frozen=True, slots=True)
 class ForgeBackend:
     """One forge under contract, with the setup its tests need.
@@ -36,12 +45,15 @@ class ForgeBackend:
             returns the branch name and the commit's SHA.
         comments: Reads the bodies of a pull request's comments, without going through
             `forge`.
+        await_mergeability: Waits until the forge has computed a pull request's
+            mergeability, for a forge that computes it after opening; a no-op by default.
     """
 
     forge: Forge
     base_ref: str
     push_branch: Callable[[str], Awaitable[tuple[str, str]]]
     comments: Callable[[int], Awaitable[Sequence[str]]]
+    await_mergeability: Callable[[int], Awaitable[object]] = _mergeability_is_immediate
 
 
 async def _open(backend: ForgeBackend, name: str, *, draft: bool = False) -> PullRequest:
@@ -122,6 +134,7 @@ class ForgeContract:
     async def test_merge_at_head_merges_once(self, backend: ForgeBackend) -> None:
         """Merging at the current head merges, and merging again is refused."""
         opened = await _open(backend, "merge")
+        await backend.await_mergeability(opened.number)
         await backend.forge.merge(
             opened.number, method=MergeMethod.SQUASH, expected_head_sha=opened.head_sha
         )

@@ -12,6 +12,7 @@ import base64
 import os
 import secrets
 from contextlib import AsyncExitStack
+from functools import partial
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
@@ -28,6 +29,7 @@ from tests.e2e.live import (
     TIMEOUT_SECONDS,
     github_app_tenant,
 )
+from tests.e2e.mergeability import await_mergeability
 from tests.forge_contract import ForgeBackend, ForgeContract
 
 if TYPE_CHECKING:
@@ -182,9 +184,11 @@ class TestGitHubForgeContract(ForgeContract):
                 """
                 return await comment_bodies(rest, repo, number)
 
+            forge = GitHubForge(tenant.repo, app, client=forge_client)
             yield ForgeBackend(
-                forge=GitHubForge(tenant.repo, app, client=forge_client),
+                forge=forge,
                 base_ref=base_ref,
                 push_branch=push_branch,
                 comments=comments,
+                await_mergeability=partial(await_mergeability, forge),
             )
