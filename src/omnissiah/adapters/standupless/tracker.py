@@ -70,6 +70,7 @@ PAGE_LIMIT = 100
 TRIAGE_STATUS_ID = "triage"
 TRIAGE_STATUS_NAME = "Triage"
 SERVICE_SUBJECT_PREFIX = "svc#"
+APP_USER_KIND = "app"
 WORKSPACE_KEY_HAS_NO_USER = "WORKSPACE_KEY_HAS_NO_USER"
 SESSION_PREFIX = "standupless-session:"
 CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
@@ -183,13 +184,14 @@ class StanduplessTracker:
     async def whoami(self) -> Actor:
         """Return the actor the API key acts as.
 
-        A personal key acts as the person who minted it. A workspace key acts as the
-        workspace's service principal, `svc#<workspace_id>`, which is what Standupless
-        stamps as the author of everything the key writes.
+        A personal key acts as the person who minted it. An agent key acts as the agent's
+        own user, which `/api/users/me` marks with `kind = "app"`. A workspace key acts
+        as the workspace's service principal, `svc#<workspace_id>`, which is what
+        Standupless stamps as the author of everything the key writes.
 
         Returns:
-            The person for a personal key, or the workspace's app actor for a
-            workspace key.
+            The person for a personal key, or an app actor for an agent or workspace
+            key.
 
         Raises:
             StanduplessAPIError: If the API refuses the request.
@@ -587,7 +589,8 @@ class StanduplessTracker:
         """Ask the API who the API key acts as.
 
         Returns:
-            The person behind a personal key, or the workspace's app actor.
+            The person behind a personal key, the agent behind an agent key, or the
+            workspace's app actor.
 
         Raises:
             StanduplessAPIError: If the API refuses the request for another reason.
@@ -603,7 +606,9 @@ class StanduplessTracker:
                 name=string(workspace, "name"),
                 kind=ActorKind.APP,
             )
-        return Actor(actor_id=identifier(me, "id"), name=string(me, "display_name"))
+        return Actor(
+            actor_id=identifier(me, "id"), name=string(me, "display_name"), kind=_user_kind(me)
+        )
 
     async def _read_issue(self, key: IssueKey) -> JsonObject:
         """Read an issue's raw representation by key.
@@ -681,7 +686,8 @@ class StanduplessTracker:
         """
         author = as_object(raw.get("author"), "a comment's author")
         author_id = identifier(author, "user_id")
-        kind = ActorKind.APP if author_id.startswith(SERVICE_SUBJECT_PREFIX) else ActorKind.HUMAN
+        app = author_id.startswith(SERVICE_SUBJECT_PREFIX) or _user_kind(author) is ActorKind.APP
+        kind = ActorKind.APP if app else ActorKind.HUMAN
         return Comment(
             comment_id=identifier(raw, "comment_id"),
             issue=key,
@@ -935,3 +941,16 @@ def _category(raw: str) -> StatusCategory:
     except ValueError as error:
         msg = f"unknown status category {raw!r}"
         raise StanduplessProtocolError(msg) from error
+
+
+def _user_kind(user: JsonObject) -> ActorKind:
+    """Read whether a Standupless user is an agent or a person.
+
+    Args:
+        user: The user, or a comment's author, as the API returns it.
+
+    Returns:
+        An app for a user whose `kind` is "app", and a human otherwise, including when
+        the API does not send the field.
+    """
+    return ActorKind.APP if user.get("kind") == APP_USER_KIND else ActorKind.HUMAN

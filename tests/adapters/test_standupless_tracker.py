@@ -178,6 +178,17 @@ async def test_whoami_returns_the_person_behind_a_personal_key(
     assert route.calls.last.request.headers["Authorization"] == f"Bearer {TOKEN}"
 
 
+async def test_whoami_reports_an_agent_key_as_an_app(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An agent key's user carries `kind = "app"`, so it is an app actor, not a person."""
+    api.get("/api/users/me").respond(
+        json={"id": "u-omni", "display_name": "Omnissiah", "kind": "app"}
+    )
+
+    assert await tracker.whoami() == Actor("u-omni", "Omnissiah", ActorKind.APP)
+
+
 async def test_whoami_returns_the_service_principal_for_a_workspace_key(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:

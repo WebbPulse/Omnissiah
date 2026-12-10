@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path  # noqa: TC003
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
+import httpx
 import typer
 
+from omnissiah.adapters.linear import LinearError
+from omnissiah.adapters.standupless import StanduplessError
+from omnissiah.core.events import human_identity_warning
+from omnissiah.local.app import UpError, tracker_credentials, tracker_identity
 from omnissiah.local.config import (
     ConfigError,
     SystemKeychain,
@@ -18,9 +24,15 @@ from omnissiah.local.config import (
     resolve_credentials,
 )
 
+if TYPE_CHECKING:
+    from omnissiah.local.config import LocalConfig
+
 config_app = typer.Typer(name="config", no_args_is_help=True, add_completion=False)
 
-CHECK_HELP = "Validate the local config, the manifest it names and the credentials it needs."
+CHECK_HELP = (
+    "Validate the local config, the manifest it names and the credentials it needs, and "
+    "warn when the tracker credential acts as a human member."
+)
 CONFIG_OPTION_HELP = (
     "Config file. Defaults to $OMNISSIAH_CONFIG, then ~/.config/omnissiah/config.toml."
 )
@@ -79,3 +91,24 @@ def check_command(
     typer.echo(f"  auth:     {loaded.auth.mode}{oauth}")
     typer.echo(f"  manifest: {loaded.manifest}")
     typer.echo(f"  data_dir: {loaded.data_dir}")
+    _report_identity(loaded)
+
+
+def _report_identity(loaded: LocalConfig) -> None:
+    """Print who the tracker credential acts as, and warn when it is a human member.
+
+    A tracker that cannot be reached is reported, not treated as a config problem.
+
+    Args:
+        loaded: The validated local configuration.
+    """
+    credentials = tracker_credentials(loaded, os.environ, SystemKeychain())
+    try:
+        me = asyncio.run(tracker_identity(loaded, credentials))
+    except (UpError, StanduplessError, LinearError, httpx.HTTPError, KeyError) as error:
+        typer.echo(f"  identity: not checked ({type(error).__name__})")
+        return
+    typer.echo(f"  identity: {me.name} ({me.kind})")
+    warning = human_identity_warning(me, loaded.tracker.kind)
+    if warning is not None:
+        typer.echo(f"warning: {warning}", err=True)

@@ -83,9 +83,15 @@ from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.charter import SecretStore
-from omnissiah.core.events import event_key
+from omnissiah.core.events import event_key, human_identity_warning
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
-from omnissiah.core.models import Event, RuntimeConfig, Scope, StatusCategory, WakeReason
+from omnissiah.core.models import (
+    Event,
+    RuntimeConfig,
+    Scope,
+    StatusCategory,
+    WakeReason,
+)
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.progress import LiveSessions, SessionProgress
 from omnissiah.core.qa_accounts import (
@@ -1504,6 +1510,30 @@ async def open_tracker(
     return LinearTracker(client), client
 
 
+async def tracker_identity(
+    config: LocalConfig,
+    credentials: KeychainCredentials,
+    opener: TrackerOpener | None = None,
+) -> Actor:
+    """Ask the configured tracker who its credential acts as.
+
+    Args:
+        config: The local configuration.
+        credentials: The tracker token's provider.
+        opener: Opens the tracker, or None for `open_tracker`.
+
+    Returns:
+        The actor the credential acts as.
+
+    Raises:
+        UpError: If the tracker token cannot be found, or Linear will not mint one.
+    """
+    async with AsyncExitStack() as stack:
+        open_with = open_tracker if opener is None else opener
+        tracker, _ = await open_with(config, credentials, stack, Redactor())
+        return await tracker.whoami()
+
+
 async def linear_app_client(
     secret: KeychainCredentials,
     stack: AsyncExitStack,
@@ -1653,6 +1683,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     tracker, linear = await inputs.tracker_opener(
         config, inputs.tracker_token, stack, inputs.redactor
     )
+    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    if warning is not None:
+        logger.warning(warning)
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
     await sync_and_log(tracker, store, manifest)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))

@@ -28,7 +28,7 @@ from omnissiah.core import (
     event_key,
     key_family,
 )
-from omnissiah.core.events import comment_reason
+from omnissiah.core.events import comment_reason, human_identity_warning
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 SOURCES = ("github:WebbPulse/omnissiah", "standupless:OMNI", "timer")
@@ -347,3 +347,16 @@ def test_comment_reason_classifies_every_tracker_the_same_way(
     comment = Comment("c-1", IssueKey("ENG-1"), author, body, EPOCH)
 
     assert comment_reason(comment, mentions, ME) == reason
+
+
+HUMAN_ME = Actor("me", "Tyler", ActorKind.HUMAN)
+
+
+def test_human_identity_warning_names_only_human_actors() -> None:
+    """A human tracker identity gets a warning; an app identity does not."""
+    warning = human_identity_warning(HUMAN_ME, "standupless")
+
+    assert warning is not None
+    assert "human member" in warning
+    assert "Tyler" in warning
+    assert human_identity_warning(ME, "standupless") is None
