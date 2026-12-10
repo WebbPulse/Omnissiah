@@ -14,3 +14,7 @@ htmlcov/
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+node_modules/
+frontend/coverage/
+src/omnissiah/local/ui_static/

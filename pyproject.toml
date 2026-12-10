@@ -60,6 +60,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omnissiah"]
+artifacts = ["src/omnissiah/local/ui_static/**"]
 
 [tool.uv]
 default-groups = ["dev"]
