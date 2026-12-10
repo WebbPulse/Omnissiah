@@ -64,6 +64,7 @@ if TYPE_CHECKING:
         MergeMethod,
         PlanStep,
         PullRequestDraft,
+        RelationKind,
         RuntimeConfig,
         Scope,
         SdkEnv,
@@ -192,6 +193,7 @@ class InMemoryTracker:
         self.initiatives: dict[str, TrackerInitiative] = {}
         self.teams: set[str] | None = None
         self.drafts: list[IssueDraft] = []
+        self.relations: dict[IssueKey, set[tuple[RelationKind, IssueKey]]] = {}
         self.uploads: dict[IssueKey, list[FileUpload]] = {}
         self.priorities: dict[IssueKey, IssuePriority] = {}
         self.directives: dict[str, Directive | None] = {}
@@ -380,10 +382,13 @@ class InMemoryTracker:
             The created issue, in triage or the backlog.
 
         Raises:
-            KeyError: If `teams` is set and lacks the draft's team.
+            KeyError: If `teams` is set and lacks the draft's team, or the draft's parent
+                is not an issue here.
         """
         if self.teams is not None and draft.team_key not in self.teams:
             raise KeyError(draft.team_key)
+        if draft.parent is not None:
+            self._issue(draft.parent)
         self.drafts.append(draft)
         status = (
             Status("Triage", StatusCategory.TRIAGE)
@@ -397,10 +402,30 @@ class InMemoryTracker:
             body=draft.body,
             labels=tuple(dict.fromkeys(draft.labels)),
             project_id=draft.project_id,
+            parent=draft.parent,
         )
         self.add_issue(created)
         self.priorities[created.key] = draft.priority
         return created
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate two issues once, keeping the inverse on the target.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            ValueError: If the issue and the target are the same issue.
+        """
+        self._issue(issue)
+        self._issue(target)
+        if issue == target:
+            msg = f"issue {issue} cannot be related to itself"
+            raise ValueError(msg)
+        self.relations.setdefault(issue, set()).add((kind, target))
+        self.relations.setdefault(target, set()).add((kind.inverse, issue))
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Keep an uploaded file against its issue.

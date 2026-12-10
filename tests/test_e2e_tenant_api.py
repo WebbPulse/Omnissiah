@@ -1,4 +1,4 @@
-"""Tests for the Standupless e2e delegator: its key, and the delegation it makes."""
+"""Tests for the Standupless e2e tenant calls: the delegator, and the relations reader."""
 
 from __future__ import annotations
 
@@ -8,14 +8,14 @@ from typing import Final
 import pytest
 import respx
 
-from omnissiah.core import IssueKey
+from omnissiah.core import IssueKey, RelationKind
 from omnissiah.core.models import Secret
 from tests.e2e.live import (
     STANDUPLESS_DELEGATOR_API_KEY,
     StanduplessTenant,
     standupless_delegator_key,
 )
-from tests.e2e.tenant_api import standupless_delegate
+from tests.e2e.tenant_api import standupless_delegate, standupless_relations
 
 pytestmark = pytest.mark.anyio
 
@@ -103,3 +103,24 @@ async def test_the_workspace_client_still_sends_the_agent_key() -> None:
             await http.get("/api/users/me")
 
     assert route.calls.last.request.headers["Authorization"] == "Bearer agent-key"
+
+
+async def test_the_relations_reader_keeps_blocking_and_related_links_sorted() -> None:
+    """Links read back by kind and target key, leaving out duplicate links."""
+    links = [
+        {"type": "relates_to", "target_key": "OMNI-3"},
+        {"type": "duplicated_by", "target_key": "OMNI-4"},
+        {"type": "blocked_by", "target_key": "OMNI-2"},
+    ]
+    with respx.mock(base_url=API) as api:
+        api.get("/api/workspaces/ws-e2e/issues/by-key/OMNI-1").respond(
+            json={"id": "issue-1", "key": "OMNI-1"}
+        )
+        api.get(f"{ISSUE_PATH}/links").respond(json={"links": links})
+        async with TENANT.client() as http:
+            relations = await standupless_relations(http, TENANT, KEY)
+
+    assert relations == [
+        (RelationKind.BLOCKED_BY, IssueKey("OMNI-2")),
+        (RelationKind.RELATES_TO, IssueKey("OMNI-3")),
+    ]

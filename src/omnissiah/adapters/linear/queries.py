@@ -3,6 +3,7 @@
 from typing import Final
 
 PAGE_SIZE: Final = 50
+RELATION_PAGE_SIZE: Final = 250
 
 _USER_FIELDS: Final = "id displayName app"
 
@@ -144,6 +145,22 @@ mutation AttachmentLinkUrl($issueId: String!, $url: String!, $title: String!) {
 """
 
 ISSUE_ID: Final = "query IssueId($id: String!) { issue(id: $id) { id } }"
+
+ISSUE_RELATIONS: Final = f"""
+query IssueRelations($id: String!) {{
+  issue(id: $id) {{
+    id
+    relations(first: {RELATION_PAGE_SIZE}) {{ nodes {{ type relatedIssue {{ id }} }} }}
+    inverseRelations(first: {RELATION_PAGE_SIZE}) {{ nodes {{ type issue {{ id }} }} }}
+  }}
+}}
+"""
+
+ISSUE_RELATION_CREATE: Final = """
+mutation IssueRelationCreate($input: IssueRelationCreateInput!) {
+  issueRelationCreate(input: $input) { success }
+}
+"""
 
 PROJECT_DOCUMENTS: Final = f"""
 query ProjectDocuments($id: String!, $after: String) {{

@@ -36,6 +36,7 @@ from omnissiah.core import (
     IssuePriority,
     PlanStep,
     PlanStepStatus,
+    RelationKind,
     Scope,
     Secret,
     SessionLink,
@@ -1226,3 +1227,101 @@ async def test_rate_limits_back_off_then_raise_once_retries_run_out(
 
     assert sleeps == [7.0, 60.0, 4.0]
     assert raised.value.retry_after == timedelta(seconds=3)
+
+
+async def test_create_issue_files_a_sub_issue_under_its_parent(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A draft with a parent sends the parent's id and reads back naming its key."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    create = api.post(f"{BASE}/issues").respond(
+        201, json=issue_json("OMNI-77", parent_id="id-OMNI-1")
+    )
+    parent = api.get(f"{BASE}/issues/id-OMNI-1").respond(json=issue_json())
+
+    issue = await tracker.create_issue(IssueDraft("OMNI", "Part", parent=IssueKey("OMNI-1")))
+
+    assert json.loads(create.calls.last.request.content)["parent_id"] == "id-OMNI-1"
+    assert issue.parent == "OMNI-1"
+    assert parent.call_count == 1
+
+
+async def test_create_issue_raises_key_error_for_an_unknown_parent(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A parent the workspace lacks is a KeyError, and nothing is created."""
+    api.get(f"{BASE}/issues/by-key/OMNI-9").respond(404, json={"detail": "not found"})
+    create = api.post(f"{BASE}/issues")
+
+    with pytest.raises(KeyError):
+        await tracker.create_issue(IssueDraft("OMNI", "Part", parent=IssueKey("OMNI-9")))
+
+    assert not create.called
+
+
+async def test_get_issue_uses_a_listed_parent_key_without_reading_the_parent(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A parent key the API already names is taken as is."""
+    api.get(f"{BASE}/issues/by-key/OMNI-2").respond(
+        json=issue_json("OMNI-2", parent_id="id-OMNI-1", parent_key="OMNI-1")
+    )
+    parent = api.get(f"{BASE}/issues/id-OMNI-1")
+
+    issue = await tracker.get_issue(IssueKey("OMNI-2"))
+
+    assert issue.parent == "OMNI-1"
+    assert not parent.called
+
+
+async def test_get_issue_reads_no_parent_when_the_parent_is_gone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A parent id that no longer resolves reads as no parent rather than failing."""
+    api.get(f"{BASE}/issues/by-key/OMNI-2").respond(
+        json=issue_json("OMNI-2", parent_id="id-OMNI-1")
+    )
+    api.get(f"{BASE}/issues/id-OMNI-1").respond(404, json={"detail": "not found"})
+
+    issue = await tracker.get_issue(IssueKey("OMNI-2"))
+
+    assert issue.parent is None
+
+
+@pytest.mark.parametrize("kind", list(RelationKind))
+async def test_relate_issues_posts_a_link_by_id(
+    api: respx.MockRouter, tracker: StanduplessTracker, kind: RelationKind
+) -> None:
+    """A relation is posted from the issue's id to the target's id, with its kind."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/issues/by-key/OMNI-2").respond(json=issue_json("OMNI-2"))
+    link = api.post(f"{BASE}/issues/id-OMNI-1/links").respond(201, json={"link_id": "l1"})
+
+    await tracker.relate_issues(IssueKey("OMNI-1"), IssueKey("OMNI-2"), kind)
+
+    assert json.loads(link.calls.last.request.content) == {
+        "type": kind.value,
+        "target_issue_id": "id-OMNI-2",
+    }
+
+
+async def test_relate_issues_raises_key_error_for_an_unknown_target(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A target the workspace lacks is a KeyError, and nothing is linked."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/issues/by-key/OMNI-9").respond(404, json={"detail": "not found"})
+    link = api.post(f"{BASE}/issues/id-OMNI-1/links")
+
+    with pytest.raises(KeyError):
+        await tracker.relate_issues(IssueKey("OMNI-1"), IssueKey("OMNI-9"), RelationKind.BLOCKS)
+
+    assert not link.called
+
+
+async def test_relate_issues_refuses_an_issue_related_to_itself(
+    tracker: StanduplessTracker,
+) -> None:
+    """An issue cannot be related to itself, and nothing is sent."""
+    with pytest.raises(ValueError, match="itself"):
+        await tracker.relate_issues(IssueKey("OMNI-1"), IssueKey("OMNI-1"), RelationKind.BLOCKS)

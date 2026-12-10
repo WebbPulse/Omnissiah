@@ -24,6 +24,7 @@ from tests.e2e.tenant_api import (
     linear_links,
     linear_priority,
     linear_project,
+    linear_relations,
     linear_team_key,
     linear_triage_enabled,
     standupless_attachment_titles,
@@ -32,6 +33,7 @@ from tests.e2e.tenant_api import (
     standupless_links,
     standupless_priority,
     standupless_project,
+    standupless_relations,
     standupless_team_key,
     standupless_triage_enabled,
 )
@@ -41,7 +43,7 @@ from tests.tracker_contract import TrackerBackend, TrackerContract
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
-    from omnissiah.core import IssueKey, IssuePriority
+    from omnissiah.core import IssueKey, IssuePriority, RelationKind
     from omnissiah.core.models import Secret
     from tests.e2e.conftest import E2eRun
     from tests.e2e.live import StanduplessTenant
@@ -102,6 +104,17 @@ class TestStanduplessTrackerContract(TrackerContract):
                 """
                 return await standupless_priority(http, standupless, key)
 
+            async def relations(key: IssueKey) -> Sequence[tuple[RelationKind, IssueKey]]:
+                """Read an issue's relations through the workspace API.
+
+                Args:
+                    key: The issue.
+
+                Returns:
+                    The issue's relations, read from its side.
+                """
+                return await standupless_relations(http, standupless, key)
+
             async def attachments(key: IssueKey) -> Sequence[str]:
                 """Read an issue's attachment titles through the workspace API.
 
@@ -147,6 +160,7 @@ class TestStanduplessTrackerContract(TrackerContract):
                 triage_enabled=triage_enabled,
                 links=links,
                 priority=priority,
+                relations=relations,
                 attachments=attachments,
                 add_document=add_document,
                 add_initiative=add_initiative,
@@ -209,6 +223,17 @@ class TestLinearTrackerContract(TrackerContract):
                 """
                 return await linear_priority(client, key)
 
+            async def relations(key: IssueKey) -> Sequence[tuple[RelationKind, IssueKey]]:
+                """Read an issue's relations through the Linear API.
+
+                Args:
+                    key: The issue.
+
+                Returns:
+                    The issue's relations, read from its side.
+                """
+                return await linear_relations(client, key)
+
             async def attachments(key: IssueKey) -> Sequence[str]:
                 """Read an issue's attachment titles through the Linear API.
 
@@ -254,6 +279,7 @@ class TestLinearTrackerContract(TrackerContract):
                 triage_enabled=triage_enabled,
                 links=links,
                 priority=priority,
+                relations=relations,
                 attachments=attachments,
                 add_document=add_document,
                 add_initiative=add_initiative,
