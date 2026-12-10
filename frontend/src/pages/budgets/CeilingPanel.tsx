@@ -5,6 +5,7 @@
 
 import { useId, useState, type ReactElement } from 'react';
 
+import { Button } from '../../vendor/webbpulse-ui/src';
 import { AmountEditor } from './AmountEditor';
 import type { BudgetsView, CapSource } from './api';
 import { formatUsd, formatUtc } from './format';
@@ -94,25 +95,25 @@ export function CeilingPanel({ budgets, busy, error, onChange }: CeilingPanelPro
         />
       ) : (
         <div className="budgets-actions">
-          <button
-            type="button"
+          <Button
+            variant="outline"
             disabled={busy}
             onClick={() => {
               setEditing(true);
             }}
           >
             {cap === null ? 'Set a ceiling' : 'Edit ceiling'}
-          </button>
+          </Button>
           {cap === null || budgets.ceiling.source !== 'file' ? null : (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               disabled={busy}
               onClick={() => {
                 setConfirmingRemoval(true);
               }}
             >
               Remove ceiling
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -128,23 +129,23 @@ export function CeilingPanel({ budgets, busy, error, onChange }: CeilingPanelPro
             Without a ceiling, only scope budgets limit what agents spend each day. Scopes without a
             budget of their own are not limited at all.
           </p>
-          <button
-            type="button"
+          <Button
+            variant="destructive"
             onClick={() => {
               setConfirmingRemoval(false);
               void onChange(null);
             }}
           >
             Remove ceiling
-          </button>
-          <button
-            type="button"
+          </Button>{' '}
+          <Button
+            variant="outline"
             onClick={() => {
               setConfirmingRemoval(false);
             }}
           >
             Keep it
-          </button>
+          </Button>
         </dialog>
       ) : null}
     </section>

@@ -20,8 +20,10 @@
     "generate:api": "openapi-typescript src/api/openapi.json --output src/api/schema.ts"
   },
   "dependencies": {
+    "@radix-ui/react-slot": "1.5.3",
     "@webbpulse/app-shell": "0.2.2",
     "@webbpulse/config": "0.14.1",
+    "class-variance-authority": "0.7.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -30,6 +32,7 @@
     "@playwright/test": "1.65.2",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "14.6.14",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -38,6 +41,7 @@
     "@webbpulse/eslint-config": "0.15.0",
     "@webbpulse/tsconfig": "0.13.0",
     "eslint": "^10.16.0",
+    "fast-check": "4.11.0",
     "globals": "^17.15.0",
     "jsdom": "^31.0.1",
     "openapi-typescript": "7.13.0",

@@ -7,6 +7,7 @@
 import { useMemo, type ReactElement } from 'react';
 
 import { loadOmnissiahConfig } from '../config';
+import { Spinner } from '../vendor/webbpulse-ui/src';
 import type { PageProps } from './PageProps';
 import { createBudgetsApi, type BudgetsApi } from './budgets/api';
 import { CeilingPanel } from './budgets/CeilingPanel';
@@ -75,7 +76,7 @@ export default function BudgetsPage({ api }: BudgetsPageProps): ReactElement {
       )}
       {budgets === null ? (
         state.loadError === null ? (
-          <p role="status">Loading budgets…</p>
+          <Spinner label="Loading budgets…" showLabel />
         ) : null
       ) : (
         <>

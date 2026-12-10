@@ -1,0 +1,82 @@
+:root,
+[data-theme='light'] {
+  --wp-color-background: hsl(0 0% 100%);
+  --wp-color-foreground: hsl(222 47% 11%);
+  --wp-color-muted: hsl(210 40% 96%);
+  --wp-color-muted-foreground: hsl(215 16% 47%);
+  --wp-color-border: hsl(214 32% 91%);
+  --wp-color-input: hsl(214 32% 91%);
+  --wp-color-ring: hsl(217 91% 60%);
+  --wp-color-primary: hsl(217 91% 50%);
+  --wp-color-primary-foreground: hsl(0 0% 100%);
+  --wp-color-primary-hover: hsl(217 91% 43%);
+  --wp-color-primary-soft: hsl(217 91% 95%);
+  --wp-color-secondary: hsl(210 40% 94%);
+  --wp-color-secondary-foreground: hsl(222 47% 11%);
+  --wp-color-secondary-hover: hsl(210 40% 88%);
+  --wp-color-accent: hsl(210 40% 94%);
+  --wp-color-accent-foreground: hsl(222 47% 11%);
+  --wp-color-destructive: hsl(0 72% 45%);
+  --wp-color-destructive-foreground: hsl(0 0% 100%);
+  --wp-color-destructive-hover: hsl(0 72% 38%);
+  --wp-color-destructive-soft: hsl(0 86% 95%);
+  --wp-color-success: hsl(142 72% 29%);
+  --wp-color-success-soft: hsl(141 76% 93%);
+  --wp-color-warning: hsl(32 95% 34%);
+  --wp-color-warning-soft: hsl(48 96% 91%);
+  --wp-color-info: hsl(217 91% 45%);
+  --wp-color-info-soft: hsl(214 95% 94%);
+  --wp-radius-sm: 0.25rem;
+  --wp-radius-md: 0.375rem;
+  --wp-radius-full: 9999px;
+  --wp-font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --wp-font-size-xs: 0.75rem;
+  --wp-font-size-sm: 0.875rem;
+  --wp-font-size-md: 1rem;
+  --wp-font-weight-medium: 500;
+  --wp-space-1: 0.25rem;
+  --wp-space-2: 0.5rem;
+  --wp-space-3: 0.75rem;
+  --wp-space-4: 1rem;
+  --wp-space-6: 1.5rem;
+  --wp-control-height-sm: 2rem;
+  --wp-control-height-md: 2.5rem;
+  --wp-control-height-lg: 2.75rem;
+  --wp-touch-target: 2.75rem;
+  --wp-focus-ring-width: 2px;
+  --wp-focus-ring-offset: 2px;
+  --wp-disabled-opacity: 0.5;
+  --wp-transition-duration: 120ms;
+  --wp-spinner-duration: 700ms;
+}
+
+[data-theme='dark'],
+.dark {
+  --wp-color-background: hsl(222 47% 6%);
+  --wp-color-foreground: hsl(210 40% 98%);
+  --wp-color-muted: hsl(217 33% 14%);
+  --wp-color-muted-foreground: hsl(215 20% 65%);
+  --wp-color-border: hsl(217 33% 18%);
+  --wp-color-input: hsl(217 33% 18%);
+  --wp-color-ring: hsl(217 91% 60%);
+  --wp-color-primary: hsl(217 91% 60%);
+  --wp-color-primary-foreground: hsl(222 47% 6%);
+  --wp-color-primary-hover: hsl(217 91% 67%);
+  --wp-color-primary-soft: hsl(217 91% 60% / 0.15);
+  --wp-color-secondary: hsl(217 33% 24%);
+  --wp-color-secondary-foreground: hsl(210 40% 98%);
+  --wp-color-secondary-hover: hsl(217 33% 33%);
+  --wp-color-accent: hsl(217 33% 22%);
+  --wp-color-accent-foreground: hsl(210 40% 98%);
+  --wp-color-destructive: hsl(0 72% 51%);
+  --wp-color-destructive-foreground: hsl(210 40% 98%);
+  --wp-color-destructive-hover: hsl(0 72% 58%);
+  --wp-color-destructive-soft: hsl(0 72% 51% / 0.15);
+  --wp-color-success: hsl(142 71% 45%);
+  --wp-color-success-soft: hsl(142 71% 45% / 0.15);
+  --wp-color-warning: hsl(38 92% 50%);
+  --wp-color-warning-soft: hsl(38 92% 50% / 0.15);
+  --wp-color-info: hsl(217 91% 60%);
+  --wp-color-info-soft: hsl(217 91% 60% / 0.15);
+}

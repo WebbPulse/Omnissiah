@@ -9,6 +9,7 @@ import { createRoot } from 'react-dom/client';
 
 import { App } from './App';
 import { loadOmnissiahConfig } from './config';
+import './vendor/webbpulse-ui/src/styles.css';
 import './styles.css';
 
 const container = document.getElementById('root');

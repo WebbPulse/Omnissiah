@@ -4,11 +4,19 @@
 
 import type { ReactElement } from 'react';
 
+import { Badge, Button, type BadgeVariant } from '../../vendor/webbpulse-ui/src';
 import type { AuditEntry } from '../audit/api';
 import { outcomeLabel } from '../audit/format';
 import { agentRowId, auditHref } from '../audit/links';
-import type { Agent, AgentAction } from './api';
+import type { Agent, AgentAction, AgentStatus } from './api';
 import { formatRelative, formatUsd, statusLabel } from './format';
+
+const STATUS_BADGES: Readonly<Record<AgentStatus, BadgeVariant>> = {
+  dormant: 'neutral',
+  running: 'success',
+  paused: 'warning',
+  retired: 'outline',
+};
 
 /** Props for {@link AgentsTable}. */
 export interface AgentsTableProps {
@@ -133,9 +141,7 @@ function AgentRow({
         <code>{agent.agent_id}</code>
       </th>
       <td>
-        <span className={`agents-chip agents-chip-${agent.status}`}>
-          {statusLabel(agent.status)}
-        </span>
+        <Badge variant={STATUS_BADGES[agent.status]}>{statusLabel(agent.status)}</Badge>
         {agent.paused_by === null ? null : <span> by {agent.paused_by}</span>}
       </td>
       <td>
@@ -157,8 +163,9 @@ function AgentRow({
         <LastAction agent={agent} entry={latest} now={now} />
       </td>
       <td>
-        <button
-          type="button"
+        <Button
+          variant="outline"
+          size="sm"
           disabled={busy || retired}
           aria-label={`Wake ${agent.name}`}
           onClick={() => {
@@ -166,9 +173,10 @@ function AgentRow({
           }}
         >
           Wake
-        </button>{' '}
-        <button
-          type="button"
+        </Button>{' '}
+        <Button
+          variant="outline"
+          size="sm"
           disabled={busy || retired}
           aria-label={`${paused ? 'Resume' : 'Pause'} ${agent.name}`}
           onClick={() => {
@@ -176,7 +184,7 @@ function AgentRow({
           }}
         >
           {paused ? 'Resume' : 'Pause'}
-        </button>
+        </Button>
       </td>
     </tr>
   );
