@@ -64,6 +64,9 @@ packages = ["src/omnissiah"]
 [tool.uv]
 default-groups = ["dev"]
 
+[tool.uv.workspace]
+members = ["saas"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py313"
