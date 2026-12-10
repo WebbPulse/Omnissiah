@@ -7,7 +7,7 @@ scopes:
       - repo: WebbPulse/Omnissiah
         paths: ["**"]
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: core-runtime
     description: The environment-agnostic core, the Agent SDK runtime, the SME tools and local verification.
@@ -41,7 +41,7 @@ scopes:
           - "tests/test_verification*.py"
           - "tests/test_worktrees.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: tracker-adapters
     description: The Linear and Standupless trackers and their pollers.
@@ -57,7 +57,7 @@ scopes:
           - "tests/adapters/test_polling.py"
           - "tests/adapters/test_normalizer_fuzz.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: github-forge
     description: The GitHub App forge, its auth, git plumbing and pull request poller.
@@ -68,7 +68,7 @@ scopes:
           - "src/omnissiah/adapters/github/**"
           - "tests/adapters/test_github_*.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: local-mode
     description: Local mode, the omnissiah CLI and this dogfood manifest.
@@ -84,7 +84,7 @@ scopes:
           - "tests/test_dogfood*.py"
           - "tests/test_up_smoke.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: cloud-infra
     description: Cloud mode, its Terraform and the deploy workflow.
@@ -101,7 +101,7 @@ scopes:
           - "tests/test_terraform_static.py"
           - "tests/s3_fakes.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: verification-observability
     description: Observability, evals, the fakes and contract suites, and the e2e workflows.
@@ -126,7 +126,7 @@ scopes:
           - ".github/workflows/evals.yml"
           - ".github/workflows/scorecard.yml"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: hosted
     description: Hosted Omnissiah's tenancy layer.
@@ -139,7 +139,7 @@ scopes:
           - "tests/test_tenancy_*.py"
           - "tests/test_sync_tenancy.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
   - id: exploratory-qa
     description: AI exploratory QA, its charter, QA accounts and findings.
@@ -156,5 +156,5 @@ scopes:
           - "tests/qa_account_fakes.py"
           - "tests/adapters/test_findings_parity.py"
     checks: [all-checks-passed]
-    autonomy: observe
+    autonomy: propose
     model: claude-opus-5-5
