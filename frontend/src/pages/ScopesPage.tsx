@@ -1,19 +1,68 @@
 /**
- * The scopes page: a placeholder until the scopes screen lands.
+ * The scopes page: every manifest scope with its opt-in, autonomy and pause
+ * state, editable through the same local config service the CLI uses.
  */
 
-import type { ReactElement } from 'react';
+import { useMemo, type ReactElement } from 'react';
+
+import { loadOmnissiahConfig } from '../config';
+import type { PageProps } from './PageProps';
+import { createScopesApi, type ScopesApi } from './scopes/api';
+import { ScopesTable } from './scopes/ScopesTable';
+import { useScopes } from './scopes/useScopes';
+import './scopes/scopes.css';
+
+/** Props for {@link ScopesPage}. */
+export interface ScopesPageProps extends PageProps {
+  /** The client to call. Defaults to one over the configured API root. */
+  api?: ScopesApi;
+}
 
 /**
- * Renders the placeholder scopes page.
+ * Renders the scopes page.
  *
+ * @param props - The page's props.
  * @returns The page.
  */
-export default function ScopesPage(): ReactElement {
+export default function ScopesPage({ api }: ScopesPageProps): ReactElement {
+  const client = useMemo(
+    () => api ?? createScopesApi({ baseUrl: loadOmnissiahConfig(import.meta.env).apiBaseUrl }),
+    [api],
+  );
+  const state = useScopes(client);
   return (
     <section aria-labelledby="scopes-heading">
       <h2 id="scopes-heading">Scopes</h2>
-      <p>Each tracker scope's autonomy, opt-in and pause state will be managed here.</p>
+      <p>
+        Opt scopes in or out, override their autonomy and pause their SMEs. Changes write the same
+        config <code>omnissiah scopes</code> reads.
+      </p>
+      {state.loadError === null ? null : (
+        <p role="alert" className="scopes-error">
+          Could not load the scopes: {state.loadError}
+        </p>
+      )}
+      {state.listing === null ? (
+        state.loadError === null ? (
+          <p role="status">Loading scopes…</p>
+        ) : null
+      ) : (
+        <ScopesTable
+          scopes={state.listing.scopes}
+          adhoc={state.listing.adhoc}
+          rowErrors={state.rowErrors}
+          pending={state.pending}
+          onEnabledChange={(scopeId, enabled) => {
+            void state.setEnabled(scopeId, enabled);
+          }}
+          onAutonomyChange={(scopeId, autonomy) => {
+            void state.setAutonomy(scopeId, autonomy);
+          }}
+          onPausedChange={(scopeId, paused) => {
+            void state.setPaused(scopeId, paused);
+          }}
+        />
+      )}
     </section>
   );
 }
