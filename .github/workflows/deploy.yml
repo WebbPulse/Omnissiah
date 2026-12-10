@@ -14,6 +14,8 @@ env:
   TURN_IMAGE_REPOSITORY: omnissiah-turn-runtime
   TURN_TASK_FAMILY: omnissiah-turn
   TURN_CONTAINER: turn
+  STATUS_PAGE_GENERATOR_VERSION: v0.129.0
+  STATUS_PAGE_GENERATOR_SHA256: e42896580d6394844a238e57733a4db81a5ad7966830a60dd456a679197a0d19
 
 concurrency:
   group: deploy-${{ github.ref_name }}
@@ -174,7 +176,7 @@ jobs:
     needs: terraform-gate
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
     permissions:
       contents: read
@@ -354,3 +356,81 @@ jobs:
             exit 1
           fi
           echo "Router reads the ingress, wake and parked queues"
+      - name: Fetch the status page generator
+        env:
+          RELEASE_URL: https://github.com/WebbPulse/webbpulse-python/releases/download
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          curl -fsSL --retry 3 -o build/status_page_generator.zip \
+            "${RELEASE_URL}/${STATUS_PAGE_GENERATOR_VERSION}/status_page_generator.zip"
+          echo "${STATUS_PAGE_GENERATOR_SHA256}  build/status_page_generator.zip" | sha256sum -c -
+      - name: Wait for the status page generator to exist
+        id: status_page
+        env:
+          WAIT_SECONDS: "480"
+          ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          function_name="omnissiah-status-${ACCOUNT_ID}-generator"
+          echo "function=${function_name}" >> "${GITHUB_OUTPUT}"
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            set +e
+            err="$(aws lambda get-function-configuration --function-name "${function_name}" \
+              --query FunctionName --output text 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "${status}" -eq 0 ]; then
+              aws lambda wait function-active-v2 --function-name "${function_name}"
+              echo "present=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            case "${err}" in
+              *ResourceNotFoundException*|*"Function not found"*) ;;
+              *)
+                echo "${err}"
+                echo "::error::get-function-configuration failed for ${function_name} for a reason other than the function not existing."
+                exit 1
+                ;;
+            esac
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::notice::${function_name} still does not exist after ${WAIT_SECONDS}s; the workspace apply creates it, and the next deploy ships the code."
+              echo "present=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Waiting for the workspace apply to create ${function_name}"
+            sleep 20
+          done
+      - name: Deploy the status page generator
+        if: steps.status_page.outputs.present == 'true'
+        env:
+          FUNCTION_NAME: ${{ steps.status_page.outputs.function }}
+        run: |
+          set -euo pipefail
+          deployed="$(aws lambda update-function-code --function-name "${FUNCTION_NAME}" \
+            --zip-file fileb://build/status_page_generator.zip --query CodeSha256 --output text)"
+          aws lambda wait function-updated-v2 --function-name "${FUNCTION_NAME}"
+          expected="$(python3 -c 'import base64, sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "${STATUS_PAGE_GENERATOR_SHA256}")"
+          if [ "${deployed}" != "${expected}" ]; then
+            echo "::error::${FUNCTION_NAME} reports CodeSha256 ${deployed}, expected ${expected}"
+            exit 1
+          fi
+          echo "Deployed status page generator ${STATUS_PAGE_GENERATOR_VERSION}"
+      - name: Smoke-test that the status page renders
+        if: steps.status_page.outputs.present == 'true'
+        env:
+          FUNCTION_NAME: ${{ steps.status_page.outputs.function }}
+        run: |
+          set -euo pipefail
+          printf '%s' '{"status_page":"refresh"}' > build/status-page-smoke.json
+          aws lambda invoke --function-name "${FUNCTION_NAME}" \
+            --cli-binary-format raw-in-base64-out --payload fileb://build/status-page-smoke.json build/status-page-smoke-out.json \
+            --query FunctionError --output text > build/status-page-smoke-error.txt
+          overall="$(jq -r '.overall // empty' build/status-page-smoke-out.json)"
+          if [ "$(cat build/status-page-smoke-error.txt)" != "None" ] || [ -z "${overall}" ]; then
+            echo "::error::The status page generator did not render the page"
+            cat build/status-page-smoke-out.json
+            exit 1
+          fi
+          echo "Status page rendered, overall ${overall}"
