@@ -9,6 +9,7 @@ Head commits are pushed and comments are read through the REST API, not the adap
 from __future__ import annotations
 
 import base64
+import os
 import secrets
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Final
@@ -23,6 +24,7 @@ from tests.e2e.live import (
     GITHUB_APP_ID,
     GITHUB_APP_PRIVATE_KEY,
     GITHUB_REPO,
+    REQUIRED_FLAG,
     TIMEOUT_SECONDS,
     github_app_tenant,
 )
@@ -36,11 +38,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.anyio
 
 SUFFIX_BYTES: Final = 3
-SANDBOX_QUARANTINE: Final = (
-    f"OMNI-62: the sandbox repository and its e2e GitHub App are not provisioned "
-    f"(App private key: OMNI-197); set {GITHUB_REPO}, {GITHUB_APP_ID} and "
-    f"{GITHUB_APP_PRIVATE_KEY} in the e2e Environment, then OMNI-198 removes this skip"
-)
+SANDBOX_MISSING: Final = f"{GITHUB_REPO}, {GITHUB_APP_ID} and {GITHUB_APP_PRIVATE_KEY} are not set"
 
 
 def _json(response: httpx.Response) -> object:
@@ -144,7 +142,9 @@ class TestGitHubForgeContract(ForgeContract):
         """
         tenant = github_app_tenant()
         if tenant is None:
-            pytest.skip(SANDBOX_QUARANTINE)
+            if os.environ.get(REQUIRED_FLAG):
+                pytest.fail(SANDBOX_MISSING)
+            pytest.skip(SANDBOX_MISSING)
         namespace = e2e_run.namespace
         repo = tenant.repo.full_name
         suffix = secrets.token_hex(SUFFIX_BYTES)
