@@ -12,6 +12,8 @@ env:
   INGRESS_FUNCTION: omnissiah-webhook-ingress
   ROUTER_FUNCTION: omnissiah-router
   TURN_IMAGE_REPOSITORY: omnissiah-turn-runtime
+  TURN_TASK_FAMILY: omnissiah-turn
+  TURN_CONTAINER: turn
 
 concurrency:
   group: deploy-${{ github.ref_name }}
@@ -65,8 +67,8 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm "turn-runtime:${COMMIT_SHA}" --help > /dev/null
-          docker run --rm --entrypoint python "turn-runtime:${COMMIT_SHA}" -c "import claude_agent_sdk, omnissiah.cli"
-          echo "Image runs the CLI and imports the Agent SDK"
+          docker run --rm --entrypoint python "turn-runtime:${COMMIT_SHA}" -c "import claude_agent_sdk, omnissiah.cli, omnissiah.cloud.turn_task.entrypoint"
+          echo "Image runs the CLI and imports the Agent SDK and the turn task entrypoint"
       - name: Assume the deploy role
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
@@ -130,6 +132,42 @@ jobs:
             --image-ids "imageTag=${COMMIT_SHA}" --query 'imageDetails[0].imageDigest' --output text)"
           echo "image-uri=${registry}/${TURN_IMAGE_REPOSITORY}@${digest}" >> "${GITHUB_OUTPUT}"
           echo "Pushed ${image} as ${digest}"
+      - name: Register the turn task definition with this image
+        env:
+          IMAGE_URI: ${{ steps.push.outputs.image-uri }}
+        run: |
+          set -euo pipefail
+          set +e
+          current="$(aws ecs describe-task-definition --task-definition "${TURN_TASK_FAMILY}" \
+            --query taskDefinition --output json 2>&1)"
+          status=$?
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            case "${current}" in
+              *"Unable to describe task definition"*)
+                echo "::notice::No ${TURN_TASK_FAMILY} task definition yet; Terraform registers the first one once an image is known."
+                exit 0
+                ;;
+              *)
+                echo "${current}"
+                echo "::error::describe-task-definition failed for a reason other than the family not existing."
+                exit 1
+                ;;
+            esac
+          fi
+          running="$(jq -r --arg name "${TURN_CONTAINER}" '.containerDefinitions[] | select(.name == $name) | .image' <<< "${current}")"
+          if [ "${running}" = "${IMAGE_URI}" ]; then
+            echo "::notice::${TURN_TASK_FAMILY} already runs ${IMAGE_URI}."
+            exit 0
+          fi
+          jq --arg name "${TURN_CONTAINER}" --arg image "${IMAGE_URI}" '
+            (.containerDefinitions[] | select(.name == $name) | .image) = $image
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)
+          ' <<< "${current}" > build-task-definition.json
+          revision="$(aws ecs register-task-definition --cli-input-json file://build-task-definition.json \
+            --query taskDefinition.taskDefinitionArn --output text)"
+          echo "Registered ${revision} running ${IMAGE_URI}"
 
   deploy:
     name: deploy

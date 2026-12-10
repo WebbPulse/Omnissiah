@@ -235,6 +235,18 @@ data "aws_iam_policy_document" "router" {
       values   = ["ecs-tasks.amazonaws.com"]
     }
   }
+
+  statement {
+    sid       = "TurnLeasesAndTraffic"
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+    resources = [aws_dynamodb_table.expiring["locks"].arn]
+  }
+
+  statement {
+    sid       = "KillSwitch"
+    actions   = ["dynamodb:GetItem"]
+    resources = [aws_dynamodb_table.durable["registry"].arn]
+  }
 }
 
 resource "aws_iam_role_policy" "router" {
@@ -270,6 +282,9 @@ resource "aws_lambda_function" "router" {
       TURN_ROLE_PREFIX      = local.turn_role_arn_prefix
       TURN_SUBNETS          = join(",", data.aws_subnets.default.ids)
       TURN_SECURITY_GROUP   = aws_security_group.turns.id
+      TURN_ORG_IDS          = length(aws_ecs_task_definition.turn) > 0 ? join(",", sort(local.turn_org_ids)) : ""
+      LOCK_TABLE            = aws_dynamodb_table.expiring["locks"].name
+      REGISTRY_TABLE        = aws_dynamodb_table.durable["registry"].name
 
       OMNISSIAH_MODEL_INVOCATION_ENABLED = tostring(var.model_invocation_enabled)
 

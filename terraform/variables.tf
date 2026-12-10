@@ -111,7 +111,7 @@ variable "github_app_id" {
 }
 
 variable "turn_image_digest" {
-  description = "Digest (sha256:<64 hex>) of the turn-runtime image in the turn_runtime ECR repository (OMNI-55) that the SME turn task runs. The deploy workflow pushes the image tagged with its commit SHA and passes the digest it got back, so the task definition pins one exact image. Null until an image is published; the task definition is created only once it is set."
+  description = "Digest (sha256:<64 hex>) of the turn-runtime image in the turn_runtime ECR repository (OMNI-55) to pin the SME turn task to. Null by default: in staging the task definition then seeds from the newest pushed image, and the deploy workflow registers a revision pinned to each commit's image. The task definition exists only once an image is known."
   type        = string
   default     = null
 
@@ -166,7 +166,7 @@ variable "turn_log_retention_days" {
 }
 
 variable "turn_org_ids" {
-  description = "Orgs that may run SME turns here. Each gets its own task role, tagged with its org_id, so a turn can reach only that org's sessions and queues."
+  description = "Orgs that may run SME turns here, beyond each environment's own dogfood orgs. Each gets its own task role, tagged with its org_id, so a turn can reach only that org's sessions and queues."
   type        = set(string)
   default     = []
 

@@ -6,11 +6,37 @@ locals {
   turn_task_family_arn = "arn:${local.partition}:ecs:${var.aws_region}:${local.account_id}:task-definition/${local.turn_name}:*"
   turn_org_tag         = "omnissiah:org_id"
 
+  environment_turn_org_ids = {
+    staging    = ["webbpulse"]
+    production = []
+  }
+  environment_reads_published_image = {
+    staging    = true
+    production = false
+  }
+  turn_org_ids = setunion(var.turn_org_ids, local.environment_turn_org_ids[var.environment])
+
   turn_org_roles = {
-    for org_id in var.turn_org_ids : org_id => "${local.turn_role_prefix}${substr(sha256(org_id), 0, 20)}"
+    for org_id in local.turn_org_ids : org_id => "${local.turn_role_prefix}${substr(sha256(org_id), 0, 20)}"
   }
 
+  turn_published_digest = one(data.aws_ecr_image.turn_runtime[*].image_digest)
+  turn_image_digest     = var.turn_image_digest != null ? var.turn_image_digest : local.turn_published_digest
+
   turn_bedrock_models = [for model in values(var.bedrock_models) : trimprefix(trimprefix(model, "us."), "global.")]
+}
+
+data "aws_ecr_images" "turn_runtime" {
+  count = var.turn_image_digest == null && local.environment_reads_published_image[var.environment] ? 1 : 0
+
+  repository_name = "${var.name_prefix}-turn-runtime"
+}
+
+data "aws_ecr_image" "turn_runtime" {
+  count = length(flatten(data.aws_ecr_images.turn_runtime[*].image_ids)) > 0 ? 1 : 0
+
+  repository_name = "${var.name_prefix}-turn-runtime"
+  most_recent     = true
 }
 
 data "aws_vpc" "default" {
@@ -198,6 +224,24 @@ data "aws_iam_policy_document" "turn_org" {
   }
 
   statement {
+    sid       = "OrgManifest"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.config.arn}/orgs/$${aws:PrincipalTag/${local.turn_org_tag}}/manifest.yaml"]
+  }
+
+  statement {
+    sid       = "OrgRegistry"
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"]
+    resources = [aws_dynamodb_table.durable["registry"].arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["registry#$${aws:PrincipalTag/${local.turn_org_tag}}"]
+    }
+  }
+
+  statement {
     sid       = "AgentLease"
     actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"]
     resources = [aws_dynamodb_table.expiring["locks"].arn]
@@ -273,7 +317,7 @@ resource "aws_iam_role_policy" "turn_org" {
 }
 
 resource "aws_ecs_task_definition" "turn" {
-  count = var.turn_image_digest == null ? 0 : 1
+  count = local.turn_image_digest == null ? 0 : 1
 
   family                   = local.turn_name
   requires_compatibilities = ["FARGATE"]
@@ -295,7 +339,7 @@ resource "aws_ecs_task_definition" "turn" {
   container_definitions = jsonencode([
     {
       name       = local.turn_container
-      image      = "${aws_ecr_repository.turn_runtime.repository_url}@${var.turn_image_digest}"
+      image      = "${aws_ecr_repository.turn_runtime.repository_url}@${local.turn_image_digest}"
       essential  = true
       entryPoint = ["python", "-m", "omnissiah.cloud.turn_task.entrypoint"]
       environment = [
@@ -304,6 +348,8 @@ resource "aws_ecs_task_definition" "turn" {
         { name = "AGENT_QUEUE_PREFIX", value = local.agent_queue_prefix },
         { name = "BEDROCK_OPUS_MODEL", value = var.bedrock_models.opus },
         { name = "BEDROCK_FABLE_MODEL", value = var.bedrock_models.fable },
+        { name = "CONFIG_BUCKET", value = aws_s3_bucket.config.id },
+        { name = "REGISTRY_TABLE", value = aws_dynamodb_table.durable["registry"].name },
         { name = "OMNISSIAH_MODEL_INVOCATION_ENABLED", value = tostring(var.model_invocation_enabled) },
       ]
       logConfiguration = {
