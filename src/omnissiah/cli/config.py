@@ -13,9 +13,15 @@ import typer
 from omnissiah.adapters.linear import LinearError
 from omnissiah.adapters.standupless import StanduplessError
 from omnissiah.core.events import human_identity_warning
-from omnissiah.local.app import UpError, tracker_credentials, tracker_identity
+from omnissiah.local.app import (
+    UpError,
+    standupless_config,
+    tracker_credentials,
+    tracker_identity,
+)
 from omnissiah.local.config import (
     ConfigError,
+    Keychain,
     SystemKeychain,
     TokenSource,
     TrackerKind,
@@ -25,16 +31,23 @@ from omnissiah.local.config import (
     resolve_credentials,
 )
 from omnissiah.local.config_service import DAILY_BUDGET_KEY, LocalConfigService
+from omnissiah.local.standupless_scopes import (
+    UNPROBED_WRITE_SCOPES,
+    ScopeVerdict,
+    missing_scope_problems,
+    probe_scopes,
+)
 
 if TYPE_CHECKING:
-    from omnissiah.local.config import LocalConfig
+    from omnissiah.local.config import LocalConfig, Secret
 
 config_app = typer.Typer(name="config", no_args_is_help=True, add_completion=False)
 set_app = typer.Typer(name="set", no_args_is_help=True, add_completion=False)
 
 CHECK_HELP = (
-    "Validate the local config, the manifest it names and the credentials it needs, and "
-    "warn when the tracker credential acts as a human member."
+    "Validate the local config, the manifest it names and the credentials it needs, probe "
+    "every Standupless scope the tracker key needs, and warn when the tracker credential "
+    "acts as a human member."
 )
 CONFIG_OPTION_HELP = (
     "Config file. Defaults to $OMNISSIAH_CONFIG, then ~/.config/omnissiah/config.toml."
@@ -80,7 +93,12 @@ def check_command(
     except ConfigError as error:
         _fail(error.problems)
         return
-    credentials = resolve_credentials(loaded, os.environ, SystemKeychain())
+    keychain = SystemKeychain()
+    try:
+        credentials = resolve_credentials(loaded, os.environ, keychain)
+    except ConfigError as error:
+        _fail(error.problems)
+        return
     problems = check(loaded, os.environ, credentials)
     if problems:
         _fail(problems)
@@ -102,18 +120,55 @@ def check_command(
     typer.echo(f"  auth:     {loaded.auth.mode}{oauth}")
     typer.echo(f"  manifest: {loaded.manifest}")
     typer.echo(f"  data_dir: {loaded.data_dir}")
-    _report_identity(loaded)
+    _report_identity(loaded, keychain)
+    if loaded.tracker.kind is TrackerKind.STANDUPLESS and credentials.tracker_token is not None:
+        _report_scopes(loaded, credentials.tracker_token)
 
 
-def _report_identity(loaded: LocalConfig) -> None:
+def _report_scopes(loaded: LocalConfig, token: Secret) -> None:
+    """Probe each Standupless scope the adapter reads with, and fail on any the key lacks.
+
+    A probe that cannot tell is reported, not treated as a config problem.
+
+    Args:
+        loaded: The validated local configuration, with a Standupless tracker.
+        token: The Standupless key.
+
+    Raises:
+        typer.Exit: With exit code 1 if the key lacks a scope the adapter needs.
+    """
+    target = standupless_config(loaded)
+    results = asyncio.run(
+        probe_scopes(
+            target.api_url,
+            target.workspace_id,
+            token,
+            timeout_seconds=target.timeout_seconds,
+        )
+    )
+    granted = [r.probe.scope for r in results if r.verdict is ScopeVerdict.GRANTED]
+    unchecked = [
+        f"{r.probe.scope} ({r.detail})" for r in results if r.verdict is ScopeVerdict.UNCHECKED
+    ]
+    typer.echo(f"  scopes:   {', '.join(granted) or 'none'} granted")
+    if unchecked:
+        typer.echo(f"  scopes:   not checked: {', '.join(unchecked)}")
+    typer.echo(f"  scopes:   {', '.join(UNPROBED_WRITE_SCOPES)} needed too, not probed (writes)")
+    problems = missing_scope_problems(results)
+    if problems:
+        _fail(problems)
+
+
+def _report_identity(loaded: LocalConfig, keychain: Keychain) -> None:
     """Print who the tracker credential acts as, and warn when it is a human member.
 
     A tracker that cannot be reached is reported, not treated as a config problem.
 
     Args:
         loaded: The validated local configuration.
+        keychain: The keychain the tracker token is read from.
     """
-    credentials = tracker_credentials(loaded, os.environ, SystemKeychain())
+    credentials = tracker_credentials(loaded, os.environ, keychain)
     try:
         me = asyncio.run(tracker_identity(loaded, credentials))
     except (UpError, StanduplessError, LinearError, httpx.HTTPError, KeyError) as error:

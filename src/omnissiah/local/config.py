@@ -56,10 +56,13 @@ dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`
 
 from __future__ import annotations
 
+import configparser
 import math
 import os
+import platform
 import re
 import stat
+import sys
 import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
@@ -67,12 +70,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import keyring
+from keyring.core import load_keyring
 from keyring.errors import KeyringError
+from keyring.util import platform_ as keyring_platform
 
 from omnissiah.core.manifest import ManifestError, load_manifest, scope_budget_problems
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from keyring.backend import KeyringBackend
 
     from omnissiah.core.manifest import Manifest
 
@@ -88,6 +95,19 @@ VERTEX_VAR = "CLAUDE_CODE_USE_VERTEX"
 REGION_VAR = "AWS_REGION"
 
 RUNTIME_AUTH_VARIABLES = (API_KEY_VAR, BEARER_VAR, OAUTH_VAR, BEDROCK_VAR, VERTEX_VAR)
+
+KEYRING_BACKEND_VAR = "PYTHON_KEYRING_BACKEND"
+MACOS_SYSTEM = "Darwin"
+MACOS_BACKEND = "keyring.backends.macOS.Keyring"
+KEYRINGRC_NAME = "keyringrc.cfg"
+BACKEND_LOAD_ERRORS = (
+    ImportError,
+    AttributeError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+    configparser.Error,
+)
 
 DEFAULT_KEYCHAIN_SERVICE = "omnissiah"
 DEFAULT_KEYCHAIN_ACCOUNT = "claude-oauth-token"
@@ -240,7 +260,32 @@ class Keychain(Protocol):
 
 
 class SystemKeychain:
-    """The OS keychain, through the `keyring` package."""
+    """The OS keychain, through the `keyring` package.
+
+    The backend is chosen once, on the first read, by `keyring_backend`. Before every read
+    a notice naming the item goes to stderr, so an operator whose terminal sits waiting on
+    a macOS keychain access prompt can see what it is waiting for.
+    """
+
+    def __init__(
+        self,
+        environ: Mapping[str, str] | None = None,
+        system: str | None = None,
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
+        """Create a reader of the OS keychain.
+
+        Args:
+            environ: The environment `PYTHON_KEYRING_BACKEND` is read from, or None for the
+                process environment at the first read.
+            system: The operating system's name as `platform.system` gives it, or None for
+                this machine's.
+            notify: Where each pre-read notice goes, or None for stderr.
+        """
+        self._environ = environ
+        self._system = system
+        self._notify = notify or _notify_stderr
+        self._backend: KeyringBackend | None = None
 
     def get_password(self, service: str, username: str) -> str | None:
         """Look up a stored secret, treating an unavailable keychain as empty.
@@ -252,10 +297,102 @@ class SystemKeychain:
         Returns:
             The stored value, or None if there is none or no keychain is available.
         """
+        if self._backend is None:
+            self._backend = keyring_backend(
+                os.environ if self._environ is None else self._environ,
+                platform.system() if self._system is None else self._system,
+            )
+        self._notify(keychain_read_notice(service, username))
         try:
-            return keyring.get_password(service, username)
+            return self._backend.get_password(service, username)
         except KeyringError:
             return None
+
+
+def keychain_read_notice(service: str, username: str) -> str:
+    """Describe a keychain read about to happen, without any secret.
+
+    Args:
+        service: The keychain service name.
+        username: The account name within the service.
+
+    Returns:
+        The one-line notice.
+    """
+    return f"reading {service}/{username} from the keychain\u2026"
+
+
+def _notify_stderr(line: str) -> None:
+    """Write one line to stderr at once, ahead of a read that may block on a prompt.
+
+    Args:
+        line: The line to write.
+    """
+    sys.stderr.write(f"{line}\n")
+    sys.stderr.flush()
+
+
+def keyring_config_path() -> Path:
+    """Locate the user's global keyring configuration file.
+
+    Returns:
+        The `keyringrc.cfg` path `keyring` reads its default backend from.
+    """
+    return Path(keyring_platform.config_root()) / KEYRINGRC_NAME
+
+
+def keyring_backend(environ: Mapping[str, str], system: str) -> KeyringBackend:
+    """Choose the keyring backend without letting a broken global setting crash the CLI.
+
+    `PYTHON_KEYRING_BACKEND` wins when set. Otherwise macOS always gets its own Keychain,
+    whatever the user's global `keyringrc.cfg` names, and any other system takes the
+    backend `keyring` would choose itself.
+
+    Args:
+        environ: The process environment.
+        system: The operating system's name, as `platform.system` gives it.
+
+    Returns:
+        The backend to read secrets through.
+
+    Raises:
+        KeychainBackendError: If the chosen backend cannot be loaded.
+    """
+    named = environ.get(KEYRING_BACKEND_VAR, "").strip()
+    if named:
+        return _load_backend(named, f"${KEYRING_BACKEND_VAR}")
+    if system == MACOS_SYSTEM:
+        return _load_backend(MACOS_BACKEND, "the macOS Keychain")
+    try:
+        return keyring.get_keyring()
+    except BACKEND_LOAD_ERRORS as error:
+        msg = (
+            f"keychain: the keyring backend named in {keyring_config_path()} cannot be loaded "
+            f"({type(error).__name__}: {error}); fix that file or set {KEYRING_BACKEND_VAR}"
+        )
+        raise KeychainBackendError(msg) from None
+
+
+def _load_backend(name: str, origin: str) -> KeyringBackend:
+    """Load one keyring backend by its dotted class name.
+
+    Args:
+        name: The backend's fully qualified class name.
+        origin: Where the name came from, for the error.
+
+    Returns:
+        The loaded backend.
+
+    Raises:
+        KeychainBackendError: If the backend cannot be imported or is not viable here.
+    """
+    try:
+        return load_keyring(name)
+    except BACKEND_LOAD_ERRORS as error:
+        msg = (
+            f"keychain: {origin} backend {name} cannot be loaded ({type(error).__name__}: {error})"
+        )
+        raise KeychainBackendError(msg) from None
 
 
 class ConfigError(Exception):
@@ -273,6 +410,18 @@ class ConfigError(Exception):
         """
         super().__init__("; ".join(problems))
         self.problems = tuple(problems)
+
+
+class KeychainBackendError(ConfigError):
+    """The keyring backend could not be loaded, described in one line."""
+
+    def __init__(self, problem: str) -> None:
+        """Create the error from its one-line description.
+
+        Args:
+            problem: What failed to load, and where its name came from.
+        """
+        super().__init__([problem])
 
 
 @dataclass(frozen=True, slots=True)
