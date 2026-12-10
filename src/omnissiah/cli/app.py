@@ -20,6 +20,7 @@ import typer
 from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.manifest import manifest_app
 from omnissiah.cli.mcp import MCP_HELP, mcp_command
+from omnissiah.cli.routing import ROUTING_TABLE_HELP, routing_table_command
 from omnissiah.cli.ui import UI_HELP, ui_command
 from omnissiah.cli.validate import VALIDATE_HELP, validate_command
 from omnissiah.core.manifest import Autonomy, ManifestError
@@ -56,6 +57,7 @@ app.add_typer(manifest_app, help="Work with the scope manifest format.")
 app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)
 app.command(name="ui", help=UI_HELP)(ui_command)
+app.command(name="routing-table", help=ROUTING_TABLE_HELP)(routing_table_command)
 
 ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG_OPTION_HELP)]
 SmeArgument = Annotated[str, typer.Argument(help="The SME's agent ID, as `status` lists it.")]
