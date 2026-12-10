@@ -590,6 +590,7 @@ async def test_assembled_tools_check_out_an_sme_branch_from_its_manifest_repo(
     tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
     tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
     with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installed(github, "WebbPulse/Omnissiah")
         github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
         github.post("/app/installations/42/access_tokens").respond(
             201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
@@ -614,6 +615,70 @@ async def test_assembled_tools_check_out_an_sme_branch_from_its_manifest_repo(
     clone = tmp_path / "repos" / "clones" / "WebbPulse" / "Omnissiah"
     assert _git(clone, "config", "--get", "remote.origin.url") == str(origin)
     assert bot.call_count == 1
+
+
+async def test_assembled_tools_reach_every_repo_the_app_is_installed_on(
+    tmp_path: Path,
+) -> None:
+    """An installed repository outside the manifest is reachable; an uninstalled one is not."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installed(github, "WebbPulse/Omnissiah", "WebbPulse/Sandbox")
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST, origin=origin
+            )
+            _app_key(tmp_path / "key.pem")
+            installed = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Sandbox", branch="tw/omni-1"
+            )
+            missing = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Elsewhere", branch="tw/omni-1"
+            )
+    assert "worktree" in json.loads(installed)
+    prefix, _, body = missing.partition(": ")
+    assert prefix == "missing access"
+    assert json.loads(body)["missing_access"]["repo"] == "WebbPulse/Elsewhere"
+
+
+async def test_missing_access_is_reported_on_the_ticket_the_turn_was_woken_for(
+    tmp_path: Path,
+) -> None:
+    """The ticket an SME's wake concerns gets the missing-access comment, naming the App."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_issue(_issue(1))
+    wake = Wake(
+        agent_id=CORE,
+        events=(
+            Event(
+                event_id="comment-1",
+                agent_id=CORE,
+                reason=WakeReason.COMMENT,
+                occurred_at=NOW,
+                subject="comment",
+                issue=IssueKey("OMNI-1"),
+            ),
+        ),
+    )
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST)
+            _app_key(tmp_path / "key.pem")
+            inputs.tools.expect(wake)
+            missing = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Elsewhere", branch="tw/omni-1"
+            )
+    assert json.loads(missing.partition(": ")[2])["missing_access"]["reported_on"] == "OMNI-1"
+    (comment,) = tracker.comments[IssueKey("OMNI-1")]
+    assert "`WebbPulse/Elsewhere`" in comment.body
 
 
 async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
@@ -705,12 +770,26 @@ def _app_key(path: Path) -> None:
     path.chmod(0o600)
 
 
+def _installed(github: respx.MockRouter, *repos: str) -> None:
+    """Answer the App's listing of the repositories its one installation covers.
+
+    Args:
+        github: The GitHub API mock.
+        *repos: The installed repositories, as `owner/name`.
+    """
+    github.get("/app/installations").respond(200, json=[{"id": 42}])
+    github.get("/installation/repositories").respond(
+        200, json={"repositories": [{"full_name": repo} for repo in repos]}
+    )
+
+
 def _installation(github: respx.MockRouter) -> None:
-    """Answer the App's installation lookup and token mint.
+    """Answer the App's installation listing and lookup, and its token mint.
 
     Args:
         github: The GitHub API mock.
     """
+    _installed(github, "WebbPulse/Omnissiah")
     github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
     github.post("/app/installations/42/access_tokens").respond(
         201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
@@ -838,6 +917,7 @@ async def test_a_minted_github_token_is_masked_from_tool_writes(tmp_path: Path) 
     tracker.add_issue(_issue(1))
     polled = anyio.Event()
     with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installed(github, "WebbPulse/Omnissiah")
         github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
         github.post("/app/installations/42/access_tokens").respond(
             201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}

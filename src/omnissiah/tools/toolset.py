@@ -137,6 +137,13 @@ from omnissiah.tools.ownership import (
     ownership,
     signers,
 )
+from omnissiah.tools.repo_access import (
+    MissingAccess,
+    MissingRepoAccessError,
+    already_reported,
+    comment_body,
+    needs,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -575,6 +582,7 @@ class SmeToolset:
         self._requests: list[Event] = []
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._asked: set[tuple[AgentId, str]] = set()
+        self._missing: set[tuple[IssueKey, str]] = set()
         self._tools = self._define()
 
     @property
@@ -722,6 +730,9 @@ class SmeToolset:
             )
         try:
             output = await spec.run(arguments)
+        except MissingRepoAccessError as missing:
+            await self._record(spec, AuditOutcome.DENIED, arguments, str(missing))
+            return _error(f"missing access: {await self._report_missing(missing.repo, arguments)}")
         except ToolDeniedError as denial:
             detail = redact_text(str(denial), known)
             await self._record(spec, AuditOutcome.DENIED, arguments, detail)
@@ -1320,14 +1331,57 @@ class SmeToolset:
             The repository's access.
 
         Raises:
-            ToolDeniedError: If the SME has no access to the repository.
+            MissingRepoAccessError: If the GitHub App cannot reach the repository.
         """
         name = text(arguments, "repo")
         try:
             return self._context.repo(name)
         except KeyError:
-            msg = f"this SME has no access to {name}"
-            raise ToolDeniedError(msg) from None
+            raise MissingRepoAccessError(name) from None
+
+    async def _report_missing(self, repo: str, arguments: Arguments) -> str:
+        """Report a repository the GitHub App cannot reach, once per ticket.
+
+        The report goes on the issue the call names, or else on the turn's ticket, when
+        the SME may touch it.
+
+        Args:
+            repo: The repository, as `owner/name`.
+            arguments: The refused call's arguments.
+
+        Returns:
+            The structured result for the model, naming what the App needs and where the
+            missing access was reported.
+        """
+        named = arguments.get("issue")
+        key = (
+            IssueKey(named)
+            if isinstance(named, str) and named
+            else next(iter(self._context.tickets), None)
+        )
+        reported: IssueKey | None = None
+        if key is not None:
+            try:
+                await self._issue(key)
+                marker = (key, repo.casefold())
+                if marker not in self._missing and not already_reported(
+                    repo, await self._context.tracker.list_comments(key)
+                ):
+                    await self._context.tracker.comment(
+                        key, comment_body(repo, self._context.app_slug)
+                    )
+                self._missing.add(marker)
+                reported = key
+            except Exception:  # noqa: BLE001
+                reported = None
+        return render(
+            {
+                "missing_access": MissingAccess(
+                    repo=repo, needs=needs(repo, self._context.app_slug), reported_on=reported
+                ),
+                "next": "Carry on with the parts of the task that do not need this repository.",
+            }
+        )
 
     async def _pull_request(self, arguments: Arguments) -> tuple[RepoAccess, PullRequest]:
         """Fetch the pull request a call names.

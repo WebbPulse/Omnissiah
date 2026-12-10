@@ -220,6 +220,10 @@ class ToolContext:
             which coordinates rather than writes code, does not.
         summoned: The issues the SME was summoned to by delegation, assignment or
             @mention. Its tracker tools may touch them as well as its tracker scope.
+        tickets: The issues the turn's wake concerns. A call that names a repository
+            the GitHub App cannot reach, and no issue of its own, is reported on the first.
+        app_slug: The GitHub App's slug, named in what a missing-access report asks
+            for, or None when it is not known.
     """
 
     agent_id: AgentId
@@ -232,6 +236,8 @@ class ToolContext:
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    tickets: tuple[IssueKey, ...] = ()
+    app_slug: str | None = None
 
     @property
     def coordinates(self) -> bool:

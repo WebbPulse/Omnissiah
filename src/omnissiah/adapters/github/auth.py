@@ -4,7 +4,8 @@ Omnissiah acts on GitHub as an App, never as a person. `GitHubAppAuth` signs a J
 the App's private key, looks up the App's installation on a repository, and mints an
 installation token restricted to that one repository. Tokens are cached per repository
 and permission set, and minted again a margin before they expire, so a caller always
-receives a token with time left on it.
+receives a token with time left on it. `installed_repos` lists every repository the App's
+installations can reach, which is what decides an SME's repository access.
 
 The private key comes from any `PrivateKeySource`: `FilePrivateKey` reads a PEM file in
 local mode, and any `CredentialProvider` (a keychain or Secrets Manager) satisfies the
@@ -31,6 +32,7 @@ import jwt
 
 from omnissiah.adapters.github._payload import (
     GitHubApiError,
+    as_list,
     as_object,
     get_datetime,
     get_int,
@@ -47,6 +49,7 @@ GITHUB_API_VERSION = "2022-11-28"
 JWT_LIFETIME = timedelta(minutes=9)
 JWT_BACKDATE = timedelta(seconds=60)
 REFRESH_MARGIN = timedelta(minutes=5)
+PAGE_SIZE = 100
 SHARED_MODE_BITS = 0o077
 
 type PermissionLevel = Literal["read", "write", "admin"]
@@ -220,6 +223,9 @@ class GitHubAppAuth:
         self._installations: dict[str, int] = {}
         self._tokens: dict[_CacheKey, InstallationToken] = {}
         self._lock = asyncio.Lock()
+        self._listing: tuple[RepoRef, ...] | None = None
+        self._listing_expires = datetime.min.replace(tzinfo=UTC)
+        self._listing_lock = asyncio.Lock()
 
     async def app_jwt(self) -> Secret:
         """Sign a JWT that authenticates as the App itself.
@@ -328,14 +334,124 @@ class GitHubAppAuth:
                 self._installations.pop(repo.full_name.lower(), None)
             msg = f"GitHub refused an installation token for {repo.full_name}"
             raise GitHubAuthError(msg, status_code=response.status_code)
+        token, expires_at = self._read_token(response)
+        return InstallationToken(token=token, expires_at=expires_at, repo=repo)
+
+    def _read_token(self, response: httpx.Response) -> tuple[Secret, datetime]:
+        """Read a minted installation token and register it for redaction.
+
+        Args:
+            response: GitHub's answer to a token request.
+
+        Returns:
+            The token and when it expires.
+        """
         payload = as_object(response.json(), "installation token")
         token = get_str(payload, "token")
         self._redactor.add(token)
-        return InstallationToken(
-            token=Secret(token),
-            expires_at=get_datetime(payload, "expires_at"),
-            repo=repo,
+        return Secret(token), get_datetime(payload, "expires_at")
+
+    async def installed_repos(self) -> tuple[RepoRef, ...]:
+        """List every repository the App is installed on, across all its installations.
+
+        The listing is cached until five minutes before the earliest installation token
+        it was read with expires, and each repository's installation is remembered, so a
+        token for any of them needs no further lookup.
+
+        Returns:
+            The repositories, sorted by full name, case-insensitively.
+
+        Raises:
+            GitHubAuthError: If GitHub refuses a request the listing needs.
+            GitHubApiError: If GitHub answers with a malformed listing.
+        """
+        async with self._listing_lock:
+            if self._listing is not None and self._clock() < self._listing_expires:
+                return self._listing
+            found: dict[str, RepoRef] = {}
+            expires: list[datetime] = []
+            app_headers = await self._app_headers()
+            for item in await self._pages(
+                f"{self._api_url}/app/installations", app_headers, None, "installations"
+            ):
+                installation_id = get_int(as_object(item, "installation"), "id")
+                token, expires_at = await self._installation_wide_token(installation_id)
+                expires.append(expires_at)
+                headers = {**app_headers, "Authorization": f"Bearer {token.reveal()}"}
+                for entry in await self._pages(
+                    f"{self._api_url}/installation/repositories",
+                    headers,
+                    "repositories",
+                    "installation repositories",
+                ):
+                    repo = _repo_of(as_object(entry, "repository"))
+                    if repo is None:
+                        continue
+                    found[repo.full_name.lower()] = repo
+                    self._installations[repo.full_name.lower()] = installation_id
+            self._listing = tuple(sorted(found.values(), key=lambda repo: repo.full_name.lower()))
+            earliest = min(expires, default=self._clock() + JWT_LIFETIME)
+            self._listing_expires = earliest - REFRESH_MARGIN
+            return self._listing
+
+    async def _installation_wide_token(self, installation_id: int) -> tuple[Secret, datetime]:
+        """Mint a read-only token for every repository of one installation.
+
+        Args:
+            installation_id: The installation.
+
+        Returns:
+            The token, which can only read repository metadata, and when it expires.
+
+        Raises:
+            GitHubAuthError: If GitHub refuses to mint the token.
+        """
+        response = await self._client.post(
+            f"{self._api_url}/app/installations/{installation_id}/access_tokens",
+            headers=await self._app_headers(),
+            json={"permissions": {"metadata": "read"}},
         )
+        if response.status_code != HTTPStatus.CREATED:
+            msg = f"GitHub refused a listing token for installation {installation_id}"
+            raise GitHubAuthError(msg, status_code=response.status_code)
+        return self._read_token(response)
+
+    async def _pages(
+        self, url: str, headers: Mapping[str, str], key: str | None, what: str
+    ) -> list[object]:
+        """Read every page of a GitHub list.
+
+        Args:
+            url: The list's first page.
+            headers: The headers that authenticate each request.
+            key: The field holding the items when a page is an object, or None when the
+                page is the array itself.
+            what: What the list holds, for error messages.
+
+        Returns:
+            Every page's items, in order.
+
+        Raises:
+            GitHubAuthError: If GitHub refuses a page, or a page link leaves the API.
+        """
+        items: list[object] = []
+        next_url: str | None = url
+        params: Mapping[str, str] | None = {"per_page": str(PAGE_SIZE)}
+        while next_url is not None:
+            if not next_url.startswith(f"{self._api_url}/"):
+                msg = "refusing to send a GitHub credential outside the GitHub API"
+                raise GitHubAuthError(msg)
+            response = await self._client.get(next_url, headers=headers, params=params)
+            if response.status_code != HTTPStatus.OK:
+                msg = f"GitHub refused the {what} listing"
+                raise GitHubAuthError(msg, status_code=response.status_code)
+            page: object = response.json()
+            if key is not None:
+                page = as_object(page, what).get(key)
+            items.extend(as_list(page, what))
+            next_url = response.links.get("next", {}).get("url")
+            params = None
+        return items
 
     async def _installation_id(self, repo: RepoRef) -> int:
         """Find the App's installation on a repository, once per repository.
@@ -379,6 +495,21 @@ class GitHubAppAuth:
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": GITHUB_API_VERSION,
         }
+
+
+def _repo_of(payload: Mapping[str, object]) -> RepoRef | None:
+    """Read a repository object's owner and name.
+
+    Args:
+        payload: The repository object.
+
+    Returns:
+        The repository, or None when its full name is not a valid `owner/name`.
+    """
+    try:
+        return RepoRef.parse(get_str(payload, "full_name"))
+    except ValueError:
+        return None
 
 
 class _InstallationAuth(httpx.Auth):

@@ -572,13 +572,120 @@ async def test_pull_request_reads_and_comments() -> None:
     assert world.audit.events[0].target == f"{REPO} 1"
 
 
-async def test_unknown_repository_is_denied() -> None:
-    """A repository the SME has no access to is refused."""
+async def _call_on_ticket(
+    world: World, tickets: tuple[IssueKey, ...], name: str, **arguments: object
+) -> tuple[dict[str, Any], bool]:
+    """Call a tool in a turn woken for some tickets, through a fresh toolset.
+
+    Args:
+        world: The world.
+        tickets: The issues the turn's wake concerns.
+        name: The tool's name.
+        **arguments: The model's arguments.
+
+    Returns:
+        The result's structured body, and whether it is an error.
+    """
+    context = replace(world.context, tickets=tickets, app_slug="omnissiah")
+    toolset = SmeToolset(context, world.audit, clock=world.clock)
+    (tool,) = [tool for tool in toolset.tools if tool.name == name]
+    result: dict[str, Any] = await tool.handler(dict(arguments))
+    (content,) = result["content"]
+    prefix, _, body = str(content["text"]).partition(": ")
+    assert prefix == "missing access"
+    return json.loads(body), bool(result.get("is_error"))
+
+
+async def test_unknown_repository_is_denied_as_missing_access() -> None:
+    """A repository the App cannot reach is refused with a structured missing-access result."""
     world = World(Autonomy.ACT)
     text, error = await world.call("get_pull_request", repo="someone/else", number=1)
     assert error
-    assert text == "denied: this SME has no access to someone/else"
+    prefix, _, body = text.partition(": ")
+    assert prefix == "missing access"
+    assert json.loads(body)["missing_access"] == {
+        "repo": "someone/else",
+        "needs": "Install the GitHub App on `someone/else` with read and write access to "
+        "contents and pull requests, and read access to checks.",
+        "reported_on": None,
+    }
     assert world.outcomes == [("get_pull_request", AuditOutcome.DENIED)]
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_missing_access_is_reported_once_on_the_turns_ticket() -> None:
+    """A repository outside the installation gets one ticket comment, however often it is hit."""
+    world = World(Autonomy.PROPOSE)
+    first, error = await _call_on_ticket(
+        world, (ISSUE,), "create_branch", repo="someone/else", branch="tw/x"
+    )
+    again, _ = await _call_on_ticket(
+        world, (ISSUE,), "create_branch", repo="Someone/Else", branch="tw/y"
+    )
+    assert error
+    assert first["missing_access"]["reported_on"] == ISSUE
+    assert again["missing_access"]["reported_on"] == ISSUE
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body.startswith(
+        "Omnissiah cannot reach `someone/else`: the GitHub App is not installed on it."
+    )
+    assert "Install the GitHub App `omnissiah` on `someone/else`" in comment.body
+
+
+async def test_missing_access_leaves_the_rest_of_the_task_working() -> None:
+    """After a missing-access refusal, the SME still branches in a repository it can reach."""
+    world = World(Autonomy.PROPOSE)
+    await _call_on_ticket(world, (ISSUE,), "create_branch", repo="someone/else", branch="tw/x")
+    text, error = await world.call("create_branch", repo=REPO, branch="tw/x")
+    assert not error
+    assert "worktree" in text
+    assert [outcome for _, outcome in world.outcomes] == [
+        AuditOutcome.DENIED,
+        AuditOutcome.DONE,
+    ]
+
+
+async def test_missing_access_goes_on_the_issue_the_call_names() -> None:
+    """A call that names its issue reports missing access there, not on the turn's ticket."""
+    world = World(Autonomy.PROPOSE)
+    other = IssueKey("OMNI-2")
+    world.tracker.add_issue(
+        Issue(other, "Other", Status("Todo", StatusCategory.UNSTARTED), project_id="OMNI")
+    )
+    body, _ = await _call_on_ticket(
+        world,
+        (ISSUE,),
+        "push_branch",
+        repo="someone/else",
+        branch="tw/x",
+        message="m",
+        issue=str(other),
+    )
+    assert body["missing_access"]["reported_on"] == other
+    assert len(world.tracker.comments[other]) == 1
+    assert world.tracker.comments[ISSUE] == []
+
+
+async def test_missing_access_is_not_reported_on_an_issue_outside_the_sme_scope() -> None:
+    """Missing access is never reported on an issue the SME may not touch."""
+    world = World(Autonomy.PROPOSE)
+    foreign = IssueKey("WEB-1")
+    world.tracker.add_issue(
+        Issue(foreign, "Site", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    body, _ = await _call_on_ticket(
+        world, (foreign,), "create_branch", repo="someone/else", branch="tw/x"
+    )
+    assert body["missing_access"]["reported_on"] is None
+    assert world.tracker.comments[foreign] == []
+
+
+async def test_missing_access_already_on_the_ticket_is_not_repeated() -> None:
+    """A later turn finds the earlier report on the ticket and posts no second comment."""
+    world = World(Autonomy.PROPOSE)
+    await _call_on_ticket(world, (ISSUE,), "create_branch", repo="someone/else", branch="tw/x")
+    await _call_on_ticket(world, (ISSUE,), "create_branch", repo="someone/else", branch="tw/y")
+    assert len(world.tracker.comments[ISSUE]) == 1
 
 
 async def test_reviews_and_sign_off_submit_reviews() -> None:

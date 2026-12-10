@@ -211,6 +211,7 @@ if TYPE_CHECKING:
         AgentId,
         AuditEvent,
         Issue,
+        IssueKey,
         SessionRef,
         Wake,
     )
@@ -703,7 +704,12 @@ class LocalSubagents:
 
 
 class LocalRepos:
-    """Gives each SME the repositories its manifest scopes name, acting as the GitHub App.
+    """Gives each SME every repository the GitHub App is installed on, acting as the App.
+
+    The App's installations decide which repositories an SME may branch, push and open
+    pull requests in; the manifest's path globs still decide ownership and sign-off, and
+    an SME gets subagents only in the repositories its scopes name. When the installations
+    cannot be listed, an SME falls back to the repositories its scopes name.
 
     Every SME shares one clone and one forge per repository. Each SME checks out its
     branches under its own directory, `worktrees/<owner>/<name>/<agent_id>`, where its
@@ -753,9 +759,7 @@ class LocalRepos:
             Its repositories by `owner/name`, or none if the App's bot user cannot be
             looked up.
         """
-        names = dict.fromkeys(
-            rule.repo for scope in caller_scopes(self._manifest, agent_id) for rule in scope.repos
-        )
+        names = await self._names(agent_id)
         if not names:
             return {}
         try:
@@ -768,6 +772,40 @@ class LocalRepos:
             )
             return {}
         return {name: await self._access(agent_id, RepoRef.parse(name), identity) for name in names}
+
+    async def _names(self, agent_id: AgentId) -> dict[str, None]:
+        """Name the repositories an SME may work in this turn.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            Every repository the App is installed on, as an ordered set of `owner/name`.
+            When the installations cannot be listed, the repositories the SME's scopes
+            name instead.
+        """
+        scoped = dict.fromkeys(
+            rule.repo for scope in caller_scopes(self._manifest, agent_id) for rule in scope.repos
+        )
+        try:
+            installed = await self._app.installed_repos()
+        except (GitHubApiError, httpx.HTTPError, OSError) as error:
+            logger.warning(
+                "cannot list the GitHub App's installations (%s); %s works in its scopes' "
+                "repositories only this turn",
+                error,
+                agent_id,
+            )
+            return scoped
+        reachable = {repo.full_name.casefold() for repo in installed}
+        for name in scoped:
+            if name.casefold() not in reachable:
+                logger.warning(
+                    "the GitHub App is not installed on %s, which a scope of %s names",
+                    name,
+                    agent_id,
+                )
+        return dict.fromkeys(repo.full_name for repo in installed)
 
     async def _bot(self, repo: RepoRef) -> Actor:
         """Look up the App's bot user once.
@@ -803,7 +841,8 @@ class LocalRepos:
 
         Returns:
             The repository's shared forge and clone, the SME's worktree directory, and
-            the SME's subagents there, if they can be started.
+            the SME's subagents there, if one of its scopes names the repository and
+            they can be started.
         """
         root = self._github.workspace_dir
         clone = self._clones.get(repo.full_name)
@@ -822,6 +861,8 @@ class LocalRepos:
         if self._subagents is not None:
             try:
                 pool = await self._subagents.pool(agent_id, repo, clone, worktrees, forge)
+            except KeyError:
+                pool = None
             except (GitCommandError, GitHubApiError, httpx.HTTPError, OSError) as error:
                 logger.warning(
                     "cannot start %s's subagents in %s (%s)", agent_id, repo.full_name, error
@@ -854,6 +895,7 @@ class SmeTools:
         redactor: Redactor | None = None,
         repos: RepoResolver | None = None,
         ledger: SummonsLedger | None = None,
+        app_slug: str | None = None,
     ) -> None:
         """Create the factory.
 
@@ -870,8 +912,12 @@ class SmeTools:
             repos: Gives each SME its repositories for a turn, or None for none.
             ledger: The issues each SME was summoned to, which its tracker tools may also
                 touch, or None to confine every SME to its tracker scope.
+            app_slug: The GitHub App's slug, named when an SME reports a repository the
+                App cannot reach, or None when there is no App.
         """
         self._ledger = ledger
+        self._app_slug = app_slug
+        self._tickets: dict[AgentId, tuple[IssueKey, ...]] = {}
         self._repos = repos
         self._redactor = redactor if redactor is not None else Redactor()
         self._verifier = verifier
@@ -903,10 +949,22 @@ class SmeTools:
             tracker_scope=scopes.get(agent_id),
             redactor=self._redactor,
             summoned=frozenset() if self._ledger is None else await self._ledger.summoned(agent_id),
+            tickets=self._tickets.pop(agent_id, ()),
+            app_slug=self._app_slug,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
         return toolset
+
+    def expect(self, wake: Wake) -> None:
+        """Note the tickets of the wake an SME's next turn handles.
+
+        Args:
+            wake: The wake.
+        """
+        self._tickets[wake.agent_id] = tuple(
+            dict.fromkeys(event.issue for event in wake.events if event.issue is not None)
+        )
 
     def take(self, agent_id: AgentId) -> SmeToolset | None:
         """Hand over and forget the toolset an SME's last turn used.
@@ -958,6 +1016,7 @@ class FollowUpRuntime:
         Returns:
             The inner runtime's result.
         """
+        self._tools.expect(wake)
         try:
             return await self._inner.run_turn(wake, session)
         finally:
@@ -1954,7 +2013,16 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     mirror = TrackerAuditMirror(audit, tracker, live=live)
     stop = StopBoard()
     tools = SmeTools(
-        store, tracker, manifest, mirror, overrides, verifier, inputs.redactor, repos, ledger
+        store,
+        tracker,
+        manifest,
+        mirror,
+        overrides,
+        verifier,
+        inputs.redactor,
+        repos,
+        ledger,
+        app_slug=None if config.github is None else config.github.app_slug,
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
