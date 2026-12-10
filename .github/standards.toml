@@ -1,0 +1,6 @@
+[[allow]]
+rule = "floor"
+path = "**"
+ticket = "OMNI-220"
+expires = 2027-03-09
+

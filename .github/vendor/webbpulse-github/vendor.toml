@@ -1,0 +1,13 @@
+repository = "WebbPulse/.github"
+tag = "v3.51.0"
+commit = "f1abd15f83d8ebc0137a58f0c103283cd3ceb67c"
+paths = [
+  "actions/checks-common/checks_common.py",
+  "actions/standards/action.yml",
+  "actions/standards/comments.py",
+  "actions/standards/floor.py",
+  "actions/standards/requirements.in",
+  "actions/standards/requirements.txt",
+  "actions/standards/standards.py",
+  "templates/tflint.hcl",
+]
