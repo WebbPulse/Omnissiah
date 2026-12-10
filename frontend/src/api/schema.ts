@@ -84,6 +84,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Budgets
+         * @description Read the global ceiling, every scope's budget, today's use of each and warnings.
+         */
+        get: operations["getBudgets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/budgets/scopes/{scope_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Scope Budget
+         * @description Set a scope's daily budget in the manifest, or remove it with null.
+         */
+        put: operations["setScopeBudget"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/global-cap": {
         parameters: {
             query?: never;
@@ -415,6 +455,52 @@ export interface components {
         AutonomyUpdate: {
             autonomy: components["schemas"]["Autonomy"];
         };
+        /**
+         * BudgetsView
+         * @description Every daily budget and today's use of it, as the Budgets screen shows them.
+         *
+         *     Attributes:
+         *         day: The budget day, a UTC date.
+         *         resets_at: When every budget resets, the next midnight UTC.
+         *         ceiling: The global daily ceiling and where it is set.
+         *         spent_usd: What every turn has settled today, in US dollars.
+         *         committed_usd: What every turn has settled or still holds today, in US dollars.
+         *         remaining_usd: The ceiling less what is committed, never below zero, or None
+         *             when there is no ceiling.
+         *         at_cap: Whether what is committed has reached the ceiling.
+         *         strict_scope_budgets: Whether scope budgets over the ceiling fail start-up
+         *             rather than warn.
+         *         scopes: One entry per manifest scope, in manifest order.
+         *         warnings: Problems with the budgets that do not stop local mode, such as scope
+         *             budgets that add up to more than the ceiling.
+         */
+        BudgetsView: {
+            /** At Cap */
+            at_cap: boolean;
+            ceiling: components["schemas"]["GlobalCap"];
+            /** Committed Usd */
+            committed_usd: number;
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Remaining Usd */
+            remaining_usd: number | null;
+            /**
+             * Resets At
+             * Format: date-time
+             */
+            resets_at: string;
+            /** Scopes */
+            scopes: components["schemas"]["ScopeBudget"][];
+            /** Spent Usd */
+            spent_usd: number;
+            /** Strict Scope Budgets */
+            strict_scope_budgets: boolean;
+            /** Warnings */
+            warnings: string[];
+        };
         /** @enum {string} */
         CapSource: "file" | "environment" | "unset";
         /**
@@ -583,6 +669,63 @@ export interface components {
              * @default []
              */
             problems: string[];
+        };
+        /**
+         * ScopeBudget
+         * @description One manifest scope's daily budget and what it has used today.
+         *
+         *     Attributes:
+         *         scope_id: The manifest scope.
+         *         enabled: Whether the scope is opted in. An opted-out scope's budget is not
+         *             enforced.
+         *         daily_budget_usd: Its daily budget in US dollars, or None for none of its own.
+         *         spent_usd: What its turns have settled today, in US dollars.
+         *         committed_usd: What its turns have settled or still hold today, in US dollars.
+         *         remaining_usd: Its budget less what is committed, never below zero, or None
+         *             when it has no budget of its own.
+         *         at_cap: Whether what is committed has reached its budget.
+         */
+        ScopeBudget: {
+            /** At Cap */
+            at_cap: boolean;
+            /** Committed Usd */
+            committed_usd: number;
+            daily_budget_usd: components["schemas"]["PositiveUsd"] | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Remaining Usd */
+            remaining_usd: number | null;
+            /** Scope Id */
+            scope_id: string;
+            /** Spent Usd */
+            spent_usd: number;
+        };
+        /**
+         * ScopeBudgetSetting
+         * @description A scope's daily budget after it is set or removed.
+         *
+         *     Attributes:
+         *         scope_id: The manifest scope.
+         *         daily_budget_usd: Its daily budget in US dollars, or None for none of its own.
+         *         changed: Whether the manifest file was rewritten; False when it already had
+         *             that budget.
+         */
+        ScopeBudgetSetting: {
+            /** Changed */
+            changed: boolean;
+            daily_budget_usd: components["schemas"]["PositiveUsd"] | null;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
+         * ScopeBudgetUpdate
+         * @description A requested scope daily budget.
+         *
+         *     Attributes:
+         *         daily_budget_usd: The budget in US dollars, or None to remove it.
+         */
+        ScopeBudgetUpdate: {
+            daily_budget_usd: components["schemas"]["PositiveUsd"] | null;
         };
         /**
          * ScopeDetail
@@ -929,6 +1072,70 @@ export interface operations {
             };
             /** @description Conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getBudgets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetsView"];
+                };
+            };
+        };
+    };
+    setScopeBudget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScopeBudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeBudgetSetting"];
+                };
+            };
+            /** @description Not Found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
