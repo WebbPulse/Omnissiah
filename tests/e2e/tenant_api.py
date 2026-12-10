@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
+from omnissiah.adapters.linear import LinearError
 from omnissiah.adapters.linear.parse import (
     as_list,
     as_object,
@@ -18,6 +19,7 @@ from omnissiah.adapters.linear.parse import (
     field_str,
 )
 from omnissiah.core import IssuePriority
+from tests.e2e.live import LINEAR_E2E_DELEGATOR_APP_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -310,22 +312,48 @@ async def linear_team_key(client: LinearClient, team_id: str) -> str:
     return field_str(field_object(team, "team"), "key")
 
 
-async def linear_delegate(client: LinearClient, key: IssueKey) -> None:
-    """Delegate a Linear issue to the app the e2e client acts as.
+async def linear_viewer_id(client: LinearClient) -> str:
+    """Read the id of the Linear user a client acts as.
 
     Args:
-        client: The e2e client, holding the app's actor token.
-        key: The issue.
+        client: A Linear client.
 
-    Raises:
-        AssertionError: If Linear did not apply the delegation.
+    Returns:
+        The viewer's user id; for an app-actor token, the app's user.
     """
     viewer = await client.execute("E2eViewerId", LINEAR_VIEWER_ID)
-    app_id = field_str(field_object(viewer, "viewer"), "id")
-    updated = await client.execute(
-        "E2eIssueDelegate", LINEAR_ISSUE_DELEGATE, {"id": key, "delegate": app_id}
+    return field_str(field_object(viewer, "viewer"), "id")
+
+
+async def linear_delegate(delegator: LinearClient, key: IssueKey, agent_user_id: str) -> None:
+    """Delegate a Linear issue to the agent's app, acting as a different app.
+
+    Args:
+        delegator: A client holding the delegator app's token.
+        key: The issue.
+        agent_user_id: The app user of the agent under test.
+
+    Raises:
+        AssertionError: If the delegator acts as the agent's own app, or Linear refused or
+            did not apply the delegation, naming the fix for a delegator outside the team.
+    """
+    delegator_id = await linear_viewer_id(delegator)
+    assert delegator_id != agent_user_id, (
+        f"the Linear delegator acts as the agent's own app user {agent_user_id!r}; the e2e "
+        "must delegate from a different app"
     )
-    assert field_bool(field_object(updated, "issueUpdate"), "success"), key
+    refused = (
+        f"Linear refused to let the {LINEAR_E2E_DELEGATOR_APP_NAME} app delegate {key}; "
+        f"add the {LINEAR_E2E_DELEGATOR_APP_NAME} app user to the e2e team"
+    )
+    try:
+        updated = await delegator.execute(
+            "E2eIssueDelegate", LINEAR_ISSUE_DELEGATE, {"id": key, "delegate": agent_user_id}
+        )
+    except LinearError as error:
+        msg = f"{refused} ({error})"
+        raise AssertionError(msg) from error
+    assert field_bool(field_object(updated, "issueUpdate"), "success"), refused
 
 
 async def _linear_attachments(client: LinearClient, key: IssueKey) -> list[Mapping[str, object]]:

@@ -2,9 +2,10 @@
 
 Each test creates two tagged projects in its tracker's e2e workspace, runs the whole
 local process with that tracker's real poller, files a tagged ticket in the worker's
-project, and reads the outcome back from the tracker. On Linear the ticket is also
-delegated to the app, since only a summons wakes the agent there. The repository is the in-memory
-forge and the model is the scripted runtime in `tests.e2e.scenario`.
+project, and reads the outcome back from the tracker. On Linear a separate delegator app
+also delegates the ticket to the agent's app, since only a summons wakes the agent there.
+The repository is the in-memory forge and the model is the scripted runtime in
+`tests.e2e.scenario`.
 """
 
 from __future__ import annotations
@@ -17,13 +18,14 @@ from omnissiah.adapters.linear import LinearClient, LinearEventSource, LinearTra
 from omnissiah.adapters.standupless.poller import StanduplessPoller
 from omnissiah.adapters.standupless.tracker import StanduplessConfig, StanduplessTracker
 from omnissiah.core import AuthMode, IssueDraft, IssueKey, WakeReason
-from tests.e2e.live import linear_tenant
+from tests.e2e.live import linear_delegator, linear_tenant
 from tests.e2e.scenario import ScenarioInputs, check_outcome, run_main_scenario
 from tests.e2e.tenant_api import (
     linear_delegate,
     linear_links,
     linear_project,
     linear_team_key,
+    linear_viewer_id,
     standupless_links,
     standupless_project,
     standupless_team_key,
@@ -116,21 +118,24 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
 async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
     linear_app_token: Secret, e2e_run: E2eRun, tmp_path: Path
 ) -> None:
-    """A tagged Linear ticket delegated to the app wakes its SME once and ends Done."""
+    """A tagged Linear ticket another app delegates to the agent wakes its SME and ends Done."""
     tenant = linear_tenant()
     assert tenant is not None
     if not tenant.team_id:
         pytest.skip("LINEAR_E2E_TEAM_ID is not set")
+    delegator = linear_delegator()
     namespace = e2e_run.namespace
     client = LinearClient(linear_app_token)
+    delegating = await delegator.client()
     try:
         tracker = LinearTracker(client)
+        agent_user_id = await linear_viewer_id(client)
         worker = await linear_project(client, tenant.team_id, namespace.name("worker"))
         owner = await linear_project(client, tenant.team_id, namespace.name("owner"))
         team_key = await linear_team_key(client, tenant.team_id)
 
         async def file_ticket() -> IssueKey:
-            """File the tagged ticket in the worker's project and delegate it to the app.
+            """File the tagged ticket in the worker's project and delegate it to the agent.
 
             Returns:
                 The ticket.
@@ -139,7 +144,7 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
                 team_key=team_key, title=namespace.title(TICKET_TITLE), project_id=worker
             )
             key = (await tracker.create_issue(draft)).key
-            await linear_delegate(client, key)
+            await linear_delegate(delegating, key, agent_user_id)
             return key
 
         def source(scopes: ScopeReader) -> EventSource:
@@ -170,6 +175,7 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
         links = await linear_links(client, ticket)
         issue = await tracker.get_issue(ticket)
     finally:
+        await delegating.aclose()
         await client.aclose()
     check_outcome(
         trace,
