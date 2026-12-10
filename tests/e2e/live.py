@@ -9,6 +9,7 @@ tenant is simply missing.
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -35,6 +36,10 @@ LINEAR_DELEGATOR_CLIENT_ID: Final = "LINEAR_E2E_DELEGATOR_CLIENT_ID"
 LINEAR_DELEGATOR_CLIENT_SECRET: Final = "LINEAR_E2E_DELEGATOR_CLIENT_SECRET"  # noqa: S105
 STANDUPLESS_API_KEY: Final = "STANDUPLESS_E2E_API_KEY"
 STANDUPLESS_DELEGATOR_API_KEY: Final = "STANDUPLESS_E2E_DELEGATOR_API_KEY"
+STANDUPLESS_SWEEP_API_KEY: Final = "STANDUPLESS_E2E_SWEEP_API_KEY"
+STANDUPLESS_SWEEP_KEY_MISSING: Final = (
+    f"skipping standupless project deletes: {STANDUPLESS_SWEEP_API_KEY} is not set"
+)
 STANDUPLESS_API_URL: Final = "STANDUPLESS_E2E_API_URL"
 STANDUPLESS_WORKSPACE_ID: Final = "STANDUPLESS_E2E_WORKSPACE_ID"
 STANDUPLESS_TEAM_ID: Final = "STANDUPLESS_E2E_TEAM_ID"
@@ -296,6 +301,22 @@ def standupless_delegator_key(environ: Mapping[str, str] = os.environ) -> Secret
     return Secret(key) if key else None
 
 
+def standupless_sweep_key(environ: Mapping[str, str] = os.environ) -> Secret | None:
+    """Read the key the orphan sweep deletes Standupless projects with.
+
+    The workspace key acts as a member that may not delete projects, so only the
+    sweep, never a run's own teardown, deletes them, and only with this key.
+
+    Args:
+        environ: The environment.
+
+    Returns:
+        The sweep key, or None if it is not set.
+    """
+    key = environ.get(STANDUPLESS_SWEEP_API_KEY, "")
+    return Secret(key) if key else None
+
+
 def foreign_app_problem(viewer: Mapping[str, object]) -> str | None:
     """Explain why a Linear viewer is not the dedicated e2e app actor, if it is not.
 
@@ -386,14 +407,49 @@ def github_app_tenant(environ: Mapping[str, str] = os.environ) -> GitHubAppTenan
     return GitHubAppTenant(RepoRef.parse(repo), app_id, Secret(private_key))
 
 
+async def _standupless_cleaner(
+    stack: AsyncExitStack,
+    tenant: StanduplessTenant,
+    environ: Mapping[str, str],
+    *,
+    sweep: bool,
+) -> StanduplessCleaner:
+    """Open the Standupless cleaner.
+
+    A run's own teardown deletes projects with the workspace key. The orphan sweep
+    deletes them only with `STANDUPLESS_E2E_SWEEP_API_KEY`, and skips them, saying
+    so once, when it is not set.
+
+    Args:
+        stack: Closes the clients the cleaner uses.
+        tenant: The Standupless e2e workspace.
+        environ: The environment.
+        sweep: Whether the cleaner is for the orphan sweep.
+
+    Returns:
+        The cleaner.
+    """
+    http = await stack.enter_async_context(tenant.client())
+    if not sweep:
+        return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id)
+    key = standupless_sweep_key(environ)
+    if key is None:
+        sys.stdout.write(STANDUPLESS_SWEEP_KEY_MISSING + "\n")
+        return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, delete_projects=False)
+    project_http = await stack.enter_async_context(tenant.client(key))
+    return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, project_http)
+
+
 async def open_cleaners(
-    stack: AsyncExitStack, environ: Mapping[str, str] = os.environ
+    stack: AsyncExitStack, environ: Mapping[str, str] = os.environ, *, sweep: bool = False
 ) -> list[Cleaner]:
     """Open a cleaner for every configured tenant.
 
     Args:
         stack: Closes the clients the cleaners use.
         environ: The environment.
+        sweep: Whether the cleaners are for the orphan sweep rather than a run's
+            own teardown.
 
     Returns:
         One cleaner per configured tenant.
@@ -401,8 +457,7 @@ async def open_cleaners(
     cleaners: list[Cleaner] = []
     standupless = standupless_tenant(environ)
     if standupless is not None:
-        http = await stack.enter_async_context(standupless.client())
-        cleaners.append(StanduplessCleaner(http, standupless.workspace_id, standupless.team_id))
+        cleaners.append(await _standupless_cleaner(stack, standupless, environ, sweep=sweep))
     linear = linear_tenant(environ)
     if linear is not None and linear.team_id:
         client = await linear.client()

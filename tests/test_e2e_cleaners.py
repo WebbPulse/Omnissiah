@@ -24,13 +24,14 @@ from tests.e2e.isolation import (
     sweep_until_settled,
 )
 from tests.e2e.live import (
+    STANDUPLESS_SWEEP_KEY_MISSING,
     github_app_tenant,
     github_tenant,
     linear_tenant,
     open_cleaners,
     standupless_tenant,
 )
-from tests.e2e.sweep import main
+from tests.e2e.sweep import main, run_sweep
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -74,6 +75,7 @@ class StanduplessServer:
         documents: Document id to title, in the workspace.
         initiatives: Initiative id to name, led by the e2e team.
         seen: Every request's method and path.
+        project_key: The key project deletes must send.
     """
 
     issues: dict[str, str] = field(default_factory=dict[str, str])
@@ -85,6 +87,7 @@ class StanduplessServer:
     documents: dict[str, str] = field(default_factory=dict[str, str])
     initiatives: dict[str, str] = field(default_factory=dict[str, str])
     seen: list[str] = field(default_factory=list[str])
+    project_key: str = "sl-key"
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         """Serve one request.
@@ -97,7 +100,9 @@ class StanduplessServer:
         """
         path = request.url.path.removeprefix(BASE)
         self.seen.append(f"{request.method} {path}")
-        assert request.headers["Authorization"] == "Bearer sl-key"
+        deleting_project = request.method == "DELETE" and path.startswith("/projects/")
+        key = self.project_key if deleting_project else "sl-key"
+        assert request.headers["Authorization"] == f"Bearer {key}"
         if request.method == "DELETE":
             return self._delete(path)
         if request.method == "POST":
@@ -416,6 +421,119 @@ async def test_standupless_server_errors_are_reported_not_raised() -> None:
     assert "403" in report.failed[0][1]
 
 
+SWEEP_ENVIRON: Mapping[str, str] = {
+    "STANDUPLESS_E2E_API_URL": "https://sl.test",
+    "STANDUPLESS_E2E_WORKSPACE_ID": WORKSPACE,
+    "STANDUPLESS_E2E_TEAM_ID": TEAM,
+    "STANDUPLESS_E2E_API_KEY": "sl-key",
+}
+
+
+def _serve_tenants(monkeypatch: pytest.MonkeyPatch, server: StanduplessServer) -> None:
+    """Route every client the live tenants open to the in-memory workspace.
+
+    Args:
+        monkeypatch: Restores the real client after the test.
+        server: The workspace.
+    """
+    real = httpx.AsyncClient
+
+    def served(*, base_url: str, headers: Mapping[str, str], timeout: float) -> httpx.AsyncClient:
+        """Open a client like the tenant's, served by the workspace.
+
+        Args:
+            base_url: The API's base URL.
+            headers: The headers, carrying the key.
+            timeout: The timeout.
+
+        Returns:
+            The client.
+        """
+        return real(
+            base_url=base_url,
+            headers=headers,
+            timeout=timeout,
+            transport=httpx.MockTransport(server.handle),
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", served)
+
+
+def _sweep_server() -> StanduplessServer:
+    """Build a workspace with an old run's issue and projects, a fresh one and a real one.
+
+    Returns:
+        The workspace.
+    """
+    return StanduplessServer(
+        issues={"i1": OLD.title("a")},
+        projects={
+            "p1": OLD.name("project"),
+            "p2": FRESH.name("project"),
+            "p3": "Roadmap",
+            "p4": "omx-e2e-20240101T000000Z project without a full tag",
+        },
+        project_key="sweep-key",
+    )
+
+
+async def test_the_sweep_deletes_projects_with_the_sweep_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Old tagged projects go with the sweep key; fresh and untagged ones stay."""
+    server = _sweep_server()
+    _serve_tenants(monkeypatch, server)
+    environ = {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": "sweep-key"}
+
+    report = await run_sweep(environ, timedelta(hours=2), NOW)
+
+    assert report.ok, report.summary()
+    assert server.issues == {}
+    assert set(server.projects) == {"p2", "p3", "p4"}
+    assert [item.ident for item in report.removed] == ["i1", "p1"]
+    assert [item.ident for item in report.kept] == ["p2"]
+    assert server.seen.count("DELETE /projects/p1") == 1
+    assert STANDUPLESS_SWEEP_KEY_MISSING not in capsys.readouterr().out
+
+
+async def test_the_sweep_skips_project_deletes_without_the_sweep_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the sweep key no project is deleted, yet issues still go and nothing fails."""
+    server = _sweep_server()
+    _serve_tenants(monkeypatch, server)
+
+    report = await run_sweep(
+        {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": ""}, timedelta(hours=2), NOW
+    )
+
+    assert report.ok, report.summary()
+    assert server.issues == {}
+    assert set(server.projects) == {"p1", "p2", "p3", "p4"}
+    assert not any(line.startswith("DELETE /projects") for line in server.seen)
+    assert [item.ident for item in report.removed] == ["i1"]
+    assert sorted(item.ident for item in report.kept) == ["p1", "p2"]
+    assert capsys.readouterr().out == (
+        "skipping standupless project deletes: STANDUPLESS_E2E_SWEEP_API_KEY is not set\n"
+    )
+
+
+async def test_a_run_teardown_deletes_projects_with_the_workspace_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Outside the sweep the sweep key is ignored and projects go with the workspace key."""
+    server = StanduplessServer(projects={"p1": OLD.name("project")})
+    _serve_tenants(monkeypatch, server)
+    environ = {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": "sweep-key"}
+
+    async with AsyncExitStack() as stack:
+        report = await sweep(await open_cleaners(stack, environ), only(OLD))
+
+    assert report.ok, report.summary()
+    assert server.projects == {}
+    assert capsys.readouterr().out == ""
+
+
 @dataclass(slots=True)
 class LinearServer:
     """An in-memory Linear GraphQL API for the e2e team.
@@ -532,11 +650,13 @@ class GitHubServer:
         pulls: Open pull request number to head branch.
         branches: Branch names.
         seen: Every request's method and path.
+        project_key: The key project deletes must send.
     """
 
     pulls: dict[int, str] = field(default_factory=dict[int, str])
     branches: set[str] = field(default_factory=set[str])
     seen: list[str] = field(default_factory=list[str])
+    project_key: str = "sl-key"
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         """Serve one request.
