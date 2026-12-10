@@ -352,7 +352,7 @@ CURSOR_SEEDS: Final[dict[str, dict[str, Json]]] = {
         ).encode()
     ),
     "standupless": {
-        "version": 1,
+        "version": 2,
         "synced_at": "2026-01-01T00:00:00+00:00",
         "scopes": {"owner": "digest"},
         "issues": {
@@ -360,10 +360,13 @@ CURSOR_SEEDS: Final[dict[str, dict[str, Json]]] = {
                 "key": "OMNI-1",
                 "title": "Title",
                 "agents": ["owner"],
+                "summoned": ["adhoc"],
                 "seen_at": "2026-01-01T00:00:00+00:00",
                 "seen_ids": ["c1"],
             }
         },
+        "held": {"id-OMNI-1": {"delegated": True, "assigned": False}},
+        "inbox": {"at": "2026-01-01T00:00:00+00:00", "ids": ["n1"]},
     },
 }
 CURSOR_DECODERS: Final[dict[str, tuple[Callable[[str], object], type[Exception]]]] = {
