@@ -29,6 +29,19 @@ updates:
     commit-message:
       prefix: deps
 
+  - package-ecosystem: pip
+    directory: /.github/checkov
+    target-branch: staging
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      checkov:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
   - package-ecosystem: terraform
     directory: /terraform
     target-branch: staging

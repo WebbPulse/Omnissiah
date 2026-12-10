@@ -35,6 +35,7 @@ resource "aws_dynamodb_table" "durable" {
 }
 
 resource "aws_dynamodb_table" "expiring" {
+  #checkov:skip=CKV_AWS_28:Lock and budget items expire by TTL and are rebuilt by their owners; only the registry and audit tables need point-in-time recovery.
   for_each = local.ttl_tables
 
   name                        = each.value
