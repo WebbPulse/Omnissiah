@@ -372,6 +372,70 @@ jobs:
       - run: uv run --no-sync pytest --cov
       - run: uv run --no-sync bandit -r src
 
+  frontend:
+    name: frontend
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/typescript-ci.yml@77878952aaf96de29507fee7d431523a917c1d8b # v3.68.0
+    with:
+      node-version: "22"
+      working-directory: frontend
+      package-manager: pnpm
+      lint-command: pnpm run lint
+      format-check-command: pnpm run format:check
+      typecheck-command: pnpm run type-check
+      test-command: pnpm run test
+      build-command: pnpm run build
+      audit-level: moderate
+      codeartifact-domain: webbpulse
+      codeartifact-repository: npm
+      codeartifact-namespace: "@webbpulse"
+      aws-region: us-west-2
+    secrets:
+      role-to-assume: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+
+  ui-wheel:
+    name: ui-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          aws-region: us-west-2
+      - name: Log in to CodeArtifact for npm
+        env:
+          ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+        run: >-
+          aws codeartifact login --tool npm --domain webbpulse
+          --domain-owner "$(printf '%s' "${ROLE_ARN}" | cut -d: -f5)"
+          --repository npm --namespace @webbpulse
+      - name: Build the UI bundle into the Python package
+        working-directory: frontend
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv build --package omnissiah --wheel --out-dir "${RUNNER_TEMP}/dist"
+      - name: Require the bundle in the wheel
+        run: unzip -l "${RUNNER_TEMP}"/dist/omnissiah-*.whl | grep -E ' omnissiah/local/ui_static/index\.html$'
+
   all-checks-passed:
     name: all-checks-passed
     if: always()
@@ -391,6 +455,8 @@ jobs:
       - image
       - core-wheel
       - saas
+      - frontend
+      - ui-wheel
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
