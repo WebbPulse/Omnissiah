@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
-from omnissiah.adapters.linear.app_token import mint_app_token
 from tests.e2e.isolation import Cleaner, RunNamespace, Teardown, only, sweep
 from tests.e2e.live import (
     LINEAR_CLIENT_ID,
@@ -51,7 +50,7 @@ async def linear_app_token() -> Secret:
     tenant = linear_tenant()
     if tenant is None:
         _missing(f"{LINEAR_CLIENT_ID} and {LINEAR_CLIENT_SECRET} are not set")
-    return await mint_app_token(tenant.client_id, tenant.client_secret)
+    return await tenant.token()
 
 
 @pytest.fixture
