@@ -1,26 +1,34 @@
-"""Normalize Linear changes into core events, for the poller and webhooks.
+"""Normalize Linear changes into summonses and core events, for the poller and webhooks.
 
 Both the local-mode poller and cloud webhook ingress turn the same Linear changes into
-events. Agent-session changes go through `normalize`:
+summonses and events. A summons is routed to one SME by `omnissiah.core.summons`: the scope
+SME whose scope holds the issue, or the ad-hoc SME when none does, so summoning works
+anywhere in the workspace.
 
-- A new agent session (`AgentSessionEvent` `created`). A session started by an @mention
-  is a `mention` keyed by its comment ID; any other session, such as one started by
-  delegating the issue, is a `delegation` keyed by its session ID.
-- A follow-up prompt in a session (`AgentSessionEvent` `prompted`), a `comment` keyed by
-  the prompt activity's ID, or a `stop` keyed the same way when the prompt carries
-  Linear's `stop` signal because a human pressed stop.
+- A new agent session (`AgentSessionEvent` `created`) is a summons through
+  `session_summons`. A session started by an @mention is a `mention` keyed by its comment
+  ID; any other session, such as one started by delegating the issue, is a `delegation`
+  keyed by its session ID.
+- An issue newly delegated to the app (`Issue` `update` with the app as `delegate`) is a
+  summons through `delegation_summons`, so a delegation wakes the agent even if Linear
+  shows no session for it. In Linear, assigning an issue to an app user delegates it.
+  It is an `assignment` keyed by the issue's key and `updatedAt`, waking as a
+  `delegation`.
+- A follow-up prompt in a session (`AgentSessionEvent` `prompted`) goes through
+  `normalize`: a `comment` keyed by the prompt activity's ID, or a `stop` keyed the same
+  way when the prompt carries Linear's `stop` signal because a human pressed stop. It goes
+  to each agent whose scope holds the issue, or to the ad-hoc SME when none does.
 
-Issue creates and updates (`Issue` `create` and `update`) go through `issue_entered`,
-which needs the agents whose scope held the issue before the change. Each agent whose
-scope newly holds an open issue, because it was created there, moved there by a team,
-project or label change, or reopened, gets an `issue_entered_scope` keyed by the issue's
-key, the agent and the issue's `updatedAt`.
+An issue entering a scope wakes nothing.
 
-New comments on issues (`Comment` `create`) go through `comment_events`, classified by
-`omnissiah.core.events.comment_reason` as on Standupless: a `mention` of the app or a
-plain `comment`, never a sign-off or advice request, each keyed by comment ID. A comment that
-belongs to one of the app's own agent sessions, the @mention that opened it or a reply
-in its thread, is left to the session path above, so it yields one event, not two.
+New comments on issues (`Comment` `create`) are classified by
+`omnissiah.core.events.comment_reason` as on Standupless: never a sign-off or advice
+request. A `mention` of the app is a summons through `comment_summons`. A plain `comment`
+goes through `comment_events` to each agent whose scope holds the open issue, or to the
+ad-hoc SME when the issue sits outside every scope and the ad-hoc SME was summoned to it,
+so a human's follow-up reaches the agent that answered the summons. A comment that belongs
+to one of the app's own agent sessions, the @mention that opened it or a reply in its
+thread, is left to the session path above, so it yields one wake, not two.
 
 Keys come from Linear's own identifiers alone, so a change seen by a poll and by a
 webhook yields one event.
@@ -47,12 +55,14 @@ from omnissiah.adapters.linear.parse import (
 )
 from omnissiah.core.events import comment_reason, event_key
 from omnissiah.core.models import Event, WakeReason
+from omnissiah.core.registry import ADHOC_AGENT_ID
+from omnissiah.core.summons import Summons, SummonsKind
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
     from datetime import datetime
 
-    from omnissiah.core.models import Actor, AgentId, Comment, Issue, Scope
+    from omnissiah.core.models import Actor, AgentId, Comment, Issue, IssueKey, Scope
 
 LINEAR_SOURCE: Final = "linear"
 STOP_SIGNAL: Final = "stop"
@@ -150,40 +160,38 @@ def holders(issue: Issue, scopes: Mapping[AgentId, Scope]) -> list[AgentId]:
     return route(issue, scopes) if is_open(issue) else []
 
 
-def issue_entered(
-    update: LinearIssueUpdated,
-    held_before: Collection[AgentId],
-    scopes: Mapping[AgentId, Scope],
-    source: str = LINEAR_SOURCE,
-) -> list[Event]:
-    """Turn an issue change into one event per agent whose scope it newly entered.
+def is_delegated_to(issue: Issue, app_id: str) -> bool:
+    """Say whether an issue is delegated to an app user.
 
     Args:
-        update: The issue's change.
-        held_before: The agents whose scope held the issue before the change.
-        scopes: Each agent's scope.
+        issue: The issue.
+        app_id: The app user's ID.
+
+    Returns:
+        True if the app user is the issue's delegate.
+    """
+    return issue.delegate is not None and issue.delegate.actor_id == app_id
+
+
+def delegation_summons(update: LinearIssueUpdated, source: str = LINEAR_SOURCE) -> Summons:
+    """Describe an issue change that delegated the issue to the app.
+
+    Args:
+        update: The issue's change, after which the app is its delegate.
         source: The upstream stream name, as on `Event.source`.
 
     Returns:
-        One `issue_entered_scope` event per agent that holds the open issue now and did
-        not before, empty for a change that moved it out of scope or closed it.
+        An `assignment` summons keyed by the issue's key and `updatedAt`, apart from the
+        agent session Linear may also open for the delegation.
     """
-    reason = WakeReason.ISSUE_ENTERED_SCOPE
     at = update.updated_at.astimezone(UTC)
-    issue = update.issue
-    return [
-        Event(
-            event_id=event_key(reason, source, issue.key, agent_id, at.isoformat()),
-            agent_id=agent_id,
-            reason=reason,
-            occurred_at=at,
-            subject=issue.title,
-            issue=issue.key,
-            source=source,
-        )
-        for agent_id in holders(issue, scopes)
-        if agent_id not in held_before
-    ]
+    return Summons(
+        kind=SummonsKind.ASSIGNMENT,
+        issue=update.issue,
+        upstream_id=at.isoformat(),
+        occurred_at=at,
+        source=source,
+    )
 
 
 def session_from_node(node: Mapping[str, object]) -> LinearSessionCreated | None:
@@ -239,26 +247,47 @@ def prompt_from_node(node: Mapping[str, object]) -> LinearPrompted | None:
     )
 
 
-def change_key(change: LinearChange, source: str = LINEAR_SOURCE) -> tuple[WakeReason, str]:
-    """Work out a change's reason and idempotency key.
+def session_summons(change: LinearSessionCreated, source: str = LINEAR_SOURCE) -> Summons:
+    """Describe a new agent session as a summons of the agent to its issue.
 
     Args:
-        change: The Linear change.
+        change: The session's creation.
         source: The upstream stream name, as on `Event.source`.
 
     Returns:
-        The reason and the event key.
+        A `mention` summons keyed by the comment for a session an @mention started, or a
+        `delegation` summons keyed by the session for any other.
+    """
+    mention = change.comment_id
+    return Summons(
+        kind=SummonsKind.DELEGATION if mention is None else SummonsKind.MENTION,
+        issue=change.issue,
+        upstream_id=change.session_id if mention is None else mention,
+        occurred_at=change.created_at,
+        source=source,
+        actor=change.creator,
+        agent_session_id=change.session_id,
+    )
+
+
+def change_key(change: LinearChange, source: str = LINEAR_SOURCE) -> tuple[WakeReason, str]:
+    """Work out a session change's reason and idempotency key.
+
+    Args:
+        change: The new session or prompt.
+        source: The upstream stream name, as on `Event.source`.
+
+    Returns:
+        The reason and the event key, the same a session's summons or a prompt's events
+        carry.
     """
     match change:
         case LinearPrompted():
             reason = WakeReason.STOP if change.stop else WakeReason.COMMENT
             return reason, event_key(reason, source, change.activity_id)
-        case LinearSessionCreated(comment_id=str() as comment_id):
-            reason = WakeReason.MENTION
-            return reason, event_key(reason, source, comment_id)
         case LinearSessionCreated():
-            reason = WakeReason.DELEGATION
-            return reason, event_key(reason, source, change.session_id)
+            summons = session_summons(change, source)
+            return summons.reason, event_key(summons.reason, source, *summons.key_parts)
 
 
 def route(issue: Issue, scopes: Mapping[AgentId, Scope]) -> list[AgentId]:
@@ -275,26 +304,25 @@ def route(issue: Issue, scopes: Mapping[AgentId, Scope]) -> list[AgentId]:
 
 
 def normalize(
-    change: LinearChange, scopes: Mapping[AgentId, Scope], source: str = LINEAR_SOURCE
+    change: LinearPrompted, scopes: Mapping[AgentId, Scope], source: str = LINEAR_SOURCE
 ) -> list[Event]:
-    """Turn a Linear change into one event per agent whose scope contains its issue.
+    """Turn a follow-up prompt in an agent session into the events it wakes.
+
+    Every session of the app answered a summons, so a prompt on an issue outside every
+    scope goes to the ad-hoc SME that answered it.
 
     Args:
-        change: The Linear change.
+        change: The prompt.
         scopes: Each agent's scope.
         source: The upstream stream name, as on `Event.source`.
 
     Returns:
-        The events, empty if no agent's scope contains the issue.
+        One event per agent whose scope contains the issue, or one for the ad-hoc SME
+        when no scope does.
     """
-    session = change.session if isinstance(change, LinearPrompted) else change
+    session = change.session
     reason, key = change_key(change, source)
-    if isinstance(change, LinearPrompted):
-        subject = change.body.strip().partition("\n")[0] or session.issue.title
-        actor = change.author
-    else:
-        subject = session.issue.title
-        actor = change.creator
+    subject = change.body.strip().partition("\n")[0] or session.issue.title
     return [
         Event(
             event_id=key,
@@ -302,12 +330,12 @@ def normalize(
             reason=reason,
             occurred_at=change.created_at,
             subject=subject,
-            actor=actor,
+            actor=change.author,
             issue=session.issue.key,
             agent_session_id=session.session_id,
             source=source,
         )
-        for agent_id in route(session.issue, scopes)
+        for agent_id in route(session.issue, scopes) or [ADHOC_AGENT_ID]
     ]
 
 
@@ -367,34 +395,89 @@ def comment_from_stream_node(node: Mapping[str, object]) -> LinearCommented | No
     )
 
 
-def comment_events(
+def _comment_reason(change: LinearCommented, me: Actor, me_url: str | None) -> WakeReason | None:
+    """Classify a new comment.
+
+    Args:
+        change: The comment.
+        me: The actor Omnissiah acts as on Linear.
+        me_url: That actor's profile URL, which a Linear mention of it links to.
+
+    Returns:
+        `mention` or `comment`, or None for a comment in one of Omnissiah's own agent
+        sessions or one Omnissiah wrote.
+    """
+    if me.actor_id in change.session_apps:
+        return None
+    comment = change.comment
+    mentions = {me.actor_id} if me_url and me_url in comment.body else set[str]()
+    return comment_reason(comment, mentions, me)
+
+
+def comment_summons(
+    change: LinearCommented,
+    me: Actor,
+    *,
+    me_url: str | None = None,
+    source: str = LINEAR_SOURCE,
+) -> Summons | None:
+    """Describe a comment that @mentions the app as a summons of the agent to its issue.
+
+    Args:
+        change: The comment.
+        me: The actor Omnissiah acts as on Linear.
+        me_url: That actor's profile URL, which a Linear mention of it links to.
+        source: The upstream stream name, as on `Event.source`.
+
+    Returns:
+        A `mention` summons keyed by the comment, or None for a comment that does not
+        mention the app or that one of the app's agent sessions already carries.
+    """
+    if _comment_reason(change, me, me_url) is not WakeReason.MENTION:
+        return None
+    comment = change.comment
+    return Summons(
+        kind=SummonsKind.MENTION,
+        issue=change.issue,
+        upstream_id=comment.comment_id,
+        occurred_at=comment.created_at.astimezone(UTC),
+        source=source,
+        actor=comment.author,
+    )
+
+
+def comment_events(  # noqa: PLR0913
     change: LinearCommented,
     scopes: Mapping[AgentId, Scope],
     me: Actor,
     *,
     me_url: str | None = None,
+    summoned: Collection[IssueKey] = (),
     source: str = LINEAR_SOURCE,
 ) -> list[Event]:
-    """Turn a new comment into one event per agent whose scope holds its open issue.
+    """Turn a new plain comment into the events it wakes.
 
     Args:
         change: The comment.
         scopes: Each agent's scope.
         me: The actor Omnissiah acts as on Linear.
         me_url: That actor's profile URL, which a Linear mention of it links to.
+        summoned: The issues the ad-hoc SME was summoned to.
         source: The upstream stream name, as on `Event.source`.
 
     Returns:
-        The events, empty for a comment in one of Omnissiah's own agent sessions, for
-        Omnissiah's own comment, or for an issue no scope holds.
+        One event per agent whose scope holds the open issue, or one for the ad-hoc SME
+        when no scope does and it was summoned to the issue. Empty for a mention, which
+        `comment_summons` describes, for a comment in one of Omnissiah's own agent
+        sessions, for Omnissiah's own comment, and for an issue nobody watches.
     """
-    if me.actor_id in change.session_apps:
+    reason = _comment_reason(change, me, me_url)
+    if reason is not WakeReason.COMMENT or not is_open(change.issue):
         return []
+    agents = holders(change.issue, scopes)
+    if not agents and change.issue.key in summoned:
+        agents = [ADHOC_AGENT_ID]
     comment = change.comment
-    mentions = {me.actor_id} if me_url and me_url in comment.body else set[str]()
-    reason = comment_reason(comment, mentions, me)
-    if reason is None:
-        return []
     return [
         Event(
             event_id=event_key(reason, source, comment.comment_id),
@@ -406,5 +489,5 @@ def comment_events(
             issue=change.issue.key,
             source=source,
         )
-        for agent_id in holders(change.issue, scopes)
+        for agent_id in agents
     ]
