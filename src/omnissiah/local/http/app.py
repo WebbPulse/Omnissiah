@@ -38,8 +38,9 @@ NOT_BUILT_PAGE: Final = """<!DOCTYPE html>
 <head><meta charset="utf-8"><title>Omnissiah</title></head>
 <body>
 <h1>Omnissiah</h1>
-<p>The UI was not built. Run <code>pnpm --dir frontend build</code> and restart
-<code>omnissiah ui</code>. The API under <code>/api</code> works without it.</p>
+<p>The UI was not built. From a source checkout, restart <code>uv run omnissiah ui</code>
+without <code>--no-build</code> and it builds the UI first. The API under <code>/api</code>
+works without it.</p>
 </body>
 </html>
 """
