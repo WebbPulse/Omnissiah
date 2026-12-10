@@ -10,11 +10,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
 import httpx
 
+from omnissiah.adapters.polling import PollTiming
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
 
 type QueryValue = str | int | bool | list[str]
 type Query = Mapping[str, QueryValue]
+
+DEFAULT_RATE_LIMIT_RETRIES: Final = 3
+MAX_BACKOFF_SECONDS: Final = 60.0
 
 
 class MissingCredentialError(StanduplessError):
@@ -73,17 +77,24 @@ class StanduplessRateLimitError(StanduplessAPIError):
 class StanduplessHttp:
     """Sends authenticated requests to one Standupless workspace's API.
 
+    A request the API answers 429 is sent again after the wait its `Retry-After` header
+    asks for, measured on the injected clock, up to a bound. A 429 means the API did not
+    act on the request, so resending a write cannot duplicate it.
+
     Attributes:
         workspace_path: The path of the workspace's API, under the base URL.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         api_url: str,
         workspace_id: str,
         credentials: CredentialProvider,
         *,
         timeout_seconds: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timing: PollTiming | None = None,
+        rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
     ) -> None:
         """Create a client for one workspace.
 
@@ -92,9 +103,16 @@ class StanduplessHttp:
             workspace_id: The workspace the API key belongs to.
             credentials: Resolves the Standupless API key before every request.
             timeout_seconds: The timeout applied to every request.
+            transport: The transport to send requests through, or None for the network.
+            timing: The clock and sleep a rate-limit retry uses, or None for the system's.
+            rate_limit_retries: How many times to resend a request the API answers 429.
         """
         self._credentials = credentials
-        self._client = httpx.AsyncClient(base_url=api_url, timeout=timeout_seconds)
+        self._client = httpx.AsyncClient(
+            base_url=api_url, timeout=timeout_seconds, transport=transport
+        )
+        self._timing = timing or PollTiming()
+        self._rate_limit_retries = rate_limit_retries
         self.workspace_path = f"/api/workspaces/{quote(workspace_id, safe='')}"
 
     async def aclose(self) -> None:
@@ -134,6 +152,62 @@ class StanduplessHttp:
         json: JsonObject | None = None,
     ) -> JsonObject:
         """Send an authenticated request and decode its JSON object body.
+
+        Args:
+            method: The HTTP method.
+            path: The path under the API's base URL.
+            missing: What to name in the `KeyError` when the API answers 404.
+            params: The query parameters, if any.
+            json: The JSON body, if any.
+
+        Returns:
+            The response's JSON object.
+
+        Raises:
+            KeyError: If the API answers 404.
+            MissingCredentialError: If the credential provider returns no key.
+            StanduplessRateLimitError: If the API still answers 429 after every retry.
+            StanduplessAPIError: If the API answers any other non-success status.
+        """
+        attempt = 0
+        while True:
+            try:
+                return await self._send(method, path, missing=missing, params=params, json=json)
+            except StanduplessRateLimitError as error:
+                if attempt >= self._rate_limit_retries:
+                    raise
+                await self._timing.sleep(self._retry_delay(error, attempt))
+                attempt += 1
+
+    def _retry_delay(self, error: StanduplessRateLimitError, attempt: int) -> float:
+        """Work out how long to wait before resending a rate-limited request.
+
+        Args:
+            error: The rate limit the API answered with.
+            attempt: How many retries have already been made.
+
+        Returns:
+            The seconds `Retry-After` asked for, else the time until the moment it named
+            on the injected clock, else an exponential backoff, capped at a minute.
+        """
+        if error.retry_after is not None:
+            seconds = error.retry_after.total_seconds()
+        elif error.retry_at is not None:
+            seconds = (error.retry_at - self._timing.clock()).total_seconds()
+        else:
+            seconds = float(2**attempt)
+        return min(max(seconds, 0.0), MAX_BACKOFF_SECONDS)
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        missing: str,
+        params: Query | None,
+        json: JsonObject | None,
+    ) -> JsonObject:
+        """Send one authenticated request and decode its JSON object body.
 
         Args:
             method: The HTTP method.

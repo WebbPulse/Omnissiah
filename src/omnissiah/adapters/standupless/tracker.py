@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
 
 from omnissiah.adapters.standupless._http import (
+    DEFAULT_RATE_LIMIT_RETRIES,
     QueryValue,
     StanduplessHttp,
 )
@@ -52,6 +53,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import TracebackType
 
+    import httpx
+
+    from omnissiah.adapters.polling import PollTiming
     from omnissiah.core.interfaces import CredentialProvider
     from omnissiah.core.models import (
         AgentActivity,
@@ -121,12 +125,23 @@ class StanduplessTracker:
     tracker, or use it as an async context manager, to release its connections.
     """
 
-    def __init__(self, config: StanduplessConfig, credentials: CredentialProvider) -> None:
+    def __init__(
+        self,
+        config: StanduplessConfig,
+        credentials: CredentialProvider,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timing: PollTiming | None = None,
+        rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
+    ) -> None:
         """Create a tracker for one workspace.
 
         Args:
             config: Where to reach Standupless.
             credentials: Resolves the Standupless API key before every request.
+            transport: The transport to send requests through, or None for the network.
+            timing: The clock and sleep a rate-limit retry uses, or None for the system's.
+            rate_limit_retries: How many times to resend a request the API answers 429.
         """
         self._config = config
         self._credentials = credentials
@@ -135,6 +150,9 @@ class StanduplessTracker:
             config.workspace_id,
             credentials,
             timeout_seconds=config.timeout_seconds,
+            transport=transport,
+            timing=timing,
+            rate_limit_retries=rate_limit_retries,
         )
         self._workspace_path = self._http.workspace_path
         self._me: Actor | None = None

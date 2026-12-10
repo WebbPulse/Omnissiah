@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 import respx
 
+from omnissiah.adapters.polling import PollTiming
 from omnissiah.adapters.standupless import (
     MissingCredentialError,
     StanduplessAPIError,
     StanduplessConfig,
     StanduplessProtocolError,
+    StanduplessRateLimitError,
     StanduplessTracker,
 )
 from omnissiah.core import (
@@ -900,3 +902,33 @@ async def test_upload_attachment_reports_a_refused_put(
         )
 
     assert not commit.called
+
+
+async def test_rate_limits_back_off_then_raise_once_retries_run_out(
+    api: respx.MockRouter,
+) -> None:
+    """Retry-After seconds are honored and capped, a bare 429 doubles, and the last 429 raises."""
+    sleeps: list[float] = []
+
+    async def record(seconds: float) -> None:
+        """Record a wait instead of sleeping."""
+        sleeps.append(seconds)
+
+    api.get(f"{BASE}/projects").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "7"}),
+            httpx.Response(429, headers={"Retry-After": "600"}),
+            httpx.Response(429),
+            httpx.Response(429, headers={"Retry-After": "3"}),
+        ]
+    )
+    config = StanduplessConfig(workspace_id=WS, api_url=API)
+    timing = PollTiming(sleep=record)
+    async with StanduplessTracker(
+        config, FixedCredentials(Secret(TOKEN)), timing=timing, rate_limit_retries=3
+    ) as subject:
+        with pytest.raises(StanduplessRateLimitError) as raised:
+            await subject.list_projects()
+
+    assert sleeps == [7.0, 60.0, 4.0]
+    assert raised.value.retry_after == timedelta(seconds=3)
