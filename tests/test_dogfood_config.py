@@ -40,8 +40,8 @@ def test_dogfood_config_loads_against_the_standupless_workspace() -> None:
     assert config.github is not None
 
 
-def test_dogfood_manifest_maps_omni_projects_at_observe() -> None:
-    """Every scope is a Standupless project ULID, starts at observe, and gates on CI."""
+def test_dogfood_manifest_maps_omni_projects_at_propose() -> None:
+    """Every scope is a Standupless project ULID, starts at propose, and gates on CI."""
     manifest = load_manifest(DOGFOOD / "manifest.yaml")
     assert len(manifest.scopes) >= 1
     ids = [scope.tracker.id for scope in manifest.scopes]
@@ -49,7 +49,7 @@ def test_dogfood_manifest_maps_omni_projects_at_observe() -> None:
     for scope in manifest.scopes:
         assert scope.tracker.kind is TrackerScopeKind.PROJECT
         assert ULID.match(scope.tracker.id), scope.id
-        assert scope.autonomy.value == "observe", scope.id
+        assert scope.autonomy.value == "propose", scope.id
         assert scope.checks == ("all-checks-passed",), scope.id
         assert {rule.repo for rule in scope.repos} == {REPO}, scope.id
 

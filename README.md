@@ -110,14 +110,14 @@ The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every too
 
 ### Dogfooding on the OMNI team
 
-`dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: one scope per OMNI project, each owning its slice of this repository, all starting at `observe`. To run it:
+`dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: one scope per OMNI project, each owning its slice of this repository, all at `propose`: agents may open any pull request, review and CI gates still apply, and no agent merges its own. Agents act only as their own identities, never a person's keys. To run it:
 
-1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above.
+1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above. The Standupless token must be an agent API key, whose `/users/me` reports `kind` `app`, not a person's key.
 2. Save the Omnissiah Agent GitHub App's private key from 1Password to `~/.config/omnissiah/github-app.pem`, readable only by you.
 3. `omnissiah config check -c dogfood/omni/config.toml` confirms the config and credentials.
 4. `omnissiah plan -c dogfood/omni/config.toml` reads the OMNI projects and shows the SME each scope attaches to, and confirms the App can reach the repository. It writes nothing and starts no turn.
 5. `omnissiah up -c dogfood/omni/config.toml` starts the SMEs.
-6. Promote a scope once its `observe` turns read well: `omnissiah autonomy <scope id> propose`.
+6. Drop a scope to `observe` with `omnissiah autonomy <scope id> observe` if its pull requests need reining in.
 
 The same steps run a Linear team: point a config's `[tracker]` at Linear and name Linear project IDs in its manifest.
 
