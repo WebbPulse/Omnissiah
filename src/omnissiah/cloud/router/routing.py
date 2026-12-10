@@ -49,6 +49,9 @@ touches no path any agent's globs own.
 - A comment that mentions an agent's handle on its provider wakes that agent with a
   `mention`, in scope or not. An agent the comment already reaches gets the `mention`
   in place of the `comment`, under the same key. Mentions inside code are not mentions.
+  Ingress carries a GitHub pull request comment, review comment or review as a pull
+  request change with the comment's body, so its mentions are read the same way while
+  its other agents are still found by the files it touches.
 - An issue change, or a comment on a tracker issue, needs the issue's team, project and
   labels to test against each agent's scope. Those come from a tracker read, so the
   change is parked until the router has tracker credentials.
@@ -78,6 +81,7 @@ _AGENT_FIELDS: Final = frozenset({"agent_id", "app_user_ids", "repos"})
 _OPTIONAL_TABLE_FIELDS: Final = frozenset({"repo_owners"})
 _OPTIONAL_AGENT_FIELDS: Final = frozenset({"handles", "paths"})
 _WHOLE_REPO: Final = "**"
+_MENTIONABLE: Final = frozenset({ChangeKind.COMMENT, ChangeKind.PULL_REQUEST})
 _BOT_SUFFIX: Final = "[bot]"
 _CODE: Final = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`", re.DOTALL)
 _AT_HANDLE: Final = re.compile(r"(?<![\w@/])@([A-Za-z0-9][A-Za-z0-9_-]*)(?:\[bot\])?")
@@ -331,14 +335,17 @@ def _pull_request_targets(
 def _mentioned(change: IngressChange, table: RoutingTable) -> frozenset[AgentId]:
     """Find the agents a comment mentions.
 
+    A tracker comment arrives as a comment change, and a GitHub pull request comment as
+    a pull request change carrying the comment's body.
+
     Args:
         change: The change.
         table: The org's routing table.
 
     Returns:
-        The agents, empty for anything but a comment.
+        The agents, empty for a change that carries no comment.
     """
-    if change.kind is not ChangeKind.COMMENT:
+    if change.kind not in _MENTIONABLE or not change.body:
         return frozenset()
     provider = change.origin.provider
     return table.by_handles(provider, mentions(provider, change.body))
