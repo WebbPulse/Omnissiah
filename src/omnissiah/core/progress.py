@@ -26,10 +26,12 @@ from omnissiah.core.models import (
     TrackerCapability,
     TurnOutcome,
 )
+from omnissiah.observability.redaction import redact_text
 
 if TYPE_CHECKING:
     from omnissiah.core.interfaces import Tracker
     from omnissiah.core.models import AgentId, IssueKey, TurnResult, Wake
+    from omnissiah.observability.redaction import Redactor
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,7 @@ ACKNOWLEDGEMENT: Final = "On it."
 DONE_RESPONSE: Final = "Done."
 STOPPED_RESPONSE: Final = "Stopped, as asked."
 CRASHED_ERROR: Final = "The turn ended unexpectedly. The operator log has the details."
+REFUSAL_REASON_LIMIT: Final = 200
 OUTCOME_ERRORS: Final[dict[TurnOutcome, str]] = {
     TurnOutcome.FAILED: "The turn failed. The operator log has the details.",
     TurnOutcome.CAPPED: "The turn stopped at its budget or turn limit.",
@@ -125,10 +128,13 @@ class SessionProgress:
     Attributes:
         tracker: The tracker the sessions live on.
         live: Which session each running turn reports into, shared with other reporters.
+        redactor: Secret values the process holds, masked from a logged refusal reason,
+            or None to mask only the token shapes.
     """
 
     tracker: Tracker
     live: LiveSessions = field(default_factory=LiveSessions)
+    redactor: Redactor | None = None
 
     async def open(self, wake: Wake) -> AgentSessionRef | None:
         """Find or open the session a turn reports into.
@@ -147,7 +153,7 @@ class SessionProgress:
             try:
                 session = await self.tracker.open_agent_session(issue)
             except Exception as error:  # noqa: BLE001
-                _log_refusal("open", issue, error)
+                _log_refusal("open", issue, error, self.redactor)
                 return None
         if session is not None:
             self.live.start(wake.agent_id, session)
@@ -190,22 +196,49 @@ class SessionProgress:
         try:
             await self.tracker.post_activity(session, activity)
         except Exception as error:  # noqa: BLE001
-            _log_refusal(activity.kind.value, session.issue, error)
+            _log_refusal(activity.kind.value, session.issue, error, self.redactor)
 
 
-def _log_refusal(step: str, issue: str, error: Exception) -> None:
-    """Log that the tracker refused a session step.
+def _log_refusal(step: str, issue: str, error: Exception, known: Redactor | None) -> None:
+    """Log that the tracker refused a session step, with the tracker's reason.
 
     Args:
         step: What was attempted, such as "open" or an activity kind.
         issue: The issue the session is for.
-        error: What the tracker raised. Only its type is logged, since its message may
-            quote tracker content.
+        error: What the tracker raised.
+        known: Secret values to mask from the reason, or None.
     """
+    reason = refusal_reason(error, known)
     logger.warning(
         "agent session %s on %s failed: %s",
         step,
         issue,
-        type(error).__name__,
-        extra={"agent_session_step": step, "issue": issue},
+        reason,
+        extra={
+            "agent_session_step": step,
+            "issue": issue,
+            "error_type": type(error).__name__,
+        },
     )
+
+
+def refusal_reason(error: Exception, known: Redactor | None = None) -> str:
+    """Describe a tracker's refusal safely enough to log.
+
+    Args:
+        error: What the tracker raised.
+        known: Secret values to mask, or None to mask only the token shapes.
+
+    Returns:
+        The error's type, followed by its message with secrets and token shapes masked
+        and cut to `REFUSAL_REASON_LIMIT` characters, or the type alone when the message
+        is empty.
+    """
+    name = type(error).__name__
+    message = " ".join(str(error).split())
+    if not message:
+        return name
+    message = redact_text(message, known)
+    if len(message) > REFUSAL_REASON_LIMIT:
+        message = message[: REFUSAL_REASON_LIMIT - 1] + "\u2026"
+    return f"{name}: {message}"

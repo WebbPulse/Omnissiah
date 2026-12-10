@@ -2103,7 +2103,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         budget=budget,
         on_budget_paused=notices,
         stop=stop,
-        progress=SessionProgress(tracker, live),
+        progress=SessionProgress(tracker, live, inputs.redactor),
         turn_scope=mirror.turn,
     )
 
