@@ -16,6 +16,7 @@
     "format:check": "prettier --check .",
     "type-check": "tsc -b --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "generate:api": "openapi-typescript src/api/openapi.json --output src/api/schema.ts"
   },
   "dependencies": {
@@ -26,6 +27,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.65.2",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.11",

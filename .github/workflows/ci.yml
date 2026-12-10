@@ -387,6 +387,9 @@ jobs:
       typecheck-command: pnpm run type-check
       test-command: pnpm run test
       build-command: pnpm run build
+      run-playwright: true
+      playwright-command: bash e2e/ci.sh
+      playwright-browsers: chromium
       audit-level: moderate
       codeartifact-domain: webbpulse
       codeartifact-repository: npm
