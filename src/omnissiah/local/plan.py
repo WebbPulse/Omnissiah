@@ -1,9 +1,10 @@
 """A read-only rehearsal of `omnissiah up`: which SMEs it would run, and whether it can.
 
 `plan` reads the tracker's projects and initiatives, resolves every manifest scope to the
-SME `up` would attach it to, and mints a metadata-only GitHub App token for every
-repository the manifest names. It writes nothing to the tracker, starts no turn and opens
-no local store, so it is safe to run against a production tracker before the first `up`.
+SME `up` would attach it to, says whether each scope is opted in, and mints a
+metadata-only GitHub App token for every repository an opted-in scope names. It writes
+nothing to the tracker, starts no turn and opens no local store, so it is safe to run
+against a production tracker before the first `up`.
 It works the same for every tracker, since it reads only through the `Tracker` protocol.
 """
 
@@ -19,7 +20,7 @@ from omnissiah.adapters.github import AppNotInstalledError, GitHubApiError, Repo
 from omnissiah.adapters.linear.client import LinearError
 from omnissiah.adapters.standupless import StanduplessError
 from omnissiah.core.manifest import DEFAULT_ADHOC_AUTONOMY, Autonomy, Model, load_manifest
-from omnissiah.core.registry import ADHOC_AGENT_ID, PauseOrigin, plan_sync
+from omnissiah.core.registry import ADHOC_AGENT_ID, PauseOrigin, plan_sync, sme_id
 from omnissiah.local.app import (
     UpError,
     claude_credentials,
@@ -74,8 +75,11 @@ class ScopePlan:
         scope_id: The manifest scope's id.
         tracker: The tracker project or initiative the scope names.
         autonomy: The autonomy the manifest gives the scope.
-        agent_id: The SME the scope attaches to, or None if the tracker scope is not open.
+        agent_id: The SME of the tracker scope it names, or None if that is not open. An
+            opted-in scope attaches to it; an opted-out one does not, so `up` keeps it
+            paused unless another opted-in scope reports to it.
         name: The tracker scope's display name, or an empty string if it is not open.
+        enabled: Whether the scope is opted in.
     """
 
     scope_id: str
@@ -83,6 +87,7 @@ class ScopePlan:
     autonomy: Autonomy
     agent_id: AgentId | None
     name: str
+    enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,8 +126,8 @@ class UpPlan:
         scopes: Every manifest scope, in manifest order.
         unlisted: How many open tracker scopes the manifest does not name. `up` creates
             an SME for each and keeps it paused.
-        repos: Every repository the manifest names, sorted, or empty when no GitHub App
-            is configured.
+        repos: Every repository an opted-in scope names, sorted, or empty when no GitHub
+            App is configured.
         adhoc: The ad-hoc SME `up` runs for summonses outside every enabled scope.
     """
 
@@ -133,17 +138,17 @@ class UpPlan:
 
     @property
     def problems(self) -> list[str]:
-        """List what would keep `up` from running every manifest scope.
+        """List what would keep `up` from running every opted-in manifest scope.
 
         Returns:
-            One line per manifest scope the tracker does not hold open, and per repository
-            the App cannot reach. Empty when `up` can run every scope.
+            One line per opted-in manifest scope the tracker does not hold open, and per
+            repository the App cannot reach. Empty when `up` can run every such scope.
         """
         orphans = [
             f"scope {scope.scope_id}: {scope.tracker.kind} {scope.tracker.id} is not an open "
             "tracker scope"
             for scope in self.scopes
-            if scope.agent_id is None
+            if scope.enabled and scope.agent_id is None
         ]
         repos = [f"repo {repo.repo}: {repo.problem}" for repo in self.repos if repo.problem]
         return orphans + repos
@@ -172,21 +177,24 @@ async def resolve_scopes(manifest: Manifest, tracker: Tracker) -> UpPlan:
         The plan, without repository checks.
     """
     sync = plan_sync(await tracker.list_projects(), await tracker.list_initiatives(), manifest, ())
-    attached = {scope_id: sme for sme in sync.smes for scope_id in sme.scope_ids}
-    scopes = tuple(
-        ScopePlan(
-            scope_id=scope.id,
-            tracker=scope.tracker,
-            autonomy=scope.autonomy,
-            agent_id=attached[scope.id].agent_id if scope.id in attached else None,
-            name=attached[scope.id].name if scope.id in attached else "",
+    live = {sme.agent_id: sme for sme in sync.smes}
+    scopes: list[ScopePlan] = []
+    for scope in manifest.scopes:
+        sme = live.get(sme_id(scope.tracker))
+        scopes.append(
+            ScopePlan(
+                scope_id=scope.id,
+                tracker=scope.tracker,
+                autonomy=scope.autonomy,
+                agent_id=None if sme is None else sme.agent_id,
+                name="" if sme is None else sme.name,
+                enabled=scope.enabled,
+            )
         )
-        for scope in manifest.scopes
-    )
     unlisted = sum(1 for sme in sync.smes if sme.paused_by is PauseOrigin.MANIFEST)
     adhoc = sync.sme(ADHOC_AGENT_ID)
     return UpPlan(
-        scopes=scopes,
+        scopes=tuple(scopes),
         unlisted=unlisted,
         adhoc=AdhocPlan(agent_id=adhoc.agent_id, autonomy=adhoc.autonomy, model=adhoc.model),
     )
@@ -253,6 +261,6 @@ async def run_plan(
             return plan
         http = await stack.enter_async_context(httpx.AsyncClient())
         repos = await check_repos(
-            manifest_repos(manifest), github_app(config.github, http, redactor)
+            manifest_repos(manifest.opted_in()), github_app(config.github, http, redactor)
         )
     return UpPlan(scopes=plan.scopes, unlisted=plan.unlisted, repos=repos, adhoc=plan.adhoc)

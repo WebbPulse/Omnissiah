@@ -7,7 +7,8 @@ SME toolset, the configured pollers and a periodic registry sync until it is sig
 Only a summons wakes an SME for an issue: an issue entering a scope wakes nothing, so the
 pollers' `issue_entered_scope` events are dropped before they reach the queue. A summons
 goes to the scope SME that owns its issue, or to the ad-hoc SME when no enabled scope
-does, through `summons_router`.
+does, through `summons_router`. Only the manifest's opted-in scopes are wired; an
+opted-out scope runs as if it were not listed.
 
 Everything lives in the data directory:
 
@@ -1755,6 +1756,10 @@ class UpInputs:
 async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
+    Everything is wired from the manifest's opted-in scopes only, so an opted-out scope
+    gets no SME, owns no code, has its repositories polled only if another scope names
+    them, and a summons on its issues goes to the ad-hoc SME.
+
     Args:
         inputs: The configuration and collaborators.
         stack: Closes everything opened when local mode exits.
@@ -1762,6 +1767,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     Returns:
         The supervisor, ready to serve.
     """
+    inputs = replace(inputs, manifest=inputs.manifest.opted_in())
     config = inputs.config
     manifest = inputs.manifest
     store = SqliteRegistryStore(config.data_dir)

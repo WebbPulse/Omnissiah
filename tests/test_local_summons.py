@@ -1,5 +1,6 @@
 """Tests for local mode's summons wiring: routing, the ledger, and no wake on scope entry."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,15 @@ import pytest
 
 from omnissiah.adapters.polling import lock_queue_sink
 from omnissiah.core.events import event_key
-from omnissiah.core.manifest import Autonomy, Manifest, Model, TrackerScope, TrackerScopeKind
+from omnissiah.core.manifest import (
+    Autonomy,
+    Manifest,
+    Model,
+    RepoRule,
+    Scope,
+    TrackerScope,
+    TrackerScopeKind,
+)
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -29,6 +38,7 @@ from omnissiah.core.registry import (
     SmeStatus,
     TrackerProject,
     plan_sync,
+    sync_registry,
 )
 from omnissiah.core.summons import Summons, SummonsKind
 from omnissiah.local.app import SmeTools, summons_only_sink, summons_owners, summons_router
@@ -245,3 +255,24 @@ async def test_routed_summons_lets_the_adhoc_sme_act_on_that_issue_only(tmp_path
     assert [comment.body for comment in tracker.comments[IssueKey("CAR-4")]] == ["on it"]
     other = await _call(tools, ADHOC_AGENT_ID, "comment_on_issue", issue="CAR-5", body="hi")
     assert "CAR-5 is outside this SME's tracker scope" in other
+
+
+async def test_summons_in_an_opted_out_scope_goes_to_the_adhoc_sme() -> None:
+    """Opting a scope out sends the next summons on its issues to the ad-hoc SME."""
+    scope = Scope(
+        id="omnissiah",
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "OMNI"),
+        repos=(RepoRule("WebbPulse/Omnissiah", ("**",)),),
+        checks=(),
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+    )
+    tracker = InMemoryTracker(BOT)
+    tracker.add_project(TrackerProject("OMNI", "Omnissiah"))
+    store = InMemoryRegistryStore()
+    route = summons_router(store, InMemorySummonsLedger())
+    await sync_registry(tracker, store, Manifest(version=1, scopes=(scope,)))
+    assert (await route(_summons("OMNI-1", "OMNI"))).agent_id == OMNI
+    opted_out = Manifest(version=1, scopes=(replace(scope, enabled=False),))
+    await sync_registry(tracker, store, opted_out)
+    assert (await route(_summons("OMNI-2", "OMNI"))).agent_id == ADHOC_AGENT_ID

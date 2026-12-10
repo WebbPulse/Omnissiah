@@ -1,5 +1,6 @@
 """Tests for the SME registry: deriving, syncing and updating SMEs."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -627,3 +628,59 @@ def test_adhoc_sme_is_never_retired_and_keeps_an_operator_pause() -> None:
 def test_adhoc_sme_kind_round_trips_through_its_agent_id() -> None:
     """The ad-hoc agent ID names the ad-hoc tracker kind, as every other SME's does."""
     assert sme_tracker(ADHOC_AGENT_ID) == TrackerScope(TrackerScopeKind.ADHOC, "summons")
+
+
+def test_opted_out_scope_attaches_to_nothing_and_is_not_orphaned() -> None:
+    """An opted-out scope leaves its tracker scope's SME paused by the manifest."""
+    web = TrackerScope(TrackerScopeKind.PROJECT, "WEB")
+    missing = TrackerScope(TrackerScopeKind.PROJECT, "NOPE")
+    manifest = Manifest(
+        version=1,
+        scopes=(
+            replace(_scope("web", web), enabled=False),
+            replace(_scope("nope", missing), enabled=False),
+        ),
+    )
+    result = plan_sync([_project("WEB")], [], manifest, [])
+    sme = result.sme(WEB)
+    assert (sme.status, sme.paused_by, sme.scope_ids) == (
+        SmeStatus.PAUSED,
+        PauseOrigin.MANIFEST,
+        (),
+    )
+    assert result.orphaned_scopes == ()
+
+
+def test_opted_out_scope_leaves_its_opted_in_siblings_attached() -> None:
+    """Only the opted-in scopes of a tracker scope attach, and set its autonomy."""
+    web = TrackerScope(TrackerScopeKind.PROJECT, "WEB")
+    manifest = Manifest(
+        version=1,
+        scopes=(
+            _scope("web", web, Autonomy.ACT),
+            replace(_scope("web-docs", web, Autonomy.OBSERVE), enabled=False),
+        ),
+    )
+    sme = plan_sync([_project("WEB")], [], manifest, []).sme(WEB)
+    assert (sme.status, sme.scope_ids, sme.autonomy) == (
+        SmeStatus.DORMANT,
+        ("web",),
+        Autonomy.ACT,
+    )
+
+
+def test_opting_a_scope_out_and_back_in_pauses_and_resumes_its_sme() -> None:
+    """A dormant SME is paused by the manifest when opted out and resumed when opted in."""
+    listed = _listing("WEB")
+    first = plan_sync([_project("WEB")], [], listed, [])
+    opted_out = Manifest(version=1, scopes=(replace(listed.scopes[0], enabled=False),))
+    second = plan_sync([_project("WEB")], [], opted_out, first.smes)
+    paused = second.sme(WEB)
+    assert (paused.status, paused.paused_by) == (SmeStatus.PAUSED, PauseOrigin.MANIFEST)
+    third = plan_sync([_project("WEB")], [], listed, second.smes)
+    resumed = third.sme(WEB)
+    assert (resumed.status, resumed.paused_by, resumed.scope_ids) == (
+        SmeStatus.DORMANT,
+        None,
+        ("web",),
+    )
