@@ -32,9 +32,9 @@ from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
 from omnissiah.core.turn import TurnProfile
 from omnissiah.runtime.agent_sdk import default_client
 from tests.dynamodb_fakes import FakeDynamoDB
-from tests.fakes import InMemoryRegistryStore, ManualClock
+from tests.fakes import InMemoryKillSwitch, InMemoryRegistryStore, ManualClock
 from tests.s3_fakes import FakeS3
-from tests.turn_task.support import BUILDER, NOW, ORG, FakeQueue
+from tests.turn_task.support import BUILDER, NOW, ORG, FakeQueue, event
 
 pytestmark = [pytest.mark.anyio, pytest.mark.unit]
 
@@ -153,11 +153,12 @@ async def test_bedrock_credentials_resolve_to_the_task_role() -> None:
     assert await credentials.resolve() is None
 
 
-def built(queue: FakeQueue) -> TurnTask:
+def built(queue: FakeQueue, kill_switch: InMemoryKillSwitch | None = None) -> TurnTask:
     """Wire a task over fakes.
 
     Args:
         queue: The agent's queue.
+        kill_switch: The kill switch, or None for a released one.
 
     Returns:
         The task.
@@ -178,6 +179,7 @@ def built(queue: FakeQueue) -> TurnTask:
         sqs=queue,
         dynamodb=FakeDynamoDB(),
         registry=registry,
+        kill_switch=kill_switch or InMemoryKillSwitch(),
         manifest=parse_manifest(MANIFEST),
         clock=ManualClock(NOW),
         holder="task-a",
@@ -189,6 +191,17 @@ async def test_build_wires_the_agents_task() -> None:
     task = built(FakeQueue(name=queue_name("omnissiah", ORG, BUILDER)))
 
     assert (task.agent_id, task.holder) == (AgentId(BUILDER), "task-a")
+
+
+async def test_the_wired_task_honors_the_kill_switch() -> None:
+    """The task the entrypoint wires reads the kill switch before taking a turn."""
+    queue = FakeQueue(name=queue_name("omnissiah", ORG, BUILDER))
+    queue.put(event("e1"))
+    kill_switch = InMemoryKillSwitch()
+    await kill_switch.engage_kill_switch("stop", NOW)
+
+    assert await built(queue, kill_switch).run() is TaskOutcome.KILLED
+    assert queue.deleted == []
 
 
 async def test_run_reports_an_unavailable_sandbox_and_still_runs(
@@ -257,6 +270,8 @@ def test_the_model_client_factory_is_the_agent_sdks() -> None:
         (TaskOutcome.ANSWERED, 0),
         (TaskOutcome.BUSY, 0),
         (TaskOutcome.IDLE, 0),
+        (TaskOutcome.KILLED, 0),
+        (TaskOutcome.UNAVAILABLE, 0),
         (TaskOutcome.FAILED, 1),
     ],
 )

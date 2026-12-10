@@ -243,7 +243,7 @@ data "aws_iam_policy_document" "router" {
   }
 
   statement {
-    sid       = "KillSwitch"
+    sid       = "RegistryGates"
     actions   = ["dynamodb:GetItem"]
     resources = [aws_dynamodb_table.durable["registry"].arn]
   }

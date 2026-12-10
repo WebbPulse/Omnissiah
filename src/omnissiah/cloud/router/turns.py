@@ -21,6 +21,7 @@ from omnissiah.core.traffic import (
     note_wake,
     rate_limited_until,
 )
+from omnissiah.core.turn import UNAVAILABLE_STATUSES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,7 +29,10 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import Budget, KillSwitch
     from omnissiah.core.models import AgentId
+    from omnissiah.core.registry import Sme
     from omnissiah.core.traffic import TrafficState, TrafficStore
+
+UNREGISTERED = "unregistered"
 
 
 class WakeOutcome(StrEnum):
@@ -38,6 +42,7 @@ class WakeOutcome(StrEnum):
     RUNNING = "running"
     HELD = "held"
     KILLED = "killed"
+    UNAVAILABLE = "unavailable"
     OVER_BUDGET = "over_budget"
     IDLE = "idle"
     NOT_DEPLOYED = "not_deployed"
@@ -82,6 +87,42 @@ class TurnStarter(Protocol):
             What the request did.
         """
         ...
+
+
+class SmeLookup(Protocol):
+    """Reads one SME from the registry, to see whether it may take a turn."""
+
+    async def get(self, agent_id: AgentId) -> Sme:
+        """Fetch one SME.
+
+        Args:
+            agent_id: The SME's agent ID.
+
+        Returns:
+            The SME.
+
+        Raises:
+            KeyError: If the registry has no such SME.
+        """
+        ...
+
+
+async def unavailable(smes: SmeLookup, agent_id: AgentId) -> str | None:
+    """Tell why an SME may not take a turn, if it may not.
+
+    Args:
+        smes: The SME registry.
+        agent_id: The SME's agent ID.
+
+    Returns:
+        The SME's status if it is paused or retired, `UNREGISTERED` if the registry has
+        no such SME, or None if it may take a turn.
+    """
+    try:
+        sme = await smes.get(agent_id)
+    except KeyError:
+        return UNREGISTERED
+    return sme.status.value if sme.status in UNAVAILABLE_STATUSES else None
 
 
 class WakeScheduler(Protocol):
@@ -162,10 +203,11 @@ class UndeployedRuntime:
 
 @dataclass(frozen=True, slots=True)
 class TurnGate:
-    """Starts an agent's turn once the kill switch, lease, budget and shaping allow it.
+    """Starts an agent's turn once the kill switch, SME, lease, budget and shaping allow it.
 
     Attributes:
         kill_switch: The global kill switch.
+        smes: The SME registry, whose paused, retired and unregistered SMEs take no turns.
         leases: The agents' turn leases.
         budget: The global daily budget.
         traffic: Each agent's shaping state.
@@ -176,6 +218,7 @@ class TurnGate:
     """
 
     kill_switch: KillSwitch
+    smes: SmeLookup
     leases: LeaseProbe
     budget: Budget
     traffic: TrafficStore
@@ -187,7 +230,8 @@ class TurnGate:
     async def wake(self, org_id: str, agent_id: AgentId) -> WakeResult:
         """Wake an agent whose queue just got events.
 
-        An engaged kill switch, a running turn or a spent budget leave the events queued.
+        An engaged kill switch, an SME that is paused, retired or unregistered, a running
+        turn or a spent budget leave the events queued.
         Otherwise the event joins the agent's burst, and the turn starts now only if
         traffic shaping does not hold it; a held burst gets a due wake.
 
@@ -247,6 +291,8 @@ class TurnGate:
         """
         if await self.kill_switch.kill_switch() is not None:
             return WakeResult(WakeOutcome.KILLED)
+        if await unavailable(self.smes, agent_id) is not None:
+            return WakeResult(WakeOutcome.UNAVAILABLE)
         if await self.leases.held(agent_id):
             return WakeResult(WakeOutcome.RUNNING)
         if await self.budget.remaining_micro_usd() <= 0:

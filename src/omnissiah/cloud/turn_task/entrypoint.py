@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from omnissiah.cloud.router.aws import S3Client as ConfigClient
     from omnissiah.cloud.session_store import S3Client, SessionTableClient
     from omnissiah.cloud.turn_task.inbox import InboxClient
-    from omnissiah.core.interfaces import RegistryStore
+    from omnissiah.core.interfaces import KillSwitch, RegistryStore
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Lease, Secret, TurnResult, Wake
     from omnissiah.core.turn import ProfileResolver, TurnProfile
@@ -248,6 +248,7 @@ def build(  # noqa: PLR0913
     sqs: InboxClient,
     dynamodb: SessionTableClient,
     registry: RegistryStore,
+    kill_switch: KillSwitch,
     manifest: Manifest,
     tools: ToolsetFactory | None = None,
     client_factory: ClientFactory = default_client,
@@ -262,7 +263,8 @@ def build(  # noqa: PLR0913
         sqs: An SQS client for the agent's queue.
         dynamodb: A DynamoDB client for the lease table, which also holds the session
             manifests.
-        registry: The SME registry.
+        registry: The SME registry, read before each turn for the SME's status.
+        kill_switch: The global kill switch, read before each turn.
         manifest: The scope manifest.
         tools: Builds each turn's toolset, or None to run turns without tools.
         client_factory: Creates Agent SDK clients. Unless `settings.model_invocation` is
@@ -327,6 +329,8 @@ def build(  # noqa: PLR0913
         ),
         inbox=inbox,
         turn=turn,
+        kill_switch=kill_switch,
+        smes=registry,
     )
 
 
@@ -381,12 +385,14 @@ def main() -> int:
     settings = TurnTaskSettings.from_environ(environ)
     s3 = boto3.client("s3")
     dynamodb = boto3.client("dynamodb")
+    registry = DynamoRegistry(dynamodb, settings.registry_table, org_id=settings.org_id)
     task = build(
         settings,
         s3=s3,
         sqs=boto3.client("sqs"),
         dynamodb=dynamodb,
-        registry=DynamoRegistry(dynamodb, settings.registry_table, org_id=settings.org_id),
+        registry=registry,
+        kill_switch=registry,
         manifest=org_manifest(s3, settings.config_bucket, settings.org_id),
         client_factory=model_client_factory(),
     )

@@ -11,6 +11,7 @@ from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, Origin
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.issues import IssueLookupError, TrackerUnavailableError
 from omnissiah.cloud.router.routing import AgentRoute, RoutingTable
+from omnissiah.core.manifest import Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import (
     Actor,
     AgentId,
@@ -21,6 +22,7 @@ from omnissiah.core.models import (
     StatusCategory,
     WakeReason,
 )
+from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
 from tests.ingress.support import AwsError
 
 if TYPE_CHECKING:
@@ -34,6 +36,29 @@ BUILDER: Final = AgentId("sme-builder")
 REVIEWER: Final = AgentId("sme-reviewer")
 OMNISSIAH: Final = Actor(actor_id="omni-bot", name="omnissiah")
 HUMAN: Final = Actor(actor_id="user-1", name="ada")
+
+
+def registered(agent_id: AgentId, status: SmeStatus = SmeStatus.DORMANT) -> Sme:
+    """Describe an SME as the registry holds it.
+
+    Args:
+        agent_id: The SME's agent ID.
+        status: Its status.
+
+    Returns:
+        The SME.
+    """
+    return Sme(
+        agent_id=agent_id,
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "OMNI"),
+        name="Builder",
+        status=status,
+        autonomy=DEFAULT_AUTONOMY,
+        model=Model.OPUS,
+        scope_ids=("builder",),
+    )
+
+
 TABLE: Final = RoutingTable(
     agents=(
         AgentRoute(

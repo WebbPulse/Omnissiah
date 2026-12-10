@@ -174,8 +174,10 @@ def turn_starter(
         Returns:
             The gate.
         """
+        registry = DynamoRegistry(dynamodb, registry_table, org_id=org_id)
         return TurnGate(
-            kill_switch=DynamoRegistry(dynamodb, registry_table, org_id=org_id),
+            kill_switch=registry,
+            smes=registry,
             leases=DynamoLeases(client=dynamodb, table=lock_table, org_id=org_id, clock=now),
             budget=budget,
             traffic=DynamoTrafficStore(dynamodb, lock_table, org_id, now),
