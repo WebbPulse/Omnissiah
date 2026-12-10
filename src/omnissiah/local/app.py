@@ -1993,9 +1993,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     ]
     shaped = ShapedLockQueue(queue, shaper)
 
-    def budgets(
-        config: LocalConfig, manifest: Manifest
-    ) -> tuple[Budget | None, BudgetPausedHook | None]:
+    def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
         """Open the daily budgets a config and manifest set, warning of uncovered scopes.
 
         Args:
@@ -2003,16 +2001,14 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             manifest: The manifest, whose opted-in scopes' budgets apply.
 
         Returns:
-            The budgets, or None when nothing is capped, and the hook that comments on
-            the issues they pause.
+            The budgets, which record spend even when nothing is capped, and the hook that
+            comments on the issues they pause.
         """
         for problem in scope_budget_warnings(config, manifest):
             logger.warning("manifest: %s", problem)
         budget = open_budget(
             config, manifest, clock=system_clock, on_alarm=audited_alarms(audit, system_clock)
         )
-        if budget is None:
-            return None, None
         stack.callback(budget.close)
         return budget, BudgetNotices(budget, tracker).paused
 

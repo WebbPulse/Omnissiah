@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
+from contextlib import closing
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -354,3 +356,75 @@ async def test_each_issue_is_claimed_for_a_notice_once_a_day(tmp_path: Path) -> 
     assert not await reopened.claim_notice("OMNI-1")
     clock.advance(timedelta(days=1))
     assert await reopened.claim_notice("OMNI-1")
+
+
+async def test_a_scope_without_a_budget_records_its_spend_and_is_never_refused(
+    tmp_path: Path,
+) -> None:
+    """An unbudgeted scope reports what it spent and held, and only the ceiling limits it."""
+    budget = scoped_store(tmp_path, ManualClock())
+    settled = await budget.reserve(ALPHA, 400, ("c",))
+    assert isinstance(settled, Reservation)
+    await budget.settle(settled, 350)
+    assert isinstance(await budget.reserve(ALPHA, 600, ("c",)), Reservation)
+    assert await budget.spent_micro_usd("c") == 350
+    assert await budget.committed_micro_usd("c") == 950
+    refusal = await budget.reserve(ALPHA, 100, ("c",))
+    assert refusal == BudgetRefusal(scope_id=None, resets_at=EPOCH + timedelta(days=1))
+
+
+async def test_a_budget_set_partway_through_a_day_counts_that_days_spend(
+    tmp_path: Path,
+) -> None:
+    """Spend before a scope had a budget counts against the budget set later that day."""
+    clock = ManualClock()
+    unbudgeted = SqliteBudget(tmp_path, None, clock=clock)
+    reservation = await unbudgeted.reserve(ALPHA, 250, ("a",))
+    assert isinstance(reservation, Reservation)
+    await unbudgeted.settle(reservation, 250)
+    unbudgeted.close()
+    clock.advance(timedelta(hours=1))
+    budgeted = scoped_store(tmp_path, clock, cap=None)
+    assert await budgeted.spent_micro_usd("a") == 250
+    assert isinstance(await budgeted.reserve(ALPHA, 100, ("a",)), BudgetRefusal)
+    assert isinstance(await budgeted.reserve(ALPHA, 50, ("a",)), Reservation)
+
+
+def _rows_by_day(path: Path) -> list[tuple[str, int]]:
+    """Count the ledger's reservation rows on each budget day.
+
+    Args:
+        path: The budget database.
+
+    Returns:
+        Each day that has rows and how many, oldest first.
+    """
+    with closing(sqlite3.connect(path)) as connection:
+        return cast(
+            "list[tuple[str, int]]",
+            connection.execute(
+                "SELECT day, COUNT(*) FROM scope_reservations GROUP BY day ORDER BY day"
+            ).fetchall(),
+        )
+
+
+async def test_rows_older_than_the_retention_window_are_deleted(tmp_path: Path) -> None:
+    """A new day's first reservation drops days past the window and keeps the rest."""
+    clock = ManualClock()
+    budget = scoped_store(tmp_path, clock, cap=None)
+    for _ in range(2):
+        assert isinstance(await budget.reserve(ALPHA, 1, ("a", "c")), Reservation)
+        clock.advance(timedelta(days=1))
+    clock.advance(timedelta(days=budget_store.RETENTION_DAYS - 2))
+    assert isinstance(await budget.reserve(ALPHA, 1, ("c",)), Reservation)
+    assert _rows_by_day(budget.path) == [
+        ((EPOCH + timedelta(days=1)).date().isoformat(), 2),
+        ((EPOCH + timedelta(days=budget_store.RETENTION_DAYS)).date().isoformat(), 1),
+    ]
+    budget.close()
+    clock.advance(timedelta(days=budget_store.RETENTION_DAYS))
+    reopened = scoped_store(tmp_path, clock, cap=None)
+    try:
+        assert _rows_by_day(reopened.path) == []
+    finally:
+        reopened.close()

@@ -139,6 +139,34 @@ def test_budgets_report_todays_spend_at_cap_and_warnings(tmp_path: Path) -> None
     assert body["warnings"] == [warning]
 
 
+def test_a_scope_without_a_budget_shows_its_spend(tmp_path: Path) -> None:
+    """A scope with no budget reports today's spend and holds but no remaining or cap."""
+    client = _client(tmp_path)
+    ledger = SqliteBudget(tmp_path / "data", None, clock=ManualClock(NOW))
+
+    async def spend() -> None:
+        """Settle $1.25 and hold $0.50 against the unbudgeted site scope."""
+        settled = await ledger.reserve(CORE, usd_to_micro(2), ("site",))
+        assert isinstance(settled, Reservation)
+        await ledger.settle(settled, usd_to_micro(1.25))
+        assert isinstance(await ledger.reserve(CORE, usd_to_micro(0.5), ("site",)), Reservation)
+
+    try:
+        asyncio.run(spend())
+    finally:
+        ledger.close()
+    site = client.get("/api/budgets").json()["scopes"][1]
+    assert site == {
+        "scope_id": "site",
+        "enabled": True,
+        "daily_budget_usd": None,
+        "spent_usd": 1.25,
+        "committed_usd": 1.75,
+        "remaining_usd": None,
+        "at_cap": False,
+    }
+
+
 def test_a_scope_budget_is_set_and_cleared_through_the_manifest(tmp_path: Path) -> None:
     """Setting writes the manifest, repeating changes nothing, and null turns it off."""
     client = _client(tmp_path)

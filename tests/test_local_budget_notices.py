@@ -16,6 +16,7 @@ from omnissiah.core import (
     Event,
     Issue,
     IssueKey,
+    Reservation,
     Status,
     StatusCategory,
     Wake,
@@ -208,17 +209,29 @@ def test_scope_caps_cover_only_opted_in_budgeted_scopes() -> None:
     assert scope_caps(parse_manifest(MANIFEST)) == {"web": 2_500_000}
 
 
-def test_open_budget_needs_a_ceiling_or_a_scope_budget(tmp_path: Path) -> None:
-    """With neither there is no budget; a scope budget alone opens one without a ceiling."""
+async def test_open_budget_records_spend_even_when_nothing_is_capped(tmp_path: Path) -> None:
+    """With no ceiling and no scope budget the ledger still opens and records each scope."""
     path = tmp_path / "config.toml"
     path.write_text(CONFIG)
-    (tmp_path / "manifest.yaml").write_text(MANIFEST.replace("    daily_budget_usd: 2.5\n", ""))
     config = load_config(path, {})
-    unbudgeted = parse_manifest((tmp_path / "manifest.yaml").read_text())
-    assert open_budget(config, unbudgeted, clock=ManualClock()) is None
-    budget = open_budget(config, parse_manifest(MANIFEST), clock=ManualClock())
-    assert budget is not None
+    unbudgeted = parse_manifest(MANIFEST.replace("    daily_budget_usd: 2.5\n", ""))
+    budget = open_budget(config, unbudgeted, clock=ManualClock())
     try:
-        assert budget.scope_caps == {"web": 2_500_000}
+        assert (budget.cap_micro_usd, budget.scope_caps) == (None, {})
+        reservation = await budget.reserve(ALPHA, 10**9, ("web",))
+        assert isinstance(reservation, Reservation)
+        await budget.settle(reservation, 1_250_000)
+        assert await budget.spent_micro_usd("web") == 1_250_000
+    finally:
+        budget.close()
+
+
+def test_open_budget_applies_each_scope_budget_without_a_ceiling(tmp_path: Path) -> None:
+    """A scope budget alone opens a ledger with that cap and no ceiling."""
+    path = tmp_path / "config.toml"
+    path.write_text(CONFIG)
+    budget = open_budget(load_config(path, {}), parse_manifest(MANIFEST), clock=ManualClock())
+    try:
+        assert (budget.cap_micro_usd, budget.scope_caps) == (None, {"web": 2_500_000})
     finally:
         budget.close()

@@ -686,7 +686,13 @@ class LocalConfigService:
         ceiling_micro = (
             None if config.daily_budget_usd is None else usd_to_micro(config.daily_budget_usd)
         )
-        usage = await _budget_usage(config.data_dir, ceiling_micro, caps, self._clock)
+        usage = await _budget_usage(
+            config.data_dir,
+            ceiling_micro,
+            caps,
+            tuple(scope.id for scope in manifest.scopes),
+            self._clock,
+        )
         scopes = tuple(
             ScopeBudget(
                 scope_id=scope.id,
@@ -813,6 +819,7 @@ async def _budget_usage(
     data_dir: Path,
     ceiling: int | None,
     caps: Mapping[str, int],
+    scope_ids: Sequence[str],
     clock: Callable[[], datetime],
 ) -> _Usage:
     """Read today's use of every daily budget from the ledger, if there is one.
@@ -821,17 +828,18 @@ async def _budget_usage(
         data_dir: The data directory.
         ceiling: The global ceiling, in millionths of a US dollar, or None.
         caps: Each budgeted scope's budget, in millionths of a US dollar, by scope id.
+        scope_ids: Every manifest scope, budgeted or not.
         clock: Returns the current time, which decides the budget day.
 
     Returns:
-        The use of the ceiling and of each budgeted scope; empty if `omnissiah up` has not
-        written a ledger yet.
+        The use of the ceiling and of each scope; empty if `omnissiah up` has not written a
+        ledger yet.
     """
     if not (data_dir / BUDGET_DATABASE).exists():
         return _Usage(spent={}, committed={})
     store = SqliteBudget(data_dir, ceiling, clock=clock, scope_caps=caps)
     try:
-        keys: list[str | None] = [None, *caps]
+        keys: list[str | None] = [None, *scope_ids]
         spent = {key: await store.spent_micro_usd(key) for key in keys}
         committed = {key: await store.committed_micro_usd(key) for key in keys}
     finally:

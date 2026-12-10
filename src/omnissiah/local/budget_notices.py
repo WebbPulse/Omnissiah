@@ -1,7 +1,9 @@
 """Local-mode wiring for the daily budgets: opening the ledger, pause comments and alarms.
 
 `open_budget` opens the `SqliteBudget` for a config and its manifest: the global ceiling
-from the config's `daily_budget_usd`, and each opted-in scope's own `daily_budget_usd`.
+from the config's `daily_budget_usd`, and each opted-in scope's own `daily_budget_usd`. It
+opens the ledger even when nothing is capped, so every turn's spend is recorded and a
+budget set later in the day counts what was already spent.
 `BudgetNotices` is the supervisor's `on_budget_paused` hook. When a full budget pauses a
 wake, it comments once per issue per budget day on each issue the wake was about, naming
 the cap that was hit and when it resets; the store records each notice before it is
@@ -60,8 +62,8 @@ def open_budget(
     *,
     clock: Callable[[], datetime],
     on_alarm: AlarmHook | None = None,
-) -> SqliteBudget | None:
-    """Open the daily budgets a config and its manifest set, if they set any.
+) -> SqliteBudget:
+    """Open the daily budgets a config and its manifest set, capped or not.
 
     Args:
         config: The loaded configuration, whose `daily_budget_usd` is the ceiling.
@@ -70,17 +72,15 @@ def open_budget(
         on_alarm: Called with each alarm, or None to only log.
 
     Returns:
-        The budget store, or None when there is neither a ceiling nor a scope budget.
+        The budget store, which refuses nothing when there is neither a ceiling nor a scope
+        budget.
     """
-    caps = scope_caps(manifest)
     ceiling = config.daily_budget_usd
-    if ceiling is None and not caps:
-        return None
     return SqliteBudget(
         config.data_dir,
         None if ceiling is None else usd_to_micro(ceiling),
         clock=clock,
-        scope_caps=caps,
+        scope_caps=scope_caps(manifest),
         on_alarm=on_alarm,
     )
 
