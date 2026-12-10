@@ -1,0 +1,84 @@
+[project]
+name = "omnissiah-saas"
+version = "0.0.0"
+description = "The hosted Omnissiah SaaS layer: hosting, tenancy, billing and control plane"
+license = "LicenseRef-Proprietary"
+authors = [{ name = "Tyler Webb" }]
+requires-python = ">=3.13,<3.14"
+classifiers = [
+    "License :: Other/Proprietary License",
+    "Private :: Do Not Upload",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "omnissiah",
+]
+
+[dependency-groups]
+dev = [
+    "bandit>=1.8",
+    "import-linter==2.17",
+    "pyright[nodejs]>=1.1.390",
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omnissiah_saas"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.uv.sources]
+omnissiah = { workspace = true }
+
+[tool.ruff]
+extend = "../pyproject.toml"
+src = ["src", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004"]
+
+[tool.importlinter]
+root_packages = ["omnissiah_saas", "omnissiah"]
+include_external_packages = true
+exclude_type_checking_imports = false
+
+[[tool.importlinter.contracts]]
+id = "saas-direction"
+name = "The self-installable package never imports the SaaS layer"
+type = "forbidden"
+source_modules = ["omnissiah"]
+forbidden_modules = ["omnissiah_saas", "webbpulse"]
+
+[[tool.importlinter.contracts]]
+id = "saas-public-interface"
+name = "The SaaS layer reaches omnissiah only through its public modules"
+type = "private_modules"
+packages_with_private_modules = ["omnissiah"]
+ignore_imports = ["omnissiah.** -> omnissiah.**"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
+venvPath = ".."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+xfail_strict = true
+
+[tool.coverage.run]
+source = ["omnissiah_saas"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true

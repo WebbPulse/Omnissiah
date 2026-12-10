@@ -6,6 +6,7 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Tracked in Standup
 
 - `src/omnissiah/core/`: the interfaces (`EventSource`, `Tracker`, `Forge`, `SessionStore`, `LockQueue`, `CredentialProvider`, `Runtime`, `Budget`) as `typing.Protocol`, plus domain models and pure scheduling and session logic. Core imports nothing from `adapters`, `local`, `cloud`, `cli` or `claude_agent_sdk`, so both deployment modes share it. Enforced by banned-api rules in `src/omnissiah/core/ruff.toml`, by the `core-layering` import-linter contract in `pyproject.toml`, and again by `tests/test_smoke.py`.
 - `tests/fakes.py`: in-memory implementations of every core Protocol, type-checked against them by pyright. Use them in tests instead of mocks.
+- `saas/`: the `omnissiah-saas` uv workspace member (package `omnissiah_saas`), the hosted SaaS layer. It is the only place allowed to depend on `webbpulse`, imports `omnissiah` only through non-underscore modules (the `saas-public-interface` contract in `saas/pyproject.toml`), and has its own `saas` CI job; run its tools from `saas/`. The `core-wheel` job asserts the built `omnissiah` wheel and its locked dependency set contain no `webbpulse` or `omnissiah-saas` distribution.
 - `adapters/`: concrete trackers and forges. `local/` and `cloud/`: the two deployment modes, wiring adapters to core. `cli/`: the `omnissiah` entry point.
 
 ## Invariants

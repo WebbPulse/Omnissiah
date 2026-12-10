@@ -16,6 +16,15 @@ Pre-alpha. Nothing here is usable yet.
 - **Local mode:** polling, a SQLite queue and lock, a CLI (`up`, `status`, `wake`, `attach`, `logs`, `pause`, `resume`, `autonomy`) and an MCP server.
 - **Cloud mode:** API Gateway, Lambda and SQS for events; DynamoDB and S3 for state; one Fargate task per agent turn; a single global daily budget.
 
+## Two packages
+
+The repository is a uv workspace with two distributions:
+
+- **`omnissiah`** (`src/omnissiah`): the self-installable tool. It installs from pypi.org alone and never depends on or imports WebbPulse packages or the SaaS layer. The `core-wheel` CI job builds its wheel and fails if the wheel, its requirements or its locked dependency set contain a `webbpulse` or `omnissiah-saas` distribution.
+- **`omnissiah-saas`** (`saas/`, package `omnissiah_saas`): the hosted layer for hosting, tenancy, billing and the control plane. It depends on `omnissiah`, reaches it only through public (non-underscore) modules, and is the only place allowed to depend on WebbPulse packages. The `saas` CI job lints, type-checks and tests it on its own.
+
+A plain `uv sync` installs only `omnissiah`; run `uv sync` inside `saas/` to work on the SaaS layer.
+
 ## Running locally
 
 Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`. With a `[github]` App configured, each SME's clones and worktrees go under `~/.cache/omnissiah/repos`. Set `github.workspace_dir` to move them anywhere outside the data directory.

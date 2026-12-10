@@ -2,6 +2,12 @@ version = 1
 revision = 3
 requires-python = "==3.13.*"
 
+[manifest]
+members = [
+    "omnissiah",
+    "omnissiah-saas",
+]
+
 [[package]]
 name = "annotated-doc"
 version = "0.0.7"
@@ -720,6 +726,37 @@ test = [
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-cov", specifier = ">=6.0" },
     { name = "respx", specifier = ">=0.22" },
+]
+
+[[package]]
+name = "omnissiah-saas"
+version = "0.0.0"
+source = { editable = "saas" }
+dependencies = [
+    { name = "omnissiah" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "bandit" },
+    { name = "import-linter" },
+    { name = "pyright", extra = ["nodejs"] },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "omnissiah", editable = "." }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "bandit", specifier = ">=1.8" },
+    { name = "import-linter", specifier = "==2.17" },
+    { name = "pyright", extras = ["nodejs"], specifier = ">=1.1.390" },
+    { name = "pytest", specifier = ">=8.3" },
+    { name = "pytest-cov", specifier = ">=6.0" },
+    { name = "ruff", specifier = ">=0.8" },
 ]
 
 [[package]]

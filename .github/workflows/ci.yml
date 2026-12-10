@@ -247,10 +247,78 @@ jobs:
           docker run --rm --entrypoint python turn-runtime:ci -c "import claude_agent_sdk, omnissiah.cli"
           test "$(docker run --rm --entrypoint id turn-runtime:ci -u)" = "10001"
 
+  core-wheel:
+    name: core-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv build --package omnissiah --wheel --out-dir "${RUNNER_TEMP}/dist"
+      - run: >-
+          uv export --package omnissiah --no-default-groups --frozen --no-emit-project
+          --output-file "${RUNNER_TEMP}/core-requirements.txt"
+      - run: uv sync --locked --only-group lint
+      - run: >-
+          uv run --no-sync python -m scripts.core_wheel_boundary
+          "${RUNNER_TEMP}"/dist/omnissiah-*.whl "${RUNNER_TEMP}/core-requirements.txt"
+
+  saas:
+    name: saas
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: saas
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check --output-format=github
+      - run: uv run --no-sync ruff format --check
+      - run: uv run --no-sync pyright
+        env:
+          PYRIGHT_PYTHON_DEBUG: "1"
+          PYRIGHT_PYTHON_GLOBAL_NODE: "0"
+      - run: uv run --no-sync lint-imports --no-cache
+      - run: uv run --no-sync pytest --cov
+      - run: uv run --no-sync bandit -r src
+
   all-checks-passed:
     name: all-checks-passed
     if: always()
-    needs: [lint, import-boundary, typecheck, test, smoke, bandit, actionlint, zizmor, terraform, dependency-pins, image]
+    needs:
+      - lint
+      - import-boundary
+      - typecheck
+      - test
+      - smoke
+      - bandit
+      - actionlint
+      - zizmor
+      - terraform
+      - dependency-pins
+      - image
+      - core-wheel
+      - saas
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
