@@ -7,9 +7,9 @@ version `packageManager` pins, so no global pnpm is needed. Each way the build c
 ends in a `FrontendBuildError` whose message names the one command that fixes it.
 """
 
+import asyncio
 import json
 import shutil
-import subprocess  # nosec B404
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +68,27 @@ class FrontendBuildError(Exception):
     """The UI could not be built; the message names the command that fixes it."""
 
 
+async def _run_async(command: Sequence[str], cwd: Path) -> CommandResult:
+    """Run a build command to completion and capture its output.
+
+    Args:
+        command: The program and its arguments, the program an absolute path.
+        cwd: The directory to run it in.
+
+    Returns:
+        Its exit code and combined output.
+    """
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    stdout, _ = await process.communicate()
+    return CommandResult(process.returncode or 0, stdout.decode(errors="replace"))
+
+
 def run_command(command: Sequence[str], cwd: Path) -> CommandResult:
     """Run a build command to completion and capture its output.
 
@@ -78,16 +99,7 @@ def run_command(command: Sequence[str], cwd: Path) -> CommandResult:
     Returns:
         Its exit code and combined output.
     """
-    completed = subprocess.run(  # noqa: S603  # nosec B603
-        list(command),
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
-    return CommandResult(completed.returncode, completed.stdout)
+    return asyncio.run(_run_async(command, cwd))
 
 
 def _pinned_pnpm(frontend: Path) -> str:
