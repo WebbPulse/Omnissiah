@@ -78,7 +78,13 @@ api_url = "{api_url}"
 ME_PATH: Final = "/api/users/me"
 ME: Final = json.dumps({"id": "user-bot", "display_name": "omnissiah"}).encode()
 EMPTY_PAGE: Final = json.dumps(
-    {"issues": [], "removed_ids": [], "synced_at": NOW.isoformat(), "next_cursor": None}
+    {
+        "issues": [],
+        "notifications": [],
+        "removed_ids": [],
+        "synced_at": NOW.isoformat(),
+        "next_cursor": None,
+    }
 ).encode()
 
 LINEAR_TOKEN: Final = "smoke-linear"  # noqa: S105
@@ -180,7 +186,7 @@ class LoopbackApi(ABC):
 
 
 class StubStanduplessApi(LoopbackApi):
-    """A Standupless workspace with no open issues."""
+    """A Standupless workspace with no open issues and an empty inbox."""
 
     @property
     def paths(self) -> set[str]:
@@ -188,7 +194,7 @@ class StubStanduplessApi(LoopbackApi):
         return {path for path, _, _ in self.requests}
 
     def respond(self, path: str, body: bytes) -> bytes:
-        """Answer with the bot's user or an empty page of issues.
+        """Answer with the bot's user or an empty page of issues or notifications.
 
         Args:
             path: The request path.
@@ -473,7 +479,8 @@ async def test_up_boots_takes_one_turn_and_shuts_down_cleanly(tmp_path: Path) ->
     ((wake, _session),) = runtime.turns
     assert wake.agent_id == CORE
     assert [event.subject for event in wake.events] == ["smoke"]
-    assert api.paths == {ME_PATH, "/api/workspaces/ws-smoke/issues"}
+    polled_paths = {ME_PATH, "/api/workspaces/ws-smoke/issues"}
+    assert polled_paths <= api.paths <= {*polled_paths, "/api/workspaces/ws-smoke/inbox"}
     await _assert_clean_shutdown(config, runtime, before, STANDUPLESS_ENVIRON)
 
 
