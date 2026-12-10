@@ -7,8 +7,16 @@ surfacing later as a confusing domain error.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TypeGuard
+from typing import TYPE_CHECKING, Final, Literal, TypeGuard
+
+from omnissiah.core.models import ActivityKind, PlanStepStatus, SessionLink
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from omnissiah.core.models import AgentActivity, PlanStep
 
 type JsonObject = dict[str, object]
 
@@ -296,3 +304,153 @@ def error_code(body: object) -> str | None:
     envelope = detail if _is_object(detail) else body
     code = envelope.get("error_code")
     return code if isinstance(code, str) else None
+
+
+type SessionState = Literal["pending", "active", "awaiting_input", "error", "complete"]
+
+SESSION_STATES: Final[frozenset[str]] = frozenset(
+    {"pending", "active", "awaiting_input", "error", "complete"}
+)
+EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
+PLAN_STATUSES: Final[dict[PlanStepStatus, str]] = {
+    PlanStepStatus.PENDING: "pending",
+    PlanStepStatus.IN_PROGRESS: "in_progress",
+    PlanStepStatus.COMPLETED: "completed",
+    PlanStepStatus.CANCELED: "canceled",
+}
+EXTERNAL_URLS_MAX: Final = 20
+
+
+@dataclass(frozen=True, slots=True)
+class WireSession:
+    """An agent session as the Standupless API returns it.
+
+    Attributes:
+        session_id: The session's identifier.
+        issue_id: The stable identifier of the issue the session hangs off.
+        agent_id: The agent user the session belongs to.
+        state: Where the session stands, derived by Standupless from its activities.
+        external_urls: The links the session shows, in order.
+    """
+
+    session_id: str
+    issue_id: str
+    agent_id: str
+    state: SessionState
+    external_urls: tuple[SessionLink, ...]
+
+
+def _session_state(body: JsonObject) -> SessionState:
+    """Read a session's state.
+
+    Args:
+        body: The session object.
+
+    Returns:
+        The state.
+
+    Raises:
+        StanduplessProtocolError: If the state is missing or not one Standupless defines.
+    """
+    match string(body, "state"):
+        case "pending":
+            return "pending"
+        case "active":
+            return "active"
+        case "awaiting_input":
+            return "awaiting_input"
+        case "error":
+            return "error"
+        case "complete":
+            return "complete"
+        case other:
+            msg = f"expected 'state' to be one of {sorted(SESSION_STATES)}, got {other!r}"
+            raise StanduplessProtocolError(msg)
+
+
+def session_from_wire(body: JsonObject) -> WireSession:
+    """Narrow an agent session body.
+
+    Args:
+        body: The session as the API returns it.
+
+    Returns:
+        The session.
+
+    Raises:
+        StanduplessProtocolError: If the body does not have a session's shape.
+    """
+    links = tuple(
+        SessionLink(url=string(link, "url"), label=string(link, "label"))
+        for link in objects(body, "external_urls")
+    )
+    return WireSession(
+        session_id=identifier(body, "id"),
+        issue_id=identifier(body, "issue_id"),
+        agent_id=identifier(body, "agent_id"),
+        state=_session_state(body),
+        external_urls=links,
+    )
+
+
+def activity_to_wire(activity: AgentActivity) -> JsonObject:
+    """Build the body that records an activity in a session.
+
+    Only thoughts and actions may be ephemeral on Standupless, so the flag is dropped for
+    other kinds. An action built without structured fields is sent with its body as the
+    action and an empty parameter, since Standupless requires both.
+
+    Args:
+        activity: The activity to record.
+
+    Returns:
+        The `POST /agent-sessions/{id}/activities` body.
+    """
+    content: JsonObject
+    if activity.kind is ActivityKind.ACTION:
+        content = {
+            "type": "action",
+            "action": activity.action if activity.action is not None else activity.body,
+            "parameter": activity.parameter or "",
+        }
+        if activity.result is not None:
+            content["result"] = activity.result
+    else:
+        content = {"type": activity.kind.value, "body": activity.body}
+    return {
+        "content": content,
+        "ephemeral": activity.ephemeral and activity.kind in EPHEMERAL_KINDS,
+    }
+
+
+def plan_to_wire(plan: Sequence[PlanStep]) -> list[JsonObject]:
+    """Encode a session plan.
+
+    Args:
+        plan: The steps, in order.
+
+    Returns:
+        The plan as `PATCH /agent-sessions/{id}` takes it.
+    """
+    return [{"content": step.content, "status": PLAN_STATUSES[step.status]} for step in plan]
+
+
+def links_to_wire(current: Sequence[SessionLink], added: Sequence[SessionLink]) -> list[JsonObject]:
+    """Merge added links into a session's links, as a whole replacement list.
+
+    Standupless replaces a session's links whole, so links already shown are kept. A link
+    to a URL already shown replaces it in place, and only the newest links are kept when
+    the merged list is longer than Standupless allows.
+
+    Args:
+        current: The links the session shows now.
+        added: The links to add.
+
+    Returns:
+        The merged links as `PATCH /agent-sessions/{id}` takes them.
+    """
+    merged: dict[str, SessionLink] = {link.url: link for link in current}
+    for link in added:
+        merged[link.url] = link
+    kept = list(merged.values())[-EXTERNAL_URLS_MAX:]
+    return [{"label": link.label, "url": link.url} for link in kept]
