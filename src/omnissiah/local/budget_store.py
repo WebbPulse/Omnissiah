@@ -3,17 +3,24 @@
 The database lives at `<data_dir>/budget.sqlite3` in WAL mode. Each turn's reservation is
 one row, keyed by its id and filed under the budget day it was made on, holding the amount
 reserved and, once settled, the amount spent. That row is the turn's charge against the
-global ceiling. A turn whose SME serves manifest scopes with a daily budget also gets one
-row per such scope, holding what it reserved against that scope: the turn's amount, or the
+global ceiling. A turn whose SME serves manifest scopes also gets one row per scope,
+budgeted or not, holding what it reserved against that scope: the turn's amount, or the
 scope's whole budget when that is smaller, so a scope budget below one turn's reservation
 still admits a turn while the scope has spent nothing that day. A settled turn counts
-against each of its scopes at its spend. A day's committed total counts settled rows at
-their spend and open rows at what they hold, so a reservation is checked against the
-ceiling and against each of its scopes' budgets in the same transaction that writes it,
-even across processes, and is refused, naming the first cap it would exceed, unless it fits
-every one. The ad-hoc SME serves no scope and is checked against the ceiling only. Without
-a ceiling only scope budgets are enforced. The day resets at midnight UTC, by
-`omnissiah.core.budget.budget_day`.
+against each of its scopes at its spend. Recording every scope means a scope with no
+budget still reports what it spent, and a budget set partway through a day counts that
+day's earlier spend; only scopes with a budget can refuse a reservation. A day's committed
+total counts settled rows at their spend and open rows at what they hold, so a reservation
+is checked against the ceiling and against each of its scopes' budgets in the same
+transaction that writes it, even across processes, and is refused, naming the first cap it
+would exceed, unless it fits every one. The ad-hoc SME serves no scope and is checked
+against the ceiling only. Without a ceiling only scope budgets are enforced. The day resets
+at midnight UTC, by `omnissiah.core.budget.budget_day`.
+
+Only the current day decides anything, so every row is kept for `RETENTION_DAYS` budget
+days, today included, then deleted when the store opens and again when the first
+reservation of a new budget day is made. The ledger grows with the turns and scopes of
+that window, never without bound.
 
 Alarms fire when a day's settled spend first reaches 50%, 80% and 100% of the ceiling, and
 likewise of each scope's budget. Each is recorded under its day before it fires, so it
@@ -30,7 +37,7 @@ import asyncio
 import logging
 import threading
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, cast
 
 from omnissiah.core.budget import BudgetAlarm, budget_day, next_budget_reset, reached_alarm_percents
@@ -52,6 +59,14 @@ logger = logging.getLogger(__name__)
 DATABASE_NAME = "budget.sqlite3"
 EXHAUSTED_PERCENT = 100
 UNCAPPED_MICRO_USD = 2**63 - 1
+RETENTION_DAYS = 30
+PRUNE = (
+    "DELETE FROM reservations WHERE day < ?",
+    "DELETE FROM scope_reservations WHERE day < ?",
+    "DELETE FROM alarms WHERE day < ?",
+    "DELETE FROM scope_alarms WHERE day < ?",
+    "DELETE FROM notices WHERE day < ?",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS reservations (
@@ -116,6 +131,17 @@ def _total(connection: sqlite3.Connection, query: str, *parameters: str) -> int:
     return row[0]
 
 
+def _prune(connection: sqlite3.Connection, oldest_kept: str) -> None:
+    """Delete every row filed under a budget day before the oldest one kept.
+
+    Args:
+        connection: The connection.
+        oldest_kept: The earliest budget day to keep, as an ISO date.
+    """
+    for statement in PRUNE:
+        connection.execute(statement, (oldest_kept,))
+
+
 class SqliteBudget:
     """A `Budget` backed by a SQLite database in the local data directory."""
 
@@ -155,9 +181,12 @@ class SqliteBudget:
         self.scope_caps: Mapping[str, int] = caps
         self._clock = clock
         self._on_alarm = on_alarm
+        self._retention = timedelta(days=RETENTION_DAYS - 1)
         self._lock = threading.Lock()
         self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
+        self._pruned_day = budget_day(clock())
+        self._transaction(lambda c: _prune(c, (self._pruned_day - self._retention).isoformat()))
 
     def close(self) -> None:
         """Close the database connection."""
@@ -191,8 +220,9 @@ class SqliteBudget:
         Args:
             agent_id: The agent the turn is for.
             micro_usd: The amount to hold, in millionths of a US dollar.
-            scope_ids: The manifest scopes the agent serves. Those without a budget of
-                their own are charged nothing; empty charges the ceiling only.
+            scope_ids: The manifest scopes the agent serves. Each records the turn's
+                charge, but only those with a budget of their own can refuse it; empty
+                charges the ceiling only.
 
         Returns:
             The reservation, or a refusal naming the ceiling, or else the first scope,
@@ -205,14 +235,14 @@ class SqliteBudget:
             msg = "reservation must be non-negative"
             raise ValueError(msg)
         now = self._clock()
-        day = budget_day(now).isoformat()
+        today = budget_day(now)
+        day = today.isoformat()
         reservation = Reservation(
             reservation_id=uuid.uuid4().hex, agent_id=agent_id, micro_usd=micro_usd
         )
         holds = {
-            scope_id: min(micro_usd, self.scope_caps[scope_id])
+            scope_id: min(micro_usd, self.scope_caps.get(scope_id, micro_usd))
             for scope_id in dict.fromkeys(scope_ids)
-            if scope_id in self.scope_caps
         }
 
         def operation(connection: sqlite3.Connection) -> BudgetRefusal | None:
@@ -225,12 +255,18 @@ class SqliteBudget:
                 None if the reservation was written, or the refusal naming the cap it
                 would exceed.
             """
+            if today != self._pruned_day:
+                _prune(connection, (today - self._retention).isoformat())
+                self._pruned_day = today
             cap = self.cap_micro_usd
             if cap is not None and _total(connection, COMMITTED, day) + micro_usd > cap:
                 return BudgetRefusal(scope_id=None, resets_at=next_budget_reset(now))
             for scope_id, held in holds.items():
+                scope_cap = self.scope_caps.get(scope_id)
+                if scope_cap is None:
+                    continue
                 committed = _total(connection, SCOPE_COMMITTED, day, scope_id)
-                if committed + held > self.scope_caps[scope_id]:
+                if committed + held > scope_cap:
                     return BudgetRefusal(scope_id=scope_id, resets_at=next_budget_reset(now))
             connection.execute(
                 "INSERT INTO reservations (reservation_id, day, agent_id, reserved)"
