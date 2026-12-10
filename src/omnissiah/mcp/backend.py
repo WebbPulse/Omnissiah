@@ -1,24 +1,24 @@
 """The operator controls the MCP server exposes, behind one interface for every deployment.
 
 `ControlBackend` is what the server calls. `LocalBackend` implements it over a local
-install's data directory with the same functions the `omnissiah` CLI uses, so the MCP
-tools and the CLI never disagree. A cloud deployment plugs in by implementing the same
+install through the same `LocalConfigService` the `omnissiah` CLI uses, so the MCP tools
+and the CLI never disagree. A cloud deployment plugs in by implementing the same
 Protocol.
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from omnissiah.core.manifest import Autonomy, ManifestError, load_manifest
+from omnissiah.core.manifest import Autonomy, ManifestError
 from omnissiah.core.models import AgentId
 from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path
-from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import (
     ConfigError,
     LocalConfig,
@@ -27,17 +27,15 @@ from omnissiah.local.config import (
     load_config,
     resolve_credentials,
 )
-from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.plan import run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
-from omnissiah.local.traffic_store import SqliteTrafficStore
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
     from pathlib import Path
 
-    from omnissiah.core.manifest import Manifest
     from omnissiah.local.config import Keychain
     from omnissiah.local.plan import UpPlan
 
@@ -322,8 +320,26 @@ class ControlBackend(Protocol):
         ...
 
 
+@contextmanager
+def _reported() -> Generator[None]:
+    """Turn an invalid config or manifest, or a refused control, into a `ControlError`.
+
+    Yields:
+        Nothing; the body runs inside.
+
+    Raises:
+        ControlError: If the body raises one of those errors.
+    """
+    try:
+        yield
+    except ConfigError as error:
+        raise ControlError("; ".join(error.problems)) from None
+    except (ManifestError, control.UnknownSmeError, control.UnknownScopeError, ValueError) as error:
+        raise ControlError(str(error)) from None
+
+
 class LocalBackend:
-    """The controls over a local install, through the CLI's own functions.
+    """The controls over a local install, through the CLI's own service and functions.
 
     The config is loaded afresh on every call, so edits to it apply without a restart,
     as they do for the CLI.
@@ -348,6 +364,7 @@ class LocalBackend:
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
         self._keychain: Keychain = SystemKeychain() if keychain is None else keychain
         self._planner: PlanRunner = run_plan if planner is None else planner
+        self._service = LocalConfigService(config, self._environ)
 
     @property
     def config(self) -> Path | None:
@@ -368,43 +385,17 @@ class LocalBackend:
         except ConfigError as error:
             raise ControlError("; ".join(error.problems)) from None
 
-    @staticmethod
-    def _manifest(config: LocalConfig) -> Manifest:
-        """Load the manifest the config names.
-
-        Args:
-            config: The config.
-
-        Returns:
-            The manifest.
-
-        Raises:
-            ControlError: If the manifest is invalid.
-        """
-        try:
-            return load_manifest(config.manifest)
-        except ManifestError as error:
-            raise ControlError(str(error)) from None
-
     async def status(self) -> StatusReport:
         """List every SME and the kill switch.
 
         Returns:
             The status.
+
+        Raises:
+            ControlError: If the config, the manifest or the overrides file is invalid.
         """
-        config = self._load()
-        manifest = self._manifest(config)
-        levels = await FileAutonomyOverrides(overrides_path(config.data_dir)).levels()
-        store = SqliteRegistryStore(config.data_dir)
-        queue = SqliteLockQueue(config.data_dir)
-        traffic = SqliteTrafficStore(config.data_dir)
-        try:
-            rows = await control.status_rows(store, queue, manifest, levels, traffic)
-            killed = await store.kill_switch()
-        finally:
-            traffic.close()
-            queue.close()
-            store.close()
+        with _reported():
+            view = await self._service.status()
         smes = [
             SmeSummary(
                 agent_id=row.agent_id,
@@ -420,10 +411,10 @@ class LocalBackend:
                 lease_expires_at=row.lease_expires_at,
                 last_capped=row.last_capped,
             )
-            for row in rows
+            for row in view.rows
         ]
         return StatusReport(
-            kill_switch=control.kill_switch_line(killed, datetime.now(UTC)), smes=smes
+            kill_switch=control.kill_switch_line(view.kill_switch, datetime.now(UTC)), smes=smes
         )
 
     async def wake(self, sme: str, note: str) -> WakeReport:
@@ -439,16 +430,8 @@ class LocalBackend:
         Raises:
             ControlError: If the SME is unknown or retired.
         """
-        config = self._load()
-        store = SqliteRegistryStore(config.data_dir)
-        queue = SqliteLockQueue(config.data_dir)
-        try:
-            event = await control.wake(store, queue, AgentId(sme), note=note)
-        except (control.UnknownSmeError, ValueError) as error:
-            raise ControlError(str(error)) from None
-        finally:
-            queue.close()
-            store.close()
+        with _reported():
+            event = await self._service.wake(AgentId(sme), note)
         return WakeReport(agent_id=sme, note=note, queued_at=event.occurred_at)
 
     async def set_paused(self, target: str, *, paused: bool) -> PauseReport:
@@ -464,15 +447,9 @@ class LocalBackend:
         Raises:
             ControlError: If the target is unknown or retired.
         """
-        config = self._load()
-        store = SqliteRegistryStore(config.data_dir)
-        try:
-            changed = await control.set_paused(store, target, paused=paused)
-        except (control.UnknownSmeError, ValueError) as error:
-            raise ControlError(str(error)) from None
-        finally:
-            store.close()
-        return PauseReport(paused=paused, changed=[sme.agent_id for sme in changed])
+        with _reported():
+            change = await self._service.set_paused(target, paused=paused)
+        return PauseReport(paused=paused, changed=list(change.changed))
 
     async def set_autonomy(self, scope: str, level: AutonomyLevel) -> AutonomyReport:
         """Override a scope's autonomy, or clear the override with `manifest`.
@@ -487,14 +464,12 @@ class LocalBackend:
         Raises:
             ControlError: If the manifest has no such scope.
         """
-        config = self._load()
         override = None if level == MANIFEST_LEVEL else Autonomy(level)
-        overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
-        try:
-            now = await control.set_autonomy(overrides, self._manifest(config), scope, override)
-        except control.UnknownScopeError as error:
-            raise ControlError(str(error)) from None
-        return AutonomyReport(scope_id=scope, autonomy=now.value, overridden=override is not None)
+        with _reported():
+            setting = await self._service.set_autonomy(scope, override)
+        return AutonomyReport(
+            scope_id=scope, autonomy=setting.autonomy.value, overridden=setting.source == "override"
+        )
 
     async def logs(self, sme: str | None, lines: int) -> LogsReport:
         """Read the structured log's last lines.

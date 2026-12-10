@@ -112,6 +112,8 @@ curl -u <client id> https://api.linear.app/oauth/token \
 | Pause one SME, or all of them | `omnissiah pause <agent id>` or `omnissiah pause all` |
 | Resume | `omnissiah resume <agent id>` or `omnissiah resume all` |
 | Change a scope's autonomy from the next turn | `omnissiah autonomy <scope id> shadow` (or `observe`, `propose`, `act`, `manifest` to clear) |
+| List every manifest scope with its autonomy, where it comes from, and whether it is paused | `omnissiah scopes` |
+| Set the global daily cap, keeping the config file's comments | `omnissiah config set daily-budget 12.5` (or `off` to remove it) |
 | Open an SME's latest session | `omnissiah attach <agent id>` |
 | Read the log, including every tool call | `omnissiah logs --sme <agent id> -f` |
 

@@ -1,7 +1,8 @@
 """The Omnissiah Typer application and its commands.
 
-Each command parses its arguments, loads the local config and hands off to a typed
-function in `omnissiah.local.app` or `omnissiah.local.control`.
+Each command parses its arguments and hands off to a typed function in `omnissiah.local.app`
+or `omnissiah.local.control`, or, for operator settings and state, to the
+`LocalConfigService` the MCP server and the local UI share.
 """
 
 from __future__ import annotations
@@ -9,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -20,12 +20,11 @@ from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.manifest import manifest_app
 from omnissiah.cli.mcp import MCP_HELP, mcp_command
 from omnissiah.cli.validate import VALIDATE_HELP, validate_command
-from omnissiah.core.manifest import Autonomy, Manifest, ManifestError, load_manifest
+from omnissiah.core.manifest import Autonomy, ManifestError
 from omnissiah.core.models import AgentId
 from omnissiah.core.registry import PauseOrigin
 from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path, run_up
-from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import (
     ConfigError,
     LocalConfig,
@@ -34,15 +33,14 @@ from omnissiah.local.config import (
     load_config,
     resolve_credentials,
 )
-from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.config_service import LocalConfigService, ScopeView
 from omnissiah.local.plan import UpPlan, run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import CloudRuntimeError
-from omnissiah.local.traffic_store import SqliteTrafficStore
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Coroutine, Sequence
 
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
@@ -74,6 +72,10 @@ PAUSE_HELP = (
     f"Runbooks: {RUNBOOK}."
 )
 RESUME_HELP = "Resume a paused SME, or all of them."
+SCOPES_HELP = (
+    "List every manifest scope with the autonomy its SME runs at, whether that comes from "
+    "the manifest or an override, and whether the SME is paused."
+)
 KILL_SWITCH_HELP = (
     f"The global kill switch: stop every SME at once and cancel running turns. Runbooks: {RUNBOOK}."
 )
@@ -127,23 +129,39 @@ def _load(config: Path | None) -> LocalConfig:
         raise typer.Exit(code=1) from None
 
 
-@contextmanager
-def _stores(config: LocalConfig) -> Generator[tuple[SqliteRegistryStore, SqliteLockQueue]]:
-    """Open the registry and the lock queue in the data directory.
+def _service(config: Path | None) -> LocalConfigService:
+    """Bind the local config service to a config file.
 
     Args:
-        config: The local config.
+        config: The config file, if not the default.
 
-    Yields:
-        The registry and the queue, closed on exit.
+    Returns:
+        The service.
     """
-    store = SqliteRegistryStore(config.data_dir)
-    queue = SqliteLockQueue(config.data_dir)
+    return LocalConfigService(config, os.environ)
+
+
+def _call[T](call: Coroutine[None, None, T]) -> T:
+    """Run one service call, exiting on an invalid config or manifest.
+
+    Args:
+        call: The service call.
+
+    Returns:
+        What the call returns.
+
+    Raises:
+        typer.Exit: With exit code 1 if the config or the manifest is invalid.
+    """
     try:
-        yield store, queue
-    finally:
-        queue.close()
-        store.close()
+        return asyncio.run(call)
+    except ConfigError as error:
+        for problem in error.problems:
+            typer.echo(f"error: {problem}", err=True)
+        raise typer.Exit(code=1) from None
+    except ManifestError as error:
+        typer.echo(f"error: {error}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 @app.command(help=UP_HELP)
@@ -234,16 +252,8 @@ def status(config: ConfigOption = None) -> None:
     Args:
         config: The config file, if not the default.
     """
-    loaded = _load(config)
-    manifest = _manifest(loaded)
-    levels = asyncio.run(_overrides(loaded).levels())
-    traffic = SqliteTrafficStore(loaded.data_dir)
-    try:
-        with _stores(loaded) as (store, queue):
-            rows = asyncio.run(control.status_rows(store, queue, manifest, levels, traffic))
-            killed = asyncio.run(store.kill_switch())
-    finally:
-        traffic.close()
+    view = _call(_service(config).status())
+    rows, killed = view.rows, view.kill_switch
     now = datetime.now(UTC)
     if killed is not None:
         typer.echo(control.kill_switch_line(killed, now))
@@ -271,12 +281,10 @@ def wake(
         note: Why, which the SME sees.
         config: The config file, if not the default.
     """
-    loaded = _load(config)
-    with _stores(loaded) as (store, queue):
-        try:
-            asyncio.run(control.wake(store, queue, AgentId(sme), note=note))
-        except (control.UnknownSmeError, ValueError) as error:
-            _fail(str(error))
+    try:
+        _call(_service(config).wake(AgentId(sme), note))
+    except (control.UnknownSmeError, ValueError) as error:
+        _fail(str(error))
     typer.echo(f"Queued a wake for {sme}.")
 
 
@@ -366,18 +374,16 @@ def _set_paused(target: str, config: Path | None, *, paused: bool) -> None:
         config: The config file, if not the default.
         paused: True to pause, False to resume.
     """
-    loaded = _load(config)
-    with _stores(loaded) as (store, _):
-        try:
-            changed = asyncio.run(control.set_paused(store, target, paused=paused))
-        except (control.UnknownSmeError, ValueError) as error:
-            _fail(str(error))
-            return
+    try:
+        change = _call(_service(config).set_paused(target, paused=paused))
+    except (control.UnknownSmeError, ValueError) as error:
+        _fail(str(error))
+        return
     verb = "Paused" if paused else "Resumed"
-    if not changed:
+    if not change.changed:
         typer.echo(f"Nothing to change: {target} is already {'paused' if paused else 'live'}.")
-    for sme in changed:
-        typer.echo(f"{verb} {sme.agent_id}.")
+    for agent_id in change.changed:
+        typer.echo(f"{verb} {agent_id}.")
 
 
 @app.command(help=PAUSE_HELP)
@@ -421,16 +427,57 @@ def autonomy(
     if level != MANIFEST_LEVEL and level not in choices:
         _fail(f"autonomy must be one of {', '.join(choices)} or {MANIFEST_LEVEL}")
     override = None if level == MANIFEST_LEVEL else Autonomy(level)
-    loaded = _load(config)
     try:
-        now = asyncio.run(
-            control.set_autonomy(_overrides(loaded), _manifest(loaded), scope, override)
-        )
+        setting = _call(_service(config).set_autonomy(scope, override))
     except control.UnknownScopeError as error:
         _fail(str(error))
         return
     source = "its manifest level" if override is None else "an override"
-    typer.echo(f"{scope} runs at {now.value} ({source}) from its SME's next turn.")
+    typer.echo(f"{scope} runs at {setting.autonomy.value} ({source}) from its SME's next turn.")
+
+
+def scope_lines(views: Sequence[ScopeView]) -> list[str]:
+    """Render manifest scopes as an aligned table.
+
+    Args:
+        views: The scopes.
+
+    Returns:
+        The table's lines, header first.
+    """
+    table: list[tuple[str, ...]] = [("SCOPE", "AUTONOMY", "SOURCE", "PAUSED", "SME")]
+    table.extend(
+        (
+            view.scope_id,
+            view.autonomy.value,
+            view.source,
+            "yes" if view.paused else "no",
+            view.agent_id or "- (created by `omnissiah up`)",
+        )
+        for view in views
+    )
+    widths = [max(len(line[column]) for line in table) for column in range(len(table[0]) - 1)]
+    return [
+        "  ".join(
+            [*(cell.ljust(width) for cell, width in zip(line, widths, strict=False)), line[-1]]
+        )
+        for line in table
+    ]
+
+
+@app.command(help=SCOPES_HELP)
+def scopes(config: ConfigOption = None) -> None:
+    """Print every manifest scope with its effective autonomy and pause state.
+
+    Args:
+        config: The config file, if not the default.
+    """
+    views = _call(_service(config).scopes())
+    if not views:
+        typer.echo("The manifest has no scopes.")
+        return
+    for line in scope_lines(views):
+        typer.echo(line)
 
 
 @kill_switch_app.command("on", help=KILL_ON_HELP)
@@ -446,15 +493,10 @@ def kill_switch_on(
         reason: Why.
         config: The config file, if not the default.
     """
-    store = SqliteRegistryStore(_load(config).data_dir)
-    try:
-        before = asyncio.run(store.kill_switch())
-        state = asyncio.run(store.engage_kill_switch(reason, datetime.now(UTC)))
-    finally:
-        store.close()
-    if before is not None:
+    change = _call(_service(config).engage_kill_switch(reason))
+    if change.already_engaged:
         typer.echo("The kill switch was already on.")
-    typer.echo(control.kill_switch_line(state, datetime.now(UTC)))
+    typer.echo(control.kill_switch_line(change.state, datetime.now(UTC)))
 
 
 @kill_switch_app.command("off", help=KILL_OFF_HELP)
@@ -464,11 +506,7 @@ def kill_switch_off(config: ConfigOption = None) -> None:
     Args:
         config: The config file, if not the default.
     """
-    store = SqliteRegistryStore(_load(config).data_dir)
-    try:
-        released = asyncio.run(store.release_kill_switch())
-    finally:
-        store.close()
+    released = _call(_service(config).release_kill_switch())
     if released is None:
         typer.echo("Nothing to change: the kill switch is already off.")
         return
@@ -482,43 +520,8 @@ def kill_switch_status(config: ConfigOption = None) -> None:
     Args:
         config: The config file, if not the default.
     """
-    store = SqliteRegistryStore(_load(config).data_dir)
-    try:
-        state = asyncio.run(store.kill_switch())
-    finally:
-        store.close()
+    state = _call(_service(config).kill_switch())
     typer.echo(control.kill_switch_line(state, datetime.now(UTC)))
-
-
-def _manifest(config: LocalConfig) -> Manifest:
-    """Load the manifest the config names, exiting if it is invalid.
-
-    Args:
-        config: The local config.
-
-    Returns:
-        The manifest.
-
-    Raises:
-        typer.Exit: With exit code 1 if the manifest cannot be loaded.
-    """
-    try:
-        return load_manifest(config.manifest)
-    except ManifestError as error:
-        typer.echo(f"error: {error}", err=True)
-        raise typer.Exit(code=1) from None
-
-
-def _overrides(config: LocalConfig) -> FileAutonomyOverrides:
-    """Open the runtime autonomy overrides in the data directory.
-
-    Args:
-        config: The local config.
-
-    Returns:
-        The overrides store.
-    """
-    return FileAutonomyOverrides(overrides_path(config.data_dir))
 
 
 def main() -> None:
