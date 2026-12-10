@@ -485,6 +485,39 @@ async def test_comment_posts_a_reply(api: respx.MockRouter, tracker: Standupless
     assert route.calls.last.request.read() == b'{"body":"hello","parent_comment_id":"c1"}'
 
 
+async def test_update_comment_patches_the_comment_with_its_issue(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An edit patches the workspace comment, naming the issue that partitions it."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/comments/c9").respond(
+        json={
+            "comment_id": "c9",
+            "author": {"user_id": f"svc#{WS}"},
+            "body": "edited",
+            "created_at": "2026-12-08T10:00:00+00:00",
+        },
+    )
+
+    edited = await tracker.update_comment(IssueKey("OMNI-1"), "c9", "edited")
+
+    assert edited.comment_id == "c9"
+    assert edited.body == "edited"
+    assert edited.issue == IssueKey("OMNI-1")
+    assert route.calls.last.request.read() == b'{"issue_id":"id-OMNI-1","body":"edited"}'
+
+
+async def test_update_comment_raises_key_error_for_a_missing_comment(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A 404 on the edit is a KeyError."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.patch(f"{BASE}/comments/c404").respond(404, json={"detail": "not found"})
+
+    with pytest.raises(KeyError):
+        await tracker.update_comment(IssueKey("OMNI-1"), "c404", "edited")
+
+
 async def test_set_status_picks_the_first_visible_status_in_the_category(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:

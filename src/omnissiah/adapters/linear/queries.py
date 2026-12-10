@@ -101,6 +101,21 @@ mutation CommentCreate($input: CommentCreateInput!) {
 }
 """
 
+COMMENT_UPDATE: Final = """
+mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
+  commentUpdate(id: $id, input: $input) {
+    success
+    comment {
+      id body createdAt
+      parent { id }
+      user { id displayName app }
+      botActor { id name }
+      externalUser { id displayName }
+    }
+  }
+}
+"""
+
 TEAM_STATES: Final = """
 query TeamStates($id: String!) {
   issue(id: $id) {

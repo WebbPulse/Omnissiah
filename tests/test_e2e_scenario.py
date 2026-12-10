@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 
-from omnissiah.core import Event, IssueDraft, WakeReason
+from omnissiah.core import Event, IssueDraft, TrackerCapability, WakeReason
 from omnissiah.core.events import event_key
 from omnissiah.core.registry import TrackerProject
 from tests.e2e.scenario import (
@@ -39,12 +39,14 @@ NOW: Final = datetime(2026, 12, 9, 12, tzinfo=UTC)
 TIMEOUT_SECONDS: Final = 20.0
 
 
+@pytest.mark.parametrize("sessions", [True, False])
 @pytest.mark.parametrize("start", [WakeReason.ISSUE_ENTERED_SCOPE, WakeReason.DELEGATION])
 async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request(
-    tmp_path: Path, start: WakeReason
+    tmp_path: Path, start: WakeReason, *, sessions: bool
 ) -> None:
     """One wake, an in-scope PR, a refused early merge, owner sign-off, merge, Done."""
-    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    capabilities = frozenset(TrackerCapability) if sessions else frozenset[TrackerCapability]()
+    tracker = InMemoryTracker(BOT, capabilities=capabilities, clock=ManualClock(NOW))
     tracker.add_project(TrackerProject(project_id=WORKER, name="Worker"))
     tracker.add_project(TrackerProject(project_id=OWNER, name="Owner"))
     events = InMemoryEventSource()
@@ -104,4 +106,5 @@ async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request
         links=tracker.links.get(ticket, {}),
         comments=[comment.body for comment in tracker.comments.get(ticket, [])],
         start=start,
+        audit_comments=not sessions,
     )

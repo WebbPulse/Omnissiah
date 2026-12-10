@@ -515,8 +515,12 @@ async def test_audit_events_mark_writes_and_the_issue_they_named() -> None:
 
 
 async def test_a_mirrored_turn_comments_its_side_effects_on_the_ticket() -> None:
-    """Wrapped in a `TrackerAuditMirror`, a turn's writes land on the ticket, its reads do not."""
+    """Wrapped in a `TrackerAuditMirror`, a turn's writes land on the ticket, its reads do not.
+
+    The tracker has no agent sessions, as Standupless, so the writes go to its audit comment.
+    """
     world = World(Autonomy.PROPOSE)
+    world.tracker.capabilities = frozenset()
     mirror = TrackerAuditMirror(world.audit, world.tracker)
     world.toolset = SmeToolset(world.context, mirror, clock=world.clock)
     cause = Event("comment:1", SME, WakeReason.COMMENT, EPOCH, issue=ISSUE)

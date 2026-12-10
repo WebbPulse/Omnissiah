@@ -192,6 +192,26 @@ class LinearTracker:
         payload = _succeeded("commentCreate", data)
         return comment_from_node(key, field_object(payload, "comment"))
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite the body of a comment in place.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text, as Markdown.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If Linear has no such comment.
+        """
+        data = await self._client.execute(
+            "CommentUpdate", queries.COMMENT_UPDATE, {"id": comment_id, "input": {"body": body}}
+        )
+        payload = _succeeded("commentUpdate", data)
+        return comment_from_node(key, field_object(payload, "comment"))
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first workflow state in a category.
 

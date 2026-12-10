@@ -184,4 +184,5 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
         links=links,
         comments=comments,
         start=WakeReason.DELEGATION,
+        audit_comments=False,
     )

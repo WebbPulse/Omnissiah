@@ -169,6 +169,23 @@ class TrackerContract:
         assert listed[top.comment_id].author.actor_id == me.actor_id
         assert listed[reply.comment_id].parent_id == top.comment_id
 
+    async def test_comment_is_edited_in_place(self, backend: TrackerBackend) -> None:
+        """An edited comment keeps its id and place, and lists with its new body."""
+        created = await _file(backend, "Comment edit")
+        posted = await backend.tracker.comment(created.key, "Before the contract edit.")
+        later = await backend.tracker.comment(created.key, "After the edited comment.")
+        edited = await backend.tracker.update_comment(
+            created.key, posted.comment_id, "Edited by the contract."
+        )
+        assert edited.comment_id == posted.comment_id
+        assert edited.body.strip() == "Edited by the contract."
+        listed = await backend.tracker.list_comments(created.key)
+        assert [comment.comment_id for comment in listed] == [
+            posted.comment_id,
+            later.comment_id,
+        ]
+        assert listed[0].body.strip() == "Edited by the contract."
+
     async def test_status_walks_every_category(self, backend: TrackerBackend) -> None:
         """Moving an issue through each non-triage category is reflected on every read."""
         created = await _file(backend, "Status walk")

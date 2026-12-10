@@ -643,6 +643,7 @@ def check_outcome(  # noqa: PLR0913
     links: Collection[str],
     comments: Sequence[str],
     start: WakeReason = WakeReason.ISSUE_ENTERED_SCOPE,
+    audit_comments: bool = True,
 ) -> None:
     """Check the scenario's acceptance: what happened, and what the ticket now shows.
 
@@ -653,6 +654,9 @@ def check_outcome(  # noqa: PLR0913
         links: The URLs linked on the ticket.
         comments: The bodies of the ticket's comments.
         start: The reason the ticket woke the worker with, which it must have done once.
+        audit_comments: Whether the tracker lacks agent sessions, so each SME keeps one
+            audit comment on the ticket, edited in place. With sessions the ticket must
+            carry no audit comment at all.
 
     Raises:
         AssertionError: If any part of the scenario did not hold, with the trace.
@@ -683,5 +687,9 @@ def check_outcome(  # noqa: PLR0913
     assert any(body.startswith(merged) for body in comments), f"{comments}\n{dump}"
     assert any(body.startswith("**Signed off**") for body in comments), f"{comments}\n{dump}"
     audits = [body for body in comments if body.startswith(AUDIT_HEADING)]
-    assert any(f"`{worker}`" in body for body in audits), f"{comments}\n{dump}"
-    assert any(f"`{owner}`" in body for body in audits), f"{comments}\n{dump}"
+    if not audit_comments:
+        assert not audits, f"{comments}\n{dump}"
+        return
+    for agent in (worker, owner):
+        mine = [body for body in audits if body.startswith(f"{AUDIT_HEADING} for `{agent}`")]
+        assert len(mine) == 1, f"{comments}\n{dump}"
