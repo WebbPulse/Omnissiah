@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 
 from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, Origin
 from omnissiah.cloud.ingress.signatures import Provider
+from omnissiah.cloud.router.issues import IssueLookupError, TrackerUnavailableError
 from omnissiah.cloud.router.routing import AgentRoute, RoutingTable
-from omnissiah.core.models import Actor, AgentId, WakeReason
+from omnissiah.core.models import (
+    Actor,
+    AgentId,
+    Issue,
+    IssueKey,
+    Scope,
+    Status,
+    StatusCategory,
+    WakeReason,
+)
 from tests.ingress.support import AwsError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncGenerator, Mapping
 
     from omnissiah.cloud.telemetry import MessageAttributeValue
 
@@ -47,6 +58,21 @@ TABLE: Final = RoutingTable(
         ),
     ),
     own_actor_ids=frozenset({"omni-bot"}),
+)
+WORKSPACE: Final = "ws-acme"
+SCOPE_TABLE: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            BUILDER,
+            handles=frozenset(
+                {(Provider.LINEAR, "builder-app"), (Provider.STANDUPLESS, "Builder")}
+            ),
+            scope=Scope(team_keys=frozenset({"ENG"})),
+        ),
+        AgentRoute(REVIEWER, scope=Scope(labels=frozenset({"review"}))),
+    ),
+    own_actor_ids=frozenset({"omni-bot"}),
+    standupless_workspace_id=WORKSPACE,
 )
 NO_SUCH_KEY: Final = "NoSuchKey"
 NO_SUCH_QUEUE: Final = "AWS.SimpleQueueService.NonExistentQueue"
@@ -100,6 +126,94 @@ def change(  # noqa: PLR0913
         session_apps=session_apps,
         body=body,
     )
+
+
+def tracker_issue(
+    key: str = "ENG-1",
+    *,
+    labels: tuple[str, ...] = (),
+    category: StatusCategory = StatusCategory.STARTED,
+) -> Issue:
+    """Build an issue as a tracker reads it.
+
+    Args:
+        key: Its key, whose prefix is its team.
+        labels: Its labels.
+        category: Its status's workflow stage.
+
+    Returns:
+        The issue.
+    """
+    return Issue(
+        key=IssueKey(key),
+        title=f"Title of {key}",
+        status=Status(category.value, category),
+        labels=labels,
+    )
+
+
+@dataclass
+class FakeIssues:
+    """Tracker issues from a mapping, counting sessions and reads.
+
+    Attributes:
+        issues: Each issue, by provider and key.
+        reads: Each read's provider, key and workspace, in order.
+        unavailable: Whether every read finds no credential.
+        failing: Whether every read fails.
+        sessions: How many sessions were opened.
+        closed: How many sessions were closed.
+    """
+
+    issues: dict[tuple[Provider, str], Issue] = field(
+        default_factory=dict[tuple[Provider, str], Issue]
+    )
+    reads: list[tuple[Provider, str, str | None]] = field(
+        default_factory=list[tuple[Provider, str, "str | None"]]
+    )
+    unavailable: bool = False
+    failing: bool = False
+    sessions: int = 0
+    closed: int = 0
+
+    async def get_issue(
+        self, provider: Provider, key: str, workspace_id: str | None
+    ) -> Issue | None:
+        """Read an issue.
+
+        Args:
+            provider: The tracker.
+            key: The issue's key.
+            workspace_id: The Standupless workspace, if any.
+
+        Returns:
+            The issue, or None when the mapping does not hold it.
+
+        Raises:
+            TrackerUnavailableError: When `unavailable` is set.
+            IssueLookupError: When `failing` is set.
+        """
+        self.reads.append((provider, key, workspace_id))
+        if self.unavailable:
+            msg = "no credential"
+            raise TrackerUnavailableError(msg)
+        if self.failing:
+            msg = "tracker down"
+            raise IssueLookupError(msg)
+        return self.issues.get((provider, key))
+
+    @contextlib.asynccontextmanager
+    async def session(self) -> AsyncGenerator[FakeIssues]:
+        """Open a session over the mapping.
+
+        Yields:
+            This source.
+        """
+        self.sessions += 1
+        try:
+            yield self
+        finally:
+            self.closed += 1
 
 
 @dataclass

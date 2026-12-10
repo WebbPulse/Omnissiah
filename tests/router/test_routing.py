@@ -13,16 +13,29 @@ from omnissiah.cloud.ingress.normalize import normalize
 from omnissiah.cloud.ingress.signatures import Provider, VerifiedDelivery
 from omnissiah.cloud.router.routing import (
     AgentRoute,
+    Routed,
     RoutingError,
     RoutingTable,
     decode_table,
     encode_table,
     mentions,
+    needs_tracker,
     route,
 )
-from omnissiah.core.models import AgentId, IssueKey, WakeReason
+from omnissiah.core.events import event_key
+from omnissiah.core.models import AgentId, IssueKey, Scope, StatusCategory, WakeReason
 from tests.ingress.support import github_payload
-from tests.router.support import BUILDER, NOW, OMNISSIAH, ORG, REVIEWER, TABLE, change
+from tests.router.support import (
+    BUILDER,
+    NOW,
+    OMNISSIAH,
+    ORG,
+    REVIEWER,
+    SCOPE_TABLE,
+    TABLE,
+    change,
+    tracker_issue,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -372,7 +385,98 @@ def test_each_event_carries_the_change() -> None:
     assert event.source == "linear"
 
 
-@pytest.mark.parametrize("table", [TABLE, PATHS])
+def test_an_issue_change_goes_to_each_agent_whose_scope_holds_the_issue() -> None:
+    """An issue change reaches the agents whose scope holds it, keyed per agent as polled."""
+    source = change(ChangeKind.ISSUE, event_id=None)
+    issue = tracker_issue("ENG-1", labels=("review",))
+
+    routed = route(source, SCOPE_TABLE, issue=issue)
+
+    assert not routed.parked
+    assert [(e.agent_id, e.reason, e.issue) for e in routed.events] == [
+        (BUILDER, WakeReason.ISSUE_ENTERED_SCOPE, IssueKey("ENG-1")),
+        (REVIEWER, WakeReason.ISSUE_ENTERED_SCOPE, IssueKey("ENG-1")),
+    ]
+    at = NOW.isoformat()
+    assert [e.event_id for e in routed.events] == [
+        event_key(WakeReason.ISSUE_ENTERED_SCOPE, "linear", "ENG-1", BUILDER, at),
+        event_key(WakeReason.ISSUE_ENTERED_SCOPE, "linear", "ENG-1", REVIEWER, at),
+    ]
+
+
+def test_an_issue_change_names_the_issue_by_the_key_the_tracker_reads() -> None:
+    """A change carrying only the issue's ID names it by the tracker's key."""
+    source = replace(change(ChangeKind.ISSUE, event_id=None), issue=None, upstream_issue_id="u1")
+
+    (event,) = route(source, SCOPE_TABLE, issue=tracker_issue("ENG-9")).events
+
+    assert event.issue == IssueKey("ENG-9")
+
+
+@pytest.mark.parametrize("category", [StatusCategory.COMPLETED, StatusCategory.CANCELLED])
+def test_a_closed_issue_reaches_no_scope(category: StatusCategory) -> None:
+    """A completed or cancelled issue wakes no agent, and is not parked."""
+    source = change(ChangeKind.ISSUE, event_id=None)
+
+    routed = route(source, SCOPE_TABLE, issue=tracker_issue(category=category))
+
+    assert routed.events == ()
+    assert not routed.parked
+
+
+def test_an_issue_outside_every_scope_wakes_no_one() -> None:
+    """An issue in no agent's scope wakes no one, and is not parked."""
+    routed = route(
+        change(ChangeKind.ISSUE, event_id=None), SCOPE_TABLE, issue=tracker_issue("OPS-1")
+    )
+
+    assert routed == Routed()
+
+
+def test_a_tracker_comment_goes_to_the_scope_and_keeps_its_mention() -> None:
+    """A tracker comment keeps its own key, and a mentioned agent in scope wakes as mentioned."""
+    source = change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body="@builder look")
+
+    routed = route(source, SCOPE_TABLE, issue=tracker_issue("ENG-1", labels=("review",)))
+
+    assert not routed.parked
+    assert [(e.agent_id, e.event_id, e.reason) for e in routed.events] == [
+        (BUILDER, "evt-1", WakeReason.MENTION),
+        (REVIEWER, "evt-1", WakeReason.COMMENT),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (change(ChangeKind.ISSUE, event_id=None), True),
+        (change(ChangeKind.COMMENT), True),
+        (change(ChangeKind.COMMENT, repo="acme/api"), False),
+        (change(ChangeKind.COMMENT, session_apps=("app-b",)), False),
+        (change(ChangeKind.PULL_REQUEST, repo="acme/api"), False),
+        (change(ChangeKind.SESSION, app_user_id="app-b"), False),
+    ],
+)
+def test_only_issue_changes_and_tracker_comments_need_a_tracker_read(
+    source: IngressChange,
+    expected: bool,  # noqa: FBT001
+) -> None:
+    """Only issue changes and comments on tracker issues need the issue read."""
+    assert needs_tracker(source) is expected
+
+
+SCOPED: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            BUILDER, scope=Scope(team_keys=frozenset({"ENG"}), labels=frozenset({"a", "b"}))
+        ),
+        AgentRoute(REVIEWER, scope=Scope(project_ids=frozenset({"p1"}))),
+    ),
+    standupless_workspace_id="ws-1",
+)
+
+
+@pytest.mark.parametrize("table", [TABLE, PATHS, SCOPED])
 def test_a_table_survives_a_round_trip(table: RoutingTable) -> None:
     """A table survives a round trip."""
     assert decode_table(encode_table(table)) == table
@@ -385,6 +489,16 @@ def test_paths_and_repo_owners_encode_as_sorted_lists_by_repo() -> None:
     assert body["agents"][1]["paths"] == {MONO: ["docs/*.md", "web/**"]}
     assert body["agents"][2]["paths"] == {}
     assert body["repo_owners"] == {MONO: [OWNER]}
+
+
+def test_a_scope_encodes_only_the_lists_it_names() -> None:
+    """A scope encodes its non-empty lists, sorted, and the workspace is written when set."""
+    body = json.loads(encode_table(SCOPED))
+
+    assert body["agents"][0]["scope"] == {"team_keys": ["ENG"], "labels": ["a", "b"]}
+    assert body["agents"][1]["scope"] == {"project_ids": ["p1"]}
+    assert body["standupless_workspace_id"] == "ws-1"
+    assert "scope" not in json.loads(encode_table(TABLE))["agents"][0]
 
 
 def test_an_agent_without_handles_decodes() -> None:
@@ -427,6 +541,13 @@ def test_an_empty_table_decodes() -> None:
         '{"version":1,"own_actor_ids":[],"agents":[],"repo_owners":{"acme/api":["ghost"]}}',
         '{"version":1,"own_actor_ids":[],"agents":[],"repo_owners":{"":[]}}',
         '{"version":1,"own_actor_ids":[],"agents":[],"repo_owners":[]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"scope":{}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"scope":[]}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"scope":{"teams":["ENG"]}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"scope":{"labels":[""]}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"scope":{"labels":[]}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[],"standupless_workspace_id":""}',
+        '{"version":1,"own_actor_ids":[],"agents":[],"standupless_workspace_id":7}',
     ],
 )
 def test_a_malformed_table_is_refused(data: str) -> None:
