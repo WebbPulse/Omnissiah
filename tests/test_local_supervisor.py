@@ -429,6 +429,7 @@ def harness(  # noqa: PLR0913
     stop: StopBoard | None = None,
     progress: SessionProgress | None = None,
     turn_scope: TurnScope | None = None,
+    fenced: InMemorySessionStore | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -444,6 +445,7 @@ def harness(  # noqa: PLR0913
         stop: Where stops arrive, or None to never stop mid-turn.
         progress: Reports each turn into its agent session, or None to report nothing.
         turn_scope: Wraps each turn, or None to run turns bare.
+        fenced: The fenced session store, or None to run turns unfenced.
 
     Returns:
         The harness.
@@ -458,7 +460,7 @@ def harness(  # noqa: PLR0913
     supervisor = Supervisor(
         queue=queue,
         registry=registry,
-        sessions=InMemorySessionStore(clock),
+        sessions=InMemorySessionStore(clock) if fenced is None else fenced,
         runtime=runtime,
         project_key=lambda agent_id: f"work-{agent_id}",
         pollers=pollers,
@@ -470,6 +472,7 @@ def harness(  # noqa: PLR0913
         stop=stop,
         progress=progress,
         turn_scope=turn_scope,
+        fenced=fenced,
         clock=clock,
         sleep=time.sleep,
     )
@@ -633,6 +636,31 @@ async def test_abandons_a_turn_whose_lease_is_lost() -> None:
     assert h.runtime.cancelled == [ALPHA]
     assert not h.queue.pending
     assert h.registry.smes[ALPHA].status is SmeStatus.DORMANT
+    await h.shutdown()
+
+
+async def test_a_fenced_out_turn_is_abandoned_without_running() -> None:
+    """A turn whose lease a successor already fenced out never runs and leaves its lease."""
+    fenced = InMemorySessionStore()
+    fenced.fences[f"work-{ALPHA}"] = 10**6
+    h = harness(ALPHA, fenced=fenced)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.runtime.started == []
+    assert ALPHA in h.queue.leases
+    assert h.registry.smes[ALPHA].status is SmeStatus.DORMANT
+    await h.shutdown()
+
+
+async def test_a_fenced_turn_raises_the_fence_to_its_lease() -> None:
+    """A fenced turn raises the SME's fence to its lease token and completes."""
+    fenced = InMemorySessionStore()
+    h = harness(ALPHA, fenced=fenced)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.runtime.started == [ALPHA]
+    assert fenced.fences[f"work-{ALPHA}"] >= 1
+    assert not h.queue.leases
     await h.shutdown()
 
 

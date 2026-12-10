@@ -880,6 +880,7 @@ class InMemorySessionStore:
         self.entries: dict[_StoreKey, list[SessionStoreEntry]] = {}
         self.uuids: dict[_StoreKey, set[str]] = {}
         self.mtimes: dict[tuple[str, str], int] = {}
+        self.fences: dict[str, int] = {}
 
     def _now_ms(self) -> int:
         """Return the current time in Unix epoch milliseconds.
@@ -967,6 +968,47 @@ class InMemorySessionStore:
             if (project, session_id) == (key["project_key"], key["session_id"])
             and subpath is not None
         ]
+
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise a project key's fence to a token.
+
+        Args:
+            project_key: The project key.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the fence is already larger than the token.
+        """
+        current = self.fences.get(project_key, 0)
+        if current > token:
+            msg = f"{project_key}: fencing token {token} is superseded by {current}"
+            raise LeaseLostError(msg)
+        self.fences[project_key] = token
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append unless a larger token has been seen for the key's project.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+        """
+        if not entries:
+            return
+        await self.fence(key["project_key"], token)
+        await self.append(key, entries)
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete unless a larger token has been seen for the key's project.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+        """
+        await self.fence(key["project_key"], token)
+        await self.delete(key)
 
 
 @dataclass(slots=True)

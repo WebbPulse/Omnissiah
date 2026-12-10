@@ -20,6 +20,16 @@ retries at the next `<seq>`. No append is ever lost or applied twice, and nothin
 lock outside S3. Write-once segments also keep a versioned bucket free of a full copy of
 the transcript per append.
 
+Fencing: an SME's fence is the largest lease token among its empty, write-once fence
+objects, `orgs/<org_id>/sessions/<sme>/!fence/<token>`, with the token zero-padded like
+`<seq>` so key order is token order. `!` is always percent-quoted in a key segment, so the
+fence directory can never be mistaken for a session. A fenced write first lists the fence
+objects after its own token, refuses with `LeaseLostError` if there is one, and writes its
+own token's object when it is new to this store. S3 has no condition that spans two keys,
+so a write whose check passed just before a successor raised the fence can still land; the
+window is one listing round trip, and the successor raises the fence before its turn reads
+or writes anything.
+
 Sealing: each segment's bytes pass through a `SegmentCodec` before upload and after
 download. The default is the identity, and the org's envelope encryption plugs in there
 without changing the layout.
@@ -36,6 +46,8 @@ from urllib.parse import quote, unquote
 
 from claude_agent_sdk import SessionStore
 
+from omnissiah.core import LeaseLostError
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
@@ -50,6 +62,7 @@ ORGS_PREFIX: Final = "orgs"
 SESSIONS_DIR: Final = "sessions"
 MAIN_DIR: Final = "main"
 SUBKEYS_DIR: Final = "sub"
+FENCE_DIR: Final = "!fence"
 SEGMENT_SUFFIX: Final = ".jsonl"
 SEQ_WIDTH: Final = 20
 DEFAULT_MAX_ATTEMPTS: Final = 8
@@ -296,6 +309,34 @@ def _segment_seq(name: str) -> int | None:
     return int(digits)
 
 
+def _fence_name(token: int) -> str:
+    """Name a fence object by its token.
+
+    Args:
+        token: The fencing token.
+
+    Returns:
+        The zero-padded name, which sorts in token order.
+    """
+    return f"{token:0{SEQ_WIDTH}d}"
+
+
+def _fence_in(key: str, prefix: str) -> int | None:
+    """Read a fence object's token when the key sits directly under the fence prefix.
+
+    Args:
+        key: The object key.
+        prefix: The SME's fence prefix.
+
+    Returns:
+        The token, or None if the key is not a fence object under the prefix.
+    """
+    name = key.removeprefix(prefix)
+    if name == key or len(name) != SEQ_WIDTH or not name.isdigit():
+        return None
+    return int(name)
+
+
 def _segment_in(key: str, prefix: str) -> int | None:
     """Read a segment's sequence number when the key sits directly under a prefix.
 
@@ -469,6 +510,7 @@ class S3SessionStore(SessionStore):
         self._reads = asyncio.Semaphore(read_concurrency)
         self._tails: dict[str, _Tail] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._fenced: dict[str, int] = {}
 
     def _project_prefix(self, project_key: str) -> str:
         """Find the prefix that holds one SME's sessions.
@@ -480,6 +522,20 @@ class S3SessionStore(SessionStore):
             The prefix, ending in `/`.
         """
         return f"{self.root}{_quote('project_key', project_key)}/"
+
+    def fence_prefix(self, project_key: str) -> str:
+        """Find the prefix that holds one SME's fence objects.
+
+        Args:
+            project_key: The SME name.
+
+        Returns:
+            The prefix, ending in `/`.
+
+        Raises:
+            InvalidSessionKeyError: If the name is empty.
+        """
+        return f"{self._project_prefix(project_key)}{FENCE_DIR}/"
 
     def _session_prefix(self, key: SessionKey | SessionListSubkeysKey) -> str:
         """Find the prefix that holds a session's main and subkey transcripts.
@@ -704,6 +760,94 @@ class S3SessionStore(SessionStore):
                 return False
             raise
         return True
+
+    async def _check_fence(self, project_key: str, token: int) -> None:
+        """Refuse a token that a larger fence object already supersedes.
+
+        Args:
+            project_key: The SME name.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the SME has a fence object with a larger token.
+        """
+        prefix = self.fence_prefix(project_key)
+        pages = await self._list(prefix, StartAfter=prefix + _fence_name(token))
+        newer = [
+            found
+            for page in pages
+            for listed in _page_objects(page)
+            if (found := _fence_in(listed.key, prefix)) is not None and found > token
+        ]
+        if newer:
+            msg = f"{project_key}: fencing token {token} is superseded by {max(newer)}"
+            raise LeaseLostError(msg)
+
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise an SME's fence to a lease token.
+
+        Args:
+            project_key: The SME name.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If the name is empty.
+            LeaseLostError: If the fence is already larger than the token.
+        """
+        await self._check_fence(project_key, token)
+        if self._fenced.get(project_key, -1) >= token:
+            return
+        key = self.fence_prefix(project_key) + _fence_name(token)
+        try:
+            await asyncio.to_thread(
+                self.client.put_object,
+                Bucket=self.bucket,
+                Key=key,
+                Body=b"",
+                IfNoneMatch="*",
+                ContentType=SEGMENT_CONTENT_TYPE,
+            )
+        except Exception as error:
+            if _error_code(error) not in CONFLICT_CODES:
+                raise
+        self._fenced[project_key] = max(self._fenced.get(project_key, -1), token)
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append like `append`, unless a larger lease token has been seen for the SME.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If any part of the key is empty.
+            CorruptTranscriptError: If an existing segment cannot be read back.
+            SessionWriteConflictError: If every attempt lost its segment to another writer.
+            LeaseLostError: If the SME's fence is larger than the token. Nothing was stored.
+        """
+        if not entries:
+            return
+        await self.fence(key["project_key"], token)
+        await self.append(key, entries)
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete like `delete`, unless a larger lease token has been seen for the SME.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If any part of the key is empty.
+            RuntimeError: If S3 reports a key it could not delete.
+            LeaseLostError: If the SME's fence is larger than the token. Nothing was
+                deleted.
+        """
+        await self.fence(key["project_key"], token)
+        await self.delete(key)
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
         """Load every entry of a transcript, in append order.

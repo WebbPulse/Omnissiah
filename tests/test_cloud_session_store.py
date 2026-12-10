@@ -15,12 +15,19 @@ from omnissiah.cloud.session_store import (
     SessionWriteConflictError,
 )
 from tests.s3_fakes import EPOCH, FakeClientError, FakeS3
-from tests.session_store_contract import KEY, SessionStoreContract, entry
+from tests.session_store_contract import (
+    KEY,
+    FencedSessionStoreContract,
+    SessionStoreContract,
+    entry,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
+
+    from omnissiah.core import FencedSessionStore
 
 pytestmark = pytest.mark.component
 
@@ -60,6 +67,20 @@ class TestS3SessionStoreContract(SessionStoreContract):
             A callable that makes an empty store on each call.
         """
         return lambda: _store(FakeS3(page_size=3))
+
+
+class TestS3SessionStoreFencing(FencedSessionStoreContract):
+    """The shared fencing contract, run against `S3SessionStore`."""
+
+    @pytest.fixture
+    def fenced_stores(self) -> Callable[[], FencedSessionStore]:
+        """Make stores that share one fake bucket, as separate hosts do.
+
+        Returns:
+            A callable that makes a new store over the shared bucket on each call.
+        """
+        s3 = FakeS3(page_size=3)
+        return lambda: _store(s3)
 
 
 class ReversingCodec:
@@ -440,3 +461,25 @@ def test_malformed_error_responses_are_not_conflicts() -> None:
     with pytest.raises(FakeClientError, match="odd"):
         _append(_store(s3), [entry()])
     assert s3.puts == 1
+
+
+def test_fence_objects_sit_beside_sessions_without_listing_as_one() -> None:
+    """Fence objects live under the SME's prefix and never show up as a session."""
+    s3 = FakeS3()
+    store = _store(s3)
+
+    async def scenario() -> list[str]:
+        """Fence twice and write once.
+
+        Returns:
+            The session IDs the SME lists.
+        """
+        await store.fence(KEY["project_key"], 3)
+        await store.append_fenced(KEY, [entry(uuid="a")], 12)
+        return [item["session_id"] for item in await store.list_sessions(KEY["project_key"])]
+
+    assert asyncio.run(scenario()) == ["session-1"]
+    assert [key for key in s3.objects if "/!fence/" in key] == [
+        "orgs/org-1/sessions/sme/!fence/00000000000000000003",
+        "orgs/org-1/sessions/sme/!fence/00000000000000000012",
+    ]

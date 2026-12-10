@@ -8,18 +8,26 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from omnissiah.core import LeaseLostError
 from omnissiah.local.session_store import (
     CorruptTranscriptError,
     InvalidSessionKeyError,
     LocalSessionStore,
 )
-from tests.session_store_contract import KEY, SessionStoreContract, entry
+from tests.session_store_contract import (
+    KEY,
+    FencedSessionStoreContract,
+    SessionStoreContract,
+    entry,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
+
+    from omnissiah.core import FencedSessionStore
 
 pytestmark = pytest.mark.component
 
@@ -39,6 +47,22 @@ class TestLocalSessionStoreContract(SessionStoreContract):
         """
         counter = itertools.count()
         return lambda: LocalSessionStore(tmp_path / str(next(counter)))
+
+
+class TestLocalSessionStoreFencing(FencedSessionStoreContract):
+    """The shared fencing contract, run against `LocalSessionStore`."""
+
+    @pytest.fixture
+    def fenced_stores(self, tmp_path: Path) -> Callable[[], FencedSessionStore]:
+        """Make stores that share one data directory, as restarted processes do.
+
+        Args:
+            tmp_path: The test's temporary directory.
+
+        Returns:
+            A callable that makes a new store over the shared directory on each call.
+        """
+        return lambda: LocalSessionStore(tmp_path)
 
 
 def _load(store: LocalSessionStore, key: SessionKey = KEY) -> list[SessionStoreEntry] | None:
@@ -233,3 +257,22 @@ def test_failed_write_does_not_poison_dedup(
             _append(store, [entry(uuid="b")])
     _append(store, [entry(uuid="b")])
     assert _load(store) == [entry(uuid="a"), entry(uuid="b")]
+
+
+def test_the_fence_survives_a_restart(tmp_path: Path) -> None:
+    """A fence raised before a restart still refuses the stale token afterwards."""
+
+    async def scenario() -> None:
+        """Fence in one store, then write stale in a reopened one."""
+        await LocalSessionStore(tmp_path).fence(KEY["project_key"], 7)
+        with pytest.raises(LeaseLostError):
+            await LocalSessionStore(tmp_path).append_fenced(KEY, [entry(uuid="a")], 6)
+
+    asyncio.run(scenario())
+    assert LocalSessionStore(tmp_path).fence_path(KEY["project_key"]).read_text() == "7"
+
+
+def test_fence_keys_are_checked(tmp_path: Path) -> None:
+    """A project key that is unsafe as a path is refused before any fence is written."""
+    with pytest.raises(InvalidSessionKeyError):
+        asyncio.run(LocalSessionStore(tmp_path).fence("../escape", 1))

@@ -83,6 +83,7 @@ from omnissiah.core import (
     AuthMode,
     LeaseLostError,
     RetryPolicy,
+    TurnFence,
     TurnOutcome,
     default_rewake,
     schedule_rewake,
@@ -98,6 +99,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core import (
         Budget,
+        FencedSessionStore,
         Lease,
         LockQueue,
         OpenWork,
@@ -315,6 +317,7 @@ class Supervisor:
         sessions: SessionStore,
         runtime: Runtime,
         project_key: ProjectKeyResolver,
+        fenced: FencedSessionStore | None = None,
         pollers: Sequence[Poller] = (),
         config: SupervisorConfig | None = None,
         open_work: OpenWork | None = None,
@@ -335,6 +338,9 @@ class Supervisor:
             sessions: The store the runtime persists transcripts into.
             runtime: The runtime that runs each turn, such as `AgentSdkRuntime`.
             project_key: Maps an agent to the store scope its sessions live under.
+            fenced: The fenced store behind `sessions` and the runtime's store, whose
+                fence each turn raises to its lease so a superseded holder cannot write,
+                or None to write sessions unfenced.
             pollers: The pollers to run.
             config: The scheduling configuration. Defaults to `SupervisorConfig()`.
             open_work: Reports whether an SME still has open work after a completed
@@ -360,6 +366,7 @@ class Supervisor:
         self._sessions = sessions
         self._runtime = runtime
         self._project_key = project_key
+        self._fenced = fenced
         self._pollers = tuple(pollers)
         self._config = SupervisorConfig() if config is None else config
         self._retry = self._config.retry_policy
@@ -648,7 +655,7 @@ class Supervisor:
             context=extract_context(lease.trace_context),
             **wake_fields(lease.wake),
         ):
-            turn = asyncio.create_task(self._turn(lease.wake))
+            turn = asyncio.create_task(self._turn(held))
             keeper = asyncio.create_task(self._keep_alive(held, turn))
             try:
                 result = await turn
@@ -660,6 +667,10 @@ class Supervisor:
                 logger.warning("turn cancelled; releasing its wake", extra={"cause": cause})
                 await self._release(held, None)
                 raise
+            except LeaseLostError:
+                logger.warning("lease superseded; abandoning the turn")
+                held.lost = True
+                return None
             except SmeUnavailableError as error:
                 logger.info("SME unavailable", extra={"status": error.sme.status.value})
                 await self._release(held, self._clock() + self._config.unavailable_retry)
@@ -674,15 +685,20 @@ class Supervisor:
             await self._settle(held, result)
             return result.cost_micro_usd
 
-    async def _turn(self, wake: Wake) -> TurnResult:
+    async def _turn(self, held: _Held) -> TurnResult:
         """Run one wake's turn inside its turn scope and a TURN span with a fresh turn id.
 
+        With a fenced store, the turn's session writes are fenced by the held lease,
+        read afresh on each write so renewals are seen.
+
         Args:
-            wake: The claimed wake.
+            held: The lease on the claimed wake.
 
         Returns:
             The turn's result.
         """
+        wake = held.lease.wake
+        fence = None if self._fenced is None else TurnFence(self._fenced, lambda: held.lease)
         scope = nullcontext() if self._turn_scope is None else self._turn_scope(wake)
         fields = wake_fields(wake)
         fields["turn_id"] = uuid4().hex
@@ -697,6 +713,7 @@ class Supervisor:
                     clock=self._clock,
                     stop=self._stop,
                     progress=self._progress,
+                    fence=fence,
                 )
 
     async def _keep_alive(self, held: _Held, turn: asyncio.Task[TurnResult]) -> None:

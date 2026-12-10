@@ -7,6 +7,7 @@ from datetime import timedelta
 
 import pytest
 
+from omnissiah.core import LeaseFencedSessionStore, LeaseLostError, TurnFence
 from omnissiah.core.manifest import Manifest, Model, TrackerScope, TrackerScopeKind, parse_manifest
 from omnissiah.core.models import (
     Actor,
@@ -15,6 +16,7 @@ from omnissiah.core.models import (
     AuthMode,
     Event,
     IssueKey,
+    Lease,
     RuntimeConfig,
     RuntimeStatus,
     Secret,
@@ -600,3 +602,122 @@ async def test_a_turn_that_finishes_first_is_not_stopped() -> None:
     )
     assert result.notes == ()
     assert len(runtime.turns) == 1
+
+
+class WritingRuntime:
+    """A runtime that writes one transcript entry per turn, optionally after a successor.
+
+    Attributes:
+        sessions: The store the runtime writes through.
+        successor: The token a successor fences the SME with before the write, or None.
+        turns: Every wake the runtime ran.
+    """
+
+    def __init__(self, sessions: LeaseFencedSessionStore, successor: int | None = None) -> None:
+        """Create the runtime.
+
+        Args:
+            sessions: The store the runtime writes through.
+            successor: The token a successor fences the SME with before the write.
+        """
+        self.sessions = sessions
+        self.successor = successor
+        self.turns: list[Wake] = []
+
+    async def preflight(self) -> RuntimeStatus:
+        """Report a fixed status.
+
+        Returns:
+            The runtime status.
+        """
+        return RuntimeStatus(auth_mode=AuthMode.SUBSCRIPTION, autocompact_threshold_tokens=1)
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Write one entry, letting the successor fence first if there is one.
+
+        Args:
+            wake: The wake that triggered the turn.
+            session: The session to resume, if any.
+
+        Returns:
+            A completed turn.
+        """
+        self.turns.append(wake)
+        if self.successor is not None:
+            await self.sessions.store.fence(PROJECT_KEY, self.successor)
+        key: SessionKey = {"project_key": PROJECT_KEY, "session_id": "s1"}
+        await self.sessions.append(key, [{"type": "user", "uuid": wake.events[0].event_id}])
+        return TurnResult(
+            agent_id=wake.agent_id, outcome=TurnOutcome.COMPLETED, session=session, cost_micro_usd=0
+        )
+
+
+def _lease(token: int) -> Lease:
+    """Build a live lease on OMNI.
+
+    Args:
+        token: The fencing token.
+
+    Returns:
+        The lease.
+    """
+    return Lease(OMNI, _wake("x"), str(token), "worker", EPOCH + timedelta(minutes=5))
+
+
+async def _fenced_turn(store: InMemorySessionStore, runtime: WritingRuntime, token: int) -> None:
+    """Run one fenced turn for OMNI.
+
+    Args:
+        store: The fenced store behind the runtime's.
+        runtime: The runtime.
+        token: The turn's lease token.
+    """
+    held = _lease(token)
+    await run_sme_turn(
+        _wake("x"),
+        registry=_registry(_sme()),
+        sessions=runtime.sessions,
+        runtime=runtime,
+        project_key=lambda _: PROJECT_KEY,
+        clock=lambda: EPOCH,
+        fence=TurnFence(store, lambda: held),
+    )
+
+
+async def test_a_fenced_turn_raises_the_fence_and_writes() -> None:
+    """A fenced turn raises the SME's fence to its lease and its writes land."""
+    store = InMemorySessionStore()
+    runtime = WritingRuntime(LeaseFencedSessionStore(store, lambda: EPOCH))
+    await _fenced_turn(store, runtime, 4)
+    assert store.fences == {PROJECT_KEY: 4}
+    assert await store.load({"project_key": PROJECT_KEY, "session_id": "s1"}) == [
+        {"type": "user", "uuid": "e0"}
+    ]
+
+
+async def test_a_superseded_turn_runs_nothing() -> None:
+    """A turn whose lease a successor already fenced out never reaches the runtime."""
+    store = InMemorySessionStore()
+    store.fences[PROJECT_KEY] = 5
+    runtime = WritingRuntime(LeaseFencedSessionStore(store, lambda: EPOCH))
+    with pytest.raises(LeaseLostError):
+        await _fenced_turn(store, runtime, 4)
+    assert runtime.turns == []
+
+
+async def test_a_turn_reclaimed_mid_run_cannot_write() -> None:
+    """Once a successor fences the SME, the running turn's next write is refused."""
+    store = InMemorySessionStore()
+    runtime = WritingRuntime(LeaseFencedSessionStore(store, lambda: EPOCH), successor=5)
+    with pytest.raises(LeaseLostError):
+        await _fenced_turn(store, runtime, 4)
+    assert await store.load({"project_key": PROJECT_KEY, "session_id": "s1"}) is None
+
+
+async def test_writes_outside_a_fenced_turn_are_unfenced() -> None:
+    """With no fence held, the wrapper writes plainly even past a raised fence."""
+    store = InMemorySessionStore()
+    store.fences[PROJECT_KEY] = 9
+    key: SessionKey = {"project_key": PROJECT_KEY, "session_id": "s1"}
+    await LeaseFencedSessionStore(store, lambda: EPOCH).append(key, [{"type": "user"}])
+    assert await store.load(key) == [{"type": "user"}]
