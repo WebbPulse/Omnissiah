@@ -42,8 +42,28 @@ describe('createApiClient', () => {
 
   it('lists scopes in server order', async () => {
     const scopes = [
-      { name: 'platform', autonomy: 'propose', paused: false },
-      { name: 'billing-sme', autonomy: 'shadow', paused: true },
+      {
+        scope_id: 'platform',
+        tracker: 'project PLAT',
+        enabled: true,
+        manifest_autonomy: 'propose',
+        autonomy: 'propose',
+        source: 'manifest',
+        agent_id: 'project-PLAT',
+        sme_status: 'dormant',
+        paused: false,
+      },
+      {
+        scope_id: 'billing',
+        tracker: 'initiative BILL',
+        enabled: true,
+        manifest_autonomy: 'observe',
+        autonomy: 'shadow',
+        source: 'override',
+        agent_id: null,
+        sme_status: null,
+        paused: false,
+      },
     ];
     const { fetch } = fakeFetch({ scopes });
 
@@ -63,7 +83,21 @@ describe('createApiClient', () => {
   });
 
   it('rejects a body that breaks the contract', async () => {
-    const { fetch } = fakeFetch({ scopes: [{ name: 'x', autonomy: 'yolo', paused: false }] });
+    const { fetch } = fakeFetch({
+      scopes: [
+        {
+          scope_id: 'x',
+          tracker: 'project X',
+          enabled: true,
+          manifest_autonomy: 'observe',
+          autonomy: 'yolo',
+          source: 'manifest',
+          agent_id: null,
+          sme_status: null,
+          paused: false,
+        },
+      ],
+    });
 
     await expect(createApiClient({ baseUrl: '/api', fetch }).listScopes()).rejects.toBeInstanceOf(
       ApiContractError,
