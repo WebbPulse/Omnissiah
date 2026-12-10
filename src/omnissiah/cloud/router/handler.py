@@ -5,8 +5,9 @@ The router's Lambda reads three queues:
 - The ingress FIFO queue. Each change is routed through its org's routing table, and a
   pull request change by the files it touches when a `FilesSource` is wired: every
   agent event goes to the agent's own queue and then wakes the agent. An issue change,
-  or a comment on a tracker issue, is routed by the issue's scope when an
-  `IssuesSource` can read it from its tracker; when it cannot, the change goes to the
+  a comment on a tracker issue, or an agent session's change that several agents could
+  own, is routed by the issue's scope when an `IssuesSource` can read it from its
+  tracker; when it cannot, the change goes to the
   parked queue, though the agents it mentions are still woken. An issue the tracker
   does not have wakes only the agents mentioned. A change for an org with no routing
   table is acknowledged and logged as a warning, since retrying cannot route it until
@@ -19,6 +20,8 @@ The router's Lambda reads three queues:
   on no tracker issue, or an issue the tracker does not have) is acknowledged and
   logged. A change whose tracker cannot be read yet, for want of a credential or because
   the read failed, fails its record and is retried until the queue's retention drops it.
+  A change the current table can route without a read, such as a session whose app user
+  only one agent now owns, is routed without one.
 - The wake queue, which holds due wakes. One not yet due is sent again; one that is due
   wakes its agent.
 
@@ -320,11 +323,14 @@ class RouterHandler:
             org_id = change.origin.org_id
             table = self.tables.table(org_id)
             key = change.issue or change.upstream_issue_id
-            if table is None or key is None or not _parkable(change):
+            if table is None or key is None or change.origin.provider not in _TRACKERS:
                 logger.warning(
                     "parked change %s dropped: it has no routing table or tracker issue",
                     record.message_id,
                 )
+                return
+            if not needs_tracker(change, table):
+                await self._deliver(org_id, route(change, table).events)
                 return
             if issues is None:
                 msg = "the router reads no tracker"
@@ -378,16 +384,17 @@ class RouterHandler:
             logger.info("due wake for %s/%s: %s", due.org_id, due.agent_id, result.outcome.value)
 
 
-def _parkable(change: IngressChange) -> bool:
+def _parkable(change: IngressChange, table: RoutingTable) -> bool:
     """Report whether a change is one the parked queue can route.
 
     Args:
         change: The change.
+        table: The org's routing table.
 
     Returns:
         True for a change from a tracker that needs its issue read.
     """
-    return change.origin.provider in _TRACKERS and needs_tracker(change)
+    return change.origin.provider in _TRACKERS and needs_tracker(change, table)
 
 
 async def _live_issue(
@@ -406,7 +413,7 @@ async def _live_issue(
         read, or whose read fails, reports no read, so it is parked.
     """
     key = change.issue or change.upstream_issue_id
-    if issues is None or key is None or not _parkable(change):
+    if issues is None or key is None or not _parkable(change, table):
         return None, False
     try:
         issue = await issues.of(change.origin.provider, key, table.standupless_workspace_id)

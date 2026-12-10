@@ -52,7 +52,13 @@ through it routes no change to them.
 
 `route` decides from the change and the table alone:
 
-- A session or prompt goes to the agents that own its app user.
+- A session, a prompt, or a comment inside an agent session goes to one of the agents
+  that own the session's app users. With one such agent, it goes there. With several,
+  which agent owns it depends on the session's issue, as for a summons in the local
+  mode (`omnissiah.core.summons.summons_owner`): the first of them, in table order,
+  whose scope holds the issue, or the ad-hoc SME when none does and it is one of them.
+  Without the issue read, the change is parked. A table lists project SMEs before
+  initiative SMEs, so the most specific scope wins.
 - A pull request change goes to the agents that own the files it changes, by the
   manifest's rule: for each file, the agents whose matching glob is the most specific own
   it. A pull request whose files no agent owns goes to the repository's owners, or, when
@@ -60,7 +66,6 @@ through it routes no change to them.
   read gives, it goes to every agent on the repository, or to the repository's owners
   when no agent is on it.
 - A comment on a pull request goes to the agents with a manifest rule on its repository.
-- A comment inside an agent session goes to the agents that own the session's app users.
 - A comment by one of Omnissiah's own actors is dropped.
 - A comment that mentions an agent's handle on its provider wakes that agent with a
   `mention`, in scope or not. An agent the comment already reaches gets the `mention`
@@ -89,6 +94,7 @@ from omnissiah.core.events import event_key
 from omnissiah.core.manifest import matches, normalize_path, specificity
 from omnissiah.core.models import AgentId, Event, IssueKey, Scope, StatusCategory, WakeReason
 from omnissiah.core.registry import sme_id
+from omnissiah.core.summons import summons_owner
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -294,19 +300,43 @@ class Routed:
     parked: bool = False
 
 
-def needs_tracker(change: IngressChange) -> bool:
+def needs_tracker(change: IngressChange, table: RoutingTable) -> bool:
     """Report whether routing a change needs its issue read from the tracker.
+
+    Args:
+        change: The change.
+        table: The org's routing table.
+
+    Returns:
+        True for an issue change; for a comment on a tracker issue, which is on no
+        repository; and for a session, a prompt or a session comment whose app users
+        more than one agent owns, since its issue picks the agent.
+    """
+    match change.kind:
+        case ChangeKind.ISSUE:
+            return True
+        case ChangeKind.SESSION | ChangeKind.PROMPT:
+            return len(table.by_app_users(_session_apps(change))) > 1
+        case ChangeKind.COMMENT if change.repo is None:
+            apps = _session_apps(change)
+            return not apps or len(table.by_app_users(apps)) > 1
+        case _:
+            return False
+
+
+def _session_apps(change: IngressChange) -> tuple[str, ...]:
+    """Name the app users whose agent session a change is in.
 
     Args:
         change: The change.
 
     Returns:
-        True for an issue change, and for a comment on a tracker issue, which is in no
-        agent session and on no repository.
+        A session's or prompt's app user, or the app users a comment's session belongs
+        to; none for any other change.
     """
-    if change.kind is ChangeKind.ISSUE:
-        return True
-    return change.kind is ChangeKind.COMMENT and not change.session_apps and change.repo is None
+    if change.kind in {ChangeKind.SESSION, ChangeKind.PROMPT}:
+        return () if change.app_user_id is None else (change.app_user_id,)
+    return change.session_apps
 
 
 def route(
@@ -380,20 +410,49 @@ def _targets(
     Returns:
         The agents, or None when finding them needs a tracker read that was not made.
     """
-    if needs_tracker(change):
-        return None if issue is None else table.by_scope(issue)
+    if needs_tracker(change, table) and issue is None:
+        return None
+    apps = _session_apps(change)
+    if apps:
+        return session_owner(table, table.by_app_users(apps), issue)
     match change.kind:
-        case ChangeKind.SESSION | ChangeKind.PROMPT:
-            apps = () if change.app_user_id is None else (change.app_user_id,)
-            return table.by_app_users(apps)
         case ChangeKind.PULL_REQUEST:
             return _pull_request_targets(change.repo, table, files)
-        case ChangeKind.COMMENT:
-            if change.session_apps:
-                return table.by_app_users(change.session_apps)
-            return table.by_repo(change.repo or "")
-        case ChangeKind.ISSUE:
-            return None
+        case ChangeKind.COMMENT if change.repo is not None:
+            return table.by_repo(change.repo)
+        case ChangeKind.COMMENT | ChangeKind.ISSUE:
+            return frozenset() if issue is None else table.by_scope(issue)
+        case ChangeKind.SESSION | ChangeKind.PROMPT:
+            return frozenset()
+
+
+def session_owner(
+    table: RoutingTable, candidates: frozenset[AgentId], issue: Issue | None
+) -> frozenset[AgentId]:
+    """Pick the one agent an agent session's change goes to.
+
+    Args:
+        table: The org's routing table, whose order ranks the candidates' scopes.
+        candidates: The agents that own the session's app users.
+        issue: The session's issue, as the tracker reads it, or None when it was not
+            read.
+
+    Returns:
+        The only candidate; with several and the issue read, the first candidate whose
+        scope holds the issue, or the ad-hoc SME when none does and it is a candidate;
+        otherwise no agent.
+    """
+    if len(candidates) <= 1:
+        return candidates
+    if issue is None:
+        return frozenset()
+    scopes = [
+        (agent.agent_id, agent.scope)
+        for agent in table.agents
+        if agent.agent_id in candidates and agent.scope is not None
+    ]
+    owner = summons_owner(issue, scopes)
+    return frozenset({owner}) if owner in candidates else frozenset()
 
 
 def _pull_request_targets(

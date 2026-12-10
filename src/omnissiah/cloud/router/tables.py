@@ -1,7 +1,8 @@
 """Build an org's routing table from its manifest and registry, and publish it.
 
 `build_table` is pure. It gives every live SME of the registry, and every opted-in
-manifest scope's SME the registry does not hold yet, a route:
+manifest scope's SME the registry does not hold yet, a route, project SMEs first and then
+by agent ID, so a session's change goes to the most specific scope that holds its issue:
 
 - its repositories and path globs from the opted-in manifest scopes attached to it;
 - its tracker scope: a project SME owns its project's issues, and an initiative SME the
@@ -9,7 +10,10 @@ manifest scope's SME the registry does not hold yet, a route:
 - the org's tracker apps' user IDs, whose agent sessions it answers, and the apps' and
   the GitHub App's handles, by which a comment mentions it.
 
-The ad-hoc SME, retired SMEs and SMEs the manifest paused get no route. The table then
+The ad-hoc SME, when the registry holds it and it is not retired, gets a route last, with
+the tracker apps' user IDs and no repository or scope, so an agent session on an issue
+outside every scope goes to it. Retired SMEs and SMEs the manifest paused get no route.
+The table then
 goes through `without_opted_out`, so an opted-out scope's SME gets no route either, even
 when a stale registry still lists it. The tracker apps' user IDs are also the table's own
 actor IDs, so Omnissiah's own comments wake no one.
@@ -96,8 +100,8 @@ def build_table(manifest: Manifest, smes: Sequence[Sme], identity: OrgIdentity) 
         identity: The org's tracker apps and GitHub App.
 
     Returns:
-        The table, with an agent per routable SME sorted by agent ID, and without the
-        agents of opted-out scopes.
+        The table, with an agent per routable SME, project SMEs first and then by agent
+        ID, the ad-hoc SME last, and without the agents of opted-out scopes.
     """
     attached: dict[AgentId, list[ManifestScope]] = defaultdict(list)
     for scope in manifest.opted_in().scopes:
@@ -118,7 +122,7 @@ def build_table(manifest: Manifest, smes: Sequence[Sme], identity: OrgIdentity) 
     trackers.update({agent_id: sme.tracker for agent_id, sme in live.items()})
     app_users = frozenset(app.user_id for app in identity.apps)
     handles = _handles(identity)
-    agents = tuple(
+    scoped = tuple(
         AgentRoute(
             agent_id=agent_id,
             app_user_ids=app_users,
@@ -132,8 +136,14 @@ def build_table(manifest: Manifest, smes: Sequence[Sme], identity: OrgIdentity) 
             ),
             scope=_issue_scope(trackers[agent_id], live.get(agent_id), live),
         )
-        for agent_id in sorted(trackers)
+        for agent_id in sorted(
+            trackers, key=lambda a: (trackers[a].kind is not TrackerScopeKind.PROJECT, a)
+        )
     )
+    adhoc = any(
+        sme.agent_id == ADHOC_AGENT_ID and sme.status is not SmeStatus.RETIRED for sme in smes
+    )
+    agents = (*scoped, AgentRoute(ADHOC_AGENT_ID, app_user_ids=app_users)) if adhoc else scoped
     table = RoutingTable(
         agents=agents,
         own_actor_ids=app_users,

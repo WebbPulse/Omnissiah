@@ -26,6 +26,7 @@ from omnissiah.cloud.router.routing import (
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import parse_manifest
 from omnissiah.core.models import AgentId, IssueKey, Scope, StatusCategory, WakeReason
+from omnissiah.core.registry import ADHOC_AGENT_ID
 from tests.ingress.support import github_payload
 from tests.router.support import (
     BUILDER,
@@ -464,7 +465,94 @@ def test_only_issue_changes_and_tracker_comments_need_a_tracker_read(
     expected: bool,  # noqa: FBT001
 ) -> None:
     """Only issue changes and comments on tracker issues need the issue read."""
-    assert needs_tracker(source) is expected
+    assert needs_tracker(source, TABLE) is expected
+
+
+APP: Final = "app-1"
+ONE_APP: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            BUILDER, app_user_ids=frozenset({APP}), scope=Scope(team_keys=frozenset({"ENG"}))
+        ),
+        AgentRoute(
+            REVIEWER, app_user_ids=frozenset({APP}), scope=Scope(team_keys=frozenset({"OPS"}))
+        ),
+        AgentRoute(ADHOC_AGENT_ID, app_user_ids=frozenset({APP})),
+    ),
+)
+
+
+def session_change(kind: ChangeKind) -> IngressChange:
+    """Build a change inside an agent session of the shared app.
+
+    Args:
+        kind: A session, a prompt or a comment.
+
+    Returns:
+        The change.
+    """
+    if kind is ChangeKind.COMMENT:
+        return change(kind, session_apps=(APP,))
+    return change(kind, app_user_id=APP)
+
+
+SESSION_KINDS: Final = [ChangeKind.SESSION, ChangeKind.PROMPT, ChangeKind.COMMENT]
+
+
+@pytest.mark.parametrize("kind", SESSION_KINDS)
+def test_a_session_change_several_agents_could_own_waits_for_its_issue(kind: ChangeKind) -> None:
+    """With several agents on one app, a session's change needs its issue and parks without it."""
+    source = session_change(kind)
+
+    assert needs_tracker(source, ONE_APP)
+    assert route(source, ONE_APP) == Routed(parked=True)
+
+
+@pytest.mark.parametrize("kind", SESSION_KINDS)
+def test_a_session_on_an_issue_in_one_scope_wakes_only_that_scopes_agent(kind: ChangeKind) -> None:
+    """A session on an issue in scope A wakes only A's SME, not every agent on the app."""
+    routed = route(session_change(kind), ONE_APP, issue=tracker_issue("OPS-3"))
+
+    assert [e.agent_id for e in routed.events] == [REVIEWER]
+    assert not routed.parked
+
+
+@pytest.mark.parametrize("kind", SESSION_KINDS)
+def test_a_session_outside_every_scope_wakes_the_adhoc_sme(kind: ChangeKind) -> None:
+    """A session on an issue no scope holds wakes the ad-hoc SME."""
+    routed = route(session_change(kind), ONE_APP, issue=tracker_issue("SALES-1"))
+
+    assert [e.agent_id for e in routed.events] == [ADHOC_AGENT_ID]
+
+
+def test_the_first_scope_in_table_order_owns_a_session() -> None:
+    """When two scopes hold the issue, the one listed first, the most specific, owns it."""
+    wide = AgentRoute(
+        OWNER, app_user_ids=frozenset({APP}), scope=Scope(team_keys=frozenset({"ENG"}))
+    )
+    table = replace(ONE_APP, agents=(*ONE_APP.agents, wide))
+
+    routed = route(session_change(ChangeKind.SESSION), table, issue=tracker_issue("ENG-2"))
+
+    assert [e.agent_id for e in routed.events] == [BUILDER]
+
+
+def test_without_an_adhoc_route_an_unscoped_session_wakes_no_one() -> None:
+    """With no ad-hoc SME in the table, a session outside every scope wakes no one."""
+    table = replace(ONE_APP, agents=ONE_APP.agents[:2])
+
+    assert (
+        route(session_change(ChangeKind.SESSION), table, issue=tracker_issue("SALES-1")) == Routed()
+    )
+
+
+def test_a_session_one_agent_owns_needs_no_issue() -> None:
+    """A session whose app user only one agent owns goes to it without a read."""
+    table = replace(ONE_APP, agents=ONE_APP.agents[:1])
+    source = session_change(ChangeKind.SESSION)
+
+    assert not needs_tracker(source, table)
+    assert [e.agent_id for e in route(source, table).events] == [BUILDER]
 
 
 SCOPED: Final = RoutingTable(
