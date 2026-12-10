@@ -3,7 +3,7 @@
  * mode, and the current section's page inside an error boundary.
  */
 
-import { ErrorBoundary } from '@webbpulse/app-shell';
+import { ErrorBoundary } from './vendor/webbpulse-app-shell/src';
 import { Suspense, type ReactElement } from 'react';
 
 import type { OmnissiahConfig } from './config';

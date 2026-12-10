@@ -6,17 +6,21 @@ import { describe, expect, it } from 'vitest';
 
 import manifest from '../package.json';
 
-const HOSTED_ONLY_PACKAGES = [
-  '@webbpulse/auth',
-  '@webbpulse/tenancy',
-  '@webbpulse/billing',
-  '@webbpulse/discovery',
-  '@webbpulse/error-reporting',
+const SHARED_SCOPE = '@webbpulse/';
+
+const FRONTEND_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+const SOURCE_ROOT = join(FRONTEND_ROOT, 'src');
+
+const CONFIG_FILES = [
+  'eslint.config.js',
+  'vite.config.ts',
+  'playwright.config.ts',
+  'tsconfig.json',
+  'tsconfig.app.json',
+  'tsconfig.node.json',
+  'tsconfig.e2e.json',
 ];
-
-const VENDORED_PACKAGES = ['@webbpulse/ui'];
-
-const SOURCE_ROOT = fileURLToPath(new URL('.', import.meta.url));
 
 /**
  * Lists every TypeScript source file under a directory, tests included.
@@ -35,43 +39,54 @@ function sourceFiles(directory: string): string[] {
 }
 
 /**
- * Collects the module specifiers a source file imports or re-exports from.
+ * Collects the module specifiers a file imports, re-exports or extends from.
  *
- * @param path - The source file.
+ * @param path - The source or config file.
  * @returns Its specifiers, in order.
  */
 function specifiers(path: string): string[] {
   const text = readFileSync(path, 'utf8');
-  return Array.from(text.matchAll(/(?:from|import)\s*\(?\s*'([^']+)'/g), (match) => match[1] ?? '');
+  const pattern = /(?:from|import)\s*\(?\s*'([^']+)'|"extends"\s*:\s*"([^"]+)"/g;
+  return Array.from(text.matchAll(pattern), (match) => match[1] ?? match[2] ?? '');
+}
+
+/**
+ * Lists the specifiers in some files that name a shared WebbPulse package.
+ *
+ * @param paths - The files to scan.
+ * @returns Each offending specifier, prefixed with its file.
+ */
+function sharedImports(paths: string[]): string[] {
+  return paths.flatMap((path) =>
+    specifiers(path)
+      .filter((specifier) => specifier.startsWith(SHARED_SCOPE))
+      .map((specifier) => `${path}: ${specifier}`),
+  );
 }
 
 describe('package manifest', () => {
-  it('bundles no hosted-only WebbPulse package', () => {
-    const shipped = Object.keys(manifest.dependencies);
-
-    for (const name of HOSTED_ONLY_PACKAGES) {
-      expect(shipped).not.toContain(name);
-    }
-  });
-
-  it('installs no vendored WebbPulse package from the registry', () => {
+  it('installs no WebbPulse package from the registry', () => {
     const installed = [
       ...Object.keys(manifest.dependencies),
       ...Object.keys(manifest.devDependencies),
     ];
 
-    expect(installed.filter((name) => VENDORED_PACKAGES.includes(name))).toEqual([]);
+    expect(installed.filter((name) => name.startsWith(SHARED_SCOPE))).toEqual([]);
   });
 
-  it('imports vendored WebbPulse packages only through the vendored copy', () => {
-    const offending = sourceFiles(SOURCE_ROOT).flatMap((path) =>
-      specifiers(path)
-        .filter((specifier) =>
-          VENDORED_PACKAGES.some((name) => specifier === name || specifier.startsWith(`${name}/`)),
-        )
-        .map((specifier) => `${path}: ${specifier}`),
-    );
+  it('locks no WebbPulse package, so an install needs no private registry', () => {
+    const lockfile = readFileSync(join(FRONTEND_ROOT, 'pnpm-lock.yaml'), 'utf8');
 
-    expect(offending).toEqual([]);
+    expect(lockfile).not.toContain(SHARED_SCOPE);
+  });
+});
+
+describe('import guard', () => {
+  it('imports WebbPulse packages only through the vendored copies', () => {
+    expect(sharedImports(sourceFiles(SOURCE_ROOT))).toEqual([]);
+  });
+
+  it('extends and imports no WebbPulse package from the frontend config', () => {
+    expect(sharedImports(CONFIG_FILES.map((name) => join(FRONTEND_ROOT, name)))).toEqual([]);
   });
 });

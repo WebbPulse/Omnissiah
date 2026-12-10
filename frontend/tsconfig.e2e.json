@@ -1,5 +1,5 @@
 {
-  "extends": "@webbpulse/tsconfig/node.json",
+  "extends": "./tooling/webbpulse-tsconfig/node.json",
   "compilerOptions": {
     "lib": ["ES2023", "DOM"],
     "types": ["node"],

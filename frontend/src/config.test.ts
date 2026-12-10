@@ -1,4 +1,4 @@
-import { ConfigError } from '@webbpulse/config';
+import { ConfigError } from './vendor/webbpulse-config/src';
 import { describe, expect, it } from 'vitest';
 
 import { loadOmnissiahConfig } from './config';

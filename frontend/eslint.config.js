@@ -1,9 +1,9 @@
 /**
- * ESLint configuration for the Omnissiah UI: the shared WebbPulse React preset.
+ * ESLint configuration for the Omnissiah UI: the vendored WebbPulse React preset.
  */
 
 import js from '@eslint/js';
-import { reactConfig } from '@webbpulse/eslint-config/react';
+import { reactConfig } from './tooling/webbpulse-eslint-config/react.js';
 import globals from 'globals';
 
 export default [
@@ -24,9 +24,9 @@ export default [
         {
           patterns: [
             {
-              group: ['@webbpulse/ui', '@webbpulse/ui/*'],
+              group: ['@webbpulse/*', '@webbpulse/*/*'],
               message:
-                'The local UI is self-installable: import the vendored copy in src/vendor/webbpulse-ui instead.',
+                'The local UI is self-installable: import the vendored copy in src/vendor or tooling instead.',
             },
           ],
         },
@@ -34,7 +34,7 @@ export default [
     },
   },
   {
-    files: ['src/vendor/webbpulse-ui/src/*.tsx'],
+    files: ['src/vendor/*/src/*.tsx'],
     rules: {
       'react-refresh/only-export-components': 'off',
     },

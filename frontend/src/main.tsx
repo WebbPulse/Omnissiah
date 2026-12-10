@@ -3,7 +3,7 @@
  * recovery and mounts the shell into the root element.
  */
 
-import { installChunkRecovery } from '@webbpulse/app-shell';
+import { installChunkRecovery } from './vendor/webbpulse-app-shell/src';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 

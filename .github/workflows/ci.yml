@@ -391,12 +391,6 @@ jobs:
       playwright-command: bash e2e/ci.sh
       playwright-browsers: chromium
       audit-level: moderate
-      codeartifact-domain: webbpulse
-      codeartifact-repository: npm
-      codeartifact-namespace: "@webbpulse"
-      aws-region: us-west-2
-    secrets:
-      role-to-assume: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
 
   ui-wheel:
     name: ui-wheel
@@ -404,7 +398,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -412,17 +405,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          aws-region: us-west-2
-      - name: Log in to CodeArtifact for npm
-        env:
-          ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-        run: >-
-          aws codeartifact login --tool npm --domain webbpulse
-          --domain-owner "$(printf '%s' "${ROLE_ARN}" | cut -d: -f5)"
-          --repository npm --namespace @webbpulse
       - name: Build the UI bundle into the Python package
         working-directory: frontend
         run: |
