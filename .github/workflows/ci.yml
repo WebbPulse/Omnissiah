@@ -246,6 +246,23 @@ jobs:
           docker run --rm turn-runtime:ci --help > /dev/null
           docker run --rm --entrypoint python turn-runtime:ci -c "import claude_agent_sdk, omnissiah.cli"
           test "$(docker run --rm --entrypoint id turn-runtime:ci -u)" = "10001"
+      - name: Prove bwrap confines a check where namespaces are allowed
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --security-opt systempaths=unconfined \
+            --security-opt apparmor=unconfined \
+            --entrypoint python turn-runtime:ci -c "$(cat <<'PY'
+          import asyncio, os, sys
+          from omnissiah.verification import SandboxPolicy, default_sandbox
+          sandbox = default_sandbox(SandboxPolicy.from_environment(os.environ))
+          reason = asyncio.run(sandbox.unavailable())
+          print(sandbox.name, reason or "confines")
+          sys.exit(sandbox.name != "bubblewrap" or reason is not None)
+          PY
+          )"
 
   core-wheel:
     name: core-wheel
