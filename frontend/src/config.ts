@@ -3,7 +3,12 @@
  * plus the build mode, which decides which parts of the UI exist at all.
  */
 
-import { ConfigReader, loadAppConfig, type AppConfig, type ViteEnv } from '@webbpulse/config';
+import {
+  ConfigReader,
+  loadAppConfig,
+  type AppConfig,
+  type ViteEnv,
+} from './vendor/webbpulse-config/src';
 
 /** The modes one codebase builds for: the local install now, hosted later. */
 export const UI_MODES = ['local', 'hosted'] as const;

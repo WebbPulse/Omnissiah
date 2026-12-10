@@ -188,12 +188,6 @@ importers:
       '@radix-ui/react-slot':
         specifier: 1.5.3
         version: 1.5.3(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@webbpulse/app-shell':
-        specifier: 0.2.2
-        version: 0.2.2(react@19.3.1)
-      '@webbpulse/config':
-        specifier: 0.14.1
-        version: 0.14.1
       class-variance-authority:
         specifier: 0.7.1
         version: 0.7.1
@@ -204,6 +198,9 @@ importers:
         specifier: ^19.3.1
         version: 19.3.1(react@19.3.1)
     devDependencies:
+      '@eslint-community/eslint-plugin-eslint-comments':
+        specifier: 4.8.1
+        version: 4.8.1(eslint@10.16.0(supports-color@10.2.2))
       '@eslint/js':
         specifier: ^10.0.1
         version: 10.0.1(eslint@10.16.0(supports-color@10.2.2))
@@ -234,15 +231,24 @@ importers:
       '@vitest/coverage-v8':
         specifier: ^5.1.2
         version: 5.1.2(vitest@5.1.2)
-      '@webbpulse/eslint-config':
-        specifier: 0.15.0
-        version: 0.15.0(eslint@10.16.0(supports-color@10.2.2))(prettier@3.10.2)(supports-color@10.2.2)(typescript@6.0.3)
-      '@webbpulse/tsconfig':
-        specifier: 0.13.0
-        version: 0.13.0
       eslint:
         specifier: ^10.16.0
         version: 10.16.0(supports-color@10.2.2)
+      eslint-config-prettier:
+        specifier: ^10.1.9
+        version: 10.2.0(eslint@10.16.0(supports-color@10.2.2))
+      eslint-plugin-jsdoc:
+        specifier: 65.7.5
+        version: 65.7.5(eslint@10.16.0(supports-color@10.2.2))(supports-color@10.2.2)(typescript@6.0.3)
+      eslint-plugin-prettier:
+        specifier: 5.5.7
+        version: 5.5.7(eslint-config-prettier@10.2.0(eslint@10.16.0(supports-color@10.2.2)))(eslint@10.16.0(supports-color@10.2.2))(prettier@3.10.2)
+      eslint-plugin-react-hooks:
+        specifier: 7.1.1
+        version: 7.1.1(eslint@10.16.0(supports-color@10.2.2))(supports-color@10.2.2)
+      eslint-plugin-react-refresh:
+        specifier: 0.5.8
+        version: 0.5.8(eslint@10.16.0(supports-color@10.2.2))
       fast-check:
         specifier: 4.11.0
         version: 4.11.0
@@ -808,23 +814,6 @@ packages:
 
   '@vitest/spy@5.1.2':
     resolution: {integrity: sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA==}
-
-  '@webbpulse/app-shell@0.2.2':
-    resolution: {integrity: sha512-2eAoQjJw/g2T4Px5VyaaM3O8OoChSDN609VDabs+up58A9B3VjhGibjS7B/tkZG3nDKTOQV/EWvNbokRs1mlfw==}
-    peerDependencies:
-      react: ^18.0.0 || ^19.0.0
-
-  '@webbpulse/config@0.14.1':
-    resolution: {integrity: sha512-V6Sir4xsuSLu3Sv9+Xq8UnYM1O2ix4RYXqz6Pt6AB/lim4ayOqOl/+1nKoVRn+ekx4Jkx6m6WXye4+W9F+i2xQ==}
-
-  '@webbpulse/eslint-config@0.15.0':
-    resolution: {integrity: sha512-ByML6kG+AAkEnuzZf0eb0glHKHvHlbZwTgLhaV0DHPrtY1zteSuBFEPcOiHAkZE0At3mdDljVS7P23QPyUsGKw==}
-    peerDependencies:
-      eslint: ^9.0.0 || ^10.0.0
-      prettier: ^3.0.0
-
-  '@webbpulse/tsconfig@0.13.0':
-    resolution: {integrity: sha512-vgPuaHKXn0+dWC3KAEsvak+V30PaneAMPMMj5KF+GaeFsW2UV8s1p2JFS4RjCXLUt8/LtgiaMr3am04JcQUdRg==}
 
   acorn-jsx@5.3.2:
     resolution: {integrity: sha512-rq9s+JNhf0IChjtDXxllJ7g41oZk5SlXtp0LHwyA5cejwn7vKmKp4pPri6YEePv2PU65sAsegbXtIinmDFDXgQ==}
@@ -2310,33 +2299,6 @@ snapshots:
       vite: 8.4.2(@types/node@26.6.11)
 
   '@vitest/spy@5.1.2': {}
-
-  '@webbpulse/app-shell@0.2.2(react@19.3.1)':
-    dependencies:
-      react: 19.3.1
-
-  '@webbpulse/config@0.14.1': {}
-
-  '@webbpulse/eslint-config@0.15.0(eslint@10.16.0(supports-color@10.2.2))(prettier@3.10.2)(supports-color@10.2.2)(typescript@6.0.3)':
-    dependencies:
-      '@eslint-community/eslint-plugin-eslint-comments': 4.8.1(eslint@10.16.0(supports-color@10.2.2))
-      '@eslint/js': 10.0.1(eslint@10.16.0(supports-color@10.2.2))
-      eslint: 10.16.0(supports-color@10.2.2)
-      eslint-config-prettier: 10.2.0(eslint@10.16.0(supports-color@10.2.2))
-      eslint-plugin-jsdoc: 65.7.5(eslint@10.16.0(supports-color@10.2.2))(supports-color@10.2.2)(typescript@6.0.3)
-      eslint-plugin-prettier: 5.5.7(eslint-config-prettier@10.2.0(eslint@10.16.0(supports-color@10.2.2)))(eslint@10.16.0(supports-color@10.2.2))(prettier@3.10.2)
-      eslint-plugin-react-hooks: 7.1.1(eslint@10.16.0(supports-color@10.2.2))(supports-color@10.2.2)
-      eslint-plugin-react-refresh: 0.5.8(eslint@10.16.0(supports-color@10.2.2))
-      globals: 17.15.0
-      prettier: 3.10.2
-      typescript-eslint: 8.75.0(eslint@10.16.0(supports-color@10.2.2))(supports-color@10.2.2)(typescript@6.0.3)
-    transitivePeerDependencies:
-      - '@types/eslint'
-      - '@typescript/native'
-      - supports-color
-      - typescript
-
-  '@webbpulse/tsconfig@0.13.0': {}
 
   acorn-jsx@5.3.2(acorn@8.19.0):
     dependencies:

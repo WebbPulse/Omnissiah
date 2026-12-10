@@ -2,7 +2,7 @@
  * The section registry: the page each navigation section renders, loaded on demand.
  */
 
-import { lazyWithRecovery, type RecoverableLazy } from '@webbpulse/app-shell';
+import { lazyWithRecovery, type RecoverableLazy } from '../vendor/webbpulse-app-shell/src';
 
 import type { SectionId } from '../navigation';
 import type { PageProps } from './PageProps';

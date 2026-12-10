@@ -2,7 +2,7 @@
  * What the shell shows in place of a page that threw.
  */
 
-import type { ErrorFallbackProps } from '@webbpulse/app-shell';
+import type { ErrorFallbackProps } from './vendor/webbpulse-app-shell/src';
 import type { ReactElement } from 'react';
 
 import { Button, Spinner } from './vendor/webbpulse-ui/src';
