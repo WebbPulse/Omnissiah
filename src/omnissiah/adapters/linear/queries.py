@@ -16,11 +16,13 @@ _ISSUE_FIELDS: Final = f"""
     parent {{ identifier }}
 """
 
+_VERSIONED_ISSUE_FIELDS: Final = f"{_ISSUE_FIELDS} updatedAt"
+
 _PAGE_INFO: Final = "pageInfo { hasNextPage endCursor }"
 
 VIEWER: Final = f"query Viewer {{ viewer {{ {_USER_FIELDS} }} }}"
 
-ISSUE: Final = f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_FIELDS} }} }}"
+ISSUE: Final = f"query Issue($id: String!) {{ issue(id: $id) {{ {_VERSIONED_ISSUE_FIELDS} }} }}"
 
 ISSUES: Final = f"""
 query Issues($filter: IssueFilter, $after: String) {{
@@ -110,7 +112,7 @@ query TeamStates($id: String!) {
 
 ISSUE_UPDATE: Final = f"""
 mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {{
-  issueUpdate(id: $id, input: $input) {{ success issue {{ {_ISSUE_FIELDS} }} }}
+  issueUpdate(id: $id, input: $input) {{ success issue {{ {_VERSIONED_ISSUE_FIELDS} }} }}
 }}
 """
 
@@ -256,7 +258,7 @@ mutation IssueLabelCreate($input: IssueLabelCreateInput!) {
 
 ISSUE_CREATE: Final = f"""
 mutation IssueCreate($input: IssueCreateInput!) {{
-  issueCreate(input: $input) {{ success issue {{ {_ISSUE_FIELDS} }} }}
+  issueCreate(input: $input) {{ success issue {{ {_VERSIONED_ISSUE_FIELDS} }} }}
 }}
 """
 
