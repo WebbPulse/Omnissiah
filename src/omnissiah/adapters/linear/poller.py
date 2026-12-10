@@ -23,19 +23,20 @@ A comment that belongs to one of the app's agent sessions is left to the session
 prompt streams. The first poll starts the comment stream at the clock rather than
 `lookback` ago, so the comments already written are history.
 
-The cursor is an opaque JSON string holding, for each stream, the newest time seen and
-the IDs seen at exactly that time, so a later poll can ask for everything at or after it
-and still skip what it already returned; the scopes the poll routed by; and the agents
-holding each tracked issue. The caller keeps it as local operational state, in a
-`CursorFile`, and saves it only after the events are delivered. A cursor from before
-issues were tracked is upgraded in place by reading every scope once, and one from
-before comments were read starts the comment stream at the clock.
+The cursor is an opaque JSON string holding, for each stream, a `Mark`: the time the
+next poll reads from and the ID and stamp of everything returned since, so a later poll
+can ask for everything at or after it and still skip what it already returned; the
+scopes the poll routed by; and the agents holding each tracked issue. The caller keeps
+it as local operational state, in a `CursorFile`, and saves it only after the events are
+delivered. A cursor from before issues were tracked is upgraded in place by reading
+every scope once, and one from before comments were read starts the comment stream at
+the clock.
 
-The issue stream's mark never passes `settle` before the poll that wrote it. Linear
-stamps `updatedAt` before a change is visible, so a change stamped earlier than one
-already read can still appear; moving the mark to the newest time seen would skip it for
-good. Reading the window again is harmless, because an issue only wakes an agent that
-does not already hold it.
+No stream's mark passes `settle` before the poll that wrote it. Linear stamps
+`createdAt` and `updatedAt` before a change is visible, so a change stamped earlier than
+one already read can still appear; moving the mark to the newest time seen would skip it
+for good. Each poll reads the settle window again and skips what the mark already holds,
+so a change shown late wakes its agents once.
 
 At the default 30 second interval a steady-state poll costs four requests, about 480 an
 hour, well inside the 2,500 an hour a personal API key gets and the 5,000 an OAuth app
@@ -80,6 +81,7 @@ from omnissiah.adapters.linear.parse import (
     field_optional_object,
     field_optional_str,
 )
+from omnissiah.adapters.marks import Mark, MarkError
 from omnissiah.adapters.polling import PollLoop, PollSchedule, Pushback
 from omnissiah.core.events import event_key
 from omnissiah.core.models import AgentId, Event, EventPage, IssueKey, Scope, WakeReason
@@ -107,59 +109,6 @@ MAX_BACKOFF_SECONDS: Final = 900.0
 
 class LinearCursorError(ValueError):
     """A poll cursor is not one this poller produced."""
-
-
-@dataclass(frozen=True, slots=True)
-class Mark:
-    """How far one stream has been read.
-
-    Attributes:
-        at: The newest creation time returned so far.
-        ids: The IDs of the entities created at exactly `at` that were returned.
-    """
-
-    at: datetime
-    ids: frozenset[str] = frozenset()
-
-    def is_new(self, entity_id: str, created_at: datetime) -> bool:
-        """Report whether an entity has not been returned yet.
-
-        Args:
-            entity_id: The entity's ID.
-            created_at: When the entity was created.
-
-        Returns:
-            True if it was created after the mark, or at it under an unseen ID.
-        """
-        return created_at > self.at or (created_at == self.at and entity_id not in self.ids)
-
-    def advance(self, seen: Sequence[tuple[str, datetime]]) -> Mark:
-        """Move the mark past newly returned entities.
-
-        Args:
-            seen: The ID and creation time of each entity just returned.
-
-        Returns:
-            The mark at the newest creation time, with every ID created at it.
-        """
-        newest = max([self.at, *(created_at for _, created_at in seen)])
-        ids = {entity_id for entity_id, created_at in seen if created_at == newest}
-        if newest == self.at:
-            ids |= self.ids
-        return Mark(at=newest, ids=frozenset(ids))
-
-    def held_to(self, limit: datetime) -> Mark:
-        """Keep the mark from passing a time, so what is read again from there is reread.
-
-        Args:
-            limit: The latest time the mark may stand at.
-
-        Returns:
-            This mark if it is not past `limit`, otherwise a mark at `limit` with no IDs.
-        """
-        if self.at <= limit:
-            return self
-        return Mark(at=limit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,9 +230,9 @@ def _mark_body(mark: Mark) -> dict[str, object]:
         mark: The mark.
 
     Returns:
-        The body, with the time in ISO 8601 UTC and the IDs sorted.
+        The body, with the time and each kept entity's stamp in ISO 8601 UTC.
     """
-    return {"at": mark.at.astimezone(UTC).isoformat(), "ids": sorted(mark.ids)}
+    return {"at": mark.at.astimezone(UTC).isoformat(), "ids": mark.ids_body()}
 
 
 def _scope_body(scope: Scope) -> dict[str, list[str]]:
@@ -405,18 +354,11 @@ def _mark_from(body: Mapping[str, object], key: str) -> Mark:
         LinearResponseError: If its time is not a timezone-aware timestamp.
     """
     mark = field_object(body, key)
-    raw_ids = mark.get("ids")
-    if not isinstance(raw_ids, list):
-        msg = f"cursor {key}.ids is not a list"
-        raise LinearCursorError(msg)
-    ids = cast("list[object]", raw_ids)
-    if not all(isinstance(entity_id, str) for entity_id in ids):
-        msg = f"cursor {key}.ids holds a non-string"
-        raise LinearCursorError(msg)
-    return Mark(
-        at=field_datetime(mark, "at").astimezone(UTC),
-        ids=frozenset(cast("list[str]", ids)),
-    )
+    try:
+        return Mark.parse(field_datetime(mark, "at"), mark.get("ids"))
+    except MarkError as error:
+        msg = f"cursor {key}: {error}"
+        raise LinearCursorError(msg) from error
 
 
 class LinearEventSource:
@@ -450,8 +392,8 @@ class LinearEventSource:
                 every poll.
             source: The upstream stream name stamped on events, shared with webhook ingress.
             lookback: How far before the clock a poll without a cursor starts.
-            settle: How long before a poll the issue stream is read again on the next
-                one, so a change Linear stamped earlier but showed late is still seen.
+            settle: How long before a poll every stream is read again on the next one,
+                so a change Linear stamped earlier but showed late is still seen.
             clock: Returns the current time, timezone-aware.
         """
         self._client = client
@@ -477,6 +419,7 @@ class LinearEventSource:
         """
         position = self._start() if cursor is None else LinearCursor.decode(cursor)
         started = self._clock().astimezone(UTC)
+        settled = started - self._settle
         scopes = dict(await self._scopes())
         me, me_url = await self._me()
         app_id = me.actor_id
@@ -497,21 +440,23 @@ class LinearEventSource:
                 for event in comment_events(change, scopes, me, me_url=me_url, source=self._source)
             )
             comments = position.comments.advance(
-                [(c.comment.comment_id, c.comment.created_at) for c in commented]
+                [(c.comment.comment_id, c.comment.created_at) for c in commented], settled
             )
         held, entered = await self._rescope(position, scopes)
         events.extend(entered)
-        settled = started - self._settle
         if position.issues is None or position.held is None:
             issues = Mark(at=settled)
         else:
             updates = await self._updated_issues(position.issues)
             events.extend(self._moved(updates, scopes, held))
-            issues = position.issues.advance([(u.issue_id, u.updated_at) for u in updates])
-            issues = issues.held_to(max(position.issues.at, settled))
+            issues = position.issues.advance([(u.issue_id, u.updated_at) for u in updates], settled)
         after = LinearCursor(
-            sessions=position.sessions.advance([(s.session_id, s.created_at) for s in sessions]),
-            prompts=position.prompts.advance([(p.activity_id, p.created_at) for p in prompts]),
+            sessions=position.sessions.advance(
+                [(s.session_id, s.created_at) for s in sessions], settled
+            ),
+            prompts=position.prompts.advance(
+                [(p.activity_id, p.created_at) for p in prompts], settled
+            ),
             scopes=scopes,
             issues=issues,
             held=held,

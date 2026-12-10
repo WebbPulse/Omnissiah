@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import stat
 from dataclasses import dataclass, field
@@ -816,3 +817,113 @@ def test_the_schedule_rejects_nonsense_and_caps_backoff() -> None:
     schedule = PollSchedule(min_backoff=timedelta(seconds=5), max_backoff=timedelta(minutes=5))
 
     assert [schedule.backoff(n).total_seconds() for n in (1, 2, 3, 7, 100)] == [5, 10, 20, 300, 300]
+
+
+def stamped_comment(comment_id: str, moment: datetime) -> Json:
+    """Build a comment created at an exact time.
+
+    Args:
+        comment_id: The comment's ID.
+        moment: When it was created.
+
+    Returns:
+        The comment body.
+    """
+    return {**comment_json(comment_id), "created_at": moment.isoformat()}
+
+
+@pytest.fixture
+def settle_clock() -> ManualClock:
+    """A clock twenty minutes after `T0`."""
+    return ManualClock(T0 + timedelta(minutes=20))
+
+
+@pytest.fixture
+async def clocked(scopes: Scopes, settle_clock: ManualClock) -> AsyncIterator[StanduplessPoller]:
+    """A poller for the mocked workspace reading time from `settle_clock`."""
+    config = StanduplessConfig(workspace_id=WS, api_url=API)
+    credentials = StaticCredentialProvider(AuthMode.API_KEY, Secret(TOKEN))
+    async with StanduplessPoller(config, credentials, scopes, clock=settle_clock) as subject:
+        yield subject
+
+
+def comment_keys(events: Sequence[Event]) -> list[str]:
+    """Give the keys of events, in order.
+
+    Args:
+        events: The events.
+
+    Returns:
+        Each event's key.
+    """
+    return [event.event_id for event in events]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_comment_stamped_before_one_already_read_still_wakes_once(
+    workspace: FakeWorkspace, clocked: StanduplessPoller, settle_clock: ManualClock
+) -> None:
+    """A comment shown after a later-stamped one was read wakes its agent exactly once."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.comment("OMNI-1", comment_json("c-0", created=1))
+    cursor = (await clocked.poll(None)).cursor
+    workspace.comment("OMNI-1", stamped_comment("c-2", T0 + timedelta(minutes=19, seconds=50)))
+    first = await clocked.poll(cursor)
+    workspace.comment("OMNI-1", stamped_comment("c-1", T0 + timedelta(minutes=19, seconds=40)))
+
+    second = await clocked.poll(first.cursor)
+    settle_clock.advance(timedelta(minutes=5))
+    third = await clocked.poll(second.cursor)
+
+    assert comment_keys(first.events) == [event_key(WakeReason.COMMENT, SOURCE, "c-2")]
+    assert comment_keys(second.events) == [event_key(WakeReason.COMMENT, SOURCE, "c-1")]
+    assert third.events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_the_comment_mark_keeps_only_the_settle_window(
+    workspace: FakeWorkspace, clocked: StanduplessPoller, settle_clock: ManualClock
+) -> None:
+    """The cursor keeps comment IDs inside the settle window and drops them once it passes."""
+    workspace.add(issue_json("OMNI-1"))
+    cursor = (await clocked.poll(None)).cursor
+    for second in range(10, 60, 10):
+        moment = T0 + timedelta(minutes=19, seconds=second)
+        workspace.comment("OMNI-1", stamped_comment(f"c-{second}", moment))
+    first = await clocked.poll(cursor)
+    settle_clock.advance(timedelta(minutes=5))
+
+    later = await clocked.poll(first.cursor)
+
+    def seen_ids(raw: str | None) -> list[str]:
+        """Read the comment IDs the cursor keeps for OMNI-1."""
+        assert raw is not None
+        entry = json.loads(raw)["issues"]["id-OMNI-1"]
+        return sorted(entry["seen_ids"])
+
+    assert len(first.events) == 5
+    assert seen_ids(first.cursor) == ["c-10", "c-20", "c-30", "c-40", "c-50"]
+    assert later.events == ()
+    assert seen_ids(later.cursor) == ["c-50"]
+
+
+@pytest.mark.usefixtures("api")
+async def test_an_issue_stamped_before_one_already_read_still_wakes_once(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """An issue the delta read shows late wakes once, and the overlap's reread wakes nobody."""
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-2", updated=10))
+    workspace.changed = ["OMNI-2"]
+    workspace.synced_at = at(10)
+    first = await poller.poll(cursor)
+    workspace.add(issue_json("OMNI-1", updated=9))
+    workspace.changed = ["OMNI-1", "OMNI-2"]
+
+    second = await poller.poll(first.cursor)
+    workspace.changed = ["OMNI-1", "OMNI-2"]
+    third = await poller.poll(second.cursor)
+
+    assert comment_keys(first.events) == [entered("OMNI-2", OMNI_SME, 10)]
+    assert comment_keys(second.events) == [entered("OMNI-1", OMNI_SME, 9)]
+    assert third.events == ()
