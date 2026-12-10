@@ -4,13 +4,7 @@
 
 import type { ReactElement } from 'react';
 
-import type { UiMode } from '../config';
-
-/** Props for {@link HomePage}. */
-export interface HomePageProps {
-  /** The mode the UI was built for. */
-  mode: UiMode;
-}
+import type { PageProps } from './PageProps';
 
 /**
  * Renders the placeholder home page.
@@ -18,7 +12,7 @@ export interface HomePageProps {
  * @param props - The page's props.
  * @returns The page.
  */
-export default function HomePage({ mode }: HomePageProps): ReactElement {
+export default function HomePage({ mode }: PageProps): ReactElement {
   return (
     <section aria-labelledby="home-heading">
       <h2 id="home-heading">Home</h2>

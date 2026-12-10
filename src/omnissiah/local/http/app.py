@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
+from starlette.types import Scope
 
 from omnissiah.core.manifest import ManifestError
 from omnissiah.local.config import ConfigError
@@ -158,6 +159,34 @@ def _install_session(app: FastAPI, guard: SessionGuard) -> None:
         return response
 
 
+class _SinglePageFiles(StaticFiles):
+    """Static files that answer an unknown extensionless path with the app's index page.
+
+    The UI's sections live at client-side paths such as `/scopes`, so a full page load of
+    one must get the bundle's `index.html`. Paths with a file extension still 404.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        """Serve the file at a path, or the index page for a missing section path.
+
+        Args:
+            path: The requested path, relative to the bundle.
+            scope: The ASGI request scope.
+
+        Returns:
+            The response.
+
+        Raises:
+            HTTPException: 404 for a missing path that names a file.
+        """
+        try:
+            return await super().get_response(path, scope)
+        except HTTPException as error:
+            if error.status_code != status.HTTP_404_NOT_FOUND or Path(path).suffix:
+                raise
+            return await super().get_response("index.html", scope)
+
+
 def _install_bundle(app: FastAPI, bundle: Path) -> None:
     """Serve the prebuilt frontend, or a page saying it was not built.
 
@@ -166,7 +195,7 @@ def _install_bundle(app: FastAPI, bundle: Path) -> None:
         bundle: The directory holding the built frontend.
     """
     if (bundle / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=bundle, html=True), name="ui")
+        app.mount("/", _SinglePageFiles(directory=bundle, html=True), name="ui")
         return
 
     @app.get("/", include_in_schema=False)
