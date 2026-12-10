@@ -83,11 +83,6 @@ output "sessions_bucket" {
   value       = aws_s3_bucket.sessions.id
 }
 
-output "lease_table" {
-  description = "DynamoDB table of per-agent turn leases, keyed <org_id>#lease#<agent_id>."
-  value       = aws_dynamodb_table.leases.name
-}
-
 output "tenant_key_arn" {
   description = "ARN of the pooled tenant KMS key that encrypts the sessions bucket."
   value       = aws_kms_key.tenant.arn

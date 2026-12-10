@@ -102,26 +102,6 @@ resource "aws_s3_bucket_lifecycle_configuration" "sessions" {
   depends_on = [aws_s3_bucket_versioning.sessions]
 }
 
-resource "aws_dynamodb_table" "leases" {
-  name         = "${var.name_prefix}-leases"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "pk"
-
-  attribute {
-    name = "pk"
-    type = "S"
-  }
-
-  ttl {
-    attribute_name = "expires_at"
-    enabled        = true
-  }
-
-  point_in_time_recovery {
-    enabled = false
-  }
-}
-
 resource "aws_ecs_cluster" "turns" {
   name = local.turn_name
 
@@ -238,15 +218,9 @@ data "aws_iam_policy_document" "turn_org" {
   }
 
   statement {
-    sid       = "Lease"
-    actions   = ["dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"]
-    resources = [aws_dynamodb_table.leases.arn]
-
-    condition {
-      test     = "ForAllValues:StringLike"
-      variable = "dynamodb:LeadingKeys"
-      values   = ["$${aws:PrincipalTag/${local.turn_org_tag}}#*"]
-    }
+    sid       = "AgentSecrets"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = concat([aws_secretsmanager_secret.github_app_private_key.arn], [for secret in aws_secretsmanager_secret.tracker_credentials : secret.arn])
   }
 
   statement {
@@ -313,7 +287,7 @@ resource "aws_iam_role_policy" "turn_org" {
 }
 
 resource "aws_ecs_task_definition" "turn" {
-  count = var.turn_image_tag == null ? 0 : 1
+  count = var.turn_image_digest == null ? 0 : 1
 
   family                   = local.turn_name
   requires_compatibilities = ["FARGATE"]
@@ -335,12 +309,11 @@ resource "aws_ecs_task_definition" "turn" {
   container_definitions = jsonencode([
     {
       name       = local.turn_container
-      image      = "${aws_ecr_repository.turn_runtime.repository_url}:${var.turn_image_tag}"
+      image      = "${aws_ecr_repository.turn_runtime.repository_url}@${var.turn_image_digest}"
       essential  = true
       entryPoint = ["python", "-m", "omnissiah.cloud.turn_task.entrypoint"]
       environment = [
         { name = "SESSIONS_BUCKET", value = aws_s3_bucket.sessions.id },
-        { name = "LEASE_TABLE", value = aws_dynamodb_table.leases.name },
         { name = "AGENT_QUEUE_PREFIX", value = local.agent_queue_prefix },
         { name = "BEDROCK_OPUS_MODEL", value = var.bedrock_models.opus },
         { name = "BEDROCK_FABLE_MODEL", value = var.bedrock_models.fable },

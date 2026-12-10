@@ -110,14 +110,14 @@ variable "github_app_id" {
   }
 }
 
-variable "turn_image_tag" {
-  description = "Commit SHA tag of the turn-runtime image in the turn_runtime ECR repository (OMNI-55) that the SME turn task runs. The repository's tags are immutable, so the tag pins one image. Null until the deploy workflow publishes one; the task definition is created only once it is set."
+variable "turn_image_digest" {
+  description = "Digest (sha256:<64 hex>) of the turn-runtime image in the turn_runtime ECR repository (OMNI-55) that the SME turn task runs. The deploy workflow pushes the image tagged with its commit SHA and passes the digest it got back, so the task definition pins one exact image. Null until an image is published; the task definition is created only once it is set."
   type        = string
   default     = null
 
   validation {
-    condition     = var.turn_image_tag == null || can(regex("^[0-9a-f]{40}$", var.turn_image_tag))
-    error_message = "turn_image_tag must be a full 40-character lowercase commit SHA."
+    condition     = var.turn_image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.turn_image_digest))
+    error_message = "turn_image_digest must be an image digest, sha256: followed by 64 lowercase hex digits."
   }
 }
 
@@ -166,7 +166,7 @@ variable "turn_log_retention_days" {
 }
 
 variable "turn_org_ids" {
-  description = "Orgs that may run SME turns here. Each gets its own task role, tagged with its org_id, so a turn can reach only that org's sessions, leases and queues."
+  description = "Orgs that may run SME turns here. Each gets its own task role, tagged with its org_id, so a turn can reach only that org's sessions and queues."
   type        = set(string)
   default     = []
 

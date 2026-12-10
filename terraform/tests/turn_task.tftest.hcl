@@ -72,11 +72,28 @@ override_resource {
   }
 }
 
+
 override_resource {
-  target          = aws_dynamodb_table.leases
+  target          = aws_secretsmanager_secret.github_app_private_key
   override_during = plan
   values = {
-    name = "omnissiah-leases"
+    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf"
+  }
+}
+
+override_resource {
+  target          = aws_secretsmanager_secret.tracker_credentials["standupless"]
+  override_during = plan
+  values = {
+    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/standupless-AbCdEf"
+  }
+}
+
+override_resource {
+  target          = aws_secretsmanager_secret.tracker_credentials["linear"]
+  override_during = plan
+  values = {
+    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/linear-AbCdEf"
   }
 }
 
@@ -111,7 +128,7 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   command = plan
 
   variables {
-    turn_image_tag = "0123456789abcdef0123456789abcdef01234567"
+    turn_image_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   }
 
   assert {
@@ -125,26 +142,26 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   }
 
   assert {
-    condition     = jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].image == "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn-runtime:0123456789abcdef0123456789abcdef01234567"
+    condition     = jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].image == "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn-runtime@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     error_message = "The task runs the commit-tagged image from the turn-runtime repository."
   }
 
   assert {
     condition = toset([for env in jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment : env.name]) == toset([
-      "SESSIONS_BUCKET", "LEASE_TABLE", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
+      "SESSIONS_BUCKET", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
     ])
     error_message = "The entrypoint reads exactly these settings from its environment."
   }
 }
 
-run "an_image_must_be_pinned_by_commit" {
+run "an_image_must_be_pinned_by_digest" {
   command = plan
 
   variables {
-    turn_image_tag = "latest"
+    turn_image_digest = "latest"
   }
 
-  expect_failures = [var.turn_image_tag]
+  expect_failures = [var.turn_image_digest]
 }
 
 run "the_sessions_bucket_follows_the_sessions_decision" {
@@ -200,8 +217,8 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   }
 
   assert {
-    condition     = toset(one([for statement in data.aws_iam_policy_document.turn_org.statement : one(statement.condition).values if statement.sid == "Lease"])) == toset(["$${aws:PrincipalTag/omnissiah:org_id}#*"])
-    error_message = "A turn reaches only its own org's leases."
+    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "AgentSecrets"]) == toset(["arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/standupless-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/linear-AbCdEf"])
+    error_message = "A turn reads the GitHub App key and each tracker credential, and no other secret."
   }
 
   assert {
