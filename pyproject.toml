@@ -120,6 +120,10 @@ pythonVersion = "3.13"
 typeCheckingMode = "strict"
 venvPath = "."
 venv = ".venv"
+executionEnvironments = [
+  { root = "src/omnissiah/tenancy", reportUnknownArgumentType = "none", reportUnknownVariableType = "none" },
+  { root = "." },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
