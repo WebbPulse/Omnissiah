@@ -456,6 +456,19 @@ def test_the_built_bundle_is_served(tmp_path: Path) -> None:
     assert client.get("/api/health").json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize("section", ["/scopes", "/budgets", "/agents"])
+def test_a_section_path_is_answered_with_the_index_page(tmp_path: Path, section: str) -> None:
+    """A full page load of a UI section gets the bundle's index page, not a 404."""
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "index.html").write_text("<!DOCTYPE html><title>Omnissiah UI</title>")
+    client = _client(_app(_install(tmp_path), bundle))
+    page = client.get(section)
+    assert page.status_code == 200
+    assert "Omnissiah UI" in page.text
+    assert client.get("/assets/missing.js").status_code == 404
+
+
 def test_without_a_bundle_the_root_says_so_and_the_api_works(tmp_path: Path) -> None:
     """With no bundle, the root explains the UI was not built and the API still answers."""
     client = _client(_app(_install(tmp_path)))

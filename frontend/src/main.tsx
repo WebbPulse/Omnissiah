@@ -21,6 +21,6 @@ const config = loadOmnissiahConfig(import.meta.env);
 
 createRoot(container).render(
   <StrictMode>
-    <App config={config} />
+    <App config={config} pathname={window.location.pathname} />
   </StrictMode>,
 );

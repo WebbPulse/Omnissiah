@@ -17,18 +17,16 @@ export interface NavItem {
   path: string;
   /** Modes whose build includes the section. */
   modes: readonly UiMode[];
-  /** Whether the section has a screen yet, or only holds its slot. */
-  available: boolean;
 }
 
 const BOTH_MODES: readonly UiMode[] = ['local', 'hosted'];
 
 /** Every section, in navigation order. */
 export const NAV_ITEMS: readonly NavItem[] = [
-  { id: 'home', label: 'Home', path: '/', modes: BOTH_MODES, available: true },
-  { id: 'scopes', label: 'Scopes', path: '/scopes', modes: BOTH_MODES, available: false },
-  { id: 'budgets', label: 'Budgets', path: '/budgets', modes: BOTH_MODES, available: false },
-  { id: 'agents', label: 'Agents', path: '/agents', modes: BOTH_MODES, available: false },
+  { id: 'home', label: 'Home', path: '/', modes: BOTH_MODES },
+  { id: 'scopes', label: 'Scopes', path: '/scopes', modes: BOTH_MODES },
+  { id: 'budgets', label: 'Budgets', path: '/budgets', modes: BOTH_MODES },
+  { id: 'agents', label: 'Agents', path: '/agents', modes: BOTH_MODES },
 ];
 
 /**
@@ -39,4 +37,21 @@ export const NAV_ITEMS: readonly NavItem[] = [
  */
 export function navigationFor(mode: UiMode): readonly NavItem[] {
   return NAV_ITEMS.filter((item) => item.modes.includes(mode));
+}
+
+/**
+ * The section a path belongs to, among the given sections; the first section when none matches.
+ *
+ * @param items - The sections to choose from, in navigation order; must not be empty.
+ * @param pathname - The path of the current location.
+ * @returns The matching section, or the first one.
+ * @throws Error when `items` is empty.
+ */
+export function sectionAt(items: readonly NavItem[], pathname: string): NavItem {
+  const [first] = items;
+  if (first === undefined) {
+    throw new Error('There are no sections to choose from.');
+  }
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  return items.find((item) => item.path === normalized) ?? first;
 }
