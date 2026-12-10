@@ -19,6 +19,8 @@ Everything lives in the data directory:
 - `summons.sqlite3`: the issues each SME was summoned to, so its tools may act on them.
 - `budget.sqlite3`: the daily budgets' reservations, alarms and pause comments, when the
   config sets a global ceiling or the manifest a scope budget.
+- `audit.sqlite3`: every tool action each SME attempted, for the local UI and
+  `omnissiah logs --audit`.
 - `cursors/`: each poller's cursor.
 - `work/<agent_id>/`: each SME's working directory, which names its session scope.
 - `logs/omnissiah.jsonl`: the structured log, tool audit events included.
@@ -138,6 +140,7 @@ from omnissiah.core.traffic import (
 )
 from omnissiah.core.turn import registry_profiles
 from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
+from omnissiah.local.audit_store import FanOutAuditSink, SqliteAuditSink
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.budget_notices import BudgetNotices, audited_alarms, open_budget
 from omnissiah.local.config import (
@@ -1874,6 +1877,21 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     return (await assemble_up(inputs, stack)).supervisor
 
 
+def open_audit(config: LocalConfig, stack: AsyncExitStack) -> FanOutAuditSink:
+    """Open the audit sink: the log, plus the SQLite store the UI and CLI read.
+
+    Args:
+        config: The local settings, for the data dir and the retention.
+        stack: Closes the store when `up` exits.
+
+    Returns:
+        The sink that fans each event out to both.
+    """
+    stored = SqliteAuditSink(config.data_dir, retention=timedelta(days=config.audit_retention_days))
+    stack.callback(stored.close)
+    return FanOutAuditSink(LogAuditSink(), stored)
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -1917,7 +1935,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     http = await stack.enter_async_context(httpx.AsyncClient())
     app = None if config.github is None else github_app(config.github, http, inputs.redactor)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
-    audit = LogAuditSink()
+    audit = open_audit(config, stack)
     subagents = LocalSubagents(
         inputs.launcher_factory,
         LauncherInputs(runtime_config, inputs.claude, manifest, audit),

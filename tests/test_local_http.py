@@ -497,6 +497,8 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/agents/{agent_id}/pause",
         "/api/agents/{agent_id}/resume",
         "/api/spend",
+        "/api/audit",
+        "/api/audit/latest",
     }
     assert json.loads(openapi_json()) == served
     assert OPENAPI_DOCUMENT.read_text(encoding="utf-8") == openapi_json(), (

@@ -84,6 +84,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Audit
+         * @description List recorded actions newest first, filtered by SME, issue and turn.
+         */
+        get: operations["listAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/audit/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Latest Audit
+         * @description List each SME's most recent recorded action.
+         */
+        get: operations["latestAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/budgets": {
         parameters: {
             query?: never;
@@ -410,6 +450,89 @@ export interface components {
             /** Spent Today Usd */
             spent_today_usd: number;
             status: components["schemas"]["SmeStatus"];
+        };
+        /**
+         * AuditEntry
+         * @description One stored action, as the local UI and `omnissiah logs --audit` show it.
+         *
+         *     Attributes:
+         *         seq: Its place in the trail; later actions have larger numbers.
+         *         at: When it was attempted.
+         *         agent_id: The SME that attempted it.
+         *         tool: The tool's name.
+         *         outcome: Whether it ran, was refused, failed or was shadowed.
+         *         target: What it acted on, or an empty string.
+         *         detail: Why it was refused or how it failed, redacted, or an empty string.
+         *         writes: Whether it changes the tracker, the forge or a repository.
+         *         shadow: Whether the SME ran in shadow, so nothing reached the tracker.
+         *         issue: The tracker issue it named, or None.
+         *         cause: The wake events that led to it; empty if unknown.
+         *         turn: The turn it belongs to, from `turn_of`; empty if unknown.
+         */
+        AuditEntry: {
+            /** Agent Id */
+            agent_id: string;
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Cause */
+            cause: string[];
+            /** Detail */
+            detail: string;
+            /** Issue */
+            issue: string | null;
+            outcome: components["schemas"]["AuditOutcome"];
+            /** Seq */
+            seq: number;
+            /** Shadow */
+            shadow: boolean;
+            /** Target */
+            target: string;
+            /** Tool */
+            tool: string;
+            /** Turn */
+            turn: string;
+            /** Writes */
+            writes: boolean;
+        };
+        /**
+         * AuditLatest
+         * @description Each SME's most recent action.
+         *
+         *     Attributes:
+         *         entries: One action per SME that has any, sorted by agent ID.
+         */
+        AuditLatest: {
+            /** Entries */
+            entries: components["schemas"]["AuditEntry"][];
+        };
+        /**
+         * AuditOutcome
+         * @description What became of an action an agent attempted through a tool.
+         *
+         *     Attributes:
+         *         DONE: The action ran and succeeded.
+         *         DENIED: The agent's autonomy, or a gate such as required checks, refused it.
+         *         FAILED: The action ran and raised.
+         *         SHADOWED: The agent runs in shadow, so the write was recorded and not performed.
+         * @enum {string}
+         */
+        AuditOutcome: "done" | "denied" | "failed" | "shadowed";
+        /**
+         * AuditPage
+         * @description One page of the trail, newest first.
+         *
+         *     Attributes:
+         *         entries: The actions, newest first.
+         *         next_before: The `before` that reads the next, older page, or None at the end.
+         */
+        AuditPage: {
+            /** Entries */
+            entries: components["schemas"]["AuditEntry"][];
+            /** Next Before */
+            next_before: number | null;
         };
         /**
          * Autonomy
@@ -1086,6 +1209,65 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAudit: {
+        parameters: {
+            query?: {
+                /** @description Only this SME's actions. */
+                agent?: string | null;
+                /** @description Only actions naming this issue. */
+                issue?: string | null;
+                /** @description Only this turn's actions. */
+                turn?: string | null;
+                /** @description Only actions older than this `seq`. */
+                before?: number | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPage"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    latestAudit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditLatest"];
                 };
             };
         };

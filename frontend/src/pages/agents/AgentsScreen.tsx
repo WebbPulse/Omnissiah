@@ -2,8 +2,9 @@
  * The agents screen over an injected API client, so tests can drive it with a fake.
  */
 
-import { useCallback, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useState, type ReactElement } from 'react';
 
+import { agentFromHash, agentRowId } from '../audit/links';
 import { AgentsTable } from './AgentsTable';
 import type { AgentAction, AgentsApi } from './api';
 import { SpendSummaryView } from './SpendSummaryView';
@@ -28,10 +29,22 @@ export function AgentsScreen({
   api,
   intervalMs = POLL_INTERVAL_MS,
 }: AgentsScreenProps): ReactElement {
-  const { agents, spend, error, refresh } = useAgentsData(api, intervalMs);
+  const { agents, spend, latest, error, refresh } = useAgentsData(api, intervalMs);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const loaded = agents !== null;
+
+  useEffect(() => {
+    const target = agentFromHash(window.location.hash);
+    if (!loaded || target === null) {
+      return;
+    }
+    const row = document.getElementById(agentRowId(target));
+    if (row !== null && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'center' });
+    }
+  }, [loaded]);
 
   const run = useCallback(
     (agentId: string, action: AgentAction): void => {
@@ -85,7 +98,13 @@ export function AgentsScreen({
           No SMEs yet: <code>omnissiah up</code> creates them from the manifest.
         </p>
       ) : (
-        <AgentsTable agents={agents.agents} now={agents.as_of} busy={busy} onAction={run} />
+        <AgentsTable
+          agents={agents.agents}
+          latest={latest}
+          now={agents.as_of}
+          busy={busy}
+          onAction={run}
+        />
       )}
     </section>
   );

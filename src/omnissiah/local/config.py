@@ -47,7 +47,8 @@ An optional `daily_budget_usd` is the global daily ceiling on what every SME tog
 spend in one UTC day; once it is used up no turn starts anywhere, ad-hoc summons included,
 until midnight UTC. Without it there is no ceiling. Each manifest scope may also set its own
 `daily_budget_usd` beneath it. Scope budgets that add up to more than the ceiling are a
-warning, or a start-up error when `strict_scope_budgets = true`.
+warning, or a start-up error when `strict_scope_budgets = true`. `audit_retention_days`, 30
+unless set, is how many days the local audit trail keeps each agent action.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
@@ -99,6 +100,7 @@ KNOWN_KEYS = frozenset(
         "data_dir",
         "daily_budget_usd",
         "strict_scope_budgets",
+        "audit_retention_days",
         "tracker.kind",
         "tracker.credential_env",
         "tracker.workspace_id",
@@ -115,7 +117,8 @@ KNOWN_KEYS = frozenset(
         "github.workspace_dir",
     }
 )
-NUMERIC_KEYS = frozenset({"daily_budget_usd"})
+NUMERIC_KEYS = frozenset({"daily_budget_usd", "audit_retention_days"})
+DEFAULT_AUDIT_RETENTION_DAYS = 30
 BOOLEAN_KEYS = frozenset({"strict_scope_budgets"})
 BOOLEAN_TEXT = {"true": True, "false": False}
 GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
@@ -346,6 +349,7 @@ class LocalConfig:
             or None for no daily cap.
         strict_scope_budgets: Whether scope budgets that add up to more than the global
             ceiling fail start-up, rather than only warn.
+        audit_retention_days: How many days the local audit trail keeps each action.
     """
 
     source: Path
@@ -356,6 +360,7 @@ class LocalConfig:
     github: GitHubConfig | None = None
     daily_budget_usd: float | None = None
     strict_scope_budgets: bool = False
+    audit_retention_days: int = DEFAULT_AUDIT_RETENTION_DAYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,6 +629,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         )
     daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
     strict_scope_budgets = _flag("strict_scope_budgets", value_of("strict_scope_budgets"), problems)
+    audit_retention_days = _retention_days(value_of("audit_retention_days"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
@@ -652,7 +658,30 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         github=github,
         daily_budget_usd=daily_budget_usd,
         strict_scope_budgets=strict_scope_budgets,
+        audit_retention_days=audit_retention_days,
     )
+
+
+def _retention_days(raw: str | None, problems: list[str]) -> int:
+    """Parse the audit retention setting.
+
+    Args:
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is not a positive whole number.
+
+    Returns:
+        The days to keep, or the default if it is not set or invalid.
+    """
+    if raw is None:
+        return DEFAULT_AUDIT_RETENTION_DAYS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        problems.append("audit_retention_days: must be a positive whole number of days")
+        return DEFAULT_AUDIT_RETENTION_DAYS
+    return value
 
 
 def _daily_budget(raw: str | None, problems: list[str]) -> float | None:

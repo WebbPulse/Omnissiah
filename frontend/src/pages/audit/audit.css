@@ -1,0 +1,62 @@
+.audit-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  align-items: end;
+  margin-bottom: 1rem;
+}
+
+.audit-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.audit-table th,
+.audit-table td {
+  padding: 0.4rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+
+.audit-table thead th,
+.audit-turn th {
+  font-weight: 600;
+}
+
+.audit-table tbody th[scope='row'] {
+  font-weight: normal;
+}
+
+.audit-turn th {
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.audit-chip {
+  display: inline-block;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 0.85em;
+}
+
+.audit-chip-done {
+  color: #1a7f37;
+}
+
+.audit-chip-denied {
+  color: #9a6700;
+}
+
+.audit-chip-failed {
+  color: #cf222e;
+}
+
+.audit-chip-shadowed {
+  color: #6e7781;
+}
+
+.audit-flag {
+  font-size: 0.85em;
+  opacity: 0.75;
+}

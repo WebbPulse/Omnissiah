@@ -205,6 +205,145 @@
         "title": "AgentView",
         "type": "object"
       },
+      "AuditEntry": {
+        "additionalProperties": false,
+        "description": "One stored action, as the local UI and `omnissiah logs --audit` show it.\n\nAttributes:\n    seq: Its place in the trail; later actions have larger numbers.\n    at: When it was attempted.\n    agent_id: The SME that attempted it.\n    tool: The tool's name.\n    outcome: Whether it ran, was refused, failed or was shadowed.\n    target: What it acted on, or an empty string.\n    detail: Why it was refused or how it failed, redacted, or an empty string.\n    writes: Whether it changes the tracker, the forge or a repository.\n    shadow: Whether the SME ran in shadow, so nothing reached the tracker.\n    issue: The tracker issue it named, or None.\n    cause: The wake events that led to it; empty if unknown.\n    turn: The turn it belongs to, from `turn_of`; empty if unknown.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          },
+          "cause": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cause",
+            "type": "array"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditOutcome"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "shadow": {
+            "title": "Shadow",
+            "type": "boolean"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          },
+          "turn": {
+            "title": "Turn",
+            "type": "string"
+          },
+          "writes": {
+            "title": "Writes",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "seq",
+          "at",
+          "agent_id",
+          "tool",
+          "outcome",
+          "target",
+          "detail",
+          "writes",
+          "shadow",
+          "issue",
+          "cause",
+          "turn"
+        ],
+        "title": "AuditEntry",
+        "type": "object"
+      },
+      "AuditLatest": {
+        "additionalProperties": false,
+        "description": "Each SME's most recent action.\n\nAttributes:\n    entries: One action per SME that has any, sorted by agent ID.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "title": "AuditLatest",
+        "type": "object"
+      },
+      "AuditOutcome": {
+        "description": "What became of an action an agent attempted through a tool.\n\nAttributes:\n    DONE: The action ran and succeeded.\n    DENIED: The agent's autonomy, or a gate such as required checks, refused it.\n    FAILED: The action ran and raised.\n    SHADOWED: The agent runs in shadow, so the write was recorded and not performed.",
+        "enum": [
+          "done",
+          "denied",
+          "failed",
+          "shadowed"
+        ],
+        "title": "AuditOutcome",
+        "type": "string"
+      },
+      "AuditPage": {
+        "additionalProperties": false,
+        "description": "One page of the trail, newest first.\n\nAttributes:\n    entries: The actions, newest first.\n    next_before: The `before` that reads the next, older page, or None at the end.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "entries",
+          "next_before"
+        ],
+        "title": "AuditPage",
+        "type": "object"
+      },
       "Autonomy": {
         "description": "How far a scope's SME may act without a human, least first.\n\nThe levels are the promotion ladder a scope climbs: shadow, comment-only, PR-only and\nmerge-when-allowed.\n\nAttributes:\n    SHADOW: Read, and attempt anything up to `PROPOSE`, but every write is recorded in\n        the audit log instead of performed.\n    OBSERVE: Comment-only. Read code and the tracker, and comment. No pushes.\n    PROPOSE: PR-only. Also push branches and open pull requests, but never merge.\n    ACT: Merge-when-allowed. Also merge its own pull requests once every required check\n        passes.",
         "enum": [
@@ -1215,6 +1354,141 @@
           }
         },
         "summary": "Wake Agent"
+      }
+    },
+    "/api/audit": {
+      "get": {
+        "description": "List recorded actions newest first, filtered by SME, issue and turn.",
+        "operationId": "listAudit",
+        "parameters": [
+          {
+            "description": "Only this SME's actions.",
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this SME's actions.",
+              "title": "Agent"
+            }
+          },
+          {
+            "description": "Only actions naming this issue.",
+            "in": "query",
+            "name": "issue",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only actions naming this issue.",
+              "title": "Issue"
+            }
+          },
+          {
+            "description": "Only this turn's actions.",
+            "in": "query",
+            "name": "turn",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this turn's actions.",
+              "title": "Turn"
+            }
+          },
+          {
+            "description": "Only actions older than this `seq`.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only actions older than this `seq`.",
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "List Audit"
+      }
+    },
+    "/api/audit/latest": {
+      "get": {
+        "description": "List each SME's most recent recorded action.",
+        "operationId": "latestAudit",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditLatest"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Latest Audit"
       }
     },
     "/api/budgets": {
