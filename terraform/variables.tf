@@ -87,3 +87,14 @@ variable "ingress_log_retention_days" {
     error_message = "ingress_log_retention_days must be a CloudWatch Logs retention period up to 365 days."
   }
 }
+
+variable "router_log_retention_days" {
+  description = "Days the router Lambda's logs are kept."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365], var.router_log_retention_days)
+    error_message = "router_log_retention_days must be a CloudWatch Logs retention period up to 365 days."
+  }
+}

@@ -76,19 +76,20 @@ run "permissions_are_scoped_to_the_name_prefix" {
     condition = alltrue([
       for statement in data.aws_iam_policy_document.github_actions_deploy.statement :
       alltrue([for resource in statement.resources : resource != "*"])
-      if !contains(["EcrAuthorizationToken", "EcsTaskDefinitions"], statement.sid)
+      if !contains(["EcrAuthorizationToken", "EcsTaskDefinitions", "LambdaEventSourceList"], statement.sid)
     ])
-    error_message = "Only the ECR token and ECS task definition statements may use a wildcard resource."
+    error_message = "Only the ECR token, ECS task definition and event source listing statements may use a wildcard resource."
   }
 
   assert {
     condition = toset(flatten([
       for statement in data.aws_iam_policy_document.github_actions_deploy.statement :
-      statement.resources if !contains(["EcrAuthorizationToken", "EcsTaskDefinitions"], statement.sid)
+      statement.resources if !contains(["EcrAuthorizationToken", "EcsTaskDefinitions", "LambdaEventSourceList"], statement.sid)
       ])) == toset([
       "arn:aws:ecr:us-west-2:123456789012:repository/omnissiah-*",
       "arn:aws:lambda:us-west-2:123456789012:function:omnissiah-*",
       "arn:aws:iam::123456789012:role/omnissiah-*",
+      "arn:aws:lambda:us-west-2:123456789012:event-source-mapping:*",
     ])
     error_message = "Scoped statements must name only this account's omnissiah- resources."
   }
@@ -109,6 +110,16 @@ run "permissions_are_scoped_to_the_name_prefix" {
       ] if statement.sid == "PassTaskRoles"
     ]))
     error_message = "iam:PassRole must be limited to ECS tasks."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for statement in data.aws_iam_policy_document.github_actions_deploy.statement : [
+        for condition in statement.condition :
+        condition.test == "ArnLike" && condition.variable == "lambda:FunctionArn" && toset(condition.values) == toset(["arn:aws:lambda:us-west-2:123456789012:function:omnissiah-*"])
+      ] if statement.sid == "LambdaEventSourceEnable"
+    ]))
+    error_message = "Event source mappings may be changed only for omnissiah- functions."
   }
 }
 

@@ -42,3 +42,28 @@ output "ingress_function_name" {
   description = "Name of the webhook ingress Lambda function the deploy workflow updates."
   value       = aws_lambda_function.ingress.function_name
 }
+
+output "routing_bucket" {
+  description = "Config bucket that holds each org's routing table at orgs/<org_id>/routing.json."
+  value       = aws_s3_bucket.config.id
+}
+
+output "router_function_name" {
+  description = "Name of the router Lambda function the deploy workflow updates and whose queue mappings it enables."
+  value       = aws_lambda_function.router.function_name
+}
+
+output "parked_queue_url" {
+  description = "URL of the FIFO queue where changes wait until the router can route them with a tracker read."
+  value       = aws_sqs_queue.parked.url
+}
+
+output "agent_dead_letter_queue_arn" {
+  description = "ARN of the FIFO dead-letter queue every agent queue redrives to."
+  value       = aws_sqs_queue.agent_dead_letter.arn
+}
+
+output "alarm_topic_arn" {
+  description = "ARN of the SNS topic the dead-letter and router alarms notify; subscribe to it to be told."
+  value       = aws_sns_topic.alarms.arn
+}
