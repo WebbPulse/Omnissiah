@@ -16,6 +16,7 @@ from omnissiah.local.config_service import (
     GlobalCapUpdate,
     LocalConfigService,
     PauseChange,
+    ScopeEnabled,
     ScopeView,
     View,
 )
@@ -50,6 +51,16 @@ class AutonomyUpdate(View):
     """
 
     autonomy: Autonomy
+
+
+class EnabledUpdate(View):
+    """A requested opt-in flag for a scope.
+
+    Attributes:
+        enabled: True to opt the scope in, False to opt it out.
+    """
+
+    enabled: bool
 
 
 class Problem(View):
@@ -171,6 +182,15 @@ def build_router(service: LocalConfigService) -> APIRouter:
     async def clear_scope_autonomy(scope_id: str) -> AutonomySetting:
         """Clear a scope's autonomy override, going back to the manifest's level."""
         return await service.set_autonomy(scope_id, None)
+
+    @router.put(
+        "/scopes/{scope_id}/enabled",
+        operation_id="setScopeEnabled",
+        responses=_problems(NOT_FOUND, INVALID),
+    )
+    def set_scope_enabled(scope_id: str, update: EnabledUpdate) -> ScopeEnabled:
+        """Opt a scope in or out by writing its `enabled` flag to the manifest."""
+        return service.set_scope_enabled(scope_id, enabled=update.enabled)
 
     @router.post(
         "/scopes/{scope_id}/pause",

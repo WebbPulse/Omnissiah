@@ -139,6 +139,21 @@ class AutonomyReport(Report):
     overridden: bool
 
 
+class ScopeEnabledReport(Report):
+    """A scope's opt-in flag after it is set.
+
+    Attributes:
+        scope_id: The manifest scope.
+        enabled: Whether the scope is opted in.
+        changed: Whether the manifest was rewritten; False when the flag already had that
+            value.
+    """
+
+    scope_id: str
+    enabled: bool
+    changed: bool
+
+
 class LogsReport(Report):
     """The structured log's last lines.
 
@@ -194,8 +209,10 @@ class ScopeSummary(Report):
         scope_id: The manifest scope.
         tracker: The tracker scope, as `kind id`.
         autonomy: Its manifest autonomy.
-        agent_id: The SME it attaches to, or None when the tracker has no such open scope.
+        agent_id: The SME of the tracker scope it names, or None when the tracker has no
+            such open scope.
         name: The tracker scope's name.
+        enabled: Whether the scope is opted in; an opted-out scope gets no SME.
     """
 
     scope_id: str
@@ -203,6 +220,7 @@ class ScopeSummary(Report):
     autonomy: str
     agent_id: str | None
     name: str
+    enabled: bool
 
 
 class RepoSummary(Report):
@@ -277,6 +295,18 @@ class ControlBackend(Protocol):
 
         Returns:
             The level the scope now runs at.
+        """
+        ...
+
+    async def set_scope_enabled(self, scope: str, *, enabled: bool) -> ScopeEnabledReport:
+        """Opt a manifest scope in or out.
+
+        Args:
+            scope: The manifest scope id.
+            enabled: True to opt it in, False to opt it out.
+
+        Returns:
+            The scope's flag afterwards, and whether the manifest changed.
         """
         ...
 
@@ -471,6 +501,26 @@ class LocalBackend:
             scope_id=scope, autonomy=setting.autonomy.value, overridden=setting.source == "override"
         )
 
+    async def set_scope_enabled(self, scope: str, *, enabled: bool) -> ScopeEnabledReport:
+        """Opt a manifest scope in or out by writing its `enabled` flag to the manifest.
+
+        Args:
+            scope: The manifest scope id.
+            enabled: True to opt it in, False to opt it out.
+
+        Returns:
+            The scope's flag afterwards, and whether the manifest changed.
+
+        Raises:
+            ControlError: If the config or the manifest is invalid, the manifest has no
+                such scope, or the manifest cannot be edited safely.
+        """
+        with _reported():
+            result = self._service.set_scope_enabled(scope, enabled=enabled)
+        return ScopeEnabledReport(
+            scope_id=result.scope_id, enabled=result.enabled, changed=result.changed
+        )
+
     async def logs(self, sme: str | None, lines: int) -> LogsReport:
         """Read the structured log's last lines.
 
@@ -568,6 +618,7 @@ class LocalBackend:
                     autonomy=scope.autonomy.value,
                     agent_id=scope.agent_id,
                     name=scope.name,
+                    enabled=scope.enabled,
                 )
                 for scope in plan.scopes
             ],

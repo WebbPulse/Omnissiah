@@ -262,7 +262,7 @@ def test_an_api_autonomy_write_shows_in_the_cli_and_back(tmp_path: Path) -> None
     assert setting == {"scope_id": "site", "autonomy": "act", "source": "override"}
     listed = CliRunner().invoke(cli, ["scopes", "--config", str(config)])
     site_line = next(line for line in listed.output.splitlines() if line.startswith("site"))
-    assert site_line.split()[1:3] == ["act", "override"]
+    assert site_line.split()[2:4] == ["act", "override"]
 
     cleared = CliRunner().invoke(cli, ["autonomy", "site", "manifest", "--config", str(config)])
     assert cleared.exit_code == 0
@@ -288,6 +288,54 @@ def test_an_unknown_scope_or_level_is_reported(tmp_path: Path) -> None:
     invalid = client.put("/api/scopes/site/autonomy", json={"autonomy": "yolo"})
     assert invalid.status_code == 422
     assert invalid.json()["problems"][0].startswith("body.autonomy:")
+
+
+def test_an_api_opt_out_shows_in_the_cli_and_back(tmp_path: Path) -> None:
+    """The API writes the manifest's `enabled` flag that the CLI reads and writes."""
+    config = _install(tmp_path)
+    client = _client(_app(config))
+    response = client.put("/api/scopes/site/enabled", json={"enabled": False})
+    assert response.json() == {"scope_id": "site", "enabled": False, "changed": True}
+    assert "    enabled: false\n" in (tmp_path / "manifest.yaml").read_text()
+    assert client.get("/api/scopes").json()["scopes"][1]["enabled"] is False
+    listed = CliRunner().invoke(cli, ["scopes", "--config", str(config)])
+    site_line = next(line for line in listed.output.splitlines() if line.startswith("site"))
+    assert site_line.split()[1] == "no"
+
+    enabled = CliRunner().invoke(cli, ["scope", "enable", "site", "--config", str(config)])
+    assert enabled.exit_code == 0
+    assert client.get("/api/scopes").json()["scopes"][1]["enabled"] is True
+    again = client.put("/api/scopes/site/enabled", json={"enabled": True}).json()
+    assert again == {"scope_id": "site", "enabled": True, "changed": False}
+
+
+def test_an_opt_in_for_an_unknown_scope_or_bad_flag_is_reported(tmp_path: Path) -> None:
+    """An unknown scope is a 404 and a flag that is not a boolean a 422."""
+    client = _client(_app(_install(tmp_path)))
+    missing = client.put("/api/scopes/nope/enabled", json={"enabled": False})
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "no scope 'nope' in the manifest", "problems": []}
+    invalid = client.put("/api/scopes/site/enabled", json={"enabled": "sometimes"})
+    assert invalid.status_code == 422
+    assert invalid.json()["problems"][0].startswith("body.enabled:")
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
+
+
+def test_an_opt_out_the_manifest_cannot_take_safely_is_refused(tmp_path: Path) -> None:
+    """A manifest the editor cannot change safely is a 422 and stays as it was."""
+    config = _install(tmp_path)
+    flow = (
+        "version: 1\n"
+        "scopes:\n"
+        "  - {id: site, tracker: {kind: project, id: WEB},"
+        " repos: [{repo: WebbPulse/WebbPulse-Site, paths: ['**']}], checks: [pytest],"
+        " autonomy: observe, model: claude-opus-5-5}\n"
+    )
+    (tmp_path / "manifest.yaml").write_text(flow)
+    response = _client(_app(config)).put("/api/scopes/site/enabled", json={"enabled": False})
+    assert response.status_code == 422
+    assert response.json()["detail"] == "the write was refused"
+    assert (tmp_path / "manifest.yaml").read_text() == flow
 
 
 def test_pause_and_resume_change_the_scope_sme(tmp_path: Path) -> None:
@@ -424,6 +472,7 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/health",
         "/api/scopes",
         "/api/scopes/{scope_id}/autonomy",
+        "/api/scopes/{scope_id}/enabled",
         "/api/scopes/{scope_id}/pause",
         "/api/scopes/{scope_id}/resume",
         "/api/global-cap",

@@ -227,3 +227,64 @@ def test_help_points_at_the_runbooks() -> None:
     for command in ("kill-switch", "pause"):
         output = _invoke(command, "--help")[1]
         assert "Omnissiah oncall runbooks" in " ".join(output.replace("│", " ").split())
+
+
+def test_scope_disable_and_enable_write_the_manifest_flag(tmp_path: Path) -> None:
+    """`scope disable` writes `enabled: false`, `scopes` shows it, and `enable` reverses it."""
+    config = str(_setup(tmp_path))
+    manifest = tmp_path / "manifest.yaml"
+    code, output = _invoke("scope", "disable", "omnissiah", "-c", config)
+    assert code == 0
+    assert output.startswith("Opted omnissiah out.")
+    assert manifest.read_text() == MANIFEST.replace(
+        "  - id: omnissiah\n", "  - id: omnissiah\n    enabled: false\n"
+    )
+    code, output = _invoke("scopes", "-c", config)
+    assert code == 0
+    assert output.splitlines()[0].split() == [
+        "SCOPE",
+        "ENABLED",
+        "AUTONOMY",
+        "SOURCE",
+        "PAUSED",
+        "SME",
+    ]
+    assert output.splitlines()[1].split()[:2] == ["omnissiah", "no"]
+    code, output = _invoke("scope", "enable", "omnissiah", "-c", config)
+    assert code == 0
+    assert output.startswith("Opted omnissiah in.")
+    assert _invoke("scopes", "-c", config)[1].splitlines()[1].split()[:2] == ["omnissiah", "yes"]
+
+
+def test_scope_enable_on_an_opted_in_scope_changes_nothing(tmp_path: Path) -> None:
+    """Opting in a scope that is already opted in leaves the manifest byte for byte."""
+    config = str(_setup(tmp_path))
+    code, output = _invoke("scope", "enable", "omnissiah", "-c", config)
+    assert (code, output) == (0, "Nothing to change: omnissiah is already opted in.\n")
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
+
+
+def test_scope_disable_refuses_an_unknown_scope(tmp_path: Path) -> None:
+    """An unknown scope exits non-zero, names the scope, and leaves the manifest alone."""
+    config = str(_setup(tmp_path))
+    code, output = _invoke("scope", "disable", "nope", "-c", config)
+    assert code == 1
+    assert "no scope 'nope' in the manifest" in output
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
+
+
+def test_scope_disable_refuses_a_flow_style_scope(tmp_path: Path) -> None:
+    """A scope the editor cannot change safely exits non-zero and leaves the manifest alone."""
+    config = str(_setup(tmp_path))
+    flow = (
+        "version: 1\n"
+        "scopes:\n"
+        "  - {id: omnissiah, tracker: {kind: project, id: OMNI},"
+        " repos: [{repo: WebbPulse/Omnissiah, paths: ['**']}], checks: [pytest],"
+        " autonomy: propose, model: claude-opus-5-5}\n"
+    )
+    (tmp_path / "manifest.yaml").write_text(flow)
+    code, output = _invoke("scope", "disable", "omnissiah", "-c", config)
+    assert code == 1
+    assert "set it by hand" in output
+    assert (tmp_path / "manifest.yaml").read_text() == flow

@@ -47,6 +47,9 @@ one is reached by no issue change.
 `standupless_workspace_id` is optional, and names the Standupless workspace the org's
 issues are read from. Without it, Standupless issue changes stay parked.
 
+`without_opted_out` drops the agents of a manifest's opted-out scopes, so a table built
+through it routes no change to them.
+
 `route` decides from the change and the table alone:
 
 - A session or prompt goes to the agents that own its app user.
@@ -76,7 +79,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import TYPE_CHECKING, Final, cast
 
@@ -85,11 +88,13 @@ from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import matches, normalize_path, specificity
 from omnissiah.core.models import AgentId, Event, IssueKey, Scope, StatusCategory, WakeReason
+from omnissiah.core.registry import sme_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from omnissiah.cloud.ingress.changes import IngressChange
+    from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Issue
 
 ROUTING_VERSION: Final = 1
@@ -495,6 +500,33 @@ def _event(
         pull_request=change.pull_request,
         agent_session_id=change.agent_session_id,
         source=change.source,
+    )
+
+
+def without_opted_out(table: RoutingTable, manifest: Manifest) -> RoutingTable:
+    """Drop the agents of opted-out manifest scopes from a routing table.
+
+    An opted-out scope attaches to nothing, as if the manifest did not name it, so its
+    agent gets no routing entry and no change wakes it. An agent that an opted-in scope
+    also attaches to keeps its entry, and an agent no manifest scope names, such as the
+    ad-hoc SME, is untouched. A routing table is built through this before it is
+    published.
+
+    Args:
+        table: The org's routing table.
+        manifest: The org's scope manifest.
+
+    Returns:
+        The table without those agents, in either their routes or the repository owners.
+    """
+    opted_in = {sme_id(scope.tracker) for scope in manifest.opted_in().scopes}
+    dropped = {sme_id(scope.tracker) for scope in manifest.scopes if not scope.enabled} - opted_in
+    return replace(
+        table,
+        agents=tuple(agent for agent in table.agents if agent.agent_id not in dropped),
+        repo_owners=frozenset(
+            (repo, agent) for repo, agent in table.repo_owners if agent not in dropped
+        ),
     )
 
 

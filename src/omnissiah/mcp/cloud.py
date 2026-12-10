@@ -19,7 +19,7 @@ Example:
 
 `manifest` is read relative to the file. Status, pause, resume and autonomy work on the
 DynamoDB registry; wake goes through the router's agent and wake queues; logs come from
-CloudWatch Logs. `attach` and `plan` have no cloud equivalent and say so.
+CloudWatch Logs. `attach`, `plan` and scope opt-in have no cloud equivalent and say so.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ from omnissiah.mcp.backend import (
     LogsReport,
     PauseReport,
     PlanReport,
+    ScopeEnabledReport,
     SmeSummary,
     StatusReport,
     WakeReport,
@@ -80,6 +81,11 @@ ATTACH_UNAVAILABLE: Final = (
 PLAN_UNAVAILABLE: Final = (
     "plan has no cloud equivalent: a cloud deployment is applied by Terraform, so read "
     "its workspace's speculative plan instead"
+)
+SCOPE_ENABLED_UNAVAILABLE: Final = (
+    "scope opt-in has no cloud operation: set the scope's `enabled` flag in the manifest "
+    "the deployment names and republish the org's routing table, which leaves opted-out "
+    "scopes out"
 )
 _AWS_FAILURES: Final = (StoreError, RegistryContentionError, CorruptRegistryItemError)
 
@@ -394,6 +400,19 @@ class CloudBackend:
         except control.UnknownScopeError as error:
             raise ControlError(str(error)) from None
         return AutonomyReport(scope_id=scope, autonomy=now.value, overridden=override is not None)
+
+    async def set_scope_enabled(self, scope: str, *, enabled: bool) -> ScopeEnabledReport:
+        """Refuse: a cloud deployment's manifest is published with its routing table.
+
+        Args:
+            scope: The manifest scope id.
+            enabled: True to opt it in, False to opt it out.
+
+        Raises:
+            ControlError: Always.
+        """
+        del scope, enabled
+        raise ControlError(SCOPE_ENABLED_UNAVAILABLE)
 
     async def logs(self, sme: str | None, lines: int) -> LogsReport:
         """Read the newest structured log lines from CloudWatch Logs.

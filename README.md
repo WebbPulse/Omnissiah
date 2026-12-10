@@ -73,7 +73,7 @@ security add-generic-password -s omnissiah -a standupless-api-token -w
 
 ### Driving it from Claude Code
 
-`omnissiah mcp` serves the operator controls as a stdio MCP server: `status`, `wake` (with a message the SME sees), `pause`, `resume`, `autonomy`, `logs`, `attach`, `config_check` and `plan`. They call the same functions as the CLI commands and work whether or not `omnissiah up` is running. Register it once:
+`omnissiah mcp` serves the operator controls as a stdio MCP server: `status`, `wake` (with a message the SME sees), `pause`, `resume`, `autonomy`, `scope_enabled`, `logs`, `attach`, `config_check` and `plan`. They call the same functions as the CLI commands and work whether or not `omnissiah up` is running. Register it once:
 
 ```
 claude mcp add omnissiah -- omnissiah mcp
@@ -112,7 +112,8 @@ curl -u <client id> https://api.linear.app/oauth/token \
 | Pause one SME, or all of them | `omnissiah pause <agent id>` or `omnissiah pause all` |
 | Resume | `omnissiah resume <agent id>` or `omnissiah resume all` |
 | Change a scope's autonomy from the next turn | `omnissiah autonomy <scope id> shadow` (or `observe`, `propose`, `act`, `manifest` to clear) |
-| List every manifest scope with its autonomy, where it comes from, and whether it is paused | `omnissiah scopes` |
+| Opt a scope out without deleting it, or back in, by setting its `enabled` flag | `omnissiah scope disable <scope id>` or `omnissiah scope enable <scope id>` |
+| List every manifest scope with whether it is opted in, its autonomy, where that comes from, and whether it is paused | `omnissiah scopes` |
 | Set the global daily cap, keeping the config file's comments | `omnissiah config set daily-budget 12.5` (or `off` to remove it) |
 | Open an SME's latest session | `omnissiah attach <agent id>` |
 | Read the log, including every tool call | `omnissiah logs --sme <agent id> -f` |

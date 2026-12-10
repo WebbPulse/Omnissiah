@@ -538,7 +538,7 @@ def test_cli_config_set_daily_budget_refuses_invalid_values(tmp_path: Path, valu
 
 
 def test_cli_scopes_lists_autonomy_source_and_pause(tmp_path: Path) -> None:
-    """`scopes` shows every manifest scope with its autonomy, source, pause and SME."""
+    """`scopes` shows every manifest scope with its opt-in, autonomy, source, pause and SME."""
     config = str(_setup(tmp_path))
     asyncio.run(_register(tmp_path))
     assert _invoke("autonomy", "omnissiah", "act", "-c", config)[0] == 0
@@ -546,7 +546,7 @@ def test_cli_scopes_lists_autonomy_source_and_pause(tmp_path: Path) -> None:
     code, output = _invoke("scopes", "-c", config)
     assert code == 0
     assert output.splitlines() == [
-        "SCOPE      AUTONOMY  SOURCE    PAUSED  SME",
-        f"omnissiah  act       override  yes     {CORE}",
-        "site       observe   manifest  no      - (created by `omnissiah up`)",
+        "SCOPE      ENABLED  AUTONOMY  SOURCE    PAUSED  SME",
+        f"omnissiah  yes      act       override  yes     {CORE}",
+        "site       yes      observe   manifest  no      - (created by `omnissiah up`)",
     ]

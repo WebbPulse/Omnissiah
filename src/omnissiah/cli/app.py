@@ -53,6 +53,7 @@ app.command(name="ui", help=UI_HELP)(ui_command)
 ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG_OPTION_HELP)]
 SmeArgument = Annotated[str, typer.Argument(help="The SME's agent ID, as `status` lists it.")]
 TargetArgument = Annotated[str, typer.Argument(help="The SME's agent ID, or `all` for every SME.")]
+ScopeArgument = Annotated[str, typer.Argument(help="The manifest scope id.")]
 
 UP_HELP = (
     "Run the supervisor, pollers and SME turns in the foreground until Ctrl-C. "
@@ -75,8 +76,17 @@ PAUSE_HELP = (
 )
 RESUME_HELP = "Resume a paused SME, or all of them."
 SCOPES_HELP = (
-    "List every manifest scope with the autonomy its SME runs at, whether that comes from "
-    "the manifest or an override, and whether the SME is paused."
+    "List every manifest scope with whether it is opted in, the autonomy its SME runs at, "
+    "whether that comes from the manifest or an override, and whether the SME is paused."
+)
+SCOPE_HELP = "Opt a manifest scope in or out by setting its `enabled` flag in the manifest."
+SCOPE_ENABLE_HELP = (
+    "Opt a manifest scope in: write `enabled: true` so `up` gives it an SME. A running `up` "
+    "applies it when it reloads the manifest."
+)
+SCOPE_DISABLE_HELP = (
+    "Opt a manifest scope out without deleting it: write `enabled: false` so `up` gives it "
+    "no SME. A running `up` applies it when it reloads the manifest."
 )
 KILL_SWITCH_HELP = (
     f"The global kill switch: stop every SME at once and cancel running turns. Runbooks: {RUNBOOK}."
@@ -96,6 +106,8 @@ FOLLOW_INTERVAL_SECONDS = 1.0
 
 kill_switch_app = typer.Typer(no_args_is_help=True)
 app.add_typer(kill_switch_app, name="kill-switch", help=KILL_SWITCH_HELP)
+scope_app = typer.Typer(no_args_is_help=True)
+app.add_typer(scope_app, name="scope", help=SCOPE_HELP)
 
 
 def _fail(message: str) -> None:
@@ -196,13 +208,18 @@ def _plan_lines(plan: UpPlan) -> list[str]:
         plan: The plan.
 
     Returns:
-        One line per manifest scope, one per repository, the count of unlisted tracker
-        scopes, then the ad-hoc SME with its autonomy.
+        One line per manifest scope, marking each opted-out one, one per repository, the
+        count of unlisted tracker scopes, then the ad-hoc SME with its autonomy.
     """
     lines: list[str] = []
     for scope in plan.scopes:
         target = f"{scope.tracker.kind} {scope.tracker.id}"
-        if scope.agent_id is None:
+        if not scope.enabled:
+            lines.append(
+                f"scope {scope.scope_id}: {target} OPTED OUT, no SME "
+                f"(`omnissiah scope enable {scope.scope_id}` opts it in)"
+            )
+        elif scope.agent_id is None:
             lines.append(f"scope {scope.scope_id}: {target} NOT OPEN on the tracker")
         else:
             lines.append(
@@ -452,10 +469,11 @@ def scope_lines(views: Sequence[ScopeView]) -> list[str]:
     Returns:
         The table's lines, header first.
     """
-    table: list[tuple[str, ...]] = [("SCOPE", "AUTONOMY", "SOURCE", "PAUSED", "SME")]
+    table: list[tuple[str, ...]] = [("SCOPE", "ENABLED", "AUTONOMY", "SOURCE", "PAUSED", "SME")]
     table.extend(
         (
             view.scope_id,
+            "yes" if view.enabled else "no",
             view.autonomy.value,
             view.source,
             "yes" if view.paused else "no",
@@ -474,7 +492,7 @@ def scope_lines(views: Sequence[ScopeView]) -> list[str]:
 
 @app.command(help=SCOPES_HELP)
 def scopes(config: ConfigOption = None) -> None:
-    """Print every manifest scope with its effective autonomy and pause state.
+    """Print every manifest scope with its opt-in flag, effective autonomy and pause state.
 
     Args:
         config: The config file, if not the default.
@@ -485,6 +503,59 @@ def scopes(config: ConfigOption = None) -> None:
         return
     for line in scope_lines(views):
         typer.echo(line)
+
+
+def _set_scope_enabled(scope: str, config: Path | None, *, enabled: bool) -> None:
+    """Opt a manifest scope in or out and report whether the manifest changed.
+
+    Args:
+        scope: The manifest scope id.
+        config: The config file, if not the default.
+        enabled: True to opt it in, False to opt it out.
+
+    Raises:
+        typer.Exit: With exit code 1 if the config or the manifest is invalid, the
+            manifest has no such scope, or the manifest cannot be edited safely.
+    """
+    try:
+        result = _service(config).set_scope_enabled(scope, enabled=enabled)
+    except ConfigError as error:
+        for problem in error.problems:
+            typer.echo(f"error: {problem}", err=True)
+        raise typer.Exit(code=1) from None
+    except (ManifestError, control.UnknownScopeError) as error:
+        _fail(str(error))
+        return
+    state = "in" if enabled else "out"
+    if not result.changed:
+        typer.echo(f"Nothing to change: {scope} is already opted {state}.")
+        return
+    typer.echo(
+        f"Opted {scope} {state}. The next `omnissiah up` or `plan` applies it; a running "
+        "`up` applies it when it reloads the manifest."
+    )
+
+
+@scope_app.command("enable", help=SCOPE_ENABLE_HELP)
+def scope_enable(scope: ScopeArgument, config: ConfigOption = None) -> None:
+    """Opt a manifest scope in.
+
+    Args:
+        scope: The manifest scope id.
+        config: The config file, if not the default.
+    """
+    _set_scope_enabled(scope, config, enabled=True)
+
+
+@scope_app.command("disable", help=SCOPE_DISABLE_HELP)
+def scope_disable(scope: ScopeArgument, config: ConfigOption = None) -> None:
+    """Opt a manifest scope out without deleting it.
+
+    Args:
+        scope: The manifest scope id.
+        config: The config file, if not the default.
+    """
+    _set_scope_enabled(scope, config, enabled=False)
 
 
 @kill_switch_app.command("on", help=KILL_ON_HELP)
