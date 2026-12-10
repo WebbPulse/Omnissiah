@@ -173,6 +173,12 @@ data "aws_iam_policy_document" "router" {
   }
 
   statement {
+    sid       = "MissingRoutingTables"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.config.arn]
+  }
+
+  statement {
     sid = "Consume"
     actions = [
       "sqs:ChangeMessageVisibility",

@@ -8,9 +8,11 @@ The router's Lambda reads three queues:
   or a comment on a tracker issue, is routed by the issue's scope when an
   `IssuesSource` can read it from its tracker; when it cannot, the change goes to the
   parked queue, though the agents it mentions are still woken. An issue the tracker
-  does not have wakes only the agents mentioned. An org with no routing table, or a
-  message that does not decode, fails its record, so after the queue's receive limit
-  the change lands in the ingress dead-letter queue, whose alarm fires.
+  does not have wakes only the agents mentioned. A change for an org with no routing
+  table is acknowledged and logged as a warning, since retrying cannot route it until
+  the org's table is published. A message that does not decode fails its record, so
+  after the queue's receive limit the change lands in the ingress dead-letter queue,
+  whose alarm fires.
 - The parked FIFO queue. Each change is routed by its issue's scope, now read from the
   tracker, to the agents it did not already reach by mention. A change that cannot be
   routed at all (a message that does not decode, an org with no routing table, a change
@@ -131,10 +133,6 @@ class ParkedSink(Protocol):
             change: The change.
         """
         ...
-
-
-class MissingRoutingTableError(LookupError):
-    """A change arrived for an org with no routing table."""
 
 
 _TRACKERS = frozenset({Provider.LINEAR, Provider.STANDUPLESS})
@@ -280,17 +278,20 @@ class RouterHandler:
             record: The record, whose body is an encoded `IngressChange`.
             files: This invocation's cache of pull requests' files, if any.
             issues: This invocation's cache of tracker issues, if any.
-
-        Raises:
-            MissingRoutingTableError: If the change's org has no routing table.
         """
         change = decode_change(record.body)
         with traced(SpanName.ROUTE, **change_fields(change)):
             org_id = change.origin.org_id
             table = self.tables.table(org_id)
             if table is None:
-                msg = f"org {org_id} has no routing table"
-                raise MissingRoutingTableError(msg)
+                logger.warning(
+                    "change %s dropped: org %s has no routing table (%s %s)",
+                    record.message_id,
+                    org_id,
+                    change.origin.provider.value,
+                    change.kind.value,
+                )
+                return
             issue, read = await _live_issue(change, table, issues)
             routed = route(change, table, files=await _files_of(change, table, files), issue=issue)
             if routed.parked and read:
