@@ -47,6 +47,11 @@ pytestmark = pytest.mark.anyio
 
 TIMEOUT_SECONDS: Final = 240.0
 TICKET_TITLE: Final = "Change the shared path"
+AGENT_KEY_QUARANTINE: Final = (
+    "OMNI-276, STUP-965: the Standupless e2e agent key is a workspace key, so delegating to "
+    "it answers 422 until an agent-acting key can be minted; remove this quarantine once the "
+    "key is swapped"
+)
 
 
 async def _comments(tracker: Tracker, trace: ScenarioTrace) -> tuple[IssueKey, list[str]]:
@@ -64,6 +69,7 @@ async def _comments(tracker: Tracker, trace: ScenarioTrace) -> tuple[IssueKey, l
     return ticket, [comment.body for comment in await tracker.list_comments(ticket)]
 
 
+@pytest.mark.xfail(reason=AGENT_KEY_QUARANTINE, strict=True)
 async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_request(
     standupless: StanduplessTenant, standupless_delegator: Secret, e2e_run: E2eRun, tmp_path: Path
 ) -> None:
