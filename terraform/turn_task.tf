@@ -193,8 +193,8 @@ data "aws_iam_policy_document" "turn_org" {
 
   statement {
     sid       = "AgentSecrets"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = concat([aws_secretsmanager_secret.github_app_private_key.arn], [for secret in aws_secretsmanager_secret.tracker_credentials : secret.arn])
+    actions   = ["ssm:GetParameter"]
+    resources = concat([aws_ssm_parameter.github_app_private_key.arn], [for parameter in aws_ssm_parameter.tracker_credentials : parameter.arn])
   }
 
   statement {

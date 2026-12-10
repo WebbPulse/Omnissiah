@@ -8,10 +8,11 @@ The function reads its wiring from the environment:
 - `PARKED_QUEUE_URL`: the FIFO queue changes wait on until they can be routed.
 - `PARKED_QUEUE_ARN`, optional: the parked queue's ARN, whose records the router drains.
 - `WAKE_QUEUE_URL` and `WAKE_QUEUE_ARN`: the standard queue that delivers due wakes.
-- `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_SECRET`, optional together: the GitHub
-  App the router reads pull requests' files as, and the Secrets Manager secret holding
-  its private key. Without them, pull requests route by repository alone.
-- `STANDUPLESS_SECRET` and `LINEAR_SECRET`, optional: the Secrets Manager secrets holding
+- `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_PARAMETER`, optional together: the GitHub
+  App the router reads pull requests' files as, and the SSM SecureString parameter
+  holding its private key. Without them, pull requests route by repository alone.
+- `STANDUPLESS_PARAMETER` and `LINEAR_PARAMETER`, optional: the SSM SecureString
+  parameters holding
   each tracker's credential, through which issue changes and tracker comments are routed
   by scope. Without either, those changes are parked.
 - `STANDUPLESS_API_URL`, optional: the Standupless API's base URL.
@@ -36,7 +37,7 @@ import boto3
 
 from omnissiah.cloud.ingress.aws import ChangeQueue
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables
-from omnissiah.cloud.router.files import GitHubFilesSource, SecretsManagerPrivateKey
+from omnissiah.cloud.router.files import GitHubFilesSource, ParameterStorePrivateKey
 from omnissiah.cloud.router.handler import RouterHandler
 from omnissiah.cloud.router.issues import TrackerIssuesSource
 from omnissiah.cloud.router.turns import UndeployedRuntime
@@ -46,7 +47,7 @@ from omnissiah.cloud.telemetry import Telemetry, start_telemetry
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from omnissiah.adapters.aws.secrets_manager import SecretsManagerClient
+    from omnissiah.adapters.aws.parameter_store import ParameterStoreClient
     from omnissiah.cloud.ingress.aws import SqsClient as FifoClient
     from omnissiah.cloud.router.aws import S3Client, SqsClient
     from omnissiah.cloud.router.handler import BatchResponse
@@ -66,48 +67,48 @@ def now() -> datetime:
 
 
 def github_files(
-    environ: Mapping[str, str], *, secrets: SecretsManagerClient, redactor: Redactor
+    environ: Mapping[str, str], *, ssm: ParameterStoreClient, redactor: Redactor
 ) -> GitHubFilesSource | None:
     """Wire the GitHub App that reads pull requests' files, if the environment names it.
 
     Args:
         environ: The process environment.
-        secrets: A Secrets Manager client.
+        ssm: An SSM client.
         redactor: Where the App's key and tokens are registered for masking.
 
     Returns:
-        The source, or None when the App's ID or key secret is unset or empty.
+        The source, or None when the App's ID or key parameter is unset or empty.
     """
     app_id = environ.get("GITHUB_APP_ID", "")
-    secret_id = environ.get("GITHUB_APP_PRIVATE_KEY_SECRET", "")
-    if not app_id or not secret_id:
+    parameter = environ.get("GITHUB_APP_PRIVATE_KEY_PARAMETER", "")
+    if not app_id or not parameter:
         return None
     return GitHubFilesSource(
         app_id=app_id,
-        private_key=SecretsManagerPrivateKey(client=secrets, secret_id=secret_id),
+        private_key=ParameterStorePrivateKey(client=ssm, name=parameter),
         redactor=redactor,
     )
 
 
 def tracker_issues(
-    environ: Mapping[str, str], *, secrets: SecretsManagerClient, redactor: Redactor
+    environ: Mapping[str, str], *, ssm: ParameterStoreClient, redactor: Redactor
 ) -> TrackerIssuesSource | None:
     """Wire the trackers that issues are read from, if the environment names any.
 
     Args:
         environ: The process environment.
-        secrets: A Secrets Manager client.
+        ssm: An SSM client.
         redactor: Where every tracker credential and token is registered for masking.
 
     Returns:
-        The source, or None when neither tracker's secret is set.
+        The source, or None when neither tracker's parameter is set.
     """
-    standupless = environ.get("STANDUPLESS_SECRET", "")
-    linear = environ.get("LINEAR_SECRET", "")
+    standupless = environ.get("STANDUPLESS_PARAMETER", "")
+    linear = environ.get("LINEAR_PARAMETER", "")
     if not standupless and not linear:
         return None
     source = TrackerIssuesSource(
-        secrets=secrets, redactor=redactor, standupless_secret=standupless, linear_secret=linear
+        ssm=ssm, redactor=redactor, standupless_secret=standupless, linear_secret=linear
     )
     api_url = environ.get("STANDUPLESS_API_URL", "")
     if api_url:
@@ -178,7 +179,7 @@ def _handler() -> RouterHandler:
         The handler.
     """
     sqs = boto3.client("sqs")
-    secrets = boto3.client("secretsmanager")
+    ssm = boto3.client("ssm")
     redactor = _telemetry().redactor
     return build(
         os.environ,
@@ -186,8 +187,8 @@ def _handler() -> RouterHandler:
         sqs=sqs,
         parked_sqs=sqs,
         wake_sqs=sqs,
-        files=github_files(os.environ, secrets=secrets, redactor=redactor),
-        issues=tracker_issues(os.environ, secrets=secrets, redactor=redactor),
+        files=github_files(os.environ, ssm=ssm, redactor=redactor),
+        issues=tracker_issues(os.environ, ssm=ssm, redactor=redactor),
     )
 
 

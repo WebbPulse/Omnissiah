@@ -1,7 +1,7 @@
 """The files a pull request changes, read through the GitHub App for path routing.
 
 The router reads a pull request's files to route it by the paths it touches. It acts as
-the GitHub App, whose private key the router reads from Secrets Manager, and mints its
+the GitHub App, whose private key the router reads from SSM Parameter Store, and mints its
 tokens with `GitHubAppAuth`, narrowed to reading pull requests and contents of the one
 repository. The files are read with `GitHubForge.list_files`, which follows every page.
 
@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 import httpx
 
-from omnissiah.adapters.aws.secrets_manager import SecretsManagerReader
+from omnissiah.adapters.aws.parameter_store import ParameterStoreError, ParameterStoreReader
 from omnissiah.adapters.github._payload import GitHubApiError
 from omnissiah.adapters.github.auth import (
     GITHUB_API_URL,
@@ -29,14 +29,12 @@ from omnissiah.adapters.github.auth import (
     RepoRef,
 )
 from omnissiah.adapters.github.forge import GitHubForge
-from omnissiah.core.charter import SecretRef, SecretStore
-from omnissiah.core.qa_accounts import ProvisioningError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
-    from omnissiah.adapters.aws.secrets_manager import SecretsManagerClient
+    from omnissiah.adapters.aws.parameter_store import ParameterStoreClient
     from omnissiah.adapters.github.auth import PermissionLevel, PrivateKeySource
     from omnissiah.core.models import Secret
     from omnissiah.observability.redaction import Redactor
@@ -129,16 +127,16 @@ class ChangedFiles:
 
 
 @dataclass(frozen=True, slots=True)
-class SecretsManagerPrivateKey:
-    """Reads the GitHub App's private key from Secrets Manager on every resolve.
+class ParameterStorePrivateKey:
+    """Reads the GitHub App's private key from a SecureString parameter on every resolve.
 
     Attributes:
-        client: A Secrets Manager client.
-        secret_id: The secret's name or ARN.
+        client: An SSM client.
+        name: The parameter's name or ARN.
     """
 
-    client: SecretsManagerClient
-    secret_id: str
+    client: ParameterStoreClient
+    name: str
 
     async def resolve(self) -> Secret | None:
         """Read the private key.
@@ -147,12 +145,11 @@ class SecretsManagerPrivateKey:
             The PEM-encoded private key.
 
         Raises:
-            GitHubAuthError: If the secret cannot be read or holds no string.
+            GitHubAuthError: If the parameter cannot be read or holds no string.
         """
-        reader = SecretsManagerReader(self.client)
         try:
-            return await reader.read(SecretRef(SecretStore.AWS_SECRETS_MANAGER, self.secret_id))
-        except ProvisioningError as error:
+            return await ParameterStoreReader(self.client).read(self.name)
+        except ParameterStoreError as error:
             raise GitHubAuthError(str(error)) from None
 
 

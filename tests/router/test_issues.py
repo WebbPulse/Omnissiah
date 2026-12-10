@@ -23,7 +23,7 @@ from omnissiah.cloud.router.issues import (
 )
 from omnissiah.core.models import StatusCategory
 from omnissiah.observability.redaction import Redactor
-from tests.qa_account_fakes import FakeSecretsManager
+from tests.ingress.support import FakeSsm
 from tests.router.support import FakeIssues, tracker_issue
 
 if TYPE_CHECKING:
@@ -34,8 +34,8 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 STANDUPLESS_API: Final = "https://api.standupless.example.test"
 WORKSPACE: Final = "ws1"
 BASE: Final = f"/api/workspaces/{WORKSPACE}"
-STANDUPLESS_SECRET: Final = "omnissiah/trackers/standupless"  # noqa: S105
-LINEAR_SECRET: Final = "omnissiah/trackers/linear"  # noqa: S105
+STANDUPLESS_SECRET: Final = "/omnissiah/trackers/standupless"  # noqa: S105
+LINEAR_SECRET: Final = "/omnissiah/trackers/linear"  # noqa: S105
 STANDUPLESS_KEY: Final = "sk-standupless-router-key"
 LINEAR_KEY: Final = "lin_api_router_key"
 CLIENT_SECRET: Final = "linear-client-secret-value"  # noqa: S105
@@ -202,7 +202,7 @@ def source(
     clock: Clock | None = None,
     redactor: Redactor | None = None,
 ) -> TrackerIssuesSource:
-    """Build a source over fake secrets.
+    """Build a source over fake SecureString parameters.
 
     Args:
         values: Each secret's value, by name.
@@ -215,7 +215,7 @@ def source(
         The source.
     """
     return TrackerIssuesSource(
-        secrets=FakeSecretsManager(dict(values or {})),
+        ssm=FakeSsm(dict(values or {})),
         redactor=redactor or Redactor(),
         standupless_secret=standupless_secret,
         linear_secret=linear_secret,

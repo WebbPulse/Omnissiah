@@ -19,11 +19,11 @@ from omnissiah.cloud.router.files import (
     ROUTER_PERMISSIONS,
     ChangedFiles,
     GitHubFilesSource,
+    ParameterStorePrivateKey,
     PullRequestFilesError,
-    SecretsManagerPrivateKey,
 )
 from omnissiah.observability.redaction import Redactor
-from tests.qa_account_fakes import FakeSecretsManager
+from tests.ingress.support import FakeSsm
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -32,7 +32,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 API: Final = "https://api.github.com"
 APP_ID: Final = "6113810"
-KEY_NAME: Final = "omnissiah/github-app-private-key"
+KEY_NAME: Final = "/omnissiah/github-app-private-key"
 MINTED: Final = "ghs_routerreadonlytoken0001"
 FILES: Final = "/repos/Acme/mono/pulls/7/files"
 
@@ -112,8 +112,8 @@ def source(private_pem: str, redactor: Redactor | None = None) -> GitHubFilesSou
     """
     return GitHubFilesSource(
         app_id=APP_ID,
-        private_key=SecretsManagerPrivateKey(
-            client=FakeSecretsManager({KEY_NAME: private_pem}), secret_id=KEY_NAME
+        private_key=ParameterStorePrivateKey(
+            client=FakeSsm({KEY_NAME: private_pem}), name=KEY_NAME
         ),
         redactor=redactor or Redactor(),
     )
@@ -247,9 +247,9 @@ async def test_a_malformed_repo_is_a_files_error(private_pem: str) -> None:
             await session.list_files("not-a-repo", 7)
 
 
-async def test_the_private_key_comes_from_secrets_manager(private_pem: str) -> None:
-    """The App's key is read from the named secret."""
-    key = SecretsManagerPrivateKey(FakeSecretsManager({KEY_NAME: private_pem}), KEY_NAME)
+async def test_the_private_key_comes_from_parameter_store(private_pem: str) -> None:
+    """The App's key is read from the named SecureString parameter."""
+    key = ParameterStorePrivateKey(FakeSsm({KEY_NAME: private_pem}), KEY_NAME)
 
     secret = await key.resolve()
 
@@ -258,23 +258,23 @@ async def test_the_private_key_comes_from_secrets_manager(private_pem: str) -> N
 
 
 async def test_an_unreadable_private_key_is_an_auth_error() -> None:
-    """A key secret that cannot be read is a `GitHubAuthError`."""
-    key = SecretsManagerPrivateKey(FakeSecretsManager(), KEY_NAME)
+    """A key parameter that cannot be read is a `GitHubAuthError`."""
+    key = ParameterStorePrivateKey(FakeSsm(), KEY_NAME)
 
     with pytest.raises(GitHubAuthError):
         await key.resolve()
 
 
 def test_the_app_is_wired_from_the_environment() -> None:
-    """The entry point builds the App's files source from its ID and key secret."""
-    environ = {"GITHUB_APP_ID": APP_ID, "GITHUB_APP_PRIVATE_KEY_SECRET": KEY_NAME}
+    """The entry point builds the App's files source from its ID and key parameter."""
+    environ = {"GITHUB_APP_ID": APP_ID, "GITHUB_APP_PRIVATE_KEY_PARAMETER": KEY_NAME}
 
-    files = github_files(environ, secrets=FakeSecretsManager(), redactor=Redactor())
+    files = github_files(environ, ssm=FakeSsm(), redactor=Redactor())
 
     assert files is not None
     assert files.app_id == APP_ID
-    assert isinstance(files.private_key, SecretsManagerPrivateKey)
-    assert files.private_key.secret_id == KEY_NAME
+    assert isinstance(files.private_key, ParameterStorePrivateKey)
+    assert files.private_key.name == KEY_NAME
 
 
 @pytest.mark.parametrize(
@@ -282,10 +282,10 @@ def test_the_app_is_wired_from_the_environment() -> None:
     [
         {},
         {"GITHUB_APP_ID": APP_ID},
-        {"GITHUB_APP_PRIVATE_KEY_SECRET": KEY_NAME},
-        {"GITHUB_APP_ID": "", "GITHUB_APP_PRIVATE_KEY_SECRET": KEY_NAME},
+        {"GITHUB_APP_PRIVATE_KEY_PARAMETER": KEY_NAME},
+        {"GITHUB_APP_ID": "", "GITHUB_APP_PRIVATE_KEY_PARAMETER": KEY_NAME},
     ],
 )
 def test_without_the_app_pull_requests_route_by_repo(environ: dict[str, str]) -> None:
-    """Without both the App's ID and key secret, no files source is built."""
-    assert github_files(environ, secrets=FakeSecretsManager(), redactor=Redactor()) is None
+    """Without both the App's ID and key parameter, no files source is built."""
+    assert github_files(environ, ssm=FakeSsm(), redactor=Redactor()) is None

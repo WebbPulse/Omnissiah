@@ -58,7 +58,7 @@ run "the_router_reads_the_ingress_queue_once_deployed" {
   }
 
   assert {
-    condition     = aws_lambda_function.router.environment[0].variables["STANDUPLESS_SECRET"] == "omnissiah/trackers/standupless" && aws_lambda_function.router.environment[0].variables["LINEAR_SECRET"] == "omnissiah/trackers/linear"
+    condition     = aws_lambda_function.router.environment[0].variables["STANDUPLESS_PARAMETER"] == "/omnissiah/trackers/standupless" && aws_lambda_function.router.environment[0].variables["LINEAR_PARAMETER"] == "/omnissiah/trackers/linear"
     error_message = "The router reads issues with the tracker credentials."
   }
 

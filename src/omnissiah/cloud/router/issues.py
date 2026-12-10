@@ -4,9 +4,9 @@ An issue change, or a comment on a tracker issue, reaches the agents whose track
 holds the issue, which needs the issue's team, project and labels. The router reads them
 through the `Tracker` port, as Standupless and Linear alike:
 
-- Standupless with the API key in the `trackers/standupless` secret, against the
+- Standupless with the API key in the `trackers/standupless` parameter, against the
   workspace the org's routing table names.
-- Linear with the `trackers/linear` secret, a JSON object holding either an `api_key` or
+- Linear with the `trackers/linear` parameter, a JSON object holding either an `api_key` or
   an OAuth app's `client_id` and `client_secret`, from which an app-actor token is
   minted. The token is kept across invocations until it is a day short of expiring, or
   until a read with it fails.
@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Final, Protocol, Self, cast
 
 import httpx
 
-from omnissiah.adapters.aws.secrets_manager import SecretsManagerReader
+from omnissiah.adapters.aws.parameter_store import ParameterStoreError, ParameterStoreReader
 from omnissiah.adapters.linear.app_token import mint_app_token
 from omnissiah.adapters.linear.client import LinearClient, LinearError, LinearTokenKind
 from omnissiah.adapters.linear.tracker import LinearTracker
@@ -38,15 +38,13 @@ from omnissiah.adapters.standupless import (
 )
 from omnissiah.adapters.standupless.tracker import DEFAULT_API_URL
 from omnissiah.cloud.ingress.signatures import Provider
-from omnissiah.core.charter import SecretRef, SecretStore
 from omnissiah.core.models import AuthMode, IssueKey, Secret
-from omnissiah.core.qa_accounts import ProvisioningError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
     from contextlib import AbstractAsyncContextManager
 
-    from omnissiah.adapters.aws.secrets_manager import SecretsManagerClient
+    from omnissiah.adapters.aws.parameter_store import ParameterStoreClient
     from omnissiah.core.models import Issue
     from omnissiah.observability.redaction import Redactor
 
@@ -132,17 +130,17 @@ class LookedUpIssues:
 
 
 @dataclass(frozen=True, slots=True)
-class SecretsManagerCredential:
-    """Reads a tracker's API key from Secrets Manager before every request.
+class ParameterStoreCredential:
+    """Reads a tracker's API key from a SecureString parameter before every request.
 
     Attributes:
-        client: A Secrets Manager client.
-        secret_id: The secret's name or ARN.
+        client: An SSM client.
+        name: The parameter's name or ARN.
         redactor: Where the key is registered for masking.
     """
 
-    client: SecretsManagerClient
-    secret_id: str
+    client: ParameterStoreClient
+    name: str
     redactor: Redactor
 
     @property
@@ -154,11 +152,11 @@ class SecretsManagerCredential:
         """Read the key.
 
         Returns:
-            The key, or None when the secret cannot be read or holds no value yet.
+            The key, or None when the parameter cannot be read or holds no value yet.
         """
         try:
-            secret = await _read_secret(self.client, self.secret_id)
-        except ProvisioningError:
+            secret = await ParameterStoreReader(self.client).read(self.name)
+        except ParameterStoreError:
             return None
         self.redactor.add(secret.reveal())
         return secret
@@ -229,19 +227,19 @@ class _MintedToken:
 
 @dataclass(slots=True)
 class TrackerIssuesSource:
-    """Opens Standupless and Linear readers per invocation, from Secrets Manager.
+    """Opens Standupless and Linear readers per invocation, from SSM Parameter Store.
 
     Attributes:
-        secrets: A Secrets Manager client.
+        ssm: An SSM client.
         redactor: Where every credential and minted token is registered for masking.
-        standupless_secret: The Standupless API key's secret, or an empty string for none.
-        linear_secret: The Linear credential's secret, or an empty string for none.
+        standupless_secret: The Standupless API key's parameter, or an empty string for none.
+        linear_secret: The Linear credential's parameter, or an empty string for none.
         standupless_api_url: The Standupless API's base URL.
         transport: The HTTP transport, or None for the network.
         clock: A monotonic clock in seconds, which ages a minted Linear token.
     """
 
-    secrets: SecretsManagerClient
+    ssm: ParameterStoreClient
     redactor: Redactor
     standupless_secret: str = ""
     linear_secret: str = ""
@@ -275,7 +273,7 @@ class TrackerIssuesSource:
         if not self.standupless_secret:
             msg = "the router has no Standupless secret"
             raise TrackerUnavailableError(msg)
-        credential = SecretsManagerCredential(self.secrets, self.standupless_secret, self.redactor)
+        credential = ParameterStoreCredential(self.ssm, self.standupless_secret, self.redactor)
         config = StanduplessConfig(
             workspace_id=workspace_id,
             api_url=self.standupless_api_url,
@@ -306,8 +304,8 @@ class TrackerIssuesSource:
         if held.token is not None and self.clock() - held.minted_at < LINEAR_TOKEN_MAX_AGE_SECONDS:
             return held.token, LinearTokenKind.OAUTH
         try:
-            raw = await _read_secret(self.secrets, self.linear_secret)
-        except ProvisioningError as error:
+            raw = await ParameterStoreReader(self.ssm).read(self.linear_secret)
+        except ParameterStoreError as error:
             raise TrackerUnavailableError(str(error)) from None
         self.redactor.add(raw.reveal())
         credential = LinearCredential.parse(raw.reveal())
@@ -440,21 +438,3 @@ class _TrackerSession:
             token, kind = await self.source.linear_token(http)
             self._linear = LinearTracker(LinearClient(token, token_kind=kind, http=http))
         return self._linear
-
-
-async def _read_secret(client: SecretsManagerClient, secret_id: str) -> Secret:
-    """Read a secret's current string value.
-
-    Args:
-        client: A Secrets Manager client.
-        secret_id: The secret's name or ARN.
-
-    Returns:
-        The value.
-
-    Raises:
-        ProvisioningError: If the secret cannot be read or holds no string. The message
-            names the secret, never its value.
-    """
-    reader = SecretsManagerReader(client)
-    return await reader.read(SecretRef(SecretStore.AWS_SECRETS_MANAGER, secret_id))
