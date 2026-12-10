@@ -25,7 +25,7 @@ SANDBOX_REPO = "WebbPulse/omnissiah-e2e-sandbox"
 ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 KEYCHAIN_SERVICE: Final = "omnissiah"
 PROTOTYPE_KEYCHAIN_ACCOUNTS: Final = {
-    "standupless": ("claude-oauth-token", "standupless-api-token"),
+    "standupless": ("claude-oauth-token", "standupless-prod-agent-token"),
     "standupless-staging": ("claude-oauth-token", "standupless-staging-agent-token"),
     "linear": ("claude-oauth-token", "linear-client-id", "linear-client-secret"),
 }
@@ -107,12 +107,13 @@ def _keychain(accounts: tuple[str, ...]) -> InMemoryKeychain:
 
 
 def test_standupless_prototype_config_targets_the_omni_workspace() -> None:
-    """The Standupless prototype names the workspace and reads its token from the keychain."""
+    """The Standupless prototype names the workspace and reads its agent key, not a personal one."""
     config = load_config(PROTOTYPE / "standupless.toml", {})
     assert config.tracker.kind is TrackerKind.STANDUPLESS
     assert config.tracker.workspace_id is not None
     assert ULID.match(config.tracker.workspace_id)
-    assert config.tracker.keychain_account == "standupless-api-token"
+    assert config.tracker.keychain_account == "standupless-prod-agent-token"
+    assert config.tracker.credential_env == "STANDUPLESS_PROD_API_TOKEN"
     assert config.manifest == PROTOTYPE / "manifest-standupless.yaml"
 
 

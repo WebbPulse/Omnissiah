@@ -71,6 +71,10 @@ security add-generic-password -s omnissiah -a linear-client-secret -w
 security add-generic-password -s omnissiah -a standupless-api-token -w
 ```
 
+A Standupless key needs the scopes `issues:read`, `issues:write`, `comments:write`, `projects:read`, `teams:read`, `members:read` and `notifications:read`; Standupless has no `comments:read`. `omnissiah config check` reads once with each read scope, using only `GET` requests, and fails naming every one the key lacks. It cannot check the write scopes without writing, so it lists them as not probed.
+
+Before each keychain read, `omnissiah` prints `reading <service>/<account> from the keychain…` to stderr. On macOS it always reads the macOS Keychain, whatever backend `~/.config/python_keyring/keyringrc.cfg` names, unless `PYTHON_KEYRING_BACKEND` names another. A backend that cannot be loaded is reported in one line naming where its name came from.
+
 ### Driving it from Claude Code
 
 `omnissiah mcp` serves the operator controls as a stdio MCP server: `status`, `wake` (with a message the SME sees), `pause`, `resume`, `autonomy`, `scope_enabled`, `logs`, `attach`, `config_check` and `plan`. They call the same functions as the CLI commands and work whether or not `omnissiah up` is running. Register it once:
@@ -141,14 +145,20 @@ The same steps run a Linear team: point a config's `[tracker]` at Linear and nam
 
 | Config | Tracker | Picks up tickets in | Keychain accounts (service `omnissiah`) |
 |---|---|---|---|
-| `standupless.toml` | Standupless, as an agent API key | the OMNI project "Prototype sandbox" | `claude-oauth-token`, `standupless-api-token` |
+| `standupless.toml` | Standupless production, as an agent API key | the OMNI project "Prototype sandbox" | `claude-oauth-token`, `standupless-prod-agent-token` |
 | `standupless-staging.toml` | Standupless staging (`https://api.staging.standupless.dev`), as an agent API key | the "Prototype sandbox" project in the staging workspace "test" | `claude-oauth-token`, `standupless-staging-agent-token` |
 | `linear.toml` | Linear, `linear_auth = "app"` | a project in the Linear `E2E` team | `claude-oauth-token`, `linear-client-id`, `linear-client-secret` |
 
 1. Store each account the config needs, and save the App's private key to `~/.config/omnissiah/github-app.pem`, as for the OMNI dogfood.
-2. `omnissiah config check -c dogfood/prototype/standupless.toml` (or `linear.toml`) confirms the config and credentials.
+2. `omnissiah config check -c dogfood/prototype/standupless.toml` (or `linear.toml`) confirms the config, the credentials and, for Standupless, the key's scopes. The first read of each keychain item from a new interpreter, such as a fresh checkout's `.venv/bin/python`, raises a macOS keychain access prompt, and the command waits until it is answered; the stderr notice names the item. "Always Allow" applies only to that interpreter's path, so a new virtual environment prompts again.
 3. `omnissiah plan -c dogfood/prototype/standupless.toml` should show the one scope attached to one SME.
 4. `omnissiah up -c dogfood/prototype/standupless.toml` starts it. File a ticket in the scope's project, and the SME answers in comments and opens a draft pull request in the sandbox.
+
+`standupless.toml` reads the production agent key from keychain account `standupless-prod-agent-token`, or from `STANDUPLESS_PROD_API_TOKEN`, and never from the default `standupless-api-token`, which may hold an operator's personal key:
+
+```
+security add-generic-password -s omnissiah -a standupless-prod-agent-token -w
+```
 
 `standupless-staging.toml` runs the same prototype against Standupless staging. It reads the staging agent key from keychain account `standupless-staging-agent-token`, or from `STANDUPLESS_STAGING_API_TOKEN`, and never from `standupless-api-token`, so storing it leaves the production key alone:
 

@@ -51,6 +51,8 @@ from omnissiah.local.supervisor import CloudRuntimeError
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
 
+    from omnissiah.local.config import Credentials, Keychain
+
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
@@ -165,6 +167,27 @@ def _load(config: Path | None) -> LocalConfig:
         raise typer.Exit(code=1) from None
 
 
+def _credentials(loaded: LocalConfig, keychain: Keychain) -> Credentials:
+    """Resolve the configured credentials, exiting when the keychain backend cannot load.
+
+    Args:
+        loaded: The validated local configuration.
+        keychain: The keychain to read.
+
+    Returns:
+        The resolved credentials.
+
+    Raises:
+        typer.Exit: With exit code 1 if the keyring backend cannot be loaded.
+    """
+    try:
+        return resolve_credentials(loaded, os.environ, keychain)
+    except ConfigError as error:
+        for problem in error.problems:
+            typer.echo(f"error: {problem}", err=True)
+        raise typer.Exit(code=1) from None
+
+
 def _service(config: Path | None) -> LocalConfigService:
     """Bind the local config service to a config file.
 
@@ -212,7 +235,7 @@ def up(config: ConfigOption = None) -> None:
     """
     loaded = _load(config)
     keychain = SystemKeychain()
-    problems = check(loaded, os.environ, resolve_credentials(loaded, os.environ, keychain))
+    problems = check(loaded, os.environ, _credentials(loaded, keychain))
     for problem in problems:
         typer.echo(f"error: {problem}", err=True)
     if problems:
@@ -273,7 +296,7 @@ def plan(config: ConfigOption = None) -> None:
     """
     loaded = _load(config)
     keychain = SystemKeychain()
-    problems = check(loaded, os.environ, resolve_credentials(loaded, os.environ, keychain))
+    problems = check(loaded, os.environ, _credentials(loaded, keychain))
     for problem in problems:
         typer.echo(f"error: {problem}", err=True)
     if problems:
