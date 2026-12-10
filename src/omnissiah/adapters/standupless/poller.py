@@ -125,7 +125,9 @@ class _State:
 class StanduplessPoller:
     """An `EventSource` that polls one Standupless workspace for agents' events.
 
-    Close the poller, or use it as an async context manager, to release its connections.
+    A 429 is raised at once rather than retried in the request, so the poll loop's
+    backoff is the only wait. Close the poller, or use it as an async context manager,
+    to release its connections.
     """
 
     def __init__(
@@ -141,7 +143,7 @@ class StanduplessPoller:
             credentials: Resolves the Standupless API key before every request.
             scopes: Returns each agent's scope, read again on every poll.
         """
-        self._tracker = StanduplessTracker(config, credentials)
+        self._tracker = StanduplessTracker(config, credentials, rate_limit_retries=0)
         self._http = self._tracker.http
         self._scopes = scopes
         self._issues_path = f"{self._http.workspace_path}/issues"
