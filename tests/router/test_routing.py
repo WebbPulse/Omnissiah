@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import pytest
 
 from omnissiah.cloud.ingress.changes import ChangeKind
-from omnissiah.cloud.ingress.signatures import Provider
+from omnissiah.cloud.ingress.normalize import normalize
+from omnissiah.cloud.ingress.signatures import Provider, VerifiedDelivery
 from omnissiah.cloud.router.routing import (
     AgentRoute,
     RoutingError,
@@ -20,7 +21,14 @@ from omnissiah.cloud.router.routing import (
     route,
 )
 from omnissiah.core.models import AgentId, IssueKey, WakeReason
-from tests.router.support import BUILDER, OMNISSIAH, REVIEWER, TABLE, change
+from tests.ingress.support import github_payload
+from tests.router.support import BUILDER, NOW, OMNISSIAH, ORG, REVIEWER, TABLE, change
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from omnissiah.cloud.ingress.changes import IngressChange
+    from tests.adapters.test_normalizer_fuzz import Json
 
 MONO: Final = "acme/mono"
 OWNER: Final = AgentId("sme-owner")
@@ -40,6 +48,55 @@ PATHS: Final = RoutingTable(
     ),
     repo_owners=frozenset({(MONO, OWNER)}),
 )
+
+
+_BODY_HOLDERS: Final = {
+    "issue_comment": "comment",
+    "pull_request_review_comment": "comment",
+    "pull_request_review": "review",
+}
+
+
+def github_delivery(payload: Mapping[str, object], event: str) -> VerifiedDelivery:
+    """Wrap a raw GitHub webhook body as if its signature held.
+
+    Args:
+        payload: The webhook body.
+        event: The `X-GitHub-Event`.
+
+    Returns:
+        The delivery.
+    """
+    return VerifiedDelivery(
+        provider=Provider.GITHUB,
+        signature="0" * 64,
+        payload=payload,
+        event_name=event,
+        delivery_id="d-1",
+    )
+
+
+def github_comment(
+    body: str, *, repo: str = "acme/web", event: str = "issue_comment"
+) -> IngressChange:
+    """Normalize a raw GitHub pull request comment webhook as ingress does.
+
+    Args:
+        body: The comment's Markdown.
+        repo: The pull request's repository, as `owner/name`.
+        event: The `X-GitHub-Event` carrying the comment.
+
+    Returns:
+        The one change ingress makes of it.
+    """
+    payload = github_payload(event)
+    holder_key = _BODY_HOLDERS[event]
+    holder = payload[holder_key]
+    assert isinstance(holder, dict)
+    commented: dict[str, Json] = {**payload, holder_key: {**holder, "body": body}}
+    commented["repository"] = {"full_name": repo}
+    [change] = normalize(github_delivery(commented, event), ORG, NOW)
+    return change
 
 
 def woken(table: RoutingTable, files: tuple[str, ...] | None, repo: str = MONO) -> list[AgentId]:
@@ -177,38 +234,6 @@ def test_a_tracker_issue_change_is_parked_for_a_tracker_read(kind: ChangeKind) -
     assert routed.events == ()
 
 
-def test_a_comment_mentioning_an_agent_outside_its_scope_wakes_it_with_a_mention() -> None:
-    """A pull request comment mentioning an agent not on its repo wakes it with a mention."""
-    source = change(
-        ChangeKind.COMMENT,
-        repo="acme/web",
-        provider=Provider.GITHUB,
-        body="@omni-builder[bot] can you take this?",
-    )
-
-    routed = route(source, TABLE)
-
-    assert [(e.agent_id, e.reason) for e in routed.events] == [
-        (BUILDER, WakeReason.MENTION),
-        (REVIEWER, WakeReason.COMMENT),
-    ]
-    assert {e.event_id for e in routed.events} == {"evt-1"}
-
-
-def test_an_in_scope_mention_is_upgraded_not_duplicated() -> None:
-    """A mention of an agent the comment already reaches upgrades its one event."""
-    source = change(
-        ChangeKind.COMMENT, repo="acme/api", provider=Provider.GITHUB, body="cc @Omni-Reviewer"
-    )
-
-    routed = route(source, TABLE)
-
-    assert [(e.agent_id, e.reason) for e in routed.events] == [
-        (BUILDER, WakeReason.COMMENT),
-        (REVIEWER, WakeReason.MENTION),
-    ]
-
-
 def test_a_tracker_comment_mentioning_an_agent_wakes_it_and_is_still_parked() -> None:
     """A Standupless issue comment wakes the agent it mentions and waits for scope routing."""
     source = change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body="@builder look")
@@ -230,22 +255,74 @@ def test_a_linear_profile_link_mentions_the_agent() -> None:
     assert [e.agent_id for e in route(source, TABLE).events] == [BUILDER]
 
 
+def test_a_raw_github_pr_comment_mentioning_an_agent_outside_its_scope_wakes_it() -> None:
+    """A real `issue_comment` webhook mentioning an agent not on its repo wakes it."""
+    source = github_comment("@omni-builder[bot] can you take this?")
+
+    routed = route(source, TABLE)
+
+    assert source.kind is ChangeKind.PULL_REQUEST
+    assert [(e.agent_id, e.reason) for e in routed.events] == [
+        (BUILDER, WakeReason.MENTION),
+        (REVIEWER, WakeReason.COMMENT),
+    ]
+    assert {e.event_id for e in routed.events} == {source.event_id}
+
+
+@pytest.mark.parametrize(
+    ("event", "reason"),
+    [
+        ("issue_comment", WakeReason.COMMENT),
+        ("pull_request_review_comment", WakeReason.PR_REVIEW),
+        ("pull_request_review", WakeReason.PR_REVIEW),
+    ],
+)
+def test_every_github_pr_comment_event_can_mention_an_agent(event: str, reason: WakeReason) -> None:
+    """A comment, review comment or review body mentioning an agent wakes it."""
+    source = github_comment("@omni-builder[bot] please look", event=event)
+
+    assert [(e.agent_id, e.reason) for e in route(source, TABLE).events] == [
+        (BUILDER, WakeReason.MENTION),
+        (REVIEWER, reason),
+    ]
+
+
+def test_an_in_scope_github_mention_is_upgraded_not_duplicated() -> None:
+    """A mention of an agent the comment already reaches upgrades its one event."""
+    source = github_comment("cc @Omni-Reviewer", repo="acme/api")
+
+    assert [(e.agent_id, e.reason) for e in route(source, TABLE).events] == [
+        (BUILDER, WakeReason.COMMENT),
+        (REVIEWER, WakeReason.MENTION),
+    ]
+
+
+def test_a_github_pr_comment_still_routes_by_the_paths_it_touches() -> None:
+    """A mention wakes its agent while the rest still follow the pull request's paths."""
+    builder = replace(PATHS.agents[0], handles=frozenset({(Provider.GITHUB, "omni-builder")}))
+    table = replace(PATHS, agents=(builder, *PATHS.agents[1:]))
+
+    routed = route(github_comment("@omni-builder ping", repo=MONO), table, files=("web/app.tsx",))
+
+    assert [(e.agent_id, e.reason) for e in routed.events] == [
+        (BUILDER, WakeReason.MENTION),
+        (REVIEWER, WakeReason.COMMENT),
+    ]
+
+
 def test_a_handle_only_mentions_on_its_own_provider() -> None:
     """A Standupless handle written in a GitHub comment mentions no one."""
-    source = change(
-        ChangeKind.COMMENT, repo="acme/web", provider=Provider.GITHUB, body="@builder look"
-    )
+    source = github_comment("@builder look")
 
     assert [(e.agent_id, e.reason) for e in route(source, TABLE).events] == [
         (REVIEWER, WakeReason.COMMENT)
     ]
 
 
-def test_a_pull_request_change_is_never_a_mention() -> None:
-    """Only a comment can mention an agent."""
-    source = change(
-        ChangeKind.PULL_REQUEST, repo="acme/web", provider=Provider.GITHUB, body="@omni-builder"
-    )
+def test_a_pull_request_change_without_a_comment_is_never_a_mention() -> None:
+    """A pull request change that carries no comment mentions no one."""
+    payload = {**github_payload("pull_request"), "repository": {"full_name": "acme/web"}}
+    [source] = normalize(github_delivery(payload, "pull_request"), ORG, NOW)
 
     assert [e.agent_id for e in route(source, TABLE).events] == [REVIEWER]
 

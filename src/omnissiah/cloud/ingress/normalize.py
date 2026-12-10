@@ -104,6 +104,7 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
     match event, action:
         case "pull_request_review", "submitted":
             review = _obj(payload, "review")
+            body = _opt_str(review, "body") or ""
             found.append((review_change(repo, _pull_number(payload), review), head))
         case "pull_request_review_comment", "created":
             comment = _obj(payload, "comment")
@@ -168,7 +169,7 @@ def _from_github(
     Args:
         origin: Where and when the delivery was received.
         change: The change.
-        body: The comment text, if the change is a comment.
+        body: The comment or review text, if the change carries one.
         head_sha: The pull request's head commit, if the payload names it.
 
     Returns:
