@@ -133,7 +133,7 @@ def test_each_routable_sme_gets_its_repos_globs_scope_and_apps() -> None:
     identity = OrgIdentity(apps=(LINEAR_APP,), github_app_slug="omni-bot")
     table = build_table(parse_manifest(MANIFEST), REGISTRY, identity)
 
-    web, api = table.agents
+    api, web, adhoc = table.agents
     assert api.agent_id == API
     assert api.repos == frozenset({"acme/api"})
     assert api.paths == frozenset({("acme/api", "src/**"), ("acme/api", "docs/**")})
@@ -142,7 +142,27 @@ def test_each_routable_sme_gets_its_repos_globs_scope_and_apps() -> None:
     assert api.handles == frozenset({(Provider.LINEAR, "omnissiah"), (Provider.GITHUB, "omni-bot")})
     assert web.agent_id == WEB
     assert web.scope is None
+    assert adhoc.agent_id == ADHOC_AGENT_ID
     assert table.own_actor_ids == frozenset({"linear-app-user"})
+
+
+def test_the_adhoc_sme_answers_the_apps_sessions_and_owns_no_scope_or_repo() -> None:
+    """The ad-hoc SME routes last, owns the apps' sessions, and has no scope or repository."""
+    table = build_table(parse_manifest(MANIFEST), REGISTRY, OrgIdentity(apps=(LINEAR_APP,)))
+
+    adhoc = table.agents[-1]
+    assert adhoc.agent_id == ADHOC_AGENT_ID
+    assert adhoc.app_user_ids == frozenset({"linear-app-user"})
+    assert (adhoc.scope, adhoc.repos, adhoc.paths) == (None, frozenset(), frozenset())
+
+
+def test_a_retired_or_unregistered_adhoc_sme_gets_no_route() -> None:
+    """Without a live ad-hoc SME in the registry, the table has no ad-hoc route."""
+    retired = (*REGISTRY[:-1], sme(ADHOC_TRACKER, status=SmeStatus.RETIRED))
+
+    for registry in (retired, REGISTRY[:-1]):
+        table = build_table(parse_manifest(MANIFEST), registry, OrgIdentity())
+        assert ADHOC_AGENT_ID not in {agent.agent_id for agent in table.agents}
 
 
 def test_an_initiative_owns_its_live_child_projects() -> None:
@@ -173,22 +193,21 @@ def test_an_opted_out_scope_has_no_agent_in_the_table() -> None:
     assert "acme/legacy" not in {repo for agent in table.agents for repo in agent.repos}
 
 
-def test_retired_manifest_paused_and_adhoc_smes_get_no_route() -> None:
-    """Only live SMEs the manifest names route: not retired, manifest-paused or ad-hoc ones."""
+def test_retired_and_manifest_paused_smes_get_no_route() -> None:
+    """Only live SMEs the manifest names, and the ad-hoc SME, route."""
     registry = (sme(PROJECT_API, status=SmeStatus.RETIRED), *REGISTRY[1:])
 
     table = build_table(parse_manifest(MANIFEST), registry, OrgIdentity(apps=(LINEAR_APP,)))
 
-    assert {agent.agent_id for agent in table.agents} == {WEB}
-    assert ADHOC_AGENT_ID not in {agent.agent_id for agent in table.agents}
+    assert [agent.agent_id for agent in table.agents] == [WEB, ADHOC_AGENT_ID]
 
 
 def test_a_listed_scope_the_registry_lacks_still_routes() -> None:
     """A manifest scope whose SME no sync has made yet routes as its project's SME."""
     table = build_table(parse_manifest(MANIFEST), (), OrgIdentity(apps=(LINEAR_APP,)))
 
-    assert [agent.agent_id for agent in table.agents] == [WEB, API]
-    assert table.agents[1].scope == Scope(project_ids=frozenset({"API"}))
+    assert [agent.agent_id for agent in table.agents] == [API, WEB]
+    assert table.agents[0].scope == Scope(project_ids=frozenset({"API"}))
 
 
 def test_an_operator_paused_sme_keeps_its_route() -> None:

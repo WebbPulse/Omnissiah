@@ -578,6 +578,46 @@ def test_a_parked_change_whose_tracker_cannot_be_read_is_retried(
     assert rig.sqs.sent == []
 
 
+SESSION_TABLE: Final = replace(
+    SCOPE_TABLE,
+    agents=tuple(replace(a, app_user_ids=frozenset({"app-1"})) for a in SCOPE_TABLE.agents),
+)
+
+
+def test_a_live_session_reaches_only_the_scope_holding_its_issue() -> None:
+    """A session on an app every agent shares is read and goes to the one agent in scope."""
+    issue = tracker_issue("OPS-1", labels=("review",))
+    rig = Rig(table=SESSION_TABLE, issues=FakeIssues({(Provider.LINEAR, "ENG-1"): issue}))
+    source = change(ChangeKind.SESSION, app_user_id="app-1")
+
+    response = rig.handler.handle(sqs_event((encode_change(source), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert rig.starter.woken == [(ORG, REVIEWER)]
+    assert all(url != PARKED_URL for url, _, _, _ in rig.sqs.sent)
+
+
+def test_a_parked_session_is_replayed_to_the_scope_holding_its_issue() -> None:
+    """A session parked for want of a read goes to the agent whose scope holds its issue."""
+    issues = FakeIssues({(Provider.LINEAR, "ENG-1"): tracker_issue("ENG-1")})
+    rig = Rig(table=SESSION_TABLE, issues=issues)
+
+    rig.handler.handle(parked(change(ChangeKind.SESSION, app_user_id="app-1")))
+
+    assert rig.starter.woken == [(ORG, BUILDER)]
+
+
+def test_a_parked_session_one_agent_now_owns_is_routed_without_a_read() -> None:
+    """A parked session whose app user only one agent owns now goes to it unread."""
+    issues = FakeIssues()
+    rig = Rig(table=replace(SESSION_TABLE, agents=SESSION_TABLE.agents[1:]), issues=issues)
+
+    rig.handler.handle(parked(change(ChangeKind.SESSION, app_user_id="app-1")))
+
+    assert rig.starter.woken == [(ORG, REVIEWER)]
+    assert issues.reads == []
+
+
 def test_a_live_issue_change_is_routed_by_scope_without_parking() -> None:
     """A live issue change is read from its tracker and routed by scope, not parked."""
     issue = tracker_issue("ENG-1", labels=("review",))
