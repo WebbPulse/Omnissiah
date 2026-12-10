@@ -30,6 +30,7 @@ from omnissiah.local.config import (
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.plan import run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.reload import ReloadState  # noqa: TC001
 from omnissiah.local.session_store import LocalSessionStore
 
 if TYPE_CHECKING:
@@ -88,15 +89,19 @@ class SmeSummary(Report):
 
 
 class StatusReport(Report):
-    """Every SME and the global kill switch.
+    """Every SME, the global kill switch, and what hot reload last did.
 
     Attributes:
         kill_switch: The kill switch's state in one line.
         smes: Every SME in the registry; empty before the first `omnissiah up`.
+        reload: What the running `omnissiah up` last did with config and manifest edits:
+            a refused edit and its reason, or a rebuild waiting for running turns. None
+            when `up` is not running or the deployment has no hot reload.
     """
 
     kill_switch: str
     smes: list[SmeSummary]
+    reload: ReloadState | None = None
 
 
 class WakeReport(Report):
@@ -444,7 +449,9 @@ class LocalBackend:
             for row in view.rows
         ]
         return StatusReport(
-            kill_switch=control.kill_switch_line(view.kill_switch, datetime.now(UTC)), smes=smes
+            kill_switch=control.kill_switch_line(view.kill_switch, datetime.now(UTC)),
+            smes=smes,
+            reload=view.reload,
         )
 
     async def wake(self, sme: str, note: str) -> WakeReport:

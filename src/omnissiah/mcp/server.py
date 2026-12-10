@@ -80,7 +80,9 @@ def build_server(backend: ControlBackend) -> MCPServer:
 
     @server.tool(
         description="List every SME with its state, autonomy, queue depth, lease and last "
-        "wake, and whether the global kill switch is engaged.",
+        "wake, whether the global kill switch is engaged, and the hot-reload state: a "
+        "refused config or manifest edit with its reason, or a rebuild waiting for running "
+        "turns to finish.",
         annotations=READ_ONLY,
     )
     async def status() -> StatusReport:
@@ -162,7 +164,8 @@ def build_server(backend: ControlBackend) -> MCPServer:
     @server.tool(
         description="Opt a manifest scope in (`enabled: true`) or out (`enabled: false`) by "
         "writing its `enabled` flag to the manifest. An opted-out scope gets no SME; a "
-        "running `up` applies the change when it reloads the manifest.",
+        "running `up` picks up the edit within seconds and rebuilds once its running turns "
+        "finish; `status` reports a refused edit and its reason.",
         annotations=WRITES,
     )
     async def scope_enabled(

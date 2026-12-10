@@ -22,6 +22,7 @@ from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.plan import RepoPlan, ScopePlan, UpPlan
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.reload import ReloadState, write_reload_state
 from omnissiah.mcp import LocalBackend, build_server
 from omnissiah.mcp.backend import MANIFEST_LEVEL, AutonomyLevel
 from tests.fakes import InMemoryKeychain
@@ -255,6 +256,37 @@ def test_status_lists_smes_and_the_kill_switch(tmp_path: Path) -> None:
 def test_status_with_no_smes_is_empty(tmp_path: Path) -> None:
     """An empty registry reports no SMEs."""
     assert _ok(_backend(_setup(tmp_path, with_sme=False)), "status")["smes"] == []
+
+
+def test_status_has_no_reload_state_while_up_is_not_running(tmp_path: Path) -> None:
+    """Without a running `up`, `status` reports no reload state."""
+    assert _ok(_backend(_setup(tmp_path)), "status")["reload"] is None
+
+
+def test_status_reports_a_refused_edit_and_its_reason(tmp_path: Path) -> None:
+    """After `up` refuses an edit, `status` returns the reason and when it happened."""
+    path = _setup(tmp_path)
+    failed_at = datetime(2026, 12, 8, 12, 5, tzinfo=UTC)
+    write_reload_state(
+        tmp_path / "data",
+        ReloadState(
+            applied_at=NOW, error="data_dir changed: restart to apply", failed_at=failed_at
+        ),
+    )
+    reload = _ok(_backend(path), "status")["reload"]
+    assert reload["error"] == "data_dir changed: restart to apply"
+    assert datetime.fromisoformat(reload["failed_at"]) == failed_at
+    assert datetime.fromisoformat(reload["applied_at"]) == NOW
+    assert reload["pending"] is False
+
+
+def test_status_reports_a_pending_rebuild(tmp_path: Path) -> None:
+    """While a rebuild waits for running turns, `status` says so."""
+    path = _setup(tmp_path)
+    write_reload_state(tmp_path / "data", ReloadState(applied_at=NOW, pending=True))
+    reload = _ok(_backend(path), "status")["reload"]
+    assert reload["pending"] is True
+    assert reload["error"] is None
 
 
 def test_wake_queues_the_note(tmp_path: Path) -> None:
