@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
@@ -360,16 +361,35 @@ def test_a_parked_comment_still_wakes_the_agent_it_mentions() -> None:
     assert rig.starter.woken == [(ORG, BUILDER)]
 
 
-def test_an_org_without_a_routing_table_fails_its_record() -> None:
-    """An org without a routing table fails its record, so it reaches the dead-letter queue."""
+def test_a_change_for_an_org_without_a_routing_table_is_acknowledged_and_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A change for an org with no routing table is dropped with a warning, not retried."""
     rig = Rig()
     rig.s3.objects.clear()
-    body = encode_change(change(ChangeKind.PULL_REQUEST, repo="acme/api"))
+    body = encode_change(change(ChangeKind.SESSION, app_user_id="app-b"))
 
-    response = rig.handler.handle(sqs_event((body, INGRESS_ARN)))
+    with caplog.at_level(logging.WARNING, logger="omnissiah.cloud.router.handler"):
+        response = rig.handler.handle(sqs_event((body, INGRESS_ARN)))
 
-    assert response == {"batchItemFailures": [{"itemIdentifier": "m0"}]}
+    assert response == {"batchItemFailures": []}
     assert rig.sqs.sent == []
+    assert rig.starter.woken == []
+    assert any(f"org {ORG} has no routing table" in m for m in caplog.messages)
+
+
+def test_a_missing_routing_table_does_not_fail_the_records_after_it() -> None:
+    """A change dropped for want of a routing table lets later records in the batch route."""
+    rig = Rig()
+    routed = change(ChangeKind.PULL_REQUEST, repo="acme/web")
+    orphan = replace(routed, origin=replace(routed.origin, org_id="unrouted"))
+
+    response = rig.handler.handle(
+        sqs_event((encode_change(orphan), INGRESS_ARN), (encode_change(routed), INGRESS_ARN))
+    )
+
+    assert response == {"batchItemFailures": []}
+    assert len(rig.agent_bodies(REVIEWER)) == 1
 
 
 def test_after_a_failure_every_later_record_fails_to_keep_fifo_order() -> None:

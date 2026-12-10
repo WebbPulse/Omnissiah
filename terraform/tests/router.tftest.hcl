@@ -109,6 +109,15 @@ run "the_config_bucket_is_private_and_versioned" {
 run "the_router_role_grants_only_what_the_handler_calls" {
   command = plan
 
+  override_resource {
+    target          = aws_s3_bucket.config
+    override_during = plan
+    values = {
+      id  = "omnissiah-config-123456789012"
+      arn = "arn:aws:s3:::omnissiah-config-123456789012"
+    }
+  }
+
   assert {
     condition = toset(flatten([
       for statement in data.aws_iam_policy_document.router.statement : statement.actions
@@ -116,6 +125,7 @@ run "the_router_role_grants_only_what_the_handler_calls" {
       "logs:CreateLogStream",
       "logs:PutLogEvents",
       "s3:GetObject",
+      "s3:ListBucket",
       "sqs:ChangeMessageVisibility",
       "sqs:DeleteMessage",
       "sqs:GetQueueAttributes",
@@ -136,6 +146,11 @@ run "the_router_role_grants_only_what_the_handler_calls" {
   assert {
     condition     = toset(one([for statement in data.aws_iam_policy_document.router.statement : statement.actions if statement.sid == "RegistryGates"])) == toset(["dynamodb:GetItem"])
     error_message = "The router only reads the kill switch and SMEs; it never writes the registry."
+  }
+
+  assert {
+    condition     = one([for statement in data.aws_iam_policy_document.router.statement : statement.resources if statement.sid == "MissingRoutingTables"]) == toset(["arn:aws:s3:::omnissiah-config-123456789012"])
+    error_message = "The router lists only the config bucket, so a missing routing table reads as NoSuchKey rather than AccessDenied."
   }
 }
 
