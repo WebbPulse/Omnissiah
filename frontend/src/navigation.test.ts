@@ -9,6 +9,7 @@ describe('navigationFor', () => {
       'scopes',
       'budgets',
       'agents',
+      'audit',
     ]);
   });
 

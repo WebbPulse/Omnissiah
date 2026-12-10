@@ -2,6 +2,7 @@
  * Test fixtures for the agents screen: sample bodies and a fake API.
  */
 
+import type { AuditEntry } from '../audit/api';
 import type { Agent, AgentAction, AgentList, AgentsApi, SpendSummary } from './api';
 import { AgentsApiError } from './api';
 
@@ -66,6 +67,8 @@ export interface FakeApi extends AgentsApi {
   failActions: string | null;
   /** How many times the agent list was read. */
   reads: number;
+  /** Each agent's latest action the next read returns. */
+  latest: AuditEntry[];
 }
 
 /**
@@ -81,6 +84,7 @@ export function fakeApi(agents: Agent[] = [agent()]): FakeApi {
     failReads: null,
     failActions: null,
     reads: 0,
+    latest: [],
     listAgents: () => {
       fake.reads += 1;
       if (fake.failReads !== null) {
@@ -114,6 +118,7 @@ export function fakeApi(agents: Agent[] = [agent()]): FakeApi {
     },
     pause: (agentId) => setPaused(agentId, 'pause', true),
     resume: (agentId) => setPaused(agentId, 'resume', false),
+    latestActions: () => Promise.resolve({ entries: fake.latest }),
   };
 
   /**

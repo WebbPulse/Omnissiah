@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import AgentsPage from './AgentsPage';
 import { AgentsScreen } from './agents/AgentsScreen';
 import { AS_OF, agent, fakeApi } from './agents/fixtures';
+import { entry } from './audit/fixtures';
 
 afterEach(() => {
   cleanup();
@@ -53,7 +54,11 @@ describe('AgentsPage', () => {
 
     expect(screen.getByRole('heading', { name: 'Agents' })).toBeTruthy();
     expect(await screen.findByText(/No SMEs yet/)).toBeTruthy();
-    expect(fetch.mock.calls.map(([input]) => input)).toEqual(['/api/agents', '/api/spend']);
+    expect(fetch.mock.calls.map(([input]) => input)).toEqual([
+      '/api/agents',
+      '/api/spend',
+      '/api/audit/latest',
+    ]);
   });
 });
 
@@ -68,6 +73,38 @@ describe('AgentsScreen', () => {
     expect(within(row).getByText('2')).toBeTruthy();
     expect(within(row).getByText('3 minutes ago')).toBeTruthy();
     expect(within(row).getByText('$1.50')).toBeTruthy();
+  });
+
+  it('shows each agent’s last action and links to its action log', async () => {
+    const api = fakeApi([agent(), agent({ agent_id: 'project-CAR', name: 'CarModPicker' })]);
+    api.latest = [
+      entry({ tool: 'set_issue_status', outcome: 'shadowed', at: '2026-12-10T11:58:00Z' }),
+    ];
+    render(<AgentsScreen api={api} />);
+    await screen.findByRole('table');
+
+    const omni = rowOf('Omnissiah');
+    expect(omni.id).toBe('agent-project-OMNI');
+    expect(await within(omni).findByText('set_issue_status')).toBeTruthy();
+    expect(within(omni).getByText(/shadowed/)).toBeTruthy();
+    expect(within(omni).getByText('2 minutes ago')).toBeTruthy();
+    expect(
+      within(omni).getByRole('link', { name: 'Action log of Omnissiah' }).getAttribute('href'),
+    ).toBe('/audit?agent=project-OMNI');
+    expect(
+      within(rowOf('CarModPicker'))
+        .getByRole('link', { name: 'Action log of CarModPicker' })
+        .getAttribute('href'),
+    ).toBe('/audit?agent=project-CAR');
+  });
+
+  it('still lists the agents when the last actions cannot be read', async () => {
+    const api = fakeApi();
+    api.latestActions = () => Promise.reject(new Error('no audit store'));
+    render(<AgentsScreen api={api} />);
+
+    expect(await screen.findByRole('table')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('shows today’s spend against the global cap', async () => {

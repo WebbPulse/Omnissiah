@@ -4,6 +4,9 @@
 
 import type { ReactElement } from 'react';
 
+import type { AuditEntry } from '../audit/api';
+import { outcomeLabel } from '../audit/format';
+import { agentRowId, auditHref } from '../audit/links';
 import type { Agent, AgentAction } from './api';
 import { formatRelative, formatUsd, statusLabel } from './format';
 
@@ -11,6 +14,8 @@ import { formatRelative, formatUsd, statusLabel } from './format';
 export interface AgentsTableProps {
   /** The SMEs, in the order `omnissiah status` lists them. */
   agents: readonly Agent[];
+  /** Each agent's most recent recorded action, by agent ID. */
+  latest: ReadonlyMap<string, AuditEntry>;
   /** The reference time for relative times, the server's `as_of`. */
   now: string;
   /** The SME an action is in flight for, if any. */
@@ -58,10 +63,47 @@ function Lease({ agent, now }: { agent: Agent; now: string }): ReactElement {
 }
 
 /**
+ * Describes an SME's most recent recorded action, linking to its action log.
+ *
+ * @param props - The SME, its latest action and the reference time.
+ * @param props.agent - The SME.
+ * @param props.entry - Its latest action, if any.
+ * @param props.now - The reference time.
+ * @returns The cell content.
+ */
+function LastAction({
+  agent,
+  entry,
+  now,
+}: {
+  agent: Agent;
+  entry: AuditEntry | undefined;
+  now: string;
+}): ReactElement {
+  return (
+    <span>
+      {entry === undefined ? (
+        <span>—</span>
+      ) : (
+        <span>
+          <code>{entry.tool}</code> {outcomeLabel(entry.outcome).toLowerCase()},{' '}
+          <When at={entry.at} now={now} />
+        </span>
+      )}
+      <br />
+      <a href={auditHref({ agent: agent.agent_id })} aria-label={`Action log of ${agent.name}`}>
+        Action log
+      </a>
+    </span>
+  );
+}
+
+/**
  * Renders one SME's row.
  *
  * @param props - The row's SME, the reference time, and the action handler.
  * @param props.agent - The SME.
+ * @param props.latest - Its most recent recorded action, if any.
  * @param props.now - The reference time.
  * @param props.busy - Whether an action is in flight for any SME.
  * @param props.onAction - Runs an action on the SME.
@@ -69,11 +111,13 @@ function Lease({ agent, now }: { agent: Agent; now: string }): ReactElement {
  */
 function AgentRow({
   agent,
+  latest,
   now,
   busy,
   onAction,
 }: {
   agent: Agent;
+  latest: AuditEntry | undefined;
   now: string;
   busy: boolean;
   onAction: (agentId: string, action: AgentAction) => void;
@@ -82,7 +126,7 @@ function AgentRow({
   const paused = agent.status === 'paused';
   const pauseAction: AgentAction = paused ? 'resume' : 'pause';
   return (
-    <tr>
+    <tr id={agentRowId(agent.agent_id)}>
       <th scope="row">
         <span>{agent.name}</span>
         <br />
@@ -109,6 +153,9 @@ function AgentRow({
         <When at={agent.not_before} now={now} />
       </td>
       <td>{formatUsd(agent.spent_today_usd)}</td>
+      <td>
+        <LastAction agent={agent} entry={latest} now={now} />
+      </td>
       <td>
         <button
           type="button"
@@ -141,7 +188,13 @@ function AgentRow({
  * @param props - The SMEs, the reference time, and the action handler.
  * @returns The table.
  */
-export function AgentsTable({ agents, now, busy, onAction }: AgentsTableProps): ReactElement {
+export function AgentsTable({
+  agents,
+  latest,
+  now,
+  busy,
+  onAction,
+}: AgentsTableProps): ReactElement {
   return (
     <table className="agents-table">
       <thead>
@@ -154,6 +207,7 @@ export function AgentsTable({ agents, now, busy, onAction }: AgentsTableProps): 
           <th scope="col">Last wake</th>
           <th scope="col">Not before</th>
           <th scope="col">Spent today</th>
+          <th scope="col">Last action</th>
           <th scope="col">Actions</th>
         </tr>
       </thead>
@@ -162,6 +216,7 @@ export function AgentsTable({ agents, now, busy, onAction }: AgentsTableProps): 
           <AgentRow
             key={agent.agent_id}
             agent={agent}
+            latest={latest.get(agent.agent_id)}
             now={now}
             busy={busy !== null}
             onAction={onAction}

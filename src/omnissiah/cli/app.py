@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -26,6 +27,7 @@ from omnissiah.core.models import AgentId
 from omnissiah.core.registry import PauseOrigin
 from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path, run_up
+from omnissiah.local.audit_store import AuditEntry, AuditReader
 from omnissiah.local.config import (
     ConfigError,
     LocalConfig,
@@ -72,7 +74,11 @@ PLAN_HELP = (
 STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and last wake."
 WAKE_HELP = "Queue a manual wake for an SME."
 ATTACH_HELP = "Print how to resume an SME's latest session in an interactive Claude Code."
-LOGS_HELP = "Show the structured log, optionally for one SME, optionally following it."
+LOGS_HELP = (
+    "Show the structured log, optionally for one SME, optionally following it. With "
+    "`--audit`, show the audit trail the local UI shows instead: every tool action each SME "
+    "attempted, filterable by issue and turn."
+)
 RUNBOOK = "the Standupless document 'Omnissiah oncall runbooks' (01M9CVEE2BTJJPTCMA7628WXTM)"
 PAUSE_HELP = (
     "Pause an SME, or all of them, so they take no new turns. Wakes stay queued and replay "
@@ -360,28 +366,130 @@ def attach(sme: SmeArgument, config: ConfigOption = None) -> None:
 
 
 @app.command(help=LOGS_HELP)
-def logs(
+def logs(  # noqa: PLR0913
     *,
     sme: Annotated[str | None, typer.Option("--sme", help="Only this SME's lines.")] = None,
     lines: Annotated[int, typer.Option("--lines", "-n", help="How many lines to show.")] = 50,
     follow: Annotated[
         bool, typer.Option("--follow", "-f", help="Keep printing new lines until Ctrl-C.")
     ] = False,
+    audit: Annotated[
+        bool, typer.Option("--audit", help="Show the audit trail instead of the log.")
+    ] = False,
+    issue: Annotated[
+        str | None, typer.Option("--issue", help="With --audit, only actions on this issue.")
+    ] = None,
+    turn: Annotated[
+        str | None, typer.Option("--turn", help="With --audit, only this turn's actions.")
+    ] = None,
     config: ConfigOption = None,
 ) -> None:
-    """Print the structured log's last lines.
+    """Print the structured log's last lines, or the audit trail's last actions.
 
     Args:
         sme: Keep only this SME's lines, if given.
         lines: The most lines to print.
         follow: Whether to keep printing lines as they are written.
+        audit: Whether to print the audit trail rather than the structured log.
+        issue: With `audit`, keep only actions naming this issue, if given.
+        turn: With `audit`, keep only this turn's actions, if given.
         config: The config file, if not the default.
     """
-    path = log_path(_load(config).data_dir)
+    data_dir = _load(config).data_dir
+    if audit:
+        _audit_log(AuditReader(data_dir), AuditFilter(sme, issue, turn), lines, follow=follow)
+        return
+    if issue is not None or turn is not None:
+        _fail("--issue and --turn apply only with --audit")
+    path = log_path(data_dir)
     for line in control.tail(path, lines, sme):
         typer.echo(line)
     if follow:
         _follow(path, sme)
+
+
+@dataclass(frozen=True, slots=True)
+class AuditFilter:
+    """Which actions `logs --audit` prints.
+
+    Attributes:
+        agent: Only this SME's actions, or None for every SME.
+        issue: Only actions naming this issue, or None for any.
+        turn: Only this turn's actions, or None for any.
+    """
+
+    agent: str | None
+    issue: str | None
+    turn: str | None
+
+
+def audit_line(entry: AuditEntry) -> str:
+    """Render one audited action as one line, as `logs --audit` prints it.
+
+    Args:
+        entry: The action.
+
+    Returns:
+        The line.
+    """
+    flags = [flag for flag, on in (("writes", entry.writes), ("shadow", entry.shadow)) if on]
+    parts = [
+        entry.at.isoformat(),
+        f"turn={entry.turn or '-'}",
+        entry.agent_id,
+        entry.tool,
+        entry.outcome.value,
+        *flags,
+        *([entry.issue] if entry.issue else []),
+        *([entry.target] if entry.target else []),
+        *([f"({entry.detail})"] if entry.detail else []),
+    ]
+    return " ".join(parts)
+
+
+def _audit_log(reader: AuditReader, where: AuditFilter, lines: int, *, follow: bool) -> None:
+    """Print the audit trail's last actions, oldest first, then follow it if asked.
+
+    Args:
+        reader: The audit trail.
+        where: Which actions to print.
+        lines: The most actions to print before following.
+        follow: Whether to keep printing actions as they are stored, until Ctrl-C.
+    """
+    page = (
+        asyncio.run(reader.page(agent=where.agent, issue=where.issue, turn=where.turn, limit=lines))
+        if lines > 0
+        else None
+    )
+    entries = () if page is None else tuple(reversed(page.entries))
+    for entry in entries:
+        typer.echo(audit_line(entry))
+    if not follow:
+        return
+    last = entries[-1].seq if entries else _newest_seq(reader)
+    try:
+        while True:
+            for entry in asyncio.run(
+                reader.since(last, agent=where.agent, issue=where.issue, turn=where.turn)
+            ):
+                typer.echo(audit_line(entry))
+                last = entry.seq
+            time.sleep(FOLLOW_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        return
+
+
+def _newest_seq(reader: AuditReader) -> int:
+    """Read the sequence number of the newest stored action, so following starts after it.
+
+    Args:
+        reader: The audit trail.
+
+    Returns:
+        The number, or 0 when nothing is stored.
+    """
+    page = asyncio.run(reader.page(limit=1))
+    return page.entries[0].seq if page.entries else 0
 
 
 def _follow(path: Path, sme: str | None) -> None:

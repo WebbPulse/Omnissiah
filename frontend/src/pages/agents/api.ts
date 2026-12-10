@@ -5,6 +5,7 @@
  */
 
 import type { components } from '../../api/schema';
+import { parseAuditLatest, type AuditLatest } from '../audit/api';
 
 /** Every schema the API's OpenAPI document declares. */
 type Schemas = components['schemas'];
@@ -94,6 +95,8 @@ export interface AgentsApi {
   pause: (agentId: string) => Promise<PauseChange>;
   /** Posts `POST /agents/{agentId}/resume`. */
   resume: (agentId: string) => Promise<PauseChange>;
+  /** Reads `GET /audit/latest`: each agent's most recent recorded action. */
+  latestActions: () => Promise<AuditLatest>;
 }
 
 /**
@@ -448,5 +451,6 @@ export function createAgentsApi(options: AgentsApiOptions): AgentsApi {
       parseWakeQueued(await call('POST', actionPath(agentId, 'wake'), { note })),
     pause: async (agentId) => parsePauseChange(await call('POST', actionPath(agentId, 'pause'))),
     resume: async (agentId) => parsePauseChange(await call('POST', actionPath(agentId, 'resume'))),
+    latestActions: async () => parseAuditLatest(await call('GET', '/audit/latest')),
   };
 }

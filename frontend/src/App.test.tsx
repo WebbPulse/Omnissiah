@@ -13,7 +13,7 @@ describe('App', () => {
     render(<App config={loadOmnissiahConfig({ MODE: 'test' })} pathname="/" />);
 
     const nav = screen.getByRole('navigation', { name: 'Primary' });
-    expect(nav.textContent).toBe('HomeScopesBudgetsAgents');
+    expect(nav.textContent).toBe('HomeScopesBudgetsAgentsAudit');
     expect(screen.getByRole('link', { name: 'Home' }).getAttribute('aria-current')).toBe('page');
     expect(screen.getByRole('link', { name: 'Scopes' }).getAttribute('href')).toBe('/scopes');
     expect(await screen.findByRole('heading', { name: 'Home' })).toBeTruthy();
@@ -24,6 +24,7 @@ describe('App', () => {
     ['/scopes', 'Scopes'],
     ['/budgets/', 'Budgets'],
     ['/agents', 'Agents'],
+    ['/audit', 'Audit'],
   ])('routes %s to the %s page and marks it current', async (pathname, label) => {
     render(<App config={loadOmnissiahConfig({ MODE: 'test' })} pathname={pathname} />);
 
