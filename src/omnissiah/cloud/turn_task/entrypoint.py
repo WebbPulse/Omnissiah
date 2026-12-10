@@ -16,7 +16,8 @@ The task reads its wiring from the environment:
   anything else, every turn ends without opening a model client.
 
 `main` builds the boto3 clients, reads the org's manifest and registry, and runs the task
-with the host's check sandbox, exiting nonzero when the task fails.
+with the first check sandbox that works here, bubblewrap or else the user-switch fallback,
+exiting nonzero when the task fails.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ from omnissiah.core.manifest import Model, parse_manifest
 from omnissiah.core.models import AgentId, AuthMode, RuntimeConfig
 from omnissiah.core.turn import registry_profiles, run_sme_turn
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime, default_client
-from omnissiah.verification import SandboxPolicy, default_sandbox
+from omnissiah.verification.sandbox import SandboxPolicy, linux_sandboxes, select_sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import Lease, Secret, TurnResult, Wake
     from omnissiah.core.turn import ProfileResolver, TurnProfile
     from omnissiah.runtime.agent_sdk import ClientFactory, ToolsetFactory
+    from omnissiah.verification.sandbox import Sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -334,11 +336,28 @@ def build(  # noqa: PLR0913
     )
 
 
+async def check_sandbox(environ: Mapping[str, str]) -> Sandbox:
+    """Choose the sandbox the task's verification checks run in.
+
+    Bubblewrap confines only where the task may create user namespaces and mount /proc,
+    which Fargate does not allow, so the task falls back to running checks as the image's
+    unprivileged check user.
+
+    Args:
+        environ: The process environment, which locates the operator's HOME.
+
+    Returns:
+        The first sandbox that works here, or one that refuses every check.
+    """
+    return await select_sandbox(linux_sandboxes(SandboxPolicy.from_environment(environ)))
+
+
 async def run(task: TurnTask, sandbox: SandboxProbe, environ: Mapping[str, str]) -> TaskOutcome:
     """Run the task with logging and tracing, after probing the check sandbox.
 
-    A task whose sandbox does not work still runs, because the verifier refuses every
-    check on its own when the sandbox is unavailable; the probe only reports it.
+    The log names the sandbox mode the checks run in. A task whose sandbox does not work
+    still runs, because the verifier refuses every check on its own when the sandbox is
+    unavailable; the probe only reports it.
 
     Args:
         task: The task.
@@ -356,6 +375,8 @@ async def run(task: TurnTask, sandbox: SandboxProbe, environ: Mapping[str, str])
                 "check sandbox unavailable; every verification check will be refused",
                 extra={"sandbox": sandbox.name, "reason": reason},
             )
+        else:
+            logger.info("check sandbox active", extra={"sandbox": sandbox.name})
         outcome = await task.run()
         logger.info("turn task finished", extra={"outcome": outcome.value})
         return outcome
@@ -396,8 +417,16 @@ def main() -> int:
         manifest=org_manifest(s3, settings.config_bucket, settings.org_id),
         client_factory=model_client_factory(),
     )
-    sandbox = default_sandbox(SandboxPolicy.from_environment(environ))
-    return exit_code(asyncio.run(run(task, sandbox, environ)))
+
+    async def start() -> TaskOutcome:
+        """Choose the check sandbox, then run the task with it.
+
+        Returns:
+            How the task ended.
+        """
+        return await run(task, await check_sandbox(environ), environ)
+
+    return exit_code(asyncio.run(start()))
 
 
 if __name__ == "__main__":

@@ -216,13 +216,16 @@ async def test_run_reports_an_unavailable_sandbox_and_still_runs(
     assert "check sandbox unavailable" in capsys.readouterr().err
 
 
-async def test_run_is_quiet_when_the_sandbox_works(capsys: pytest.CaptureFixture[str]) -> None:
-    """A working sandbox logs no warning."""
+async def test_run_logs_the_active_sandbox_mode(capsys: pytest.CaptureFixture[str]) -> None:
+    """A working sandbox is logged as the active mode, with no warning."""
     task = built(FakeQueue(name=queue_name("omnissiah", ORG, BUILDER)))
 
     await run(task, ProbedSandbox(None), {})
 
-    assert "sandbox" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "check sandbox active" in err
+    assert "probe" in err
+    assert "unavailable" not in err
 
 
 def test_settings_name_the_manifest_bucket_and_registry_table() -> None:

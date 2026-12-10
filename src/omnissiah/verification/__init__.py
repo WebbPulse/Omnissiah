@@ -5,7 +5,11 @@ from omnissiah.verification.sandbox import (
     Sandbox,
     SandboxPolicy,
     UnconfinedSandbox,
+    UserSwitchSandbox,
     default_sandbox,
+    linux_sandboxes,
+    scrub_environment,
+    select_sandbox,
 )
 
 __all__ = [
@@ -14,5 +18,9 @@ __all__ = [
     "SandboxPolicy",
     "SubprocessVerifier",
     "UnconfinedSandbox",
+    "UserSwitchSandbox",
     "default_sandbox",
+    "linux_sandboxes",
+    "scrub_environment",
+    "select_sandbox",
 ]

@@ -311,6 +311,11 @@ jobs:
           sys.exit(sandbox.name != "bubblewrap" or reason is not None)
           PY
           )"
+      - name: Prove the user-switch fallback confines a check under default container rules
+        run: |
+          docker run --rm \
+            --volume "$PWD/scripts/prove_check_sandbox.py:/prove/prove_check_sandbox.py:ro" \
+            --entrypoint python turn-runtime:ci /prove/prove_check_sandbox.py
 
   core-wheel:
     name: core-wheel
