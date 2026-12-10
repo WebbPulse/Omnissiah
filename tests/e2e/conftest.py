@@ -14,9 +14,11 @@ from tests.e2e.live import (
     LINEAR_CLIENT_ID,
     LINEAR_CLIENT_SECRET,
     REQUIRED_FLAG,
+    STANDUPLESS_DELEGATOR_API_KEY,
     StanduplessTenant,
     linear_tenant,
     open_cleaners,
+    standupless_delegator_key,
     standupless_tenant,
 )
 
@@ -64,6 +66,29 @@ def standupless() -> StanduplessTenant:
     if tenant is None:
         _missing("the Standupless e2e workspace is not configured")
     return tenant
+
+
+@pytest.fixture
+def standupless_delegator(standupless: StanduplessTenant) -> Secret:
+    """The key of the member who delegates the scenario's ticket to the agent.
+
+    Wherever the Standupless workspace is configured, a missing delegator key fails the
+    test: the agent's own key never stands in, since the agent ignores its own changes.
+
+    Args:
+        standupless: The workspace, which must be configured first.
+
+    Returns:
+        The delegator's key.
+    """
+    del standupless
+    key = standupless_delegator_key()
+    if key is None:
+        pytest.fail(
+            f"{STANDUPLESS_DELEGATOR_API_KEY} is not set: the Standupless scenario needs a "
+            "non-agent member's key to delegate its ticket"
+        )
+    return key
 
 
 @pytest.fixture(scope="session")

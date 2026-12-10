@@ -34,6 +34,7 @@ LINEAR_TEAM_ID: Final = "LINEAR_E2E_TEAM_ID"
 LINEAR_DELEGATOR_CLIENT_ID: Final = "LINEAR_E2E_DELEGATOR_CLIENT_ID"
 LINEAR_DELEGATOR_CLIENT_SECRET: Final = "LINEAR_E2E_DELEGATOR_CLIENT_SECRET"  # noqa: S105
 STANDUPLESS_API_KEY: Final = "STANDUPLESS_E2E_API_KEY"
+STANDUPLESS_DELEGATOR_API_KEY: Final = "STANDUPLESS_E2E_DELEGATOR_API_KEY"
 STANDUPLESS_API_URL: Final = "STANDUPLESS_E2E_API_URL"
 STANDUPLESS_WORKSPACE_ID: Final = "STANDUPLESS_E2E_WORKSPACE_ID"
 STANDUPLESS_TEAM_ID: Final = "STANDUPLESS_E2E_TEAM_ID"
@@ -74,15 +75,19 @@ class StanduplessTenant:
     team_id: str
     api_key: Secret
 
-    def client(self) -> httpx.AsyncClient:
-        """Open a client that sends the workspace key.
+    def client(self, key: Secret | None = None) -> httpx.AsyncClient:
+        """Open a client that sends the workspace key, or another member's key.
+
+        Args:
+            key: The key to send instead of the workspace key, such as the delegator's.
 
         Returns:
             The client, which the caller closes.
         """
+        sent = self.api_key if key is None else key
         return httpx.AsyncClient(
             base_url=self.api_url,
-            headers={"Authorization": f"Bearer {self.api_key.reveal()}"},
+            headers={"Authorization": f"Bearer {sent.reveal()}"},
             timeout=TIMEOUT_SECONDS,
         )
 
@@ -273,6 +278,22 @@ def standupless_tenant(environ: Mapping[str, str] = os.environ) -> StanduplessTe
         return None
     api_url, workspace_id, team_id, key = values
     return StanduplessTenant(api_url, workspace_id, team_id, Secret(key))
+
+
+def standupless_delegator_key(environ: Mapping[str, str] = os.environ) -> Secret | None:
+    """Read the key of the person who delegates the Standupless scenario's ticket.
+
+    The agent drops the changes it made itself, so the delegation must come from a
+    member other than the one `STANDUPLESS_E2E_API_KEY` acts as.
+
+    Args:
+        environ: The environment.
+
+    Returns:
+        The delegator's key, or None if it is not set.
+    """
+    key = environ.get(STANDUPLESS_DELEGATOR_API_KEY, "")
+    return Secret(key) if key else None
 
 
 def foreign_app_problem(viewer: Mapping[str, object]) -> str | None:
