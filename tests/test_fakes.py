@@ -19,6 +19,7 @@ from omnissiah.core import (
     AuthMode,
     AutonomyOverrides,
     Budget,
+    BudgetRefusal,
     CredentialProvider,
     Event,
     EventSource,
@@ -243,8 +244,8 @@ async def test_budget_settles_each_reservation_once() -> None:
     """Settling twice does not refund twice."""
     budget = InMemoryBudget(100)
     reservation = await budget.reserve(AgentId("a"), 60)
-    assert reservation is not None
-    assert await budget.reserve(AgentId("b"), 50) is None
+    assert isinstance(reservation, Reservation)
+    assert isinstance(await budget.reserve(AgentId("b"), 50), BudgetRefusal)
     await budget.settle(reservation, 20)
     await budget.settle(reservation, 20)
     assert await budget.remaining_micro_usd() == 80
@@ -260,7 +261,7 @@ DETERMINISTIC = settings(deadline=None, derandomize=True)
 
 async def _claim_concurrently(
     budget: InMemoryBudget, claims: list[tuple[int, int]]
-) -> list[tuple[int, int, Reservation | None]]:
+) -> list[tuple[int, int, Reservation | BudgetRefusal]]:
     """Reserve every claim at once, then settle each granted one twice at once.
 
     Args:
@@ -268,7 +269,7 @@ async def _claim_concurrently(
         claims: Each claim's amount and the percentage of it actually spent.
 
     Returns:
-        Each claim's amount, spent amount and reservation, or None where refused.
+        Each claim's amount, spent amount and reservation, or the refusal.
     """
     reservations = await asyncio.gather(
         *(budget.reserve(AgentId(f"a{index}"), amount) for index, (amount, _) in enumerate(claims))
@@ -277,7 +278,7 @@ async def _claim_concurrently(
     granted = [
         (reservation, cost)
         for reservation, cost in zip(reservations, spent, strict=True)
-        if reservation is not None
+        if isinstance(reservation, Reservation)
     ]
     await asyncio.gather(
         *(budget.settle(reservation, cost) for reservation, cost in granted for _ in range(2))
@@ -296,11 +297,11 @@ def test_concurrent_reservations_are_all_or_nothing_and_never_overspend(
     """Concurrent claims are granted whole, in call order, exactly when they fit under the cap."""
     budget = InMemoryBudget(cap)
 
-    async def reserve_all() -> list[Reservation | None]:
+    async def reserve_all() -> list[Reservation | BudgetRefusal]:
         """Reserve every claim at once.
 
         Returns:
-            Each claim's reservation, or None where refused.
+            Each claim's reservation, or the refusal.
         """
         return await asyncio.gather(
             *(budget.reserve(AgentId(f"a{i}"), amount) for i, (amount, _) in enumerate(claims))
@@ -310,8 +311,8 @@ def test_concurrent_reservations_are_all_or_nothing_and_never_overspend(
     held = 0
     for (amount, _), reservation in zip(claims, reservations, strict=True):
         fits = amount <= cap - held
-        assert (reservation is not None) == fits
-        if reservation is not None:
+        assert isinstance(reservation, Reservation) == fits
+        if isinstance(reservation, Reservation):
             assert reservation.micro_usd == amount
             held += amount
     assert held <= cap
@@ -326,7 +327,7 @@ def test_settling_twice_leaves_exactly_what_was_spent(
     """After settling every reservation twice, the budget has spent the sum of the actual costs."""
     budget = InMemoryBudget(cap)
     outcomes = asyncio.run(_claim_concurrently(budget, claims))
-    spent = sum(cost for _, cost, reservation in outcomes if reservation is not None)
+    spent = sum(cost for _, cost, reservation in outcomes if isinstance(reservation, Reservation))
     assert spent <= cap
     assert asyncio.run(budget.remaining_micro_usd()) == cap - spent
 

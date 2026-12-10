@@ -13,6 +13,7 @@ from omnissiah.core import (
     MERGEABLE_STATES,
     AgentSessionRef,
     AuthMode,
+    BudgetRefusal,
     Comment,
     DailyLedger,
     EventPage,
@@ -1319,33 +1320,67 @@ class ScriptedRuntime:
 
 
 class InMemoryBudget:
-    """A budget over a `DailyLedger`, with idempotent settlement."""
+    """A global ledger and per-scope ledgers over `DailyLedger`, with idempotent settlement.
 
-    def __init__(self, cap_micro_usd: int) -> None:
+    Like `SqliteBudget`, a scope whose budget is below the amount holds its whole budget.
+    """
+
+    def __init__(
+        self,
+        cap_micro_usd: int,
+        scope_caps: Mapping[str, int] | None = None,
+        *,
+        resets_at: datetime = EPOCH + timedelta(days=1),
+    ) -> None:
         """Create a budget.
 
         Args:
-            cap_micro_usd: The daily cap, in millionths of a US dollar.
+            cap_micro_usd: The global daily cap, in millionths of a US dollar.
+            scope_caps: Each budgeted scope's daily cap, by scope id.
+            resets_at: The reset time every refusal names.
         """
         self.ledger = DailyLedger(cap_micro_usd=cap_micro_usd)
+        self.scopes = {
+            scope_id: DailyLedger(cap_micro_usd=cap) for scope_id, cap in (scope_caps or {}).items()
+        }
+        self.resets_at = resets_at
         self.settled: set[str] = set()
+        self.reserved: list[tuple[AgentId, tuple[str, ...]]] = []
+        self._holds: dict[str, dict[str, int]] = {}
         self._ids = itertools.count(1)
 
-    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
-        """Hold an amount if it fits.
+    async def reserve(
+        self, agent_id: AgentId, micro_usd: int, scope_ids: Sequence[str] = ()
+    ) -> Reservation | BudgetRefusal:
+        """Hold an amount if it fits the global cap and every budgeted scope.
 
         Args:
             agent_id: The agent the turn is for.
             micro_usd: The amount to hold.
+            scope_ids: The agent's scopes.
 
         Returns:
-            The reservation, or None if it does not fit.
+            The reservation, or a refusal naming the first cap it would exceed.
         """
-        if not self.ledger.try_reserve(micro_usd):
-            return None
-        return Reservation(
+        self.reserved.append((agent_id, tuple(scope_ids)))
+        if micro_usd > self.ledger.remaining_micro_usd:
+            return BudgetRefusal(scope_id=None, resets_at=self.resets_at)
+        holds = {
+            scope_id: min(micro_usd, self.scopes[scope_id].cap_micro_usd)
+            for scope_id in dict.fromkeys(scope_ids)
+            if scope_id in self.scopes
+        }
+        for scope_id, held in holds.items():
+            if held > self.scopes[scope_id].remaining_micro_usd:
+                return BudgetRefusal(scope_id=scope_id, resets_at=self.resets_at)
+        self.ledger.try_reserve(micro_usd)
+        for scope_id, held in holds.items():
+            self.scopes[scope_id].try_reserve(held)
+        reservation = Reservation(
             reservation_id=f"r{next(self._ids)}", agent_id=agent_id, micro_usd=micro_usd
         )
+        self._holds[reservation.reservation_id] = holds
+        return reservation
 
     async def settle(self, reservation: Reservation, spent_micro_usd: int) -> None:
         """Settle a reservation once.
@@ -1357,6 +1392,8 @@ class InMemoryBudget:
         if reservation.reservation_id in self.settled:
             return
         self.ledger.settle(reservation.micro_usd, spent_micro_usd)
+        for scope_id, held in self._holds.pop(reservation.reservation_id, {}).items():
+            self.scopes[scope_id].settle(held, spent_micro_usd)
         self.settled.add(reservation.reservation_id)
 
     async def remaining_micro_usd(self) -> int:

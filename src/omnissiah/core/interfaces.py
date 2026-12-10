@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         AgentSessionRef,
         AuditEvent,
         AuthMode,
+        BudgetRefusal,
         CheckRun,
         Comment,
         Directive,
@@ -722,17 +723,28 @@ class Runtime(Protocol):
 
 
 class Budget(Protocol):
-    """A global daily spending budget that agent turns reserve against before they run."""
+    """The daily spending budgets that agent turns reserve against before they run.
 
-    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
-        """Try to hold an amount against the budget.
+    There is one global daily ceiling, and each manifest scope may have its own daily
+    budget beneath it.
+    """
+
+    async def reserve(
+        self, agent_id: AgentId, micro_usd: int, scope_ids: Sequence[str] = ()
+    ) -> Reservation | BudgetRefusal:
+        """Try to hold an amount against the global ceiling and each scope's budget.
+
+        The amount must fit the global ceiling and the budget of every scope given that
+        has one; otherwise nothing is held.
 
         Args:
             agent_id: The agent the turn is for.
             micro_usd: The amount to hold, in millionths of a US dollar.
+            scope_ids: The manifest scopes the agent serves, or empty for an agent, such
+                as the ad-hoc SME, that charges the global ceiling only.
 
         Returns:
-            The reservation, or None if the amount would exceed what remains.
+            The reservation, or a refusal naming the cap the amount would exceed.
 
         Raises:
             ValueError: If the amount is negative.

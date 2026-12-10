@@ -43,8 +43,11 @@ account `linear-client-secret` or `LINEAR_CLIENT_SECRET`. Only an app-actor toke
 receives agent sessions, so mentions and delegation wake an SME only in `oauth` mode with
 such a token, or in `app` mode. An optional `[github]` table with `app_id`, `app_slug` and
 `private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
-An optional `daily_budget_usd` caps what every SME together may spend in one UTC day; once
-it is used up no turn starts anywhere until midnight UTC. Without it there is no daily cap.
+An optional `daily_budget_usd` is the global daily ceiling on what every SME together may
+spend in one UTC day; once it is used up no turn starts anywhere, ad-hoc summons included,
+until midnight UTC. Without it there is no ceiling. Each manifest scope may also set its own
+`daily_budget_usd` beneath it. Scope budgets that add up to more than the ceiling are a
+warning, or a start-up error when `strict_scope_budgets = true`.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
@@ -65,10 +68,12 @@ from typing import TYPE_CHECKING, Protocol
 import keyring
 from keyring.errors import KeyringError
 
-from omnissiah.core.manifest import ManifestError, load_manifest
+from omnissiah.core.manifest import ManifestError, load_manifest, scope_budget_problems
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from omnissiah.core.manifest import Manifest
 
 CONFIG_PATH_ENV = "OMNISSIAH_CONFIG"
 ENV_PREFIX = "OMNISSIAH_"
@@ -93,6 +98,7 @@ KNOWN_KEYS = frozenset(
         "manifest",
         "data_dir",
         "daily_budget_usd",
+        "strict_scope_budgets",
         "tracker.kind",
         "tracker.credential_env",
         "tracker.workspace_id",
@@ -110,6 +116,8 @@ KNOWN_KEYS = frozenset(
     }
 )
 NUMERIC_KEYS = frozenset({"daily_budget_usd"})
+BOOLEAN_KEYS = frozenset({"strict_scope_budgets"})
+BOOLEAN_TEXT = {"true": True, "false": False}
 GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
 SECRET_KEY_ALLOWLIST = frozenset({"tracker.credential_env"})
@@ -336,6 +344,8 @@ class LocalConfig:
         github: The GitHub App for the pull request poller, or None to poll no forge.
         daily_budget_usd: The global daily spending cap across every SME, in US dollars,
             or None for no daily cap.
+        strict_scope_budgets: Whether scope budgets that add up to more than the global
+            ceiling fail start-up, rather than only warn.
     """
 
     source: Path
@@ -345,6 +355,7 @@ class LocalConfig:
     auth: AuthConfig
     github: GitHubConfig | None = None
     daily_budget_usd: float | None = None
+    strict_scope_budgets: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +482,10 @@ def _flatten(document: Mapping[str, object], problems: list[str]) -> dict[str, s
             problems.append(f"{key}: unknown setting")
         elif key in NUMERIC_KEYS and isinstance(value, int | float) and not isinstance(value, bool):
             settings[key] = str(value)
+        elif key in BOOLEAN_KEYS and isinstance(value, bool):
+            settings[key] = str(value).lower()
+        elif key in BOOLEAN_KEYS and not isinstance(value, str):
+            problems.append(f"{key}: must be true or false")
         elif not isinstance(value, str):
             problems.append(f"{key}: must be a string")
         else:
@@ -608,6 +623,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             "may not read"
         )
     daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
+    strict_scope_budgets = _flag("strict_scope_budgets", value_of("strict_scope_budgets"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
@@ -635,6 +651,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         ),
         github=github,
         daily_budget_usd=daily_budget_usd,
+        strict_scope_budgets=strict_scope_budgets,
     )
 
 
@@ -657,6 +674,26 @@ def _daily_budget(raw: str | None, problems: list[str]) -> float | None:
     if not math.isfinite(value) or value <= 0:
         problems.append("daily_budget_usd: must be a positive number of US dollars")
         return None
+    return value
+
+
+def _flag(key: str, raw: str | None, problems: list[str]) -> bool:
+    """Parse a true-or-false setting, which defaults to false.
+
+    Args:
+        key: The dotted key, to name in a problem.
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is not `true` or `false`.
+
+    Returns:
+        The flag, or False if it is not set or invalid.
+    """
+    if raw is None:
+        return False
+    value = BOOLEAN_TEXT.get(raw.strip().lower())
+    if value is None:
+        problems.append(f"{key}: must be true or false")
+        return False
     return value
 
 
@@ -846,10 +883,31 @@ def manifest_problems(config: LocalConfig) -> list[str]:
         the manifest is valid.
     """
     try:
-        load_manifest(config.manifest)
+        manifest = load_manifest(config.manifest)
     except ManifestError as error:
         return [f"manifest: {problem}" for problem in error.problems]
+    if config.strict_scope_budgets:
+        return [
+            f"manifest: {problem}"
+            for problem in scope_budget_problems(manifest, config.daily_budget_usd)
+        ]
     return []
+
+
+def scope_budget_warnings(config: LocalConfig, manifest: Manifest) -> list[str]:
+    """Find scope budgets the global ceiling cannot cover, when they only warn.
+
+    Args:
+        config: The loaded configuration.
+        manifest: Its loaded manifest.
+
+    Returns:
+        The problems `scope_budget_problems` finds, unless `strict_scope_budgets` makes
+        them start-up errors, in which case `manifest_problems` reports them instead.
+    """
+    if config.strict_scope_budgets:
+        return []
+    return scope_budget_problems(manifest, config.daily_budget_usd)
 
 
 def data_dir_problems(config: LocalConfig) -> list[str]:

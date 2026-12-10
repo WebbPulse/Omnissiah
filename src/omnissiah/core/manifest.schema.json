@@ -55,6 +55,12 @@
           "type": "boolean",
           "default": true
         },
+        "daily_budget_usd": {
+          "description": "What the scope's SME may spend in one UTC day, in US dollars, beneath the global daily ceiling. When it is reached the SME pauses until midnight UTC and comments on the issue it was working. Left out, the scope is bounded by the global ceiling only.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
+        },
         "tracker": { "$ref": "#/$defs/tracker" },
         "repos": {
           "description": "The repositories and paths the scope owns. Each repository may appear once per scope.",

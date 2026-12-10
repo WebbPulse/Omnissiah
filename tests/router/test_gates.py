@@ -21,6 +21,7 @@ from omnissiah.cloud.router.gates import (
     traffic_key,
 )
 from omnissiah.cloud.router.turns import UndeployedRuntime, WakeOutcome, WakeResult
+from omnissiah.core.models import Reservation
 from omnissiah.core.registry import ChangeKind, SmeChange, SmeStatus
 from omnissiah.core.traffic import TrafficState
 from tests.dynamodb_fakes import FakeDynamoDB
@@ -153,7 +154,7 @@ async def test_the_unmetered_budget_always_has_room() -> None:
 
     reservation = await budget.reserve(BUILDER, 5_000_000)
 
-    assert reservation is not None
+    assert isinstance(reservation, Reservation)
     assert (reservation.agent_id, reservation.micro_usd) == (BUILDER, 5_000_000)
     await budget.settle(reservation, 7_000_000)
     assert await budget.remaining_micro_usd() > 0

@@ -115,6 +115,8 @@ curl -u <client id> https://api.linear.app/oauth/token \
 | Opt a scope out without deleting it, or back in, by setting its `enabled` flag | `omnissiah scope disable <scope id>` or `omnissiah scope enable <scope id>` |
 | List every manifest scope with whether it is opted in, its autonomy, where that comes from, and whether it is paused | `omnissiah scopes` |
 | Set the global daily cap, keeping the config file's comments | `omnissiah config set daily-budget 12.5` (or `off` to remove it) |
+| Give a scope its own daily budget under the global cap; its SME pauses with one comment per issue at the cap and resumes at midnight UTC | `omnissiah scope budget <scope id> 5` (or `off` to remove it) |
+| Show the global cap, each scope's budget and today's spend against each | `omnissiah budgets` |
 | Open an SME's latest session | `omnissiah attach <agent id>` |
 | Read the log, including every tool call | `omnissiah logs --sme <agent id> -f` |
 

@@ -56,6 +56,13 @@ nothing, as if it were not listed.
 `adhoc` configures the one ad-hoc SME that a summons wakes when its issue sits outside
 every enabled scope: its autonomy (`propose` unless set), model and turn limits. The block
 is optional, and the ad-hoc SME exists whether or not the manifest names it.
+
+`daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
+global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
+several scopes reserves against each one's budget, so the strictest binds. A scope without
+one is bounded by the ceiling only, as is the ad-hoc SME, which has no budget of its own.
+`scope_budget_problems` finds budgets that cannot all be spent under the ceiling, which
+the local config treats as a warning or, if it says so, an error.
 """
 
 from __future__ import annotations
@@ -230,6 +237,8 @@ class Scope:
             `DEFAULT_TURN_LIMITS` when the manifest leaves them out.
         qa_charter: The scope's exploratory QA charter, or None if it has none.
         enabled: Whether the scope is opted in. True when the manifest leaves it out.
+        daily_budget_usd: What the scope's SME may spend in one UTC day, in US dollars,
+            or None to be bounded by the global daily ceiling only.
     """
 
     id: str
@@ -243,6 +252,7 @@ class Scope:
     turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
     qa_charter: QaCharter | None = None
     enabled: bool = True
+    daily_budget_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -871,6 +881,9 @@ def _scope(scope: dict[str, Any]) -> Scope:
         turn_limits=limits,
         qa_charter=_charter(scope.get("qa_charter"), limits),
         enabled=scope.get("enabled", True),
+        daily_budget_usd=(
+            None if scope.get("daily_budget_usd") is None else float(scope["daily_budget_usd"])
+        ),
     )
 
 
@@ -929,6 +942,32 @@ def parse_manifest(text: str, source: str = "manifest") -> Manifest:
     if problems:
         raise ManifestError([f"{source}: {problem}" for problem in problems])
     return _build(document)
+
+
+def scope_budget_problems(manifest: Manifest, ceiling_usd: float | None) -> list[str]:
+    """Find opted-in scope budgets that the global daily ceiling cannot cover.
+
+    Args:
+        manifest: The manifest.
+        ceiling_usd: The global daily ceiling, in US dollars, or None for no ceiling.
+
+    Returns:
+        One line if the opted-in scopes' budgets add up to more than the ceiling, which
+        names the total and the ceiling. Empty when they fit or there is no ceiling.
+    """
+    budgets = [
+        scope.daily_budget_usd
+        for scope in manifest.opted_in().scopes
+        if scope.daily_budget_usd is not None
+    ]
+    total = sum(budgets)
+    if ceiling_usd is None or total <= ceiling_usd:
+        return []
+    problem = (
+        f"scope daily budgets add up to ${total:,.2f}, more than the global daily ceiling "
+        f"daily_budget_usd ${ceiling_usd:,.2f}"
+    )
+    return [problem]
 
 
 def load_manifest(path: Path) -> Manifest:
