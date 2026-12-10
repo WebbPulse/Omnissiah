@@ -355,7 +355,12 @@ class LinearEventSource:
             issues = Mark(at=settled)
         else:
             updates = await self._updated_issues(position.issues)
-            sessioned = {session.issue.key for session in sessions}
+            sessioned = {
+                summons.issue.key
+                for summons in summonses
+                if summons.agent_session_id is not None
+                and (summons.actor is None or summons.actor.actor_id != app_id)
+            }
             delegated, delegations = self._delegations(updates, delegated, sessioned, app_id)
             summonses.extend(delegations)
             issues = position.issues.advance([(u.issue_id, u.updated_at) for u in updates], settled)
@@ -418,8 +423,8 @@ class LinearEventSource:
         Args:
             updates: The issues changed since the last poll.
             delegated: The UUIDs of the issues delegated to the app before the changes.
-            sessioned: The issues an agent session read by this poll is on, which that
-                session already summons the agent to.
+            sessioned: The issues a session read by this poll, and not started by the
+                app itself, already summons the agent to.
             app_id: The app user's ID.
 
         Returns:
@@ -442,8 +447,8 @@ class LinearEventSource:
     async def _updated_issues(self, mark: Mark) -> list[LinearIssueUpdated]:
         """Read the issues created or changed since a mark, in any state.
 
-        Closed issues are read too, so that closing an issue releases it and reopening
-        it later counts as entering a scope.
+        Closed issues are read too, so that taking a closed issue's delegation back is
+        seen and a later delegation summons again.
 
         Args:
             mark: How far issue updates have been read.

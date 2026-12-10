@@ -861,6 +861,29 @@ async def test_delegation_with_its_session_wakes_once(
     assert again.events == ()
 
 
+async def test_delegation_with_a_session_the_app_started_itself_still_summons(
+    linear: FakeLinear, summoning: LinearEventSource, clock: ManualClock
+) -> None:
+    """A session the app opened is not a summons, so the delegation wakes the agent."""
+    node = linear.add_issue("ENG-1")
+    cursor = await _settled(summoning, clock)
+    delegated = NOW + timedelta(seconds=30)
+    linear.change(node, delegated, delegate=APP_USER)
+    own: Json = {"id": APP_ID, "displayName": "O", "app": True}
+    linear.add_session("session-1", "ENG-1", delegated, creator=own)
+
+    page = await summoning.poll(cursor)
+
+    assert [(e.agent_id, e.event_id) for e in page.events] == [
+        (
+            ENG,
+            event_key(
+                WakeReason.DELEGATION, LINEAR_SOURCE, "assigned", "ENG-1", delegated.isoformat()
+            ),
+        )
+    ]
+
+
 async def test_redelegating_an_issue_summons_again(
     linear: FakeLinear, summoning: LinearEventSource, clock: ManualClock
 ) -> None:

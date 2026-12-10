@@ -2,7 +2,8 @@
 
 Each test creates two tagged projects in its tracker's e2e workspace, runs the whole
 local process with that tracker's real poller, files a tagged ticket in the worker's
-project, and reads the outcome back from the tracker. The repository is the in-memory
+project, and reads the outcome back from the tracker. On Linear the ticket is also
+delegated to the app, since only a summons wakes the agent there. The repository is the in-memory
 forge and the model is the scripted runtime in `tests.e2e.scenario`.
 """
 
@@ -15,10 +16,11 @@ import pytest
 from omnissiah.adapters.linear import LinearClient, LinearEventSource, LinearTracker
 from omnissiah.adapters.standupless.poller import StanduplessPoller
 from omnissiah.adapters.standupless.tracker import StanduplessConfig, StanduplessTracker
-from omnissiah.core import AuthMode, IssueDraft, IssueKey
+from omnissiah.core import AuthMode, IssueDraft, IssueKey, WakeReason
 from tests.e2e.live import linear_tenant
 from tests.e2e.scenario import ScenarioInputs, check_outcome, run_main_scenario
 from tests.e2e.tenant_api import (
+    linear_delegate,
     linear_links,
     linear_project,
     linear_team_key,
@@ -114,7 +116,7 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
 async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
     linear_app_token: Secret, e2e_run: E2eRun, tmp_path: Path
 ) -> None:
-    """A tagged Linear ticket wakes its SME once and ends Done, linked and audited."""
+    """A tagged Linear ticket delegated to the app wakes its SME once and ends Done."""
     tenant = linear_tenant()
     assert tenant is not None
     if not tenant.team_id:
@@ -128,7 +130,7 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
         team_key = await linear_team_key(client, tenant.team_id)
 
         async def file_ticket() -> IssueKey:
-            """File the tagged ticket in the worker's project.
+            """File the tagged ticket in the worker's project and delegate it to the app.
 
             Returns:
                 The ticket.
@@ -136,7 +138,9 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
             draft = IssueDraft(
                 team_key=team_key, title=namespace.title(TICKET_TITLE), project_id=worker
             )
-            return (await tracker.create_issue(draft)).key
+            key = (await tracker.create_issue(draft)).key
+            await linear_delegate(client, key)
+            return key
 
         def source(scopes: ScopeReader) -> EventSource:
             """Build the workspace's real poller.
@@ -159,6 +163,7 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
                 data_dir=tmp_path / "data",
                 run="linear",
                 timeout=TIMEOUT_SECONDS,
+                start=WakeReason.DELEGATION,
             )
         )
         ticket, comments = await _comments(tracker, trace)
@@ -166,4 +171,11 @@ async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
         issue = await tracker.get_issue(ticket)
     finally:
         await client.aclose()
-    check_outcome(trace, sandbox, status=issue.status.category, links=links, comments=comments)
+    check_outcome(
+        trace,
+        sandbox,
+        status=issue.status.category,
+        links=links,
+        comments=comments,
+        start=WakeReason.DELEGATION,
+    )

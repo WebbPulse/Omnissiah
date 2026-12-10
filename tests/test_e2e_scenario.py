@@ -2,8 +2,9 @@
 
 The live run in `tests/e2e/test_main_scenario.py` drives the same harness against the
 Standupless and Linear e2e workspaces with their real pollers. Here the tracker is
-`InMemoryTracker` and the scope-entry event is published as the poller would raise it,
-so the scenario's orchestration is checked on every PR.
+`InMemoryTracker` and the waking event, a scope entry or a delegation summons, is
+published as the poller would raise it, so the scenario's orchestration is checked on
+every PR.
 """
 
 from __future__ import annotations
@@ -38,8 +39,9 @@ NOW: Final = datetime(2026, 12, 9, 12, tzinfo=UTC)
 TIMEOUT_SECONDS: Final = 20.0
 
 
+@pytest.mark.parametrize("start", [WakeReason.ISSUE_ENTERED_SCOPE, WakeReason.DELEGATION])
 async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request(
-    tmp_path: Path,
+    tmp_path: Path, start: WakeReason
 ) -> None:
     """One wake, an in-scope PR, a refused early merge, owner sign-off, merge, Done."""
     tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
@@ -49,7 +51,7 @@ async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request
     worker = project_sme(WORKER)
 
     async def file_ticket() -> IssueKey:
-        """File the ticket and raise its scope-entry event.
+        """File the ticket and raise the event that wakes its SME.
 
         Returns:
             The ticket.
@@ -60,9 +62,9 @@ async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request
         source = f"memory:{issue.key}"
         events.publish(
             Event(
-                event_id=event_key(WakeReason.ISSUE_ENTERED_SCOPE, source, issue.key),
+                event_id=event_key(start, source, issue.key),
                 agent_id=worker,
-                reason=WakeReason.ISSUE_ENTERED_SCOPE,
+                reason=start,
                 occurred_at=NOW,
                 subject=issue.title,
                 issue=issue.key,
@@ -89,6 +91,7 @@ async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request
             data_dir=tmp_path / "data",
             run="offline",
             timeout=TIMEOUT_SECONDS,
+            start=start,
         )
     )
 
@@ -100,4 +103,5 @@ async def test_a_ticket_in_scope_ends_done_with_a_signed_off_merged_pull_request
         status=tracker.issues[ticket].status.category,
         links=tracker.links.get(ticket, {}),
         comments=[comment.body for comment in tracker.comments.get(ticket, [])],
+        start=start,
     )

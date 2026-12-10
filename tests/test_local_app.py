@@ -5,7 +5,7 @@ import json
 import subprocess  # nosec B404
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -55,6 +55,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.qa_accounts import ProvisioningError, provisioned_accounts
 from omnissiah.core.registry import (
+    ADHOC_AGENT_ID,
     ChangeKind,
     PauseOrigin,
     Sme,
@@ -101,6 +102,7 @@ from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.observability.redaction import redact_text
@@ -1021,6 +1023,125 @@ async def test_build_pollers_stops_a_running_turn_when_linear_reports_a_stop(
     lease = await queue.claim("test", timedelta(minutes=1))
     assert lease is not None
     assert [event.reason for event in lease.wake.events] == [WakeReason.STOP]
+    store.close()
+
+
+@dataclass
+class UnscopedLinear:
+    """A Linear API with an issue outside every scope, delegated and then replied to."""
+
+    comments: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
+    def issue(self) -> dict[str, object]:
+        """Build the unscoped issue's node.
+
+        Returns:
+            The node of WEB-1, in a project no scope routes.
+        """
+        return {
+            "id": "issue-web-1",
+            "identifier": "WEB-1",
+            "title": "t",
+            "description": "",
+            "url": "",
+            "state": {"name": "Todo", "type": "unstarted"},
+            "assignee": None,
+            "delegate": {"id": BOT.actor_id, "displayName": BOT.name, "app": True},
+            "labels": {"nodes": []},
+            "project": {"id": "WEB"},
+            "parent": None,
+        }
+
+    def reply(self) -> None:
+        """Have a human reply on the issue with a plain comment."""
+        self.comments.append(
+            {
+                "id": "comment-1",
+                "body": "Any news?",
+                "createdAt": datetime.now(UTC).isoformat(),
+                "parent": None,
+                "user": {"id": "user-1", "displayName": "Operator", "app": False},
+                "botActor": None,
+                "externalUser": None,
+                "agentSession": None,
+                "issue": self.issue(),
+            }
+        )
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        """Answer the Linear poller.
+
+        Args:
+            request: The GraphQL request.
+
+        Returns:
+            The response for its operation.
+        """
+        stamp = datetime.now(UTC).isoformat()
+        person = {"id": "user-1", "displayName": "Operator", "app": False}
+        session: dict[str, object] = {
+            "id": "session-1",
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "appUser": {"id": BOT.actor_id},
+            "creator": person,
+            "comment": None,
+            "issue": self.issue(),
+        }
+        sessions = [] if self.comments else [session]
+        nodes: dict[str, tuple[str, list[dict[str, object]]]] = {
+            "UpdatedAgentSessions": ("agentSessions", sessions),
+            "PromptActivities": ("agentActivities", []),
+            "Issues": ("issues", []),
+            "UpdatedIssues": ("issues", []),
+            "NewComments": ("comments", self.comments),
+        }
+        operation = json.loads(request.content)["operationName"]
+        if operation == "Viewer":
+            viewer = {"id": BOT.actor_id, "displayName": BOT.name, "app": True, "url": None}
+            return httpx.Response(200, json={"data": {"viewer": viewer}})
+        name, found = nodes[operation]
+        page = {"nodes": found, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        return httpx.Response(200, json={"data": {name: page}})
+
+
+async def test_build_pollers_records_a_linear_summons_and_routes_its_follow_up(
+    tmp_path: Path,
+) -> None:
+    """A delegation outside every scope is recorded for the ad-hoc SME, which gets replies."""
+    config = _config(tmp_path, "linear")
+    store = SqliteRegistryStore(config.data_dir)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    ledger = SqliteSummonsLedger(config.data_dir)
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    upstream = UnscopedLinear()
+    with respx.mock(assert_all_called=False) as linear:
+        linear.post(LINEAR_GRAPHQL).mock(side_effect=upstream.answer)
+        async with AsyncExitStack() as stack:
+            http = await stack.enter_async_context(httpx.AsyncClient())
+            client = LinearClient(Secret("t"), http=http)
+            inputs = PollerInputs(
+                config, parse_manifest(MANIFEST), store, queue, _credentials(), client, http
+            )
+            inputs = replace(inputs, ledger=ledger)
+            (poller, *_) = await build_pollers(inputs, stack)
+            assert isinstance(poller, PollLoop)
+            await poller.poll_once()
+            summoned = await queue.claim("test", timedelta(minutes=1))
+            assert summoned is not None
+            await queue.complete(summoned)
+            upstream.reply()
+            await poller.poll_once()
+    followed = await queue.claim("test", timedelta(minutes=1))
+    assert summoned.wake.agent_id == ADHOC_AGENT_ID
+    assert [e.reason for e in summoned.wake.events] == [WakeReason.DELEGATION]
+    assert await ledger.summoned(ADHOC_AGENT_ID) == {IssueKey("WEB-1")}
+    assert followed is not None
+    assert followed.wake.agent_id == ADHOC_AGENT_ID
+    assert [(e.reason, e.issue) for e in followed.wake.events] == [
+        (WakeReason.COMMENT, IssueKey("WEB-1"))
+    ]
+    ledger.close()
     store.close()
 
 
