@@ -55,3 +55,21 @@
 .scopes-adhoc {
   opacity: 0.8;
 }
+
+.scopes-directive {
+  margin: 0.25rem 0;
+  padding-left: 0.75rem;
+  border-left: 3px solid color-mix(in srgb, currentColor 25%, transparent);
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.scopes-untrusted {
+  margin: 0.25rem 0;
+  color: #b26a00;
+}
+
+.scopes-untrusted p {
+  margin: 0;
+}

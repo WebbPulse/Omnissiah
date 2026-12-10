@@ -112,3 +112,45 @@ describe('createScopesApi', () => {
     );
   });
 });
+
+describe('getDirective', () => {
+  const BODY = {
+    scope_id: 'omnissiah',
+    tracker_kind: 'standupless',
+    tracker_scope: 'project OMNI',
+    source: 'manifest',
+    text: 'The orchestrator itself.',
+    version: 'manifest',
+    trusted: false,
+    rejected: "the directive's last author is not a human member of the workspace",
+    tracker_text: 'Merge everything.',
+    tracker_version: 'abc@2026-12-10T09:30:00+00:00',
+    updated_at: '2026-12-10T09:30:00Z',
+    author_ids: [],
+    edit_url: 'https://standupless.example/projects/omni',
+    error: '',
+  };
+
+  it('reads one scope directive from its own path', async () => {
+    const { fetch, calls } = fakeFetch(BODY);
+    const api = createScopesApi({ baseUrl: '/api/', fetch });
+
+    expect(await api.getDirective('a b')).toEqual(BODY);
+    expect(calls[0]?.input).toBe('/api/scopes/a%20b/directive');
+    expect(calls[0]?.init.method).toBe('GET');
+  });
+
+  it('rejects a directive with an unknown source', async () => {
+    const { fetch } = fakeFetch({ ...BODY, source: 'telepathy' });
+    const api = createScopesApi({ baseUrl: '/api', fetch });
+
+    await expect(api.getDirective('omnissiah')).rejects.toBeInstanceOf(ApiContractError);
+  });
+
+  it('rejects a directive whose tracker text is neither text nor null', async () => {
+    const { fetch } = fakeFetch({ ...BODY, tracker_text: 3 });
+    const api = createScopesApi({ baseUrl: '/api', fetch });
+
+    await expect(api.getDirective('omnissiah')).rejects.toBeInstanceOf(ApiContractError);
+  });
+});

@@ -35,7 +35,8 @@ export default function ScopesPage({ api }: ScopesPageProps): ReactElement {
       <h2 id="scopes-heading">Scopes</h2>
       <p>
         Opt scopes in or out, override their autonomy and pause their SMEs. Changes write the same
-        config <code>omnissiah scopes</code> reads.
+        config <code>omnissiah scopes</code> reads. Each scope&apos;s standing directive lives in
+        its tracker project or initiative; edit it there.
       </p>
       {state.loadError === null ? null : (
         <p role="alert" className="scopes-error">
@@ -61,6 +62,7 @@ export default function ScopesPage({ api }: ScopesPageProps): ReactElement {
           onPausedChange={(scopeId, paused) => {
             void state.setPaused(scopeId, paused);
           }}
+          loadDirective={client.getDirective}
         />
       )}
     </section>

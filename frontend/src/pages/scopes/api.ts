@@ -20,6 +20,21 @@ type Schemas = components['schemas'];
 /** The manifest details of one scope. */
 export type ScopeDetail = Schemas['ScopeDetail'];
 
+/** The standing directive a scope's SME follows, and what its tracker holds. */
+export type ScopeDirective = Schemas['DirectiveView'];
+
+/** Where the followed directive comes from. */
+export type DirectiveSource = Schemas['DirectiveSource'];
+
+/** The tracker a scope reports to. */
+export type TrackerKind = Schemas['TrackerKind'];
+
+/** Every directive source, in the order the server declares them. */
+const DIRECTIVE_SOURCES: readonly DirectiveSource[] = ['tracker', 'manifest', 'none'];
+
+/** Every tracker kind. */
+const TRACKER_KINDS: readonly TrackerKind[] = ['linear', 'standupless'];
+
 /** The ad-hoc SME as the scope list reports it. */
 export type AdhocSummary = Schemas['AdhocView'];
 
@@ -73,6 +88,8 @@ export interface ScopesApi {
   clearAutonomy: (scopeId: string) => Promise<void>;
   /** Calls `POST /scopes/{id}/pause` or `/resume`. */
   setPaused: (scopeId: string, paused: boolean) => Promise<void>;
+  /** Reads `GET /scopes/{id}/directive`. */
+  getDirective: (scopeId: string) => Promise<ScopeDirective>;
 }
 
 /** Options for {@link createScopesApi}. */
@@ -175,6 +192,80 @@ export function parseScopeListing(body: unknown): ScopeListing {
 }
 
 /**
+ * Reads a string member of an object.
+ *
+ * @param record - The object.
+ * @param key - The member.
+ * @returns The string.
+ * @throws {@link ApiContractError} When the member is not a string.
+ */
+function stringOf(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw new ApiContractError(`directive.${key}: expected a string`);
+  }
+  return value;
+}
+
+/**
+ * Reads a member of an object that is a string or null.
+ *
+ * @param record - The object.
+ * @param key - The member.
+ * @returns The string, or null.
+ * @throws {@link ApiContractError} When the member is neither.
+ */
+function nullableStringOf(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  if (value === null) {
+    return null;
+  }
+  return stringOf(record, key);
+}
+
+/**
+ * Validates a `GET /scopes/{id}/directive` body.
+ *
+ * @param body - The decoded JSON body.
+ * @returns The directive.
+ * @throws {@link ApiContractError} When the body does not match.
+ */
+export function parseDirective(body: unknown): ScopeDirective {
+  if (!isRecord(body)) {
+    throw new ApiContractError('directive: expected an object');
+  }
+  const source = DIRECTIVE_SOURCES.find((known) => known === body['source']);
+  if (source === undefined) {
+    throw new ApiContractError(`directive.source: expected one of ${DIRECTIVE_SOURCES.join(', ')}`);
+  }
+  const trackerKind = TRACKER_KINDS.find((known) => known === body['tracker_kind']);
+  if (trackerKind === undefined) {
+    throw new ApiContractError(
+      `directive.tracker_kind: expected one of ${TRACKER_KINDS.join(', ')}`,
+    );
+  }
+  if (typeof body['trusted'] !== 'boolean') {
+    throw new ApiContractError('directive.trusted: expected a boolean');
+  }
+  return {
+    scope_id: stringOf(body, 'scope_id'),
+    tracker_kind: trackerKind,
+    tracker_scope: stringOf(body, 'tracker_scope'),
+    source,
+    text: stringOf(body, 'text'),
+    version: stringOf(body, 'version'),
+    trusted: body['trusted'],
+    rejected: stringOf(body, 'rejected'),
+    tracker_text: nullableStringOf(body, 'tracker_text'),
+    tracker_version: nullableStringOf(body, 'tracker_version'),
+    updated_at: nullableStringOf(body, 'updated_at'),
+    author_ids: [...parseStrings(body['author_ids'], 'directive.author_ids')],
+    edit_url: stringOf(body, 'edit_url'),
+    error: stringOf(body, 'error'),
+  };
+}
+
+/**
  * Reads the server's explanation out of a refused response.
  *
  * @param response - The non-success response.
@@ -253,5 +344,7 @@ export function createScopesApi(options: ScopesApiOptions): ScopesApi {
     setPaused: async (scopeId, paused) => {
       await request('POST', scopePath(scopeId, paused ? 'pause' : 'resume'));
     },
+    getDirective: async (scopeId) =>
+      parseDirective(await request('GET', scopePath(scopeId, 'directive'))),
   };
 }
