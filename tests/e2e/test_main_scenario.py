@@ -41,31 +41,6 @@ pytestmark = pytest.mark.anyio
 
 TIMEOUT_SECONDS: Final = 240.0
 TICKET_TITLE: Final = "Change the shared path"
-KEYLESS_LINK: Final = "POST /api/workspaces/"
-KEYLESS_LINK_REFUSAL: Final = "/attachments/url with 403 (INSUFFICIENT_SCOPE)"
-QUARANTINE: Final = (
-    "STUP-879: Standupless API keys cannot link a URL to an issue; "
-    "OMNI-191 removes this quarantine once it ships"
-)
-
-
-def _refused_link_only(failures: list[str]) -> bool:
-    """Tell whether the run's only failure is Standupless refusing the PR link to a key.
-
-    Args:
-        failures: The run's recorded failures.
-
-    Returns:
-        True if there is exactly one failure and it is `attach_link` refused with 403.
-    """
-    if len(failures) != 1:
-        return False
-    (failure,) = failures
-    return (
-        "ToolError: attach_link failed" in failure
-        and KEYLESS_LINK in failure
-        and KEYLESS_LINK_REFUSAL in failure
-    )
 
 
 async def _comments(tracker: Tracker, trace: ScenarioTrace) -> tuple[IssueKey, list[str]]:
@@ -130,13 +105,10 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
                 timeout=TIMEOUT_SECONDS,
             )
         )
-        if _refused_link_only(trace.failures):
-            pytest.xfail(QUARANTINE)
         ticket, comments = await _comments(tracker, trace)
         links = await standupless_links(http, standupless, ticket)
     issue = await tracker.get_issue(ticket)
     check_outcome(trace, sandbox, status=issue.status.category, links=links, comments=comments)
-    pytest.fail(f"XPASS: attach_link now works, so remove the quarantine. {QUARANTINE}")
 
 
 async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(
