@@ -485,6 +485,7 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/health",
         "/api/scopes",
         "/api/scopes/{scope_id}/autonomy",
+        "/api/scopes/{scope_id}/directive",
         "/api/scopes/{scope_id}/enabled",
         "/api/scopes/{scope_id}/pause",
         "/api/scopes/{scope_id}/resume",

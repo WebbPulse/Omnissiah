@@ -6,7 +6,7 @@
 import { useState, type ChangeEvent, type ReactElement } from 'react';
 
 import { AUTONOMY_LEVELS, type AutonomyLevel } from '../../api/contract';
-import type { AdhocSummary, ScopeRow } from './api';
+import type { AdhocSummary, ScopeDirective, ScopeRow } from './api';
 import { AUTONOMY_DESCRIPTIONS, CONFIRMED_LEVEL } from './autonomy';
 import { StandingDirectiveCell } from './StandingDirectiveCell';
 
@@ -29,6 +29,8 @@ export interface ScopesTableProps {
   onAutonomyChange: (scopeId: string, autonomy: AutonomyLevel | null) => void;
   /** Called to pause or resume a scope's SME. */
   onPausedChange: (scopeId: string, paused: boolean) => void;
+  /** Reads a scope's standing directive. */
+  loadDirective: (scopeId: string) => Promise<ScopeDirective>;
 }
 
 /**
@@ -151,6 +153,7 @@ export function ScopesTable({
   onEnabledChange,
   onAutonomyChange,
   onPausedChange,
+  loadDirective,
 }: ScopesTableProps): ReactElement {
   return (
     <table className="scopes-table">
@@ -226,7 +229,7 @@ export function ScopesTable({
                 </button>
                 {blocker === null ? null : <p className="scopes-muted">{blocker}</p>}
               </td>
-              <StandingDirectiveCell scope={scope} />
+              <StandingDirectiveCell scope={scope} loadDirective={loadDirective} />
             </tr>
           );
         })}

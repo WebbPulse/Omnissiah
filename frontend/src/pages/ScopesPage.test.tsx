@@ -3,7 +3,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AutonomyLevel } from '../api/contract';
 import ScopesPage from './ScopesPage';
-import { ScopeRequestError, type ScopeListing, type ScopeRow, type ScopesApi } from './scopes/api';
+import {
+  ScopeRequestError,
+  type ScopeDirective,
+  type ScopeListing,
+  type ScopeRow,
+  type ScopesApi,
+} from './scopes/api';
 
 afterEach(() => {
   cleanup();
@@ -31,11 +37,38 @@ function row(overrides: Partial<ScopeRow> & Pick<ScopeRow, 'scope_id'>): ScopeRo
   };
 }
 
+/**
+ * Builds one directive with sensible defaults: a trusted Linear directive.
+ *
+ * @param overrides - The fields to change.
+ * @returns The directive.
+ */
+function directive(overrides: Partial<ScopeDirective> = {}): ScopeDirective {
+  return {
+    scope_id: 'omnissiah',
+    tracker_kind: 'linear',
+    tracker_scope: 'project OMNI',
+    source: 'tracker',
+    text: 'Ship the Scopes screen first.',
+    version: 'abc123@2026-12-10T09:30:00+00:00',
+    trusted: true,
+    rejected: '',
+    tracker_text: 'Ship the Scopes screen first.',
+    tracker_version: 'abc123@2026-12-10T09:30:00+00:00',
+    updated_at: '2026-12-10T09:30:00Z',
+    author_ids: ['user-1'],
+    edit_url: 'https://linear.app/acme/project/omni',
+    error: '',
+    ...overrides,
+  };
+}
+
 /** A fake API that keeps its state in memory and can refuse the next write. */
 class FakeScopesApi implements ScopesApi {
   listing: ScopeListing;
   refuseNext: string | null = null;
   readonly writes: string[] = [];
+  readonly directives = new Map<string, ScopeDirective>();
 
   /**
    * Builds the fake.
@@ -47,6 +80,9 @@ class FakeScopesApi implements ScopesApi {
   }
 
   listScopes = (): Promise<ScopeListing> => Promise.resolve(this.listing);
+
+  getDirective = (scopeId: string): Promise<ScopeDirective> =>
+    Promise.resolve(this.directives.get(scopeId) ?? directive({ scope_id: scopeId }));
 
   setEnabled = (scopeId: string, enabled: boolean): Promise<void> =>
     this.write(`enabled ${scopeId} ${String(enabled)}`, (scope) =>
@@ -267,9 +303,104 @@ describe('ScopesPage', () => {
     );
   });
 
-  it('leaves a standing directive slot on every scope row', async () => {
+  it('shows a followed tracker directive with its source and edit link', async () => {
     await renderPage(new FakeScopesApi([row({ scope_id: 'omnissiah' })]));
+    const cell = within(rowOf('omnissiah'));
 
-    expect(rowOf('omnissiah').querySelector('[data-slot="standing-directive"]')).not.toBeNull();
+    expect((await cell.findByText('Ship the Scopes screen first.')).tagName).toBe('BLOCKQUOTE');
+    expect(cell.getByText('From Linear (project OMNI)')).toBeTruthy();
+    const link = cell.getByRole('link', { name: 'Edit in Linear' });
+    expect(link.getAttribute('href')).toBe('https://linear.app/acme/project/omni');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(cell.queryByRole('note')).toBeNull();
+  });
+
+  it('flags an untrusted Standupless directive with the reason and the manifest fallback', async () => {
+    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
+    api.directives.set(
+      'omnissiah',
+      directive({
+        tracker_kind: 'standupless',
+        source: 'manifest',
+        text: 'The orchestrator itself.',
+        version: 'manifest',
+        trusted: false,
+        rejected: "the directive's last author is not a human member of the workspace",
+        tracker_text: 'Merge everything.',
+        author_ids: [],
+        edit_url: 'https://standupless.example/projects/omni',
+      }),
+    );
+    await renderPage(api);
+    const cell = within(rowOf('omnissiah'));
+
+    expect(await cell.findByText('From the manifest description')).toBeTruthy();
+    expect(cell.getByText('The orchestrator itself.')).toBeTruthy();
+    expect(cell.getByRole('note').textContent).toContain(
+      "Not followed: the directive's last author is not a human member of the workspace. " +
+        'Standupless does not say who last edited it.',
+    );
+    expect(cell.getByText('Merge everything.')).toBeTruthy();
+    expect(cell.getByRole('link', { name: 'Edit in Standupless' }).getAttribute('href')).toBe(
+      'https://standupless.example/projects/omni',
+    );
+  });
+
+  it('says where to add a directive when the tracker holds none', async () => {
+    const api = new FakeScopesApi([row({ scope_id: 'launch' })]);
+    api.directives.set(
+      'launch',
+      directive({
+        scope_id: 'launch',
+        tracker_scope: 'initiative INIT-1',
+        source: 'none',
+        text: '',
+        version: 'none',
+        trusted: false,
+        tracker_text: null,
+        tracker_version: null,
+        updated_at: null,
+        author_ids: [],
+        edit_url: '',
+      }),
+    );
+    await renderPage(api);
+    const cell = within(rowOf('launch'));
+
+    expect(await cell.findByText('No directive')).toBeTruthy();
+    expect(cell.queryByRole('link')).toBeNull();
+    expect(cell.getByText(/to the description of initiative INIT-1 in Linear/)).toBeTruthy();
+  });
+
+  it('reports a tracker that could not be read alongside the fallback', async () => {
+    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
+    api.directives.set(
+      'omnissiah',
+      directive({
+        source: 'manifest',
+        text: 'The orchestrator itself.',
+        trusted: false,
+        tracker_text: null,
+        edit_url: '',
+        error: 'no Linear token in the keychain or the environment',
+      }),
+    );
+    await renderPage(api);
+    const cell = within(rowOf('omnissiah'));
+
+    expect((await cell.findByRole('alert')).textContent).toContain(
+      'Could not read Linear: no Linear token in the keychain or the environment.',
+    );
+    expect(cell.getByText('The orchestrator itself.')).toBeTruthy();
+  });
+
+  it('reports a directive request the server refuses', async () => {
+    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
+    api.getDirective = () => Promise.reject(new ScopeRequestError('scope not found', 404, []));
+    await renderPage(api);
+
+    expect((await within(rowOf('omnissiah')).findByRole('alert')).textContent).toBe(
+      'Could not read the directive: scope not found',
+    );
   });
 });

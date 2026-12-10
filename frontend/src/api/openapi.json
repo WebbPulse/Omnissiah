@@ -268,6 +268,119 @@
         ],
         "type": "string"
       },
+      "DirectiveSource": {
+        "description": "Where the directive a turn ran under came from.\n\nAttributes:\n    TRACKER: The `Agent directive` section of the tracker project or initiative.\n    MANIFEST: The scope's `description` in the manifest, the fallback.\n    NONE: Neither: the prompt carries no directive.",
+        "enum": [
+          "tracker",
+          "manifest",
+          "none"
+        ],
+        "title": "DirectiveSource",
+        "type": "string"
+      },
+      "DirectiveView": {
+        "additionalProperties": false,
+        "description": "The standing directive a scope's SME follows, and what its tracker holds.\n\nAttributes:\n    scope_id: The manifest scope.\n    tracker_kind: The tracker the scope reports to, which names the edit link.\n    tracker_scope: The tracker project or initiative it is read from, as `kind id`.\n    source: Where the followed text comes from: `tracker`, `manifest` or `none`.\n    text: The text the SME follows; empty when the source is `none`.\n    version: The followed directive's version, or `manifest` or `none`.\n    trusted: Whether the tracker's directive is followed as the owner's instructions.\n    rejected: Why the tracker's directive is not followed, or an empty string.\n    tracker_text: The directive the tracker holds, followed or not, or None if none.\n    tracker_version: Its version, or None if the tracker holds none.\n    updated_at: When the tracker's description was last edited, or None.\n    author_ids: Whose edits made it, or empty if the tracker cannot say.\n    edit_url: Where a person edits it in the tracker, or an empty string if unknown.\n    error: Why the tracker could not be read, or an empty string. When set, the\n        other fields describe the manifest fallback alone.",
+        "properties": {
+          "author_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Author Ids",
+            "type": "array"
+          },
+          "edit_url": {
+            "title": "Edit Url",
+            "type": "string"
+          },
+          "error": {
+            "title": "Error",
+            "type": "string"
+          },
+          "rejected": {
+            "title": "Rejected",
+            "type": "string"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/DirectiveSource"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "tracker_kind": {
+            "$ref": "#/components/schemas/TrackerKind"
+          },
+          "tracker_scope": {
+            "title": "Tracker Scope",
+            "type": "string"
+          },
+          "tracker_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tracker Text"
+          },
+          "tracker_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tracker Version"
+          },
+          "trusted": {
+            "title": "Trusted",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "tracker_kind",
+          "tracker_scope",
+          "source",
+          "text",
+          "version",
+          "trusted",
+          "rejected",
+          "tracker_text",
+          "tracker_version",
+          "updated_at",
+          "author_ids",
+          "edit_url",
+          "error"
+        ],
+        "title": "DirectiveView",
+        "type": "object"
+      },
       "EnabledUpdate": {
         "additionalProperties": false,
         "description": "A requested opt-in flag for a scope.\n\nAttributes:\n    enabled: True to opt the scope in, False to opt it out.",
@@ -639,6 +752,15 @@
         ],
         "title": "SpendSummary",
         "type": "object"
+      },
+      "TrackerKind": {
+        "description": "The issue trackers local mode can be pointed at: Linear, or Standupless for dogfooding.",
+        "enum": [
+          "linear",
+          "standupless"
+        ],
+        "title": "TrackerKind",
+        "type": "string"
       },
       "TrackerScopeKind": {
         "description": "The kinds of tracker scope an SME stands for.\n\nA manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc\nSME that summonses outside every enabled scope wake; the manifest schema does not\naccept it on a scope.",
@@ -1111,6 +1233,56 @@
           }
         },
         "summary": "Set Scope Autonomy"
+      }
+    },
+    "/api/scopes/{scope_id}/directive": {
+      "get": {
+        "description": "Read the standing directive a scope's SME follows from its tracker.",
+        "operationId": "getScopeDirective",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectiveView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Get Scope Directive"
       }
     },
     "/api/scopes/{scope_id}/enabled": {

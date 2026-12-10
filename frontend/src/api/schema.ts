@@ -172,6 +172,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/scopes/{scope_id}/directive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Scope Directive
+         * @description Read the standing directive a scope's SME follows from its tracker.
+         */
+        get: operations["getScopeDirective"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scopes/{scope_id}/enabled": {
         parameters: {
             query?: never;
@@ -397,6 +417,66 @@ export interface components {
         };
         /** @enum {string} */
         CapSource: "file" | "environment" | "unset";
+        /**
+         * DirectiveSource
+         * @description Where the directive a turn ran under came from.
+         *
+         *     Attributes:
+         *         TRACKER: The `Agent directive` section of the tracker project or initiative.
+         *         MANIFEST: The scope's `description` in the manifest, the fallback.
+         *         NONE: Neither: the prompt carries no directive.
+         * @enum {string}
+         */
+        DirectiveSource: "tracker" | "manifest" | "none";
+        /**
+         * DirectiveView
+         * @description The standing directive a scope's SME follows, and what its tracker holds.
+         *
+         *     Attributes:
+         *         scope_id: The manifest scope.
+         *         tracker_kind: The tracker the scope reports to, which names the edit link.
+         *         tracker_scope: The tracker project or initiative it is read from, as `kind id`.
+         *         source: Where the followed text comes from: `tracker`, `manifest` or `none`.
+         *         text: The text the SME follows; empty when the source is `none`.
+         *         version: The followed directive's version, or `manifest` or `none`.
+         *         trusted: Whether the tracker's directive is followed as the owner's instructions.
+         *         rejected: Why the tracker's directive is not followed, or an empty string.
+         *         tracker_text: The directive the tracker holds, followed or not, or None if none.
+         *         tracker_version: Its version, or None if the tracker holds none.
+         *         updated_at: When the tracker's description was last edited, or None.
+         *         author_ids: Whose edits made it, or empty if the tracker cannot say.
+         *         edit_url: Where a person edits it in the tracker, or an empty string if unknown.
+         *         error: Why the tracker could not be read, or an empty string. When set, the
+         *             other fields describe the manifest fallback alone.
+         */
+        DirectiveView: {
+            /** Author Ids */
+            author_ids: string[];
+            /** Edit Url */
+            edit_url: string;
+            /** Error */
+            error: string;
+            /** Rejected */
+            rejected: string;
+            /** Scope Id */
+            scope_id: string;
+            source: components["schemas"]["DirectiveSource"];
+            /** Text */
+            text: string;
+            tracker_kind: components["schemas"]["TrackerKind"];
+            /** Tracker Scope */
+            tracker_scope: string;
+            /** Tracker Text */
+            tracker_text: string | null;
+            /** Tracker Version */
+            tracker_version: string | null;
+            /** Trusted */
+            trusted: boolean;
+            /** Updated At */
+            updated_at: string | null;
+            /** Version */
+            version: string;
+        };
         /**
          * EnabledUpdate
          * @description A requested opt-in flag for a scope.
@@ -634,6 +714,12 @@ export interface components {
             /** Spent Usd */
             spent_usd: number;
         };
+        /**
+         * TrackerKind
+         * @description The issue trackers local mode can be pointed at: Linear, or Standupless for dogfooding.
+         * @enum {string}
+         */
+        TrackerKind: "linear" | "standupless";
         /**
          * TrackerScopeKind
          * @description The kinds of tracker scope an SME stands for.
@@ -1016,6 +1102,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AutonomySetting"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getScopeDirective: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirectiveView"];
                 };
             };
             /** @description Not Found */
