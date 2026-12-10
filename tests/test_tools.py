@@ -442,6 +442,29 @@ async def test_tracker_reads_render_domain_models() -> None:
     assert world.audit.events[0].at == EPOCH
 
 
+async def test_reply_to_a_reply_goes_to_the_thread_root() -> None:
+    """A reply to a reply is posted under the thread's top-level comment."""
+    world = World(Autonomy.PROPOSE)
+    root = await world.tracker.comment(ISSUE, "root")
+    reply = await world.tracker.comment(ISSUE, "reply", parent_id=root.comment_id)
+    _, error = await world.call(
+        "comment_on_issue", issue=ISSUE, body="answer", parent_id=reply.comment_id
+    )
+    assert not error
+    assert world.tracker.comments[ISSUE][-1].parent_id == root.comment_id
+
+
+async def test_reply_to_a_top_level_comment_keeps_its_parent() -> None:
+    """A reply to a top-level comment is posted under that comment."""
+    world = World(Autonomy.PROPOSE)
+    root = await world.tracker.comment(ISSUE, "root")
+    _, error = await world.call(
+        "comment_on_issue", issue=ISSUE, body="answer", parent_id=root.comment_id
+    )
+    assert not error
+    assert world.tracker.comments[ISSUE][-1].parent_id == root.comment_id
+
+
 async def test_observe_comments_but_cannot_move_or_link_issues() -> None:
     """An observing SME may comment, and is refused status changes and links."""
     world = World(Autonomy.OBSERVE)
