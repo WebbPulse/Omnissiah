@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 
-from omnissiah.adapters.linear import LinearClient, LinearError, LinearTracker
+from omnissiah.adapters.linear import LinearClient, LinearTracker
 from omnissiah.adapters.standupless import StanduplessAPIError
 from omnissiah.adapters.standupless.tracker import StanduplessConfig, StanduplessTracker
 from omnissiah.core import AuthMode
@@ -61,10 +61,6 @@ LABEL_QUARANTINE: Final = (
 UPLOAD_QUARANTINE: Final = (
     "STUP-853: production Standupless refuses attachment uploads to an API key; "
     "remove this quarantine once its release reaches production"
-)
-LINEAR_LABEL_QUARANTINE: Final = (
-    "OMNI-199: the Omnissiah app actor is not a member of the Linear E2E team, so Linear "
-    "refuses its team label; remove this quarantine once the app joins the team"
 )
 
 
@@ -284,10 +280,3 @@ class TestLinearTrackerContract(TrackerContract):
             )
         finally:
             await client.aclose()
-
-    @pytest.mark.xfail(raises=LinearError, reason=LINEAR_LABEL_QUARANTINE, strict=True)
-    async def test_labels_on_create_are_created_once_and_reused(
-        self, backend: TrackerBackend
-    ) -> None:
-        """Missing labels are created on create, repeats collapse, and later issues reuse them."""
-        await super().test_labels_on_create_are_created_once_and_reused(backend)
