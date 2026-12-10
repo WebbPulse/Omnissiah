@@ -7,6 +7,11 @@ The function reads its wiring from the environment:
 - `AGENT_DEAD_LETTER_ARN`: the dead-letter queue every agent queue redrives to.
 - `PARKED_QUEUE_URL`: the FIFO queue changes wait on until they can be routed.
 - `WAKE_QUEUE_URL` and `WAKE_QUEUE_ARN`: the standard queue that delivers due wakes.
+- `LOG_LEVEL` and `OMNISSIAH_TRACES_EXPORTER`, optional: see
+  `omnissiah.cloud.telemetry.start_telemetry`.
+
+Logging and tracing start once per execution environment. The router reads no secrets,
+so it registers none for redaction.
 
 No turn runtime is deployed yet, so no turn starts: events wait on the agents' queues.
 """
@@ -16,7 +21,7 @@ from __future__ import annotations
 import os
 from datetime import UTC, datetime
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import boto3
 
@@ -25,6 +30,7 @@ from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables
 from omnissiah.cloud.router.handler import RouterHandler
 from omnissiah.cloud.router.turns import UndeployedRuntime
 from omnissiah.cloud.router.wakes import SqsWakeScheduler
+from omnissiah.cloud.telemetry import Telemetry, start_telemetry
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -33,6 +39,8 @@ if TYPE_CHECKING:
     from omnissiah.cloud.router.aws import S3Client, SqsClient
     from omnissiah.cloud.router.handler import BatchResponse
     from omnissiah.cloud.router.wakes import DelayQueueClient
+
+SERVICE_NAME: Final = "omnissiah-router"
 
 
 def now() -> datetime:
@@ -83,6 +91,16 @@ def build(
 
 
 @cache
+def _telemetry() -> Telemetry:
+    """Start logging and tracing once per Lambda environment.
+
+    Returns:
+        The redactor and tracer provider.
+    """
+    return start_telemetry(SERVICE_NAME, os.environ)
+
+
+@cache
 def _handler() -> RouterHandler:
     """Build the handler once per Lambda environment.
 
@@ -104,4 +122,8 @@ def handler(event: Mapping[str, object], context: object) -> BatchResponse:
         The records SQS should deliver again.
     """
     del context
-    return _handler().handle(event)
+    telemetry = _telemetry()
+    try:
+        return _handler().handle(event)
+    finally:
+        telemetry.flush()

@@ -1,7 +1,8 @@
 """Due wakes: the delayed messages that end a held burst, and their SQS scheduler.
 
 SQS delays a message by at most 15 minutes, so a wake due later is sent with the
-longest delay and carries its due time; the router sends it again until it is due.
+longest delay and carries its due time; the router sends it again until it is due. Each
+message carries the trace context it was scheduled in, so the wake continues that trace.
 """
 
 from __future__ import annotations
@@ -12,11 +13,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
+from opentelemetry.trace import SpanKind
+
 from omnissiah.cloud.ingress.aws import StoreError
+from omnissiah.cloud.telemetry import trace_attributes
 from omnissiah.core.models import AgentId
+from omnissiah.observability import SpanName, traced
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from omnissiah.cloud.telemetry import MessageAttributeValue
 
 DUE_VERSION: Final = 1
 MAX_DELAY: Final = timedelta(minutes=15)
@@ -140,6 +147,7 @@ class DelayQueueClient(Protocol):
         QueueUrl: str,  # noqa: N803
         MessageBody: str,  # noqa: N803
         DelaySeconds: int,  # noqa: N803
+        MessageAttributes: Mapping[str, MessageAttributeValue],  # noqa: N803
     ) -> Mapping[str, object]:
         """Send a delayed message.
 
@@ -147,6 +155,7 @@ class DelayQueueClient(Protocol):
             QueueUrl: The queue.
             MessageBody: The body.
             DelaySeconds: How long SQS hides the message.
+            MessageAttributes: The message attributes, which carry the trace context.
 
         Returns:
             The response.
@@ -169,7 +178,7 @@ class SqsWakeScheduler:
     clock: Callable[[], datetime]
 
     async def schedule(self, org_id: str, agent_id: AgentId, at: datetime) -> None:
-        """Schedule a due wake.
+        """Schedule a due wake inside a PRODUCER span the message carries.
 
         Args:
             org_id: The org.
@@ -180,12 +189,14 @@ class SqsWakeScheduler:
             StoreError: If the send fails.
         """
         body = encode_due(DueWake(org_id=org_id, agent_id=agent_id, at=at))
-        try:
-            self.client.send_message(
-                QueueUrl=self.queue_url,
-                MessageBody=body,
-                DelaySeconds=delay_seconds(at, self.clock()),
-            )
-        except Exception as error:  # noqa: BLE001
-            msg = f"scheduling a wake failed with {type(error).__name__}"
-            raise StoreError(msg) from None
+        with traced(SpanName.ENQUEUE, kind=SpanKind.PRODUCER, sme_id=str(agent_id)):
+            try:
+                self.client.send_message(
+                    QueueUrl=self.queue_url,
+                    MessageBody=body,
+                    DelaySeconds=delay_seconds(at, self.clock()),
+                    MessageAttributes=trace_attributes(),
+                )
+            except Exception as error:  # noqa: BLE001
+                msg = f"scheduling a wake failed with {type(error).__name__}"
+                raise StoreError(msg) from None

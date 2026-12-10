@@ -15,6 +15,9 @@ A request runs through fixed steps and stops at the first that fails:
    released and the answer is 503, so the sender's retry is accepted.
 
 Success is 202, with nothing done but the enqueue.
+
+Each request runs in a SERVER span, `SpanName.WEBHOOK`, that every enqueue joins as a
+child, so the router's work on each change continues the request's trace.
 """
 
 from __future__ import annotations
@@ -29,18 +32,25 @@ from datetime import timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, cast
 
+from opentelemetry.trace import SpanKind
+
 from omnissiah.cloud.ingress.aws import StoreError
 from omnissiah.cloud.ingress.normalize import PayloadError, normalize
 from omnissiah.cloud.ingress.signatures import VERIFIERS, Provider, SignatureError
+from omnissiah.cloud.telemetry import change_fields
+from omnissiah.observability import SpanName, span_attributes, traced
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from datetime import datetime
 
+    from opentelemetry.trace import Span
+
     from omnissiah.cloud.ingress.changes import IngressChange
 
 logger = logging.getLogger(__name__)
 
+STATUS_ATTRIBUTE: Final = "http.response.status_code"
 MAX_BODY_BYTES: Final = 1024 * 1024
 MAX_AGE: Final = timedelta(hours=24)
 ORG_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -133,10 +143,25 @@ class IngressHandler:
     clock: Callable[[], datetime]
 
     def handle(self, event: Mapping[str, object]) -> Response:
-        """Answer one API Gateway request.
+        """Answer one API Gateway request inside a `SpanName.WEBHOOK` SERVER span.
 
         Args:
             event: The HTTP API payload 2.0 event.
+
+        Returns:
+            The response, whose status the span also records.
+        """
+        with traced(SpanName.WEBHOOK, kind=SpanKind.SERVER) as span:
+            response = self._handle(event, span)
+            span.set_attribute(STATUS_ATTRIBUTE, response["statusCode"])
+            return response
+
+    def _handle(self, event: Mapping[str, object], span: Span) -> Response:
+        """Route, size-check and accept one request.
+
+        Args:
+            event: The HTTP API payload 2.0 event.
+            span: The request's span.
 
         Returns:
             The response.
@@ -151,13 +176,18 @@ class IngressHandler:
         if len(body) > MAX_BODY_BYTES:
             return _answer(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body too large")
         try:
-            return self._accept(provider, org_id, _headers(event), body)
+            return self._accept(provider, org_id, _headers(event), body, span)
         except StoreError as error:
             logger.warning("webhook %s/%s not accepted: %s", provider.value, org_id, error)
             return _answer(HTTPStatus.SERVICE_UNAVAILABLE, "try again")
 
     def _accept(
-        self, provider: Provider, org_id: str, headers: Mapping[str, str], body: bytes
+        self,
+        provider: Provider,
+        org_id: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        span: Span,
     ) -> Response:
         """Verify, normalize, claim and enqueue a routed request.
 
@@ -166,6 +196,8 @@ class IngressHandler:
             org_id: The org from the path.
             headers: The request headers, names lowercased.
             body: The raw body.
+            span: The request's span, tagged with the change's fields when the delivery
+                holds exactly one.
 
         Returns:
             The response.
@@ -187,6 +219,8 @@ class IngressHandler:
         except PayloadError as error:
             logger.info("webhook %s/%s malformed: %s", provider.value, org_id, error)
             return _answer(HTTPStatus.BAD_REQUEST, "malformed payload")
+        if len(changes) == 1:
+            span.set_attributes(span_attributes(**change_fields(changes[0])))
         if delivery.signed_at is None and any(now - c.occurred_at > MAX_AGE for c in changes):
             return _answer(HTTPStatus.UNAUTHORIZED, "unauthorized")
         if not self.replay.claim(org_id, provider, delivery.signature, now):

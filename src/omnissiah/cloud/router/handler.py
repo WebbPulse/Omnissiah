@@ -12,22 +12,38 @@ The router's Lambda reads two queues:
 
 The handler reports partial batch failures. Once a record fails, every later record in
 the batch fails too, so a FIFO group is never processed out of order.
+
+Each record is processed in a CONSUMER span, `SpanName.DEQUEUE`, whose parent is the
+trace context the message carries, so routing continues the webhook's trace, and a due
+wake continues the trace that scheduled it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+
+from opentelemetry.trace import SpanKind
 
 from omnissiah.cloud.ingress.changes import decode_change
 from omnissiah.cloud.router.routing import route
 from omnissiah.cloud.router.wakes import decode_due
+from omnissiah.cloud.telemetry import change_fields, record_carrier
+from omnissiah.observability import (
+    SpanName,
+    extract_context,
+    log_context,
+    span_attributes,
+    traced,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from datetime import datetime
+
+    from opentelemetry.trace import Span
 
     from omnissiah.cloud.ingress.changes import IngressChange
     from omnissiah.cloud.router.routing import RoutingTable
@@ -109,11 +125,13 @@ class Record:
         message_id: The message ID.
         body: The body.
         source_arn: The ARN of the queue it came from.
+        trace_context: The W3C trace headers its message attributes carry.
     """
 
     message_id: str
     body: str
     source_arn: str
+    trace_context: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,15 +191,20 @@ class RouterHandler:
         return {"batchItemFailures": failures}
 
     async def process(self, record: Record) -> None:
-        """Process one record.
+        """Process one record inside a CONSUMER span that continues the sender's trace.
 
         Args:
             record: The record.
         """
-        if record.source_arn == self.wake_queue_arn:
-            await self._due(record)
-        else:
-            await self._change(record)
+        with traced(
+            SpanName.DEQUEUE,
+            kind=SpanKind.CONSUMER,
+            context=extract_context(record.trace_context),
+        ) as span:
+            if record.source_arn == self.wake_queue_arn:
+                await self._due(record, span)
+            else:
+                await self._change(record)
 
     async def _change(self, record: Record) -> None:
         """Route one ingress change and wake the agents it reaches.
@@ -193,40 +216,45 @@ class RouterHandler:
             MissingRoutingTableError: If the change's org has no routing table.
         """
         change = decode_change(record.body)
-        org_id = change.origin.org_id
-        table = self.tables.table(org_id)
-        if table is None:
-            msg = f"org {org_id} has no routing table"
-            raise MissingRoutingTableError(msg)
-        routed = route(change, table)
-        if routed.parked:
-            self.parked.send(change)
-            logger.info("change %s parked for a tracker read", record.message_id)
-            return
-        for agent_event in routed.events:
-            self.agents.send(org_id, agent_event)
-        for agent_event in routed.events:
-            result = await self.starter.wake(org_id, agent_event.agent_id)
-            logger.info(
-                "event %s for %s/%s: %s",
-                agent_event.event_id,
-                org_id,
-                agent_event.agent_id,
-                result.outcome.value,
-            )
+        with traced(SpanName.ROUTE, **change_fields(change)):
+            org_id = change.origin.org_id
+            table = self.tables.table(org_id)
+            if table is None:
+                msg = f"org {org_id} has no routing table"
+                raise MissingRoutingTableError(msg)
+            routed = route(change, table)
+            if routed.parked:
+                self.parked.send(change)
+                logger.info("change %s parked for a tracker read", record.message_id)
+                return
+            for agent_event in routed.events:
+                self.agents.send(org_id, agent_event)
+            for agent_event in routed.events:
+                with log_context(sme_id=agent_event.agent_id, event_id=agent_event.event_id):
+                    result = await self.starter.wake(org_id, agent_event.agent_id)
+                    logger.info(
+                        "event %s for %s/%s: %s",
+                        agent_event.event_id,
+                        org_id,
+                        agent_event.agent_id,
+                        result.outcome.value,
+                    )
 
-    async def _due(self, record: Record) -> None:
+    async def _due(self, record: Record, span: Span) -> None:
         """Deliver one due wake, or send it again if it is not yet due.
 
         Args:
             record: The record, whose body is an encoded `DueWake`.
+            span: The record's DEQUEUE span, tagged with the wake's agent.
         """
         due = decode_due(record.body)
-        if due.at > self.clock():
-            await self.scheduler.schedule(due.org_id, due.agent_id, due.at)
-            return
-        result = await self.starter.due(due.org_id, due.agent_id)
-        logger.info("due wake for %s/%s: %s", due.org_id, due.agent_id, result.outcome.value)
+        span.set_attributes(span_attributes(sme_id=due.agent_id))
+        with log_context(sme_id=due.agent_id):
+            if due.at > self.clock():
+                await self.scheduler.schedule(due.org_id, due.agent_id, due.at)
+                return
+            result = await self.starter.due(due.org_id, due.agent_id)
+            logger.info("due wake for %s/%s: %s", due.org_id, due.agent_id, result.outcome.value)
 
 
 def records(event: Mapping[str, object]) -> list[Record]:
@@ -236,8 +264,9 @@ def records(event: Mapping[str, object]) -> list[Record]:
         event: The event.
 
     Returns:
-        Each record with a message ID; records missing a field read as empty strings, so
-        they fail when processed and are reported by ID.
+        Each record with a message ID and the trace headers its message attributes
+        carry; records missing a field read as empty strings, so they fail when
+        processed and are reported by ID.
     """
     raw = event.get("Records")
     if not isinstance(raw, list):
@@ -257,6 +286,7 @@ def records(event: Mapping[str, object]) -> list[Record]:
                 message_id=message_id,
                 body=body if isinstance(body, str) else "",
                 source_arn=source if isinstance(source, str) else "",
+                trace_context=record_carrier(fields),
             )
         )
     return found
