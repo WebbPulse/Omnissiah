@@ -45,6 +45,8 @@ SANDBOX_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
 }
 TIMEOUT_SECONDS: Final = 30.0
 LINEAR_E2E_SCOPES: Final = (*APP_ACTOR_SCOPES, "initiative:write")
+LINEAR_E2E_APP_NAME: Final = "Omnissiah CI"
+LINEAR_E2E_APP_USER_ID: Final = "43bd05d1-5ae1-4bf4-b8b9-05a7ed866c0d"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +80,12 @@ class StanduplessTenant:
 
 @dataclass(frozen=True, slots=True)
 class LinearTenant:
-    """The Linear e2e workspace.
+    """The Linear e2e workspace, reached as the dedicated `LINEAR_E2E_APP_NAME` app.
+
+    The e2e suite mints with `LINEAR_E2E_SCOPES`, a different scope set from the
+    product's `APP_ACTOR_SCOPES`. Linear replaces an app's client-credentials tokens
+    whenever a mint asks for a different scope set, so sharing the product's app would
+    make the suite and every running Omnissiah revoke each other's tokens.
 
     Attributes:
         client_id: The e2e app's OAuth client id.
@@ -218,6 +225,28 @@ def standupless_tenant(environ: Mapping[str, str] = os.environ) -> StanduplessTe
         return None
     api_url, workspace_id, team_id, key = values
     return StanduplessTenant(api_url, workspace_id, team_id, Secret(key))
+
+
+def foreign_app_problem(viewer: Mapping[str, object]) -> str | None:
+    """Explain why a Linear viewer is not the dedicated e2e app actor, if it is not.
+
+    Args:
+        viewer: Linear's `viewer` object for an e2e token, with `id` and `app`.
+
+    Returns:
+        None for the e2e app actor, otherwise what is wrong.
+    """
+    if viewer.get("app") is not True:
+        return "the e2e Linear token does not act as an app"
+    user_id = viewer.get("id")
+    if user_id != LINEAR_E2E_APP_USER_ID:
+        return (
+            f"the e2e Linear credentials act as app user {user_id!r}, not the "
+            f"{LINEAR_E2E_APP_NAME} app ({LINEAR_E2E_APP_USER_ID}); an app shared with "
+            "another consumer has its tokens replaced whenever that consumer mints with a "
+            "different scope set"
+        )
+    return None
 
 
 def linear_tenant(environ: Mapping[str, str] = os.environ) -> LinearTenant | None:

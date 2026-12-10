@@ -9,6 +9,7 @@ import pytest
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.linear.parse import as_object
 from omnissiah.adapters.linear.queries import VIEWER
+from tests.e2e.live import foreign_app_problem
 
 if TYPE_CHECKING:
     from omnissiah.core.models import Secret
@@ -17,7 +18,7 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_a_minted_token_acts_as_the_app_actor(linear_app_token: Secret) -> None:
-    """A client-credentials token reaches Linear's API as the Omnissiah app user."""
+    """A client-credentials token reaches Linear's API as the dedicated e2e app user."""
     client = LinearClient(linear_app_token)
     try:
         data = await client.execute("Viewer", VIEWER)
@@ -25,4 +26,4 @@ async def test_a_minted_token_acts_as_the_app_actor(linear_app_token: Secret) ->
         await client.aclose()
 
     viewer = as_object(data.get("viewer"), "viewer")
-    assert viewer.get("app") is True
+    assert foreign_app_problem(viewer) is None
