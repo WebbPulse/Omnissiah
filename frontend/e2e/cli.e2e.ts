@@ -6,7 +6,7 @@ import { cli, expect, test } from './harness';
 
 test('shows a CLI edit after a reload', async ({ page }) => {
   await page.goto('/budgets');
-  await expect(page.getByRole('row', { name: /omnissiah/ })).toContainText('Off');
+  await expect(page.getByRole('row', { name: /omnissiah/ })).toContainText('$5.00');
 
   cli('scope', 'budget', 'omnissiah', '3');
   await page.reload();
@@ -17,7 +17,7 @@ test('shows a CLI edit after a reload', async ({ page }) => {
   await expect(page.getByLabel('Autonomy for site')).toHaveValue('shadow');
 
   cli('autonomy', 'site', 'manifest');
-  cli('scope', 'budget', 'omnissiah', 'off');
+  cli('scope', 'budget', 'omnissiah', '5');
   await page.reload();
   await expect(page.getByLabel('Autonomy for site')).toHaveValue('manifest');
 });

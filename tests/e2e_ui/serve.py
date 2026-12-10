@@ -71,6 +71,7 @@ CONFIG_FILE: Final = "config.toml"
 MANIFEST_FILE: Final = "manifest.yaml"
 DATA_DIR: Final = "data"
 GLOBAL_CAP_USD: Final = 20
+SCOPE_BUDGET_USD: Final = 5
 CONFIG: Final = f"""\
 manifest = "{MANIFEST_FILE}"
 data_dir = "{DATA_DIR}"
@@ -80,21 +81,22 @@ daily_budget_usd = {GLOBAL_CAP_USD}
 kind = "standupless"
 workspace_id = "ws-e2e"
 """
-MANIFEST: Final = """\
+MANIFEST: Final = f"""\
 version: 1
 scopes:
   - id: omnissiah
     description: The orchestrator itself.
-    tracker: {kind: project, id: OMNI}
+    tracker: {{kind: project, id: OMNI}}
     repos:
       - repo: WebbPulse/Omnissiah
         paths: ["**"]
     checks: [pytest]
     autonomy: propose
     model: claude-opus-5-5
+    daily_budget_usd: {SCOPE_BUDGET_USD}
   - id: site
     description: The company site.
-    tracker: {kind: project, id: WEB}
+    tracker: {{kind: project, id: WEB}}
     repos:
       - repo: WebbPulse/WebbPulse-Site
         paths: ["**"]
@@ -325,8 +327,10 @@ async def seed(fixture: Fixture) -> None:
     """Register both SMEs and leave one running a turn the fake runtime ran.
 
     The running SME holds a lease, has one turn settled at the scripted cost, and holds
-    a further amount for the turn still in flight, as `omnissiah up` leaves them. The
-    audit trail holds the tool calls `audit_events` describes.
+    a further amount for the turn still in flight, as `omnissiah up` leaves them. Both
+    are charged to the global ceiling and to the omnissiah scope's daily budget, which
+    the store only tracks for a scope that has one. The audit trail holds the tool calls
+    `audit_events` describes.
 
     Args:
         fixture: The install to seed.
@@ -339,7 +343,12 @@ async def seed(fixture: Fixture) -> None:
     store = SqliteRegistryStore(data_dir)
     queue = SqliteLockQueue(data_dir)
     audit = SqliteAuditSink(data_dir)
-    budget = SqliteBudget(data_dir, GLOBAL_CAP_USD * 1_000_000, clock=lambda: datetime.now(UTC))
+    budget = SqliteBudget(
+        data_dir,
+        GLOBAL_CAP_USD * 1_000_000,
+        clock=lambda: datetime.now(UTC),
+        scope_caps={"omnissiah": SCOPE_BUDGET_USD * 1_000_000},
+    )
     try:
         await store.apply(
             [
