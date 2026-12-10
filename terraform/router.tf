@@ -180,7 +180,7 @@ data "aws_iam_policy_document" "router" {
       "sqs:GetQueueAttributes",
       "sqs:ReceiveMessage",
     ]
-    resources = [aws_sqs_queue.ingress.arn, aws_sqs_queue.wakes.arn]
+    resources = [aws_sqs_queue.ingress.arn, aws_sqs_queue.wakes.arn, aws_sqs_queue.parked.arn]
   }
 
   statement {
@@ -261,6 +261,7 @@ resource "aws_lambda_function" "router" {
       AGENT_QUEUE_PREFIX    = local.agent_queue_prefix
       AGENT_DEAD_LETTER_ARN = aws_sqs_queue.agent_dead_letter.arn
       PARKED_QUEUE_URL      = aws_sqs_queue.parked.url
+      PARKED_QUEUE_ARN      = aws_sqs_queue.parked.arn
       WAKE_QUEUE_URL        = aws_sqs_queue.wakes.url
       WAKE_QUEUE_ARN        = aws_sqs_queue.wakes.arn
       TURN_CLUSTER          = aws_ecs_cluster.turns.arn
@@ -272,6 +273,9 @@ resource "aws_lambda_function" "router" {
 
       GITHUB_APP_ID                 = var.github_app_id
       GITHUB_APP_PRIVATE_KEY_SECRET = aws_secretsmanager_secret.github_app_private_key.name
+
+      STANDUPLESS_SECRET = aws_secretsmanager_secret.tracker_credentials["standupless"].name
+      LINEAR_SECRET      = aws_secretsmanager_secret.tracker_credentials["linear"].name
     }
   }
 
@@ -301,6 +305,18 @@ resource "aws_lambda_event_source_mapping" "router_ingress" {
 
 resource "aws_lambda_event_source_mapping" "router_wakes" {
   event_source_arn        = aws_sqs_queue.wakes.arn
+  function_name           = aws_lambda_function.router.arn
+  batch_size              = 10
+  function_response_types = ["ReportBatchItemFailures"]
+  enabled                 = false
+
+  lifecycle {
+    ignore_changes = [enabled]
+  }
+}
+
+resource "aws_lambda_event_source_mapping" "router_parked" {
+  event_source_arn        = aws_sqs_queue.parked.arn
   function_name           = aws_lambda_function.router.arn
   batch_size              = 10
   function_response_types = ["ReportBatchItemFailures"]

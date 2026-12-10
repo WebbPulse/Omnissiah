@@ -311,8 +311,8 @@ jobs:
           done
           count="$(aws lambda list-event-source-mappings --function-name "${ROUTER_FUNCTION}" \
             --query "length(EventSourceMappings[?State!='Disabled' && State!='Disabling'])" --output text)"
-          if [ "${count}" != "2" ]; then
-            echo "::error::Expected the ingress and wake mappings enabled on ${ROUTER_FUNCTION}, found ${count}"
+          if [ "${count}" != "3" ]; then
+            echo "::error::Expected the ingress, wake and parked mappings enabled on ${ROUTER_FUNCTION}, found ${count}"
             exit 1
           fi
-          echo "Router reads the ingress and wake queues"
+          echo "Router reads the ingress, wake and parked queues"

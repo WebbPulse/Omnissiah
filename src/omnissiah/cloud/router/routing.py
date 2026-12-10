@@ -17,10 +17,16 @@ turn an unrouted `IngressChange` into per-agent `Event`s without reading upstrea
         "github": ["<app slug>"],
         "linear": ["<app user name>"],
         "standupless": ["<app handle>"]
+      },
+      "scope": {
+        "team_keys": ["<team key>"],
+        "project_ids": ["<project ID>"],
+        "labels": ["<label name>"]
       }
     }
   ],
-  "repo_owners": {"owner/name": ["<agent ID>"]}
+  "repo_owners": {"owner/name": ["<agent ID>"]},
+  "standupless_workspace_id": "<workspace ID>"
 }
 ```
 
@@ -33,6 +39,13 @@ agent with no globs for one of its repos owns all of it, as if it held `**` ther
 
 `repo_owners` is optional, and names the agents a pull request falls back to when it
 touches no path any agent's globs own.
+
+`scope` is optional, and is the agent's tracker scope, as `omnissiah.core.models.Scope`:
+each of its lists is optional, and at least one must name something. An agent without
+one is reached by no issue change.
+
+`standupless_workspace_id` is optional, and names the Standupless workspace the org's
+issues are read from. Without it, Standupless issue changes stay parked.
 
 `route` decides from the change and the table alone:
 
@@ -53,8 +66,10 @@ touches no path any agent's globs own.
   request change with the comment's body, so its mentions are read the same way while
   its other agents are still found by the files it touches.
 - An issue change, or a comment on a tracker issue, needs the issue's team, project and
-  labels to test against each agent's scope. Those come from a tracker read, so the
-  change is parked until the router has tracker credentials.
+  labels to test against each agent's scope. Those come from a tracker read, which the
+  caller passes as `issue`. With it, the change goes to the agents whose scope holds
+  the open issue; an issue change is keyed per agent, as the pollers key an issue
+  entering a scope. Without it, the change is parked.
 """
 
 from __future__ import annotations
@@ -62,24 +77,29 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC
 from typing import TYPE_CHECKING, Final, cast
 
 from omnissiah.cloud.ingress.changes import ChangeKind
 from omnissiah.cloud.ingress.signatures import Provider
+from omnissiah.core.events import event_key
 from omnissiah.core.manifest import matches, normalize_path, specificity
-from omnissiah.core.models import AgentId, Event, IssueKey, WakeReason
+from omnissiah.core.models import AgentId, Event, IssueKey, Scope, StatusCategory, WakeReason
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from omnissiah.cloud.ingress.changes import IngressChange
+    from omnissiah.core.models import Issue
 
 ROUTING_VERSION: Final = 1
 
 _TABLE_FIELDS: Final = frozenset({"version", "own_actor_ids", "agents"})
 _AGENT_FIELDS: Final = frozenset({"agent_id", "app_user_ids", "repos"})
-_OPTIONAL_TABLE_FIELDS: Final = frozenset({"repo_owners"})
-_OPTIONAL_AGENT_FIELDS: Final = frozenset({"handles", "paths"})
+_OPTIONAL_TABLE_FIELDS: Final = frozenset({"repo_owners", "standupless_workspace_id"})
+_OPTIONAL_AGENT_FIELDS: Final = frozenset({"handles", "paths", "scope"})
+_SCOPE_FIELDS: Final = frozenset({"team_keys", "project_ids", "labels"})
+_CLOSED: Final = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
 _WHOLE_REPO: Final = "**"
 _MENTIONABLE: Final = frozenset({ChangeKind.COMMENT, ChangeKind.PULL_REQUEST})
 _BOT_SUFFIX: Final = "[bot]"
@@ -103,6 +123,7 @@ class AgentRoute:
         handles: The handles a comment mentions the agent by, as provider and handle.
         paths: The agent's manifest path globs, as repository and glob. A repository in
             `repos` with no glob here is owned whole.
+        scope: The agent's tracker scope, or None when no issue change reaches it.
     """
 
     agent_id: AgentId
@@ -110,6 +131,7 @@ class AgentRoute:
     repos: frozenset[str] = frozenset()
     handles: frozenset[tuple[Provider, str]] = frozenset()
     paths: frozenset[tuple[str, str]] = frozenset()
+    scope: Scope | None = None
 
     def globs(self, repo: str) -> tuple[str, ...]:
         """List the agent's path globs on one repository.
@@ -137,11 +159,29 @@ class RoutingTable:
         own_actor_ids: The actor IDs Omnissiah acts as, whose comments wake no one.
         repo_owners: The agents a pull request falls back to when no agent owns a file it
             changes, as repository and agent.
+        standupless_workspace_id: The Standupless workspace the org's issues are read
+            from, or None when the org has none.
     """
 
     agents: tuple[AgentRoute, ...] = ()
     own_actor_ids: frozenset[str] = frozenset()
     repo_owners: frozenset[tuple[str, AgentId]] = frozenset()
+    standupless_workspace_id: str | None = None
+
+    def by_scope(self, issue: Issue) -> frozenset[AgentId]:
+        """Find the agents whose tracker scope holds an issue while it is open.
+
+        Args:
+            issue: The issue, as the tracker reads it.
+
+        Returns:
+            The agents, none for a completed or cancelled issue.
+        """
+        if issue.status.category in _CLOSED:
+            return frozenset()
+        return frozenset(
+            a.agent_id for a in self.agents if a.scope is not None and a.scope.contains(issue)
+        )
 
     def by_app_users(self, app_user_ids: Iterable[str]) -> frozenset[AgentId]:
         """Find the agents that own any of some app users.
@@ -249,8 +289,27 @@ class Routed:
     parked: bool = False
 
 
+def needs_tracker(change: IngressChange) -> bool:
+    """Report whether routing a change needs its issue read from the tracker.
+
+    Args:
+        change: The change.
+
+    Returns:
+        True for an issue change, and for a comment on a tracker issue, which is in no
+        agent session and on no repository.
+    """
+    if change.kind is ChangeKind.ISSUE:
+        return True
+    return change.kind is ChangeKind.COMMENT and not change.session_apps and change.repo is None
+
+
 def route(
-    change: IngressChange, table: RoutingTable, *, files: Sequence[str] | None = None
+    change: IngressChange,
+    table: RoutingTable,
+    *,
+    files: Sequence[str] | None = None,
+    issue: Issue | None = None,
 ) -> Routed:
     """Route one change through its org's routing table.
 
@@ -258,6 +317,8 @@ def route(
         change: The change.
         table: The org's routing table.
         files: The files a pull request change touches, or None when they are unknown.
+        issue: The issue an issue change or tracker comment is on, as the tracker reads
+            it, or None when it has not been read.
 
     Returns:
         The events to enqueue, and whether the change is parked. A change that wakes no
@@ -265,24 +326,43 @@ def route(
     """
     if change.actor is not None and change.actor.actor_id in table.own_actor_ids:
         return Routed()
-    targets = _targets(change, table, files)
-    parked = targets is None
-    if change.event_id is None:
-        return Routed(parked=parked)
-    event_id = change.event_id
-    mentioned = _mentioned(change, table)
-    woken = (targets or frozenset[AgentId]()) | mentioned
-    return Routed(
-        events=tuple(
-            _event(change, event_id, agent, WakeReason.MENTION if agent in mentioned else None)
-            for agent in sorted(woken)
-        ),
-        parked=parked,
-    )
+    targets = _targets(change, table, files, issue)
+    reached = mentioned(change, table)
+    events: list[Event] = []
+    for agent in sorted((targets or frozenset[AgentId]()) | reached):
+        event_id = _event_id(change, agent, issue)
+        if event_id is not None:
+            reason = WakeReason.MENTION if agent in reached else None
+            events.append(_event(change, event_id, agent, reason, issue))
+    return Routed(events=tuple(events), parked=targets is None)
+
+
+def _event_id(change: IngressChange, agent_id: AgentId, issue: Issue | None) -> str | None:
+    """Find the idempotency key of one agent's event.
+
+    Args:
+        change: The change.
+        agent_id: The agent.
+        issue: The issue the change is on, as the tracker reads it, if it was read.
+
+    Returns:
+        The change's own key; for an issue change, the key of the issue entering the
+        agent's scope at the change's time, as the pollers derive it; or None for an
+        issue change whose issue was not read.
+    """
+    if change.event_id is not None:
+        return change.event_id
+    if change.kind is not ChangeKind.ISSUE or issue is None:
+        return None
+    at = change.occurred_at.astimezone(UTC).isoformat()
+    return event_key(change.reason, change.source, issue.key, agent_id, at)
 
 
 def _targets(
-    change: IngressChange, table: RoutingTable, files: Sequence[str] | None
+    change: IngressChange,
+    table: RoutingTable,
+    files: Sequence[str] | None,
+    issue: Issue | None,
 ) -> frozenset[AgentId] | None:
     """Find the agents a change goes to.
 
@@ -290,10 +370,13 @@ def _targets(
         change: The change.
         table: The org's routing table.
         files: The files a pull request change touches, or None when they are unknown.
+        issue: The issue the change is on, as the tracker reads it, if it was read.
 
     Returns:
-        The agents, or None when finding them needs a tracker read.
+        The agents, or None when finding them needs a tracker read that was not made.
     """
+    if needs_tracker(change):
+        return None if issue is None else table.by_scope(issue)
     match change.kind:
         case ChangeKind.SESSION | ChangeKind.PROMPT:
             apps = () if change.app_user_id is None else (change.app_user_id,)
@@ -303,9 +386,7 @@ def _targets(
         case ChangeKind.COMMENT:
             if change.session_apps:
                 return table.by_app_users(change.session_apps)
-            if change.repo is not None:
-                return table.by_repo(change.repo)
-            return None
+            return table.by_repo(change.repo or "")
         case ChangeKind.ISSUE:
             return None
 
@@ -332,7 +413,7 @@ def _pull_request_targets(
     return owners or table.owners_of_repo(repo) or on_repo
 
 
-def _mentioned(change: IngressChange, table: RoutingTable) -> frozenset[AgentId]:
+def mentioned(change: IngressChange, table: RoutingTable) -> frozenset[AgentId]:
     """Find the agents a comment mentions.
 
     A tracker comment arrives as a comment change, and a GitHub pull request comment as
@@ -384,27 +465,33 @@ def _fold(handle: str) -> str:
 
 
 def _event(
-    change: IngressChange, event_id: str, agent_id: AgentId, reason: WakeReason | None
+    change: IngressChange,
+    event_id: str,
+    agent_id: AgentId,
+    reason: WakeReason | None,
+    issue: Issue | None,
 ) -> Event:
     """Build one agent's event from a change.
 
     Args:
         change: The change.
-        event_id: The change's idempotency key, which a mention keeps.
+        event_id: The event's idempotency key; a mention keeps the change's.
         agent_id: The agent.
         reason: The agent's wake reason, or None for the change's own.
+        issue: The issue the change is on, as the tracker reads it, if it was read.
 
     Returns:
-        The event.
+        The event, naming the issue by the tracker's key when it was read.
     """
+    key = change.issue if issue is None else issue.key
     return Event(
         event_id=event_id,
         agent_id=agent_id,
         reason=change.reason if reason is None else reason,
         occurred_at=change.occurred_at,
-        subject=change.subject,
+        subject=change.subject or ("" if issue is None else issue.title),
         actor=change.actor,
-        issue=None if change.issue is None else IssueKey(change.issue),
+        issue=None if key is None else IssueKey(key),
         pull_request=change.pull_request,
         agent_session_id=change.agent_session_id,
         source=change.source,
@@ -431,10 +518,16 @@ def encode_table(table: RoutingTable) -> str:
                     "repos": sorted(agent.repos),
                     "handles": _encode_handles(agent.handles),
                     "paths": _encode_pairs(agent.paths),
+                    **_encode_scope(agent.scope),
                 }
                 for agent in table.agents
             ],
             "repo_owners": _encode_pairs(table.repo_owners),
+            **(
+                {}
+                if table.standupless_workspace_id is None
+                else {"standupless_workspace_id": table.standupless_workspace_id}
+            ),
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -481,10 +574,15 @@ def decode_table(data: str | bytes) -> RoutingTable:
     if not {agent for _, agent in repo_owners} <= set(ids):
         msg = "routing table repo_owners names an agent the table does not"
         raise RoutingError(msg)
+    workspace = body.get("standupless_workspace_id")
+    if workspace is not None and (not isinstance(workspace, str) or not workspace):
+        msg = "routing table standupless_workspace_id is not a non-empty string"
+        raise RoutingError(msg)
     return RoutingTable(
         agents=agents,
         own_actor_ids=_strings(body, "own_actor_ids", "table"),
         repo_owners=repo_owners,
+        standupless_workspace_id=workspace,
     )
 
 
@@ -518,7 +616,54 @@ def _agent(value: object) -> AgentRoute:
         repos=repos,
         handles=_handles(body.get("handles", {})),
         paths=paths,
+        scope=None if "scope" not in body else _scope(body["scope"]),
     )
+
+
+def _scope(value: object) -> Scope:
+    """Read an agent's tracker scope.
+
+    Args:
+        value: The decoded `scope` object.
+
+    Returns:
+        The scope.
+
+    Raises:
+        RoutingError: If the value is not an object of the scope's optional lists of
+            non-empty strings, or names nothing.
+    """
+    body = _object(value, "agent.scope")
+    _fields(body, frozenset(), "agent.scope", optional=_SCOPE_FIELDS)
+    lists = {name: _strings(body, name, "agent.scope") for name in body}
+    try:
+        return Scope(
+            team_keys=lists.get("team_keys", frozenset()),
+            project_ids=lists.get("project_ids", frozenset()),
+            labels=lists.get("labels", frozenset()),
+        )
+    except ValueError:
+        msg = "agent.scope names no team, project or label"
+        raise RoutingError(msg) from None
+
+
+def _encode_scope(scope: Scope | None) -> dict[str, dict[str, list[str]]]:
+    """Encode an agent's tracker scope, leaving out its empty lists.
+
+    Args:
+        scope: The scope, or None.
+
+    Returns:
+        The `scope` field, or nothing when the agent has no scope.
+    """
+    if scope is None:
+        return {}
+    lists = {
+        "team_keys": scope.team_keys,
+        "project_ids": scope.project_ids,
+        "labels": scope.labels,
+    }
+    return {"scope": {name: sorted(items) for name, items in lists.items() if items}}
 
 
 def _encode_handles(handles: frozenset[tuple[Provider, str]]) -> dict[str, list[str]]:
