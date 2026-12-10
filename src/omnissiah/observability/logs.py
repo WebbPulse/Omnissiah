@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 LOG_CONTEXT_KEYS: Final = ("sme_id", "event_id", "turn_id", "trace_id", "ticket_key", "pr")
 
+_QUIET_LOGGERS: Final = ("httpx", "httpcore")
+
 
 class LogContext(TypedDict, total=False):
     """The correlation fields every log line carries when they are known.
@@ -152,6 +154,8 @@ def configure_logging(
 
     The root logger gets one JSON handler. Calling this again replaces the handler it
     installed before rather than adding a second one, and leaves other handlers alone.
+    The `httpx` and `httpcore` loggers are held at WARNING whatever `level` is, because
+    they log every request line, URL and query string included, at INFO and DEBUG.
 
     Args:
         level: The root logger's level, as a number or a name such as `"DEBUG"`.
@@ -169,4 +173,6 @@ def configure_logging(
     handler.setFormatter(JsonFormatter(redactor))
     root.addHandler(handler)
     root.setLevel(level)
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
     return handler
