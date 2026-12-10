@@ -31,6 +31,8 @@ REQUIRED_FLAG: Final = "OMNISSIAH_E2E_REQUIRED"
 LINEAR_CLIENT_ID: Final = "LINEAR_E2E_CLIENT_ID"
 LINEAR_CLIENT_SECRET: Final = "LINEAR_E2E_CLIENT_SECRET"  # noqa: S105
 LINEAR_TEAM_ID: Final = "LINEAR_E2E_TEAM_ID"
+LINEAR_DELEGATOR_CLIENT_ID: Final = "LINEAR_E2E_DELEGATOR_CLIENT_ID"
+LINEAR_DELEGATOR_CLIENT_SECRET: Final = "LINEAR_E2E_DELEGATOR_CLIENT_SECRET"  # noqa: S105
 STANDUPLESS_API_KEY: Final = "STANDUPLESS_E2E_API_KEY"
 STANDUPLESS_API_URL: Final = "STANDUPLESS_E2E_API_URL"
 STANDUPLESS_WORKSPACE_ID: Final = "STANDUPLESS_E2E_WORKSPACE_ID"
@@ -47,6 +49,13 @@ TIMEOUT_SECONDS: Final = 30.0
 LINEAR_E2E_SCOPES: Final = (*APP_ACTOR_SCOPES, "initiative:write")
 LINEAR_E2E_APP_NAME: Final = "Omnissiah CI"
 LINEAR_E2E_APP_USER_ID: Final = "43bd05d1-5ae1-4bf4-b8b9-05a7ed866c0d"
+LINEAR_E2E_DELEGATOR_SCOPES: Final = ("read", "write")
+LINEAR_E2E_DELEGATOR_APP_NAME: Final = "Omnissiah CI Delegator"
+LINEAR_DELEGATOR_MISSING: Final = (
+    f"{LINEAR_DELEGATOR_CLIENT_ID} and {LINEAR_DELEGATOR_CLIENT_SECRET} are not set; the "
+    f"Linear e2e delegates its ticket from the {LINEAR_E2E_DELEGATOR_APP_NAME} app, never "
+    f"from the {LINEAR_E2E_APP_NAME} app to itself"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +120,45 @@ class LinearTenant:
 
     async def client(self) -> LinearClient:
         """Mint an app-actor token and open a client with it.
+
+        Returns:
+            The client, which the caller closes.
+        """
+        return LinearClient(await self.token())
+
+
+@dataclass(frozen=True, slots=True)
+class LinearDelegator:
+    """The `LINEAR_E2E_DELEGATOR_APP_NAME` app, which delegates e2e tickets to the agent.
+
+    Linear wakes the agent on a delegation only when someone other than the agent's own
+    app makes it, so the e2e delegates from this second app. It mints with its own fixed
+    `LINEAR_E2E_DELEGATOR_SCOPES`, which no other consumer of the app asks for, because
+    Linear replaces an app's tokens whenever a mint asks for a different scope set.
+
+    Attributes:
+        client_id: The delegator app's OAuth client id.
+        client_secret: The delegator app's OAuth client secret.
+    """
+
+    client_id: str
+    client_secret: Secret
+
+    async def token(self, http: httpx.AsyncClient | None = None) -> Secret:
+        """Mint an app-actor token with the delegator's scopes.
+
+        Args:
+            http: The HTTP client to send the request with, or None for a new one.
+
+        Returns:
+            The access token.
+        """
+        return await mint_app_token(
+            self.client_id, self.client_secret, scopes=LINEAR_E2E_DELEGATOR_SCOPES, http=http
+        )
+
+    async def client(self) -> LinearClient:
+        """Mint a delegator token and open a client with it.
 
         Returns:
             The client, which the caller closes.
@@ -263,6 +311,26 @@ def linear_tenant(environ: Mapping[str, str] = os.environ) -> LinearTenant | Non
         return None
     client_id, secret = values
     return LinearTenant(client_id, Secret(secret), environ.get(LINEAR_TEAM_ID, ""))
+
+
+def linear_delegator(environ: Mapping[str, str] = os.environ) -> LinearDelegator:
+    """Read the delegator app's credentials, which the Linear scenario cannot run without.
+
+    Args:
+        environ: The environment.
+
+    Returns:
+        The delegator.
+
+    Raises:
+        AssertionError: If either credential is unset, naming both; the scenario never
+            falls back to the agent's app delegating to itself.
+    """
+    values = _all(environ, LINEAR_DELEGATOR_CLIENT_ID, LINEAR_DELEGATOR_CLIENT_SECRET)
+    if values is None:
+        raise AssertionError(LINEAR_DELEGATOR_MISSING)
+    client_id, secret = values
+    return LinearDelegator(client_id, Secret(secret))
 
 
 def github_tenant(environ: Mapping[str, str] = os.environ) -> GitHubTenant | None:
