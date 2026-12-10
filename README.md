@@ -130,6 +130,22 @@ The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every too
 
 The same steps run a Linear team: point a config's `[tracker]` at Linear and name Linear project IDs in its manifest.
 
+### Prototype: one SME on the sandbox repository
+
+`dogfood/prototype/` holds two narrow configs for a first live run. Each runs one scope with one SME at `propose` against `WebbPulse/omnissiah-e2e-sandbox`, as the Omnissiah Agent GitHub App. Each keeps its state in its own `omnissiah-prototype` data and clone directories, apart from the OMNI dogfood.
+
+| Config | Tracker | Picks up tickets in | Keychain accounts (service `omnissiah`) |
+|---|---|---|---|
+| `standupless.toml` | Standupless, as an agent API key | the OMNI project "Prototype sandbox" | `claude-oauth-token`, `standupless-api-token` |
+| `linear.toml` | Linear, `linear_auth = "app"` | a project in the Linear `E2E` team | `claude-oauth-token`, `linear-client-id`, `linear-client-secret` |
+
+1. Store each account the config needs, and save the App's private key to `~/.config/omnissiah/github-app.pem`, as for the OMNI dogfood.
+2. `omnissiah config check -c dogfood/prototype/standupless.toml` (or `linear.toml`) confirms the config and credentials.
+3. `omnissiah plan -c dogfood/prototype/standupless.toml` should show the one scope attached to one SME.
+4. `omnissiah up -c dogfood/prototype/standupless.toml` starts it. File a ticket in the scope's project, and the SME answers in comments and opens a draft pull request in the sandbox.
+
+To run the Standupless prototype against Standupless staging, set `OMNISSIAH_TRACKER_API_URL`, `OMNISSIAH_TRACKER_WORKSPACE_ID` and `OMNISSIAH_MANIFEST` to a staging workspace and a manifest naming one of its projects, and store that workspace's agent key as `standupless-api-token`.
+
 ## Branches
 
 `main` is production and `staging` is pre-production. Feature branches open PRs into `staging`, and a release is a merge-commit PR from `staging` into `main`.

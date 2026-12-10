@@ -1,0 +1,17 @@
+manifest = "manifest-linear.yaml"
+data_dir = "~/.local/share/omnissiah-prototype/linear"
+
+[tracker]
+kind = "linear"
+linear_auth = "app"
+
+[auth]
+mode = "oauth_token"
+keychain_service = "omnissiah"
+keychain_account = "claude-oauth-token"
+
+[github]
+app_id = "6113810"
+app_slug = "omnissiah-agent"
+private_key_file = "~/.config/omnissiah/github-app.pem"
+workspace_dir = "~/.cache/omnissiah-prototype/linear"
