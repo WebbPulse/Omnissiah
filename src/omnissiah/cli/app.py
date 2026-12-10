@@ -34,7 +34,11 @@ from omnissiah.local.config import (
     load_config,
     resolve_credentials,
 )
-from omnissiah.local.config_service import LocalConfigService, ScopeView
+from omnissiah.local.config_service import (
+    BudgetsView,
+    LocalConfigService,
+    ScopeView,
+)
 from omnissiah.local.plan import UpPlan, run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
@@ -84,6 +88,15 @@ SCOPE_ENABLE_HELP = (
     "Opt a manifest scope in: write `enabled: true` so `up` gives it an SME. A running `up` "
     "applies it when it reloads the manifest."
 )
+SCOPE_BUDGET_HELP = (
+    "Set a manifest scope's daily budget in US dollars, or `off` to remove it. Its SME pauses "
+    "when the scope reaches it and resumes at midnight UTC. Only that line of the manifest "
+    "changes, and the next `omnissiah up` enforces it."
+)
+BUDGETS_HELP = (
+    "Show the global daily ceiling, each scope's daily budget and today's spend against each."
+)
+BUDGET_OFF = "off"
 SCOPE_DISABLE_HELP = (
     "Opt a manifest scope out without deleting it: write `enabled: false` so `up` gives it "
     "no SME. A running `up` applies it when it reloads the manifest."
@@ -556,6 +569,95 @@ def scope_disable(scope: ScopeArgument, config: ConfigOption = None) -> None:
         config: The config file, if not the default.
     """
     _set_scope_enabled(scope, config, enabled=False)
+
+
+@scope_app.command("budget", help=SCOPE_BUDGET_HELP)
+def scope_budget(
+    scope: ScopeArgument,
+    usd: Annotated[str, typer.Argument(help="The daily budget in US dollars, or `off`.")],
+    config: ConfigOption = None,
+) -> None:
+    """Set or remove a manifest scope's daily budget.
+
+    Args:
+        scope: The manifest scope id.
+        usd: The daily budget in US dollars, or `off`.
+        config: The config file, if not the default.
+
+    Raises:
+        typer.Exit: With exit code 1 if the value, the config or the manifest is invalid,
+            the manifest has no such scope, or the manifest cannot be edited safely.
+    """
+    value: float | None = None
+    if usd != BUDGET_OFF:
+        try:
+            value = float(usd)
+        except ValueError:
+            _fail(f"daily_budget_usd: must be a positive number of US dollars or {BUDGET_OFF}")
+    try:
+        result = _service(config).set_scope_budget(scope, value)
+    except ConfigError as error:
+        for problem in error.problems:
+            typer.echo(f"error: {problem}", err=True)
+        raise typer.Exit(code=1) from None
+    except (ManifestError, control.UnknownScopeError) as error:
+        _fail(str(error))
+        return
+    budget = "no daily budget" if value is None else f"a daily budget of ${value:,.2f}"
+    if not result.changed:
+        typer.echo(f"Nothing to change: {scope} already has {budget}.")
+        return
+    typer.echo(f"{scope} now has {budget}. The next `omnissiah up` enforces it.")
+
+
+def budget_lines(view: BudgetsView) -> list[str]:
+    """Render the daily budgets for the terminal.
+
+    Args:
+        view: The budgets and today's use of them.
+
+    Returns:
+        One line for the ceiling, one per scope, then one per warning.
+    """
+    resets = view.resets_at.strftime("%Y-%m-%d %H:%M UTC")
+    ceiling = view.ceiling.daily_budget_usd
+    usage = _usage_text(view.committed_usd, ceiling, at_cap=view.at_cap)
+    lines = [f"global: {usage} on {view.day.isoformat()}, resets {resets}"]
+    lines.extend(
+        f"  {scope.scope_id}: "
+        f"{_usage_text(scope.committed_usd, scope.daily_budget_usd, at_cap=scope.at_cap)}"
+        f"{'' if scope.enabled else ' (opted out)'}"
+        for scope in view.scopes
+    )
+    lines.extend(f"warning: {warning}" for warning in view.warnings)
+    return lines
+
+
+def _usage_text(committed_usd: float, budget_usd: float | None, *, at_cap: bool) -> str:
+    """Describe what is committed against one budget.
+
+    Args:
+        committed_usd: What is settled or held today, in US dollars.
+        budget_usd: The budget, or None for none.
+        at_cap: Whether the budget is used up.
+
+    Returns:
+        Such as `$1.20 of $10.00`, `$1.20 of $10.00, at cap` or `$1.20, no budget`.
+    """
+    if budget_usd is None:
+        return f"${committed_usd:,.2f}, no budget"
+    return f"${committed_usd:,.2f} of ${budget_usd:,.2f}{', at cap' if at_cap else ''}"
+
+
+@app.command(help=BUDGETS_HELP)
+def budgets(config: ConfigOption = None) -> None:
+    """Print every daily budget and today's spend against it.
+
+    Args:
+        config: The config file, if not the default.
+    """
+    for line in budget_lines(_call(_service(config).budgets())):
+        typer.echo(line)
 
 
 @kill_switch_app.command("on", help=KILL_ON_HELP)

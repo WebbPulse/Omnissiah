@@ -24,13 +24,13 @@ from omnissiah.core.models import Reservation
 from omnissiah.core.traffic import TrafficState
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from types_boto3_dynamodb.type_defs import AttributeValueTypeDef
 
     from omnissiah.cloud.lock_queue import LockTableClient
     from omnissiah.cloud.router.turns import TurnStarter, WakeResult
-    from omnissiah.core.models import AgentId
+    from omnissiah.core.models import AgentId, BudgetRefusal
 
 TRAFFIC_PREFIX: Final = "traffic#"
 TRAFFIC_RETENTION: Final = timedelta(days=1)
@@ -243,16 +243,20 @@ class UnmeteredBudget:
     spend is bounded by each turn's own limits and by which orgs may run turns at all.
     """
 
-    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
+    async def reserve(
+        self, agent_id: AgentId, micro_usd: int, scope_ids: Sequence[str] = ()
+    ) -> Reservation | BudgetRefusal:
         """Hold an amount, which always succeeds.
 
         Args:
             agent_id: The agent.
             micro_usd: The amount.
+            scope_ids: The agent's scopes, unused since nothing is metered.
 
         Returns:
             The reservation.
         """
+        del scope_ids
         return Reservation(str(uuid.uuid4()), agent_id, micro_usd)
 
     async def settle(self, reservation: Reservation, spent_micro_usd: int) -> None:

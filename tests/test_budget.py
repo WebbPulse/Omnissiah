@@ -6,9 +6,13 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from omnissiah.core import BudgetRefusal
 from omnissiah.core.budget import (
     BUDGET_ALARM_PERCENTS,
     budget_day,
+    budget_pause_comment,
+    micro_to_usd,
+    micro_to_usd_text,
     next_budget_reset,
     reached_alarm_percents,
     usd_to_micro,
@@ -71,3 +75,29 @@ def test_alarm_thresholds_reject_a_non_positive_cap_or_negative_spend() -> None:
         reached_alarm_percents(0, 0)
     with pytest.raises(ValueError, match="spend"):
         reached_alarm_percents(-1, 10)
+
+
+def test_micro_usd_converts_back_to_dollars() -> None:
+    """Millionths of a dollar read back as dollars, and as text to the cent."""
+    assert micro_to_usd(12_500_000) == 12.5
+    assert micro_to_usd_text(12_500_000) == "$12.50"
+    assert micro_to_usd_text(1_234_567_890) == "$1,234.57"
+
+
+def test_the_pause_comment_names_the_scope_cap_and_its_reset() -> None:
+    """A scope refusal names the scope and the UTC reset time."""
+    refusal = BudgetRefusal(scope_id="web", resets_at=datetime(2026, 3, 2, tzinfo=UTC))
+    assert budget_pause_comment(refusal) == (
+        "Pausing work here: the daily budget of scope `web` has been reached. It resets at "
+        "2026-03-02 00:00 UTC, and I will pick this up again then, or sooner if the budget "
+        "is raised."
+    )
+
+
+def test_the_pause_comment_names_the_global_ceiling_in_utc() -> None:
+    """A global refusal names the ceiling, with a reset given in another zone shown in UTC."""
+    pacific = timezone(timedelta(hours=-8))
+    refusal = BudgetRefusal(scope_id=None, resets_at=datetime(2026, 3, 1, 16, tzinfo=pacific))
+    comment = budget_pause_comment(refusal)
+    assert "the global daily budget ceiling has been reached" in comment
+    assert "2026-03-02 00:00 UTC" in comment

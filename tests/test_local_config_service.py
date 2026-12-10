@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
+from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.manifest import (
     Autonomy,
     ManifestError,
@@ -19,14 +20,16 @@ from omnissiah.core.manifest import (
     TrackerScopeKind,
     load_manifest,
 )
-from omnissiah.core.models import AgentId, WakeReason
+from omnissiah.core.models import AgentId, Reservation, WakeReason
 from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
 from omnissiah.local import control
+from omnissiah.local.budget_store import SqliteBudget
 from omnissiah.local.config import ConfigError
 from omnissiah.local.config_service import (
     ConfigWriteError,
     GlobalCap,
     LocalConfigService,
+    ScopeBudgetSetting,
     ScopeEnabled,
 )
 from omnissiah.local.registry_store import SqliteRegistryStore
@@ -550,3 +553,183 @@ def test_cli_scopes_lists_autonomy_source_and_pause(tmp_path: Path) -> None:
         f"omnissiah  yes      act       override  yes     {CORE}",
         "site       yes      observe   manifest  no      - (created by `omnissiah up`)",
     ]
+
+
+def test_set_scope_budget_writes_it_under_the_id_and_keeps_comments(tmp_path: Path) -> None:
+    """Setting a budget adds one `daily_budget_usd` line under the id; nothing else moves."""
+    service = _manifest_service(tmp_path)
+    result = service.set_scope_budget("omnissiah", 2.5)
+    assert result == ScopeBudgetSetting(scope_id="omnissiah", daily_budget_usd=2.5, changed=True)
+    expected = COMMENTED_MANIFEST.replace(
+        "  - id: omnissiah  # the core\n",
+        "  - id: omnissiah  # the core\n    daily_budget_usd: 2.5\n",
+    )
+    assert (tmp_path / "manifest.yaml").read_text() == expected
+    assert load_manifest(tmp_path / "manifest.yaml").scope("omnissiah").daily_budget_usd == 2.5
+
+
+def test_set_scope_budget_rewrites_the_existing_line_in_place(tmp_path: Path) -> None:
+    """A new budget replaces the old value and keeps its trailing comment."""
+    budgeted = COMMENTED_MANIFEST.replace(
+        "    autonomy: propose\n", "    daily_budget_usd: 4  # for now\n    autonomy: propose\n"
+    )
+    service = _manifest_service(tmp_path, budgeted)
+    assert service.set_scope_budget("omnissiah", 7.25).changed is True
+    assert (tmp_path / "manifest.yaml").read_text() == budgeted.replace(
+        "daily_budget_usd: 4  #", "daily_budget_usd: 7.25  #"
+    )
+
+
+def test_set_scope_budget_none_removes_the_line(tmp_path: Path) -> None:
+    """Removing a budget deletes its line and returns the manifest to what it was."""
+    service = _manifest_service(tmp_path)
+    service.set_scope_budget("site", 3)
+    assert "    id: site\n    daily_budget_usd: 3.0\n" in (tmp_path / "manifest.yaml").read_text()
+    result = service.set_scope_budget("site", None)
+    assert result == ScopeBudgetSetting(scope_id="site", daily_budget_usd=None, changed=True)
+    assert (tmp_path / "manifest.yaml").read_text() == COMMENTED_MANIFEST
+
+
+def test_set_scope_budget_to_its_current_value_leaves_the_file_alone(tmp_path: Path) -> None:
+    """Writing the budget a scope already has, or removing an absent one, changes no byte."""
+    service = _manifest_service(tmp_path)
+    path = tmp_path / "manifest.yaml"
+    inode = path.stat().st_ino
+    assert service.set_scope_budget("site", None).changed is False
+    service.set_scope_budget("site", 3)
+    inode = path.stat().st_ino
+    assert service.set_scope_budget("site", 3.0).changed is False
+    assert path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize("value", [0, -1, math.nan, math.inf])
+def test_set_scope_budget_refuses_a_non_positive_or_non_finite_value(
+    tmp_path: Path, value: float
+) -> None:
+    """A budget that is not a positive finite number is refused and nothing is written."""
+    service = _manifest_service(tmp_path)
+    with pytest.raises(ConfigWriteError, match="positive number"):
+        service.set_scope_budget("omnissiah", value)
+    assert (tmp_path / "manifest.yaml").read_text() == COMMENTED_MANIFEST
+
+
+def test_set_scope_budget_refuses_an_unknown_or_flow_style_scope(tmp_path: Path) -> None:
+    """An unknown scope and a scope it cannot edit line by line are both refused."""
+    service = _manifest_service(tmp_path)
+    with pytest.raises(control.UnknownScopeError):
+        service.set_scope_budget("nope", 1)
+    flow = (
+        "version: 1\n"
+        "scopes:\n"
+        '  - {id: a, tracker: {kind: project, id: A}, repos: [{repo: o/r, paths: ["**"]}],\n'
+        "     checks: [], model: claude-opus-5-5}\n"
+    )
+    service = _manifest_service(tmp_path, flow)
+    with pytest.raises(ConfigWriteError):
+        service.set_scope_budget("a", 1)
+    assert (tmp_path / "manifest.yaml").read_text() == flow
+
+
+def test_strict_scope_budgets_refuse_a_budget_over_the_ceiling(tmp_path: Path) -> None:
+    """With strict scope budgets, scope budgets may not add up to more than the ceiling."""
+    path = _setup(tmp_path, CONFIG.replace("[tracker]", "strict_scope_budgets = true\n\n[tracker]"))
+    (tmp_path / "manifest.yaml").write_text(COMMENTED_MANIFEST)
+    service = _service(path)
+    service.set_global_cap(5)
+    service.set_scope_budget("omnissiah", 3)
+    with pytest.raises(ConfigWriteError, match="more than the global daily ceiling"):
+        service.set_scope_budget("site", 3)
+    assert load_manifest(tmp_path / "manifest.yaml").scope("site").daily_budget_usd is None
+
+
+async def test_budgets_report_each_cap_and_todays_use(tmp_path: Path) -> None:
+    """`budgets` shows the ceiling, each scope's budget, today's spend and the warnings."""
+    service = await _ready(tmp_path)
+    service.set_global_cap(4)
+    service.set_scope_budget("omnissiah", 3)
+    service.set_scope_budget("site", 2)
+    ledger = SqliteBudget(
+        tmp_path / "data",
+        usd_to_micro(4),
+        clock=ManualClock(NOW),
+        scope_caps={"omnissiah": usd_to_micro(3), "site": usd_to_micro(2)},
+    )
+    try:
+        settled = await ledger.reserve(CORE, usd_to_micro(3), ("omnissiah",))
+        assert isinstance(settled, Reservation)
+        await ledger.settle(settled, usd_to_micro(3))
+        held = await ledger.reserve(CORE, usd_to_micro(0.5))
+        assert isinstance(held, Reservation)
+    finally:
+        ledger.close()
+    view = await service.budgets()
+    assert (view.day, view.resets_at) == (NOW.date(), datetime(2026, 12, 11, tzinfo=UTC))
+    assert view.ceiling.daily_budget_usd == 4
+    assert (view.spent_usd, view.committed_usd, view.remaining_usd) == (3, 3.5, 0.5)
+    assert not view.at_cap
+    assert not view.strict_scope_budgets
+    core, site = view.scopes
+    assert (core.scope_id, core.daily_budget_usd, core.spent_usd, core.remaining_usd) == (
+        "omnissiah",
+        3,
+        3,
+        0,
+    )
+    assert core.at_cap
+    assert (site.committed_usd, site.remaining_usd, site.at_cap) == (0, 2, False)
+    warning = (
+        "scope daily budgets add up to $5.00, more than the global daily ceiling "
+        "daily_budget_usd $4.00"
+    )
+    assert view.warnings == (warning,)
+
+
+async def test_budgets_before_any_ledger_read_as_unspent(tmp_path: Path) -> None:
+    """With no ledger written yet and no caps, everything is unspent and uncapped."""
+    service = _manifest_service(tmp_path)
+    view = await service.budgets()
+    assert (view.spent_usd, view.remaining_usd, view.at_cap) == (0, None, False)
+    assert [(scope.daily_budget_usd, scope.remaining_usd) for scope in view.scopes] == [
+        (None, None),
+        (None, None),
+    ]
+    assert not (tmp_path / "data").exists()
+
+
+def test_cli_scope_budget_sets_and_removes_it(tmp_path: Path) -> None:
+    """`scope budget` writes the budget, says when nothing changes, and `off` removes it."""
+    config = str(_setup(tmp_path))
+    assert _invoke("scope", "budget", "site", "2.5", "-c", config) == (
+        0,
+        "site now has a daily budget of $2.50. The next `omnissiah up` enforces it.\n",
+    )
+    assert _invoke("scope", "budget", "site", "2.5", "-c", config)[1].startswith(
+        "Nothing to change"
+    )
+    assert _invoke("scope", "budget", "site", "off", "-c", config)[0] == 0
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
+
+
+@pytest.mark.parametrize("value", ["0", "lots", "-1"])
+def test_cli_scope_budget_refuses_invalid_values(tmp_path: Path, value: str) -> None:
+    """An invalid budget exits non-zero and leaves the manifest unchanged."""
+    config = str(_setup(tmp_path))
+    code, output = _invoke("scope", "budget", "-c", config, "--", "site", value)
+    assert code == 1
+    assert "must be a positive number of US dollars" in output
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
+
+
+def test_cli_budgets_lists_the_ceiling_and_each_scope(tmp_path: Path) -> None:
+    """`budgets` prints the ceiling, each scope's use against its budget, and warnings."""
+    path = _setup(tmp_path)
+    service = _service(path)
+    service.set_global_cap(1)
+    service.set_scope_budget("site", 2)
+    service.set_scope_enabled("omnissiah", enabled=False)
+    code, output = _invoke("budgets", "-c", str(path))
+    assert code == 0
+    lines = output.splitlines()
+    assert lines[0].startswith("global: $0.00 of $1.00 on ")
+    assert lines[1:3] == ["  omnissiah: $0.00, no budget (opted out)", "  site: $0.00 of $2.00"]
+    assert lines[3].startswith("warning: scope daily budgets add up to $2.00")

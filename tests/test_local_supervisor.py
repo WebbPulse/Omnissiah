@@ -22,10 +22,12 @@ from omnissiah.core import (
     DEFAULT_REWAKE_SOURCE,
     AgentId,
     AuthMode,
+    BudgetRefusal,
     Event,
     LeaseLostError,
     RateLimit,
     RateLimitStatus,
+    Reservation,
     RuntimeStatus,
     TurnOutcome,
     TurnResult,
@@ -72,13 +74,13 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
     from datetime import datetime
     from pathlib import Path
 
-    from omnissiah.core import Lease, LockQueue, OpenWork, Reservation, SessionRef
+    from omnissiah.core import Lease, LockQueue, OpenWork, SessionRef
     from omnissiah.core.registry import KillSwitchState
-    from omnissiah.local.supervisor import CappedHook, TurnScope
+    from omnissiah.local.supervisor import BudgetPausedHook, CappedHook, TurnScope
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
@@ -430,6 +432,7 @@ def harness(  # noqa: PLR0913
     progress: SessionProgress | None = None,
     turn_scope: TurnScope | None = None,
     fenced: InMemorySessionStore | None = None,
+    on_budget_paused: BudgetPausedHook | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -446,6 +449,7 @@ def harness(  # noqa: PLR0913
         progress: Reports each turn into its agent session, or None to report nothing.
         turn_scope: Wraps each turn, or None to run turns bare.
         fenced: The fenced session store, or None to run turns unfenced.
+        on_budget_paused: Reports a wake paused at a daily budget, or None for nothing.
 
     Returns:
         The harness.
@@ -473,6 +477,7 @@ def harness(  # noqa: PLR0913
         progress=progress,
         turn_scope=turn_scope,
         fenced=fenced,
+        on_budget_paused=on_budget_paused,
         clock=clock,
         sleep=time.sleep,
     )
@@ -1092,15 +1097,18 @@ class BrokenBudget(InMemoryBudget):
         super().__init__(cap_micro_usd)
         self.broken = False
 
-    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
+    async def reserve(
+        self, agent_id: AgentId, micro_usd: int, scope_ids: Sequence[str] = ()
+    ) -> Reservation | BudgetRefusal:
         """Reserve, or fail if broken.
 
         Args:
             agent_id: The agent.
             micro_usd: The amount.
+            scope_ids: The scopes charged too.
 
         Returns:
-            The reservation, or None if it does not fit.
+            The reservation, or the refusal naming the cap.
 
         Raises:
             OSError: If broken.
@@ -1108,7 +1116,7 @@ class BrokenBudget(InMemoryBudget):
         if self.broken:
             msg = "database is locked"
             raise OSError(msg)
-        return await super().reserve(agent_id, micro_usd)
+        return await super().reserve(agent_id, micro_usd, scope_ids)
 
 
 async def test_an_exhausted_budget_claims_nothing_until_it_frees(
@@ -1117,8 +1125,8 @@ async def test_an_exhausted_budget_claims_nothing_until_it_frees(
     """With no room for a turn nothing is claimed, polls go on, and wakes stay queued."""
     budget = InMemoryBudget(TURN)
     held = await budget.reserve(ALPHA, TURN)
-    assert held is not None
-    config = replace(BUDGETED, idle_interval=MINUTE)
+    assert isinstance(held, Reservation)
+    config = replace(BUDGETED, idle_interval=MINUTE, budget_retry=MINUTE)
     poller = CountingPoller(interval=MINUTE, wake=wake(ALPHA))
     h = harness(ALPHA, pollers=(poller,), config=config, budget=budget)
     poller.queue = h.queue
@@ -1131,7 +1139,7 @@ async def test_an_exhausted_budget_claims_nothing_until_it_frees(
     assert h.supervisor.budget_exhausted
     assert caplog.text.count("daily budget exhausted") == 1
     await budget.settle(held, 0)
-    await h.time.advance(config.idle_interval)
+    await h.time.advance(config.budget_retry + config.idle_interval)
     assert h.runtime.started == [ALPHA]
     assert "daily budget has room; claims resumed" in caplog.text
     await h.shutdown()
@@ -1229,7 +1237,144 @@ async def test_a_budget_that_fails_counts_as_exhausted() -> None:
     assert h.runtime.started == []
     assert h.supervisor.budget_exhausted
     budget.broken = False
+    await h.time.advance(BUDGETED.budget_retry)
+    assert h.runtime.started == [ALPHA]
+    await h.shutdown()
+
+
+ADHOC = AgentId("adhoc")
+
+
+def scoped(agent_id: AgentId, *scope_ids: str) -> Sme:
+    """Build an SME attached to manifest scopes.
+
+    Args:
+        agent_id: Its agent ID.
+        scope_ids: Its manifest scopes.
+
+    Returns:
+        The SME.
+    """
+    return replace(sme(agent_id), scope_ids=scope_ids)
+
+
+class PauseLog:
+    """Records every wake paused at a daily budget."""
+
+    def __init__(self) -> None:
+        """Start empty."""
+        self.paused: list[tuple[AgentId, BudgetRefusal]] = []
+
+    async def __call__(self, wake: Wake, refusal: BudgetRefusal) -> None:
+        """Record a paused wake.
+
+        Args:
+            wake: The wake that was paused.
+            refusal: The cap that paused it.
+        """
+        self.paused.append((wake.agent_id, refusal))
+
+
+async def test_a_scope_at_its_cap_pauses_its_sme_while_others_run() -> None:
+    """A scope's SME waits at the scope budget; another scope's SME and the ceiling go on."""
+    budget = InMemoryBudget(TURN * 10, {"alpha-scope": TURN, "beta-scope": TURN})
+    spent = await budget.reserve(AgentId("earlier"), TURN, ("alpha-scope",))
+    assert isinstance(spent, Reservation)
+    log = PauseLog()
+    h = harness(ALPHA, BETA, config=BUDGETED, budget=budget, on_budget_paused=log)
+    h.registry.smes[ALPHA] = scoped(ALPHA, "alpha-scope")
+    h.registry.smes[BETA] = scoped(BETA, "beta-scope")
+    await h.queue.enqueue(wake(ALPHA))
+    await h.queue.enqueue(wake(BETA))
+    await h.start()
     await h.time.advance(BUDGETED.idle_interval)
+    assert h.runtime.started == [BETA]
+    assert ALPHA in h.queue.pending
+    assert log.paused == [
+        (ALPHA, BudgetRefusal(scope_id="alpha-scope", resets_at=budget.resets_at))
+    ]
+    assert not h.supervisor.budget_exhausted
+    assert (BETA, ("beta-scope",)) in budget.reserved
+    await h.shutdown()
+
+
+async def test_the_global_ceiling_pauses_every_sme_including_the_ad_hoc_one() -> None:
+    """At the ceiling neither a scoped SME nor the ad-hoc SME runs, and each is reported."""
+    budget = InMemoryBudget(TURN, {"alpha-scope": TURN * 10})
+    spent = await budget.reserve(AgentId("earlier"), TURN)
+    assert isinstance(spent, Reservation)
+    log = PauseLog()
+    h = harness(ALPHA, ADHOC, config=BUDGETED, budget=budget, on_budget_paused=log)
+    h.registry.smes[ALPHA] = scoped(ALPHA, "alpha-scope")
+    await h.queue.enqueue(wake(ALPHA))
+    await h.queue.enqueue(wake(ADHOC))
+    await h.start()
+    assert h.runtime.started == []
+    assert h.supervisor.budget_exhausted
+    global_cap = BudgetRefusal(scope_id=None, resets_at=budget.resets_at)
+    assert sorted(log.paused) == [(ADHOC, global_cap), (ALPHA, global_cap)]
+    await h.shutdown()
+
+
+async def test_the_ad_hoc_sme_charges_only_the_global_ceiling() -> None:
+    """An SME with no manifest scope reserves against the ceiling alone and runs."""
+    budget = InMemoryBudget(TURN * 10, {"alpha-scope": TURN})
+    h = harness(ADHOC, config=BUDGETED, budget=budget)
+    await h.queue.enqueue(wake(ADHOC))
+    await h.start()
+    assert h.runtime.started == [ADHOC]
+    assert budget.reserved == [(ADHOC, ())]
+    assert budget.scopes["alpha-scope"].committed_micro_usd == 0
+    await h.shutdown()
+
+
+async def test_a_paused_wake_waits_for_the_reset_when_it_comes_before_the_retry() -> None:
+    """A refused wake is parked until the reset, and runs once the reset passes."""
+    budget = InMemoryBudget(TURN, {"alpha-scope": TURN}, resets_at=EPOCH + 2 * MINUTE)
+    spent = await budget.reserve(AgentId("earlier"), TURN, ("alpha-scope",))
+    assert isinstance(spent, Reservation)
+    config = replace(BUDGETED, idle_interval=MINUTE, budget_retry=timedelta(hours=1))
+    h = harness(ALPHA, config=config, budget=budget)
+    h.registry.smes[ALPHA] = scoped(ALPHA, "alpha-scope")
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    await budget.settle(spent, 0)
+    await h.time.advance(MINUTE)
+    assert h.runtime.started == []
+    await h.time.advance(2 * MINUTE)
+    assert h.runtime.started == [ALPHA]
+    await h.shutdown()
+
+
+async def test_a_failing_pause_report_is_logged_not_raised(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A pause hook that raises does not stop the supervisor."""
+
+    async def broken(wake: Wake, refusal: BudgetRefusal) -> None:
+        """Fail to report.
+
+        Args:
+            wake: The paused wake.
+            refusal: The cap.
+
+        Raises:
+            OSError: Always.
+        """
+        del wake, refusal
+        msg = "tracker down"
+        raise OSError(msg)
+
+    budget = InMemoryBudget(TURN, {"alpha-scope": TURN})
+    spent = await budget.reserve(AgentId("earlier"), TURN)
+    assert isinstance(spent, Reservation)
+    h = harness(ALPHA, config=BUDGETED, budget=budget, on_budget_paused=broken)
+    caplog.set_level(logging.INFO, logger=supervisor_module.__name__)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert "reporting a budget pause failed" in caplog.text
+    await budget.settle(spent, 0)
+    await h.time.advance(BUDGETED.budget_retry)
     assert h.runtime.started == [ALPHA]
     await h.shutdown()
 

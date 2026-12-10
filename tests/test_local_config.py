@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from omnissiah.cli import app
 from omnissiah.cli import config as config_cli
+from omnissiah.core.manifest import load_manifest
 from omnissiah.core.models import Actor, ActorKind
 from omnissiah.local.app import UpError
 from omnissiah.local.config import (
@@ -23,9 +24,11 @@ from omnissiah.local.config import (
     check,
     default_config_path,
     load_config,
+    manifest_problems,
     override_variable,
     resolve_credentials,
     runtime_env,
+    scope_budget_warnings,
 )
 from tests.fakes import InMemoryKeychain
 
@@ -611,3 +614,42 @@ def test_check_refuses_a_key_file_others_can_read(tmp_path: Path) -> None:
         problem.startswith("github.private_key_file")
         for problem in check(config, TRACKER_ENV, credentials)
     )
+
+
+BUDGETED_MANIFEST = MANIFEST.replace(
+    "    autonomy: propose\n", "    autonomy: propose\n    daily_budget_usd: 20\n"
+)
+
+
+def test_strict_scope_budgets_is_off_unless_set_true(tmp_path: Path) -> None:
+    """`strict_scope_budgets` defaults to off and reads a TOML boolean."""
+    assert load_config(_write(tmp_path), {}).strict_scope_budgets is False
+    path = _write(tmp_path, "strict_scope_budgets = true\n" + VALID)
+    assert load_config(path, {}).strict_scope_budgets is True
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1"])
+def test_rejects_a_strict_scope_budgets_that_is_not_a_boolean(tmp_path: Path, value: str) -> None:
+    """`strict_scope_budgets` must be true or false."""
+    path = _write(tmp_path, f"strict_scope_budgets = {value}\n" + VALID)
+    assert "strict_scope_budgets: must be true or false" in _problems(path)
+
+
+def test_scope_budgets_over_the_ceiling_warn_unless_strict(tmp_path: Path) -> None:
+    """Scope budgets past the ceiling are a warning by default and a check error when strict."""
+    path = _write(tmp_path, "daily_budget_usd = 10\n" + VALID, manifest=False)
+    (tmp_path / "manifest.yaml").write_text(BUDGETED_MANIFEST)
+    config = load_config(path, {})
+    manifest = load_manifest(config.manifest)
+    assert manifest_problems(config) == []
+    warning = (
+        "scope daily budgets add up to $20.00, more than the global daily ceiling "
+        "daily_budget_usd $10.00"
+    )
+    assert scope_budget_warnings(config, manifest) == [warning]
+    path.write_text("strict_scope_budgets = true\ndaily_budget_usd = 10\n" + VALID)
+    strict = load_config(path, {})
+    assert scope_budget_warnings(strict, manifest) == []
+    problems = manifest_problems(strict)
+    assert len(problems) == 1
+    assert problems[0].startswith("manifest: scope daily budgets add up to $20.00")

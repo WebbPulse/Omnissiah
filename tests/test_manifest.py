@@ -27,6 +27,7 @@ from omnissiah.core.manifest import (
     matches,
     normalize_path,
     parse_manifest,
+    scope_budget_problems,
     specificity,
     validate,
 )
@@ -519,3 +520,58 @@ def test_enabled_must_be_a_boolean() -> None:
     """A non-boolean `enabled` is a schema problem, not a silent opt-out."""
     text = EXAMPLE.replace("  - id: web\n", "  - id: web\n    enabled: nope\n", 1)
     assert any("enabled" in problem for problem in _problems(text))
+
+
+def _budgeted(web: str, docs: str, *, docs_enabled: bool = True) -> Manifest:
+    """Parse the example with daily budgets on its `web` and `docs` scopes.
+
+    Args:
+        web: The `web` scope's budget as YAML.
+        docs: The `docs` scope's budget as YAML.
+        docs_enabled: Whether `docs` is opted in.
+
+    Returns:
+        The manifest.
+    """
+    text = EXAMPLE.replace(
+        "    autonomy: act\n", f"    autonomy: act\n    daily_budget_usd: {web}\n"
+    ).replace(
+        "    checks: [vale]\n",
+        f"    checks: [vale]\n    daily_budget_usd: {docs}\n"
+        f"    enabled: {str(docs_enabled).lower()}\n",
+    )
+    return parse_manifest(text, "m.yaml")
+
+
+def test_a_scope_may_set_a_daily_budget() -> None:
+    """`daily_budget_usd` is read per scope, and a scope without one has none."""
+    manifest = _budgeted("12.5", "3")
+    assert manifest.scope("web").daily_budget_usd == 12.5
+    assert manifest.scope("docs").daily_budget_usd == 3
+    assert manifest.scope("shared-ui").daily_budget_usd is None
+
+
+@pytest.mark.parametrize("value", ["0", "-1", '"lots"', "true"])
+def test_rejects_a_scope_budget_that_is_not_a_positive_number(value: str) -> None:
+    """A scope budget must be a positive number."""
+    text = EXAMPLE.replace(
+        "    autonomy: act\n", f"    autonomy: act\n    daily_budget_usd: {value}\n"
+    )
+    assert any("daily_budget_usd" in problem for problem in _problems(text))
+
+
+def test_scope_budgets_over_the_ceiling_are_one_problem() -> None:
+    """Opted-in scope budgets that add up past the ceiling are reported once."""
+    manifest = _budgeted("6", "5")
+    problem = (
+        "scope daily budgets add up to $11.00, more than the global daily ceiling "
+        "daily_budget_usd $10.00"
+    )
+    assert scope_budget_problems(manifest, 10) == [problem]
+    assert scope_budget_problems(manifest, 11) == []
+    assert scope_budget_problems(manifest, None) == []
+
+
+def test_an_opted_out_scope_budget_does_not_count_against_the_ceiling() -> None:
+    """Only opted-in scopes' budgets are summed."""
+    assert scope_budget_problems(_budgeted("6", "5", docs_enabled=False), 10) == []

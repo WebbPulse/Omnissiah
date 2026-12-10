@@ -3,7 +3,8 @@
 `LocalConfigService` is what the `omnissiah` CLI, the `omnissiah mcp` server and the local
 UI call to read and change the settings an operator controls: the manifest scopes with
 their opt-in flag and effective autonomy, runtime autonomy overrides in `autonomy.json`,
-SME pause state, the global kill switch and the global daily cap in the config TOML.
+SME pause state, the global kill switch, the global daily cap in the config TOML, and each
+scope's daily budget in the manifest with today's spend against every budget (`budgets`).
 Going through one service keeps every frontend in step.
 
 The config is loaded afresh on every call, so an edit made by any frontend, or by hand,
@@ -12,9 +13,10 @@ setting asked for, keep the rest of the file byte for byte, and replace the file
 atomically after the result passes `load_config`; a write that would leave the config
 invalid is refused with `ConfigWriteError` and the file is left untouched.
 
-A scope's opt-in flag is written to the manifest the same way: only that scope's
-`enabled` line changes or is added, every other byte is kept, comments included, and the
-result must parse as the same manifest with only that flag changed and pass the schema
+A scope's opt-in flag and daily budget are written to the manifest the same way: only that
+scope's `enabled` or `daily_budget_usd` line changes, is added or is removed, every other
+byte is kept, comments included, and the
+result must parse as the same manifest with only that setting changed and pass the schema
 before it atomically replaces the file; otherwise `ConfigWriteError` is raised and the
 manifest is left untouched.
 """
@@ -28,17 +30,26 @@ import tempfile
 import tomllib
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from omnissiah.core.manifest import Autonomy, ManifestError, load_manifest, parse_manifest
+from omnissiah.core.budget import budget_day, micro_to_usd, next_budget_reset, usd_to_micro
+from omnissiah.core.manifest import (
+    Autonomy,
+    ManifestError,
+    load_manifest,
+    parse_manifest,
+    scope_budget_problems,
+)
 from omnissiah.core.registry import SmeStatus
 from omnissiah.local import control
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.budget_store import DATABASE_NAME as BUDGET_DATABASE
+from omnissiah.local.budget_store import SqliteBudget
 from omnissiah.local.config import (
     ConfigError,
     default_config_path,
@@ -59,15 +70,11 @@ if TYPE_CHECKING:
 
 DAILY_BUDGET_KEY = "daily_budget_usd"
 DAILY_BUDGET_PROBLEM = f"{DAILY_BUDGET_KEY}: must be a positive number of US dollars"
+SCOPE_BUDGET_PROBLEM = f"scope {DAILY_BUDGET_KEY}: must be a positive number of US dollars"
 TABLE_HEADER = re.compile(r"\s*\[")
 COMMENT = re.compile(r"\s*#")
 ENABLED_KEY = "enabled"
 YAML_ID_LINE = re.compile(r"^(?P<lead>[ \t]*(?:-[ \t]+)?)id[ \t]*:[^\n]*\n?$")
-YAML_ENABLED_LINE = re.compile(
-    r"^(?P<head>[ \t]*(?:-[ \t]+)?enabled[ \t]*:[ \t]*)"
-    r"(?P<value>[^\s#]+)"
-    r"(?P<tail>[^\n]*\n?)$"
-)
 
 type AutonomySource = Literal["manifest", "override"]
 type CapSource = Literal["file", "environment", "unset"]
@@ -165,6 +172,86 @@ class GlobalCap(View):
 
     daily_budget_usd: PositiveUsd | None
     source: CapSource
+
+
+class ScopeBudget(View):
+    """One manifest scope's daily budget and what it has used today.
+
+    Attributes:
+        scope_id: The manifest scope.
+        enabled: Whether the scope is opted in. An opted-out scope's budget is not
+            enforced.
+        daily_budget_usd: Its daily budget in US dollars, or None for none of its own.
+        spent_usd: What its turns have settled today, in US dollars.
+        committed_usd: What its turns have settled or still hold today, in US dollars.
+        remaining_usd: Its budget less what is committed, never below zero, or None
+            when it has no budget of its own.
+        at_cap: Whether what is committed has reached its budget.
+    """
+
+    scope_id: str
+    enabled: bool
+    daily_budget_usd: PositiveUsd | None
+    spent_usd: float
+    committed_usd: float
+    remaining_usd: float | None
+    at_cap: bool
+
+
+class BudgetsView(View):
+    """Every daily budget and today's use of it, as the Budgets screen shows them.
+
+    Attributes:
+        day: The budget day, a UTC date.
+        resets_at: When every budget resets, the next midnight UTC.
+        ceiling: The global daily ceiling and where it is set.
+        spent_usd: What every turn has settled today, in US dollars.
+        committed_usd: What every turn has settled or still holds today, in US dollars.
+        remaining_usd: The ceiling less what is committed, never below zero, or None
+            when there is no ceiling.
+        at_cap: Whether what is committed has reached the ceiling.
+        strict_scope_budgets: Whether scope budgets over the ceiling fail start-up
+            rather than warn.
+        scopes: One entry per manifest scope, in manifest order.
+        warnings: Problems with the budgets that do not stop local mode, such as scope
+            budgets that add up to more than the ceiling.
+    """
+
+    day: date
+    resets_at: datetime
+    ceiling: GlobalCap
+    spent_usd: float
+    committed_usd: float
+    remaining_usd: float | None
+    at_cap: bool
+    strict_scope_budgets: bool
+    scopes: tuple[ScopeBudget, ...]
+    warnings: tuple[str, ...]
+
+
+class ScopeBudgetSetting(View):
+    """A scope's daily budget after it is set or removed.
+
+    Attributes:
+        scope_id: The manifest scope.
+        daily_budget_usd: Its daily budget in US dollars, or None for none of its own.
+        changed: Whether the manifest file was rewritten; False when it already had
+            that budget.
+    """
+
+    scope_id: str
+    daily_budget_usd: PositiveUsd | None
+    changed: bool
+
+
+class ScopeBudgetUpdate(View):
+    """A requested scope daily budget.
+
+    Attributes:
+        daily_budget_usd: The budget in US dollars, or None to remove it.
+    """
+
+    daily_budget_usd: PositiveUsd | None
 
 
 class GlobalCapUpdate(View):
@@ -395,7 +482,7 @@ class LocalConfigService:
         if manifest.scopes[index].enabled is enabled:
             return ScopeEnabled(scope_id=scope_id, enabled=enabled, changed=False)
         text = path.read_text(encoding="utf-8")
-        edited = _with_scope_enabled(text, index, enabled=enabled)
+        edited = _with_scope_key(text, index, ENABLED_KEY, "true" if enabled else "false", enabled)
         if edited is None:
             message = f"{path}: cannot edit scope {scope_id}'s {ENABLED_KEY} safely; set it by hand"
             raise ConfigWriteError([message])
@@ -552,6 +639,128 @@ class LocalConfigService:
         _replace_validated(path, edited, environ)
         return self.global_cap()
 
+    async def budgets(self) -> BudgetsView:
+        """Read every daily budget and what it has used today.
+
+        Spend is read from the budget ledger in the data directory, which `omnissiah up`
+        writes; before it has, everything reads as unspent.
+
+        Returns:
+            The global ceiling, each scope's budget, today's use of each, and warnings.
+
+        Raises:
+            ConfigError: If the config is invalid.
+            ManifestError: If the manifest is invalid.
+        """
+        config = self.load()
+        manifest = load_manifest(config.manifest)
+        ceiling = self.global_cap()
+        now = self._clock()
+        caps = {
+            scope.id: usd_to_micro(scope.daily_budget_usd)
+            for scope in manifest.scopes
+            if scope.daily_budget_usd is not None
+        }
+        ceiling_micro = (
+            None if config.daily_budget_usd is None else usd_to_micro(config.daily_budget_usd)
+        )
+        usage = await _budget_usage(config.data_dir, ceiling_micro, caps, self._clock)
+        scopes = tuple(
+            ScopeBudget(
+                scope_id=scope.id,
+                enabled=scope.enabled,
+                daily_budget_usd=scope.daily_budget_usd,
+                spent_usd=micro_to_usd(usage.spent.get(scope.id, 0)),
+                committed_usd=micro_to_usd(usage.committed.get(scope.id, 0)),
+                remaining_usd=_remaining(caps.get(scope.id), usage.committed.get(scope.id, 0)),
+                at_cap=_at_cap(caps.get(scope.id), usage.committed.get(scope.id, 0)),
+            )
+            for scope in manifest.scopes
+        )
+        return BudgetsView(
+            day=budget_day(now),
+            resets_at=next_budget_reset(now),
+            ceiling=ceiling,
+            spent_usd=micro_to_usd(usage.spent.get(None, 0)),
+            committed_usd=micro_to_usd(usage.committed.get(None, 0)),
+            remaining_usd=_remaining(ceiling_micro, usage.committed.get(None, 0)),
+            at_cap=_at_cap(ceiling_micro, usage.committed.get(None, 0)),
+            strict_scope_budgets=config.strict_scope_budgets,
+            scopes=scopes,
+            warnings=tuple(scope_budget_problems(manifest, config.daily_budget_usd)),
+        )
+
+    def set_scope_budget(self, scope_id: str, daily_budget_usd: float | None) -> ScopeBudgetSetting:
+        """Set or remove a manifest scope's daily budget by writing it to the manifest.
+
+        Only the scope's `daily_budget_usd` line changes, is added under its `id` line or
+        is removed; every other byte of the manifest, comments included, is kept. The
+        edited manifest must parse as the old one with only that budget changed, and must
+        pass the schema, before it atomically replaces the file. With
+        `strict_scope_budgets` set, a budget that takes the scopes' total over the global
+        ceiling is refused. The next `omnissiah up` enforces it.
+
+        Args:
+            scope_id: The manifest scope.
+            daily_budget_usd: The budget in US dollars, or None to remove it.
+
+        Returns:
+            The scope's budget afterwards, and whether the file changed.
+
+        Raises:
+            ConfigError: If the config is invalid.
+            ManifestError: If the manifest is invalid.
+            UnknownScopeError: If the manifest has no such scope.
+            ConfigWriteError: If the budget is not a positive number, strict scope budgets
+                would be exceeded, or the manifest cannot be edited safely. The file is
+                unchanged.
+        """
+        try:
+            update = ScopeBudgetUpdate(daily_budget_usd=daily_budget_usd)
+        except ValidationError:
+            raise ConfigWriteError([SCOPE_BUDGET_PROBLEM]) from None
+        value = update.daily_budget_usd
+        config = self.load()
+        path = config.manifest
+        manifest = load_manifest(path)
+        index = next(
+            (index for index, scope in enumerate(manifest.scopes) if scope.id == scope_id), None
+        )
+        if index is None:
+            raise control.UnknownScopeError(scope_id)
+        if manifest.scopes[index].daily_budget_usd == value:
+            return ScopeBudgetSetting(scope_id=scope_id, daily_budget_usd=value, changed=False)
+        text = path.read_text(encoding="utf-8")
+        literal = None if value is None else _usd_literal(value)
+        edited = _with_scope_key(text, index, DAILY_BUDGET_KEY, literal, value)
+        if edited is None:
+            message = (
+                f"{path}: cannot edit scope {scope_id}'s {DAILY_BUDGET_KEY} safely; set it by hand"
+            )
+            raise ConfigWriteError([message])
+
+        def check(candidate: Path) -> None:
+            """Check the candidate manifest, and the strict scope budgets if they apply.
+
+            Args:
+                candidate: The temporary file holding the new manifest.
+
+            Raises:
+                ConfigWriteError: If it is invalid or its budgets break strict mode.
+            """
+            _check_manifest(candidate, path)
+            if not config.strict_scope_budgets:
+                return
+            problems = scope_budget_problems(
+                parse_manifest(candidate.read_text(encoding="utf-8"), str(path)),
+                config.daily_budget_usd,
+            )
+            if problems:
+                raise ConfigWriteError(problems)
+
+        _replace_checked(path, edited, check)
+        return ScopeBudgetSetting(scope_id=scope_id, daily_budget_usd=value, changed=True)
+
     @staticmethod
     def _overrides(config: LocalConfig) -> FileAutonomyOverrides:
         """Open the runtime autonomy overrides in the data directory.
@@ -563,6 +772,75 @@ class LocalConfigService:
             The overrides store.
         """
         return FileAutonomyOverrides(overrides_path(config.data_dir))
+
+
+@dataclass(frozen=True, slots=True)
+class _Usage:
+    """Today's use of every daily budget, in millionths of a US dollar.
+
+    Attributes:
+        spent: Settled spend, by scope id, with the total under None.
+        committed: Settled spend plus open reservations, keyed the same way.
+    """
+
+    spent: Mapping[str | None, int]
+    committed: Mapping[str | None, int]
+
+
+async def _budget_usage(
+    data_dir: Path,
+    ceiling: int | None,
+    caps: Mapping[str, int],
+    clock: Callable[[], datetime],
+) -> _Usage:
+    """Read today's use of every daily budget from the ledger, if there is one.
+
+    Args:
+        data_dir: The data directory.
+        ceiling: The global ceiling, in millionths of a US dollar, or None.
+        caps: Each budgeted scope's budget, in millionths of a US dollar, by scope id.
+        clock: Returns the current time, which decides the budget day.
+
+    Returns:
+        The use of the ceiling and of each budgeted scope; empty if `omnissiah up` has not
+        written a ledger yet.
+    """
+    if not (data_dir / BUDGET_DATABASE).exists():
+        return _Usage(spent={}, committed={})
+    store = SqliteBudget(data_dir, ceiling, clock=clock, scope_caps=caps)
+    try:
+        keys: list[str | None] = [None, *caps]
+        spent = {key: await store.spent_micro_usd(key) for key in keys}
+        committed = {key: await store.committed_micro_usd(key) for key in keys}
+    finally:
+        store.close()
+    return _Usage(spent=spent, committed=committed)
+
+
+def _remaining(cap: int | None, committed: int) -> float | None:
+    """Work out what remains of a budget, in US dollars.
+
+    Args:
+        cap: The budget, in millionths of a US dollar, or None for no budget.
+        committed: What is committed against it, in millionths of a US dollar.
+
+    Returns:
+        The rest of the budget, never below zero, or None when there is no budget.
+    """
+    return None if cap is None else micro_to_usd(max(cap - committed, 0))
+
+
+def _at_cap(cap: int | None, committed: int) -> bool:
+    """Tell whether a budget is used up.
+
+    Args:
+        cap: The budget, in millionths of a US dollar, or None for no budget.
+        committed: What is committed against it, in millionths of a US dollar.
+
+    Returns:
+        True if there is a budget and what is committed has reached it.
+    """
+    return cap is not None and committed >= cap
 
 
 def _owner(smes: Sequence[Sme], scope_id: str) -> Sme | None:
@@ -684,17 +962,19 @@ def _scope_documents(text: str) -> list[object] | None:
     return cast("list[object]", scopes) if isinstance(scopes, list) else None
 
 
-def _flag_only_changed(before: str, after: str, index: int, *, enabled: bool) -> bool:
-    """Tell whether an edit set one scope's `enabled` flag and changed nothing else.
+def _scope_key_only_changed(before: str, after: str, index: int, key: str, value: object) -> bool:
+    """Tell whether an edit set one scope's key and changed nothing else.
 
     Args:
         before: The manifest YAML before the edit.
         after: The manifest YAML after it.
         index: The scope's position in `scopes`.
-        enabled: The value the flag was meant to get.
+        key: The scope key that was meant to change.
+        value: The value it was meant to get, or None if it was meant to be removed.
 
     Returns:
-        True if `after` parses as `before` with only that scope's flag set to `enabled`.
+        True if `after` parses as `before` with only that scope's key set to `value`,
+        or removed when `value` is None.
     """
     try:
         expected: object = yaml.safe_load(before)
@@ -705,38 +985,72 @@ def _flag_only_changed(before: str, after: str, index: int, *, enabled: bool) ->
     if scopes is None or index >= len(scopes) or not isinstance(scopes[index], dict):
         return False
     patched = deepcopy(scopes)
-    cast("dict[str, object]", patched[index])[ENABLED_KEY] = enabled
+    scope = cast("dict[str, object]", patched[index])
+    if value is None:
+        scope.pop(key, None)
+    else:
+        scope[key] = value
     if not isinstance(expected, dict):
         return False
     return actual == {**cast("dict[str, object]", expected), "scopes": patched}
 
 
-def _with_scope_enabled(text: str, index: int, *, enabled: bool) -> str | None:
-    """Set one scope's `enabled` flag in manifest YAML, keeping every other byte.
+def _yaml_key_line(key: str) -> re.Pattern[str]:
+    """Match a block-style YAML line that sets a key to a plain scalar.
 
-    An existing `enabled` line has its value replaced; otherwise the line is added
-    straight after the scope's `id` line, at the same indentation. Each candidate line is
-    tried in turn, and the first edit that changes only that scope's flag wins.
+    Args:
+        key: The key.
+
+    Returns:
+        A pattern with groups `head`, up to the value, `value` and `tail`, the rest of the
+        line after the value, comment and newline included.
+    """
+    return re.compile(
+        rf"^(?P<head>[ \t]*(?:-[ \t]+)?{re.escape(key)}[ \t]*:[ \t]*)"
+        r"(?P<value>[^\s#]+)"
+        r"(?P<tail>[^\n]*\n?)$"
+    )
+
+
+def _with_scope_key(
+    text: str, index: int, key: str, literal: str | None, value: object
+) -> str | None:
+    """Set or remove one scope's key in manifest YAML, keeping every other byte.
+
+    An existing line for the key has its value replaced, or is deleted to remove it;
+    otherwise the line is added straight after the scope's `id` line, at the same
+    indentation. Each candidate line is tried in turn, and the first edit that changes
+    only that scope's key wins.
 
     Args:
         text: The manifest YAML.
         index: The scope's position in `scopes`.
-        enabled: The value to write.
+        key: The scope key.
+        literal: The YAML text to write as its value, or None to remove the key.
+        value: What `literal` parses to, or None to remove the key.
 
     Returns:
-        The edited YAML, or None if no line edit sets the flag and nothing else.
+        The edited YAML, or None if no line edit sets the key and nothing else. Removing
+        a key the scope does not set returns the text unchanged.
     """
-    literal = "true" if enabled else "false"
     lines = text.splitlines(keepends=True)
+    pattern = _yaml_key_line(key)
     for position, line in enumerate(lines):
-        found = YAML_ENABLED_LINE.match(line)
+        found = pattern.match(line)
         if found is None:
             continue
         edited = [*lines]
-        edited[position] = f"{found['head']}{literal}{found['tail']}"
+        if literal is None:
+            if found["head"].lstrip().startswith("-"):
+                continue
+            del edited[position]
+        else:
+            edited[position] = f"{found['head']}{literal}{found['tail']}"
         candidate = "".join(edited)
-        if _flag_only_changed(text, candidate, index, enabled=enabled):
+        if _scope_key_only_changed(text, candidate, index, key, value):
             return candidate
+    if literal is None:
+        return text if _scope_key_only_changed(text, text, index, key, None) else None
     for position, line in enumerate(lines):
         found = YAML_ID_LINE.match(line)
         if found is None:
@@ -745,11 +1059,26 @@ def _with_scope_enabled(text: str, index: int, *, enabled: bool) -> str | None:
         if not edited[position].endswith("\n"):
             edited[position] += "\n"
         indent = " " * len(found["lead"].expandtabs())
-        edited.insert(position + 1, f"{indent}{ENABLED_KEY}: {literal}\n")
+        edited.insert(position + 1, f"{indent}{key}: {literal}\n")
         candidate = "".join(edited)
-        if _flag_only_changed(text, candidate, index, enabled=enabled):
+        if _scope_key_only_changed(text, candidate, index, key, value):
             return candidate
     return None
+
+
+def _usd_literal(usd: float) -> str:
+    """Write an amount of US dollars as a YAML number without an exponent.
+
+    Args:
+        usd: The amount.
+
+    Returns:
+        The literal, such as `12.5`.
+    """
+    text = repr(usd)
+    if "e" in text or "E" in text:
+        text = f"{usd:.6f}".rstrip("0").rstrip(".")
+    return text
 
 
 def _replace_validated(path: Path, text: str, environ: Mapping[str, str]) -> None:

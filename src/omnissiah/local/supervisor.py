@@ -41,14 +41,20 @@ a supervisor that starts with it engaged claims nothing. Engage and release it w
 `omnissiah kill-switch on` and `off`; the oncall runbooks are the Standupless document
 "Omnissiah oncall runbooks" (01M9CVEE2BTJJPTCMA7628WXTM) under the OMNI team.
 
-The global daily budget, when the supervisor is given one, is all or nothing. Before every
-claim the supervisor reserves `turn_reservation_micro_usd` against it, under
-`BUDGET_HOLDER` since the SME is not known until the claim, and claims nothing
-while that does not fit: no SME starts a turn until settled turns free enough or the budget
-resets at midnight UTC. Unlike the kill switch, running turns finish, and pollers keep
-running, so wakes stay queued. Each turn's reservation is settled at what the turn reports
-it cost; a turn that raised or was cancelled keeps its whole reservation, since its spend is
-unknown. A budget that cannot be read counts as exhausted.
+The daily budgets, when the supervisor is given them, pause SMEs one at a time (Decision,
+Tyler, 2026-12-09, replacing the all-or-nothing global budget). After each claim the
+supervisor reserves `turn_reservation_micro_usd` for the claimed SME against the global
+daily ceiling and against the budget of every manifest scope the SME serves; the ad-hoc
+SME serves none and charges the ceiling only. When the reservation is refused, the wake is
+released to retry after `budget_retry`, or at the midnight UTC reset if that is sooner, and
+the `on_budget_paused` hook is told which cap was hit so it can comment on the wake's
+issues. A full scope budget so pauses only its SME while every other SME keeps running; a
+full ceiling refuses every SME's wake in turn, so everything pauses, and `budget_exhausted`
+says so until a reservation fits again. Unlike the kill switch, running turns finish, and
+pollers keep running, so wakes stay queued. Each turn's reservation is settled at what the
+turn reports it cost; a turn that raised or was cancelled keeps its whole reservation, since
+its spend is unknown. A budget or registry that cannot be read counts as an exhausted
+ceiling, without a comment.
 
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
 new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
@@ -81,6 +87,7 @@ from omnissiah.core import (
     DEFAULT_RETRY_MAX_DELAY,
     AgentId,
     AuthMode,
+    BudgetRefusal,
     LeaseLostError,
     RetryPolicy,
     TurnFence,
@@ -118,11 +125,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
-BUDGET_HOLDER = AgentId("supervisor")
 
 type Sleep = Callable[[timedelta], Awaitable[None]]
 type Clock = Callable[[], datetime]
 type CappedHook = Callable[[AgentId], Awaitable[None]]
+type BudgetPausedHook = Callable[[Wake, BudgetRefusal], Awaitable[None]]
 type TurnScope = Callable[[Wake], AbstractAsyncContextManager[None]]
 
 
@@ -195,9 +202,11 @@ class SupervisorConfig:
         rate_limit_jitter: Added to every usage-limit reset time before claims resume.
         kill_switch_interval: How often the kill switch is read while turns run, which
             bounds how long a running turn outlives the switch being engaged.
-        turn_reservation_micro_usd: What each turn reserves against the daily budget
-            before its wake is claimed, in millionths of a US dollar. Defaults to the
+        turn_reservation_micro_usd: What each turn reserves against the daily budgets
+            once its wake is claimed, in millionths of a US dollar. Defaults to the
             default per-turn spend cap.
+        budget_retry: How long a wake refused by a full daily budget waits before it is
+            tried again, unless the budget resets sooner.
         holder: The name this process claims leases under.
     """
 
@@ -214,6 +223,7 @@ class SupervisorConfig:
     rate_limit_jitter: timedelta = timedelta(seconds=30)
     kill_switch_interval: timedelta = timedelta(seconds=2)
     turn_reservation_micro_usd: int = usd_to_micro(DEFAULT_MAX_BUDGET_USD)
+    budget_retry: timedelta = timedelta(minutes=15)
     holder: str = field(default_factory=default_holder)
 
     def __post_init__(self) -> None:
@@ -239,6 +249,7 @@ class SupervisorConfig:
             "unavailable_retry": self.unavailable_retry,
             "auth_retry": self.auth_retry,
             "kill_switch_interval": self.kill_switch_interval,
+            "budget_retry": self.budget_retry,
         }
         for name, duration in durations.items():
             if duration <= timedelta(0):
@@ -324,6 +335,7 @@ class Supervisor:
         on_capped: CappedHook | None = None,
         kill_switch: KillSwitch | None = None,
         budget: Budget | None = None,
+        on_budget_paused: BudgetPausedHook | None = None,
         stop: StopSignal | None = None,
         progress: SessionProgress | None = None,
         turn_scope: TurnScope | None = None,
@@ -350,8 +362,10 @@ class Supervisor:
                 None to only log it.
             kill_switch: The global kill switch, read before every claim and while
                 turns run, or None to run without one.
-            budget: The global daily budget each turn reserves against before its wake
-                is claimed, or None to run without one.
+            budget: The daily budgets each turn reserves against once its wake is
+                claimed, or None to run without them.
+            on_budget_paused: Told each wake a full daily budget refused, with the cap
+                it hit, such as to comment on its issues, or None to only log.
             stop: Where a human's stop reaches a running turn, which it cancels, or None
                 to stop only between turns.
             progress: Reports each turn into the tracker's agent session, or None to
@@ -375,6 +389,7 @@ class Supervisor:
         self._kill_switch = kill_switch
         self._killed: KillSwitchState | None = None
         self._budget = budget
+        self._on_budget_paused = on_budget_paused
         self._budget_exhausted = False
         self._stop = stop
         self._progress = progress
@@ -398,7 +413,7 @@ class Supervisor:
 
     @property
     def budget_exhausted(self) -> bool:
-        """Whether the daily budget had no room for a turn when last tried."""
+        """Whether the global daily ceiling had no room for a turn when last tried."""
         return self._budget_exhausted
 
     def stop(self) -> None:
@@ -490,14 +505,12 @@ class Supervisor:
                 running = asyncio.wait(set(self._turns), return_when=asyncio.FIRST_COMPLETED)
                 await _first(running, self._stopping.wait())
                 continue
-            funding = await self._fund()
-            if funding is None:
-                await self._pause(self._config.idle_interval)
-                continue
             lease = await self._claim()
             if lease is None:
-                await self._refund(funding, 0)
                 await self._pause(self._config.idle_interval)
+                continue
+            funding = await self._fund(lease)
+            if funding is None:
                 continue
             task = asyncio.create_task(self._handle(lease, funding), name=f"turn:{lease.agent_id}")
             self._turns.add(task)
@@ -538,37 +551,74 @@ class Supervisor:
                     task.cancel()
         return state
 
-    async def _fund(self) -> _Funding | None:
-        """Reserve the next turn's share of the daily budget.
+    async def _fund(self, lease: Lease) -> _Funding | None:
+        """Reserve a claimed wake's turn against the daily budgets, or release the wake.
 
-        A budget that fails to answer is logged and counts as exhausted.
+        A budget or registry that fails to answer is logged and counts as an exhausted
+        global ceiling.
+
+        Args:
+            lease: The lease on the claimed wake.
 
         Returns:
-            The funding to claim a wake with, or None if the budget has no room for a turn.
+            The funding to run the turn with, or None if a budget refused it and its wake
+            was released.
         """
         if self._budget is None:
             return _Funding(None)
+        agent_id = lease.agent_id
         amount = self._config.turn_reservation_micro_usd
         try:
-            reservation = await self._budget.reserve(BUDGET_HOLDER, amount)
+            sme = await self._registry.get(agent_id)
+            outcome = await self._budget.reserve(agent_id, amount, sme.scope_ids)
         except Exception:
             logger.exception("reserving against the daily budget failed")
-            reservation = None
-        if reservation is None:
-            if not self._budget_exhausted:
-                logger.warning(
-                    "daily budget exhausted; claiming nothing until it frees or resets",
-                    extra={
-                        "reservation_micro_usd": amount,
-                        "resets_at": next_budget_reset(self._clock()).isoformat(),
-                    },
-                )
-            self._budget_exhausted = True
+            outcome = BudgetRefusal(scope_id=None, resets_at=next_budget_reset(self._clock()))
+            failed = True
+        else:
+            failed = False
+        if isinstance(outcome, BudgetRefusal):
+            await self._refuse(lease, outcome, notify=not failed)
             return None
         if self._budget_exhausted:
             logger.info("daily budget has room; claims resumed")
         self._budget_exhausted = False
-        return _Funding(reservation)
+        return _Funding(outcome)
+
+    async def _refuse(self, lease: Lease, refusal: BudgetRefusal, *, notify: bool) -> None:
+        """Pause a claimed wake that a full daily budget refused.
+
+        Args:
+            lease: The lease on the refused wake.
+            refusal: The cap it hit and when that resets.
+            notify: Whether to pass it to the `on_budget_paused` hook, which a failed
+                budget read does not.
+        """
+        now = self._clock()
+        retry_at = min(now + self._config.budget_retry, refusal.resets_at)
+        fields = {
+            "reservation_micro_usd": self._config.turn_reservation_micro_usd,
+            "resets_at": refusal.resets_at.isoformat(),
+        }
+        if refusal.scope_id is None:
+            if not self._budget_exhausted:
+                logger.warning(
+                    "daily budget exhausted; pausing every SME until it frees or resets",
+                    extra=fields,
+                )
+            self._budget_exhausted = True
+        else:
+            logger.info(
+                "scope daily budget reached; pausing its SME until it frees or resets",
+                extra={**fields, "scope_id": refusal.scope_id},
+            )
+        await self._release(_Held(lease), retry_at)
+        if not notify or self._on_budget_paused is None:
+            return
+        try:
+            await self._on_budget_paused(lease.wake, refusal)
+        except Exception:
+            logger.exception("reporting a budget pause failed")
 
     async def _refund(self, funding: _Funding, spent_micro_usd: int | None) -> None:
         """Settle a turn's reservation, logging rather than raising if the budget fails.

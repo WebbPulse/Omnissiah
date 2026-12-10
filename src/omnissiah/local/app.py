@@ -17,6 +17,8 @@ Everything lives in the data directory:
 - `traffic.sqlite3`: each SME's traffic-shaping state, so debounce and the hourly wake
   cap hold across restarts.
 - `summons.sqlite3`: the issues each SME was summoned to, so its tools may act on them.
+- `budget.sqlite3`: the daily budgets' reservations, alarms and pause comments, when the
+  config sets a global ceiling or the manifest a scope budget.
 - `cursors/`: each poller's cursor.
 - `work/<agent_id>/`: each SME's working directory, which names its session scope.
 - `logs/omnissiah.jsonl`: the structured log, tool audit events included.
@@ -89,7 +91,6 @@ from omnissiah.adapters.standupless import (
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
-from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
@@ -130,7 +131,7 @@ from omnissiah.core.traffic import (
 from omnissiah.core.turn import registry_profiles
 from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
-from omnissiah.local.budget_store import SqliteBudget
+from omnissiah.local.budget_notices import BudgetNotices, audited_alarms, open_budget
 from omnissiah.local.config import (
     API_KEY_VAR,
     LINEAR_CLIENT_ID_ACCOUNT,
@@ -141,6 +142,7 @@ from omnissiah.local.config import (
     TrackerKind,
     linear_app,
     lookup_secret,
+    scope_budget_warnings,
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
@@ -1923,12 +1925,15 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         *await build_pollers(poller_inputs, stack),
     ]
     shaped = ShapedLockQueue(queue, shaper)
-    budget = None
-    if config.daily_budget_usd is not None:
-        budget = SqliteBudget(
-            config.data_dir, usd_to_micro(config.daily_budget_usd), clock=system_clock
-        )
+    for problem in scope_budget_warnings(config, manifest):
+        logger.warning("manifest: %s", problem)
+    budget = open_budget(
+        config, manifest, clock=system_clock, on_alarm=audited_alarms(audit, system_clock)
+    )
+    notices = None
+    if budget is not None:
         stack.callback(budget.close)
+        notices = BudgetNotices(budget, tracker).paused
     return Supervisor(
         queue=shaped,
         registry=store,
@@ -1942,6 +1947,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         on_capped=shaper.note_capped,
         kill_switch=store,
         budget=budget,
+        on_budget_paused=notices,
         stop=stop,
         progress=SessionProgress(tracker, live),
         turn_scope=mirror.turn,

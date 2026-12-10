@@ -817,6 +817,20 @@ class Reservation:
     micro_usd: int
 
 
+@dataclass(frozen=True, slots=True)
+class BudgetRefusal:
+    """A reservation that did not fit, naming the daily cap it would have exceeded.
+
+    Attributes:
+        scope_id: The manifest scope whose daily budget is full, or None when it is the
+            global daily ceiling.
+        resets_at: When the cap's budget day ends and it frees, timezone-aware.
+    """
+
+    scope_id: str | None
+    resets_at: datetime
+
+
 class Secret:
     """A credential that never prints its value.
 
