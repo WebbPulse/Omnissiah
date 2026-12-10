@@ -17,6 +17,7 @@ from omnissiah.core.models import Secret
 from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, StanduplessCleaner
 from tests.e2e.isolation import LeftoverKind, RunNamespace, older_than, only, sweep
 from tests.e2e.live import (
+    github_app_tenant,
     github_tenant,
     linear_tenant,
     open_cleaners,
@@ -490,6 +491,47 @@ async def test_open_cleaners_builds_one_per_configured_tenant() -> None:
     async with AsyncExitStack() as stack:
         cleaners = await open_cleaners(stack, environ)
         assert [cleaner.system for cleaner in cleaners] == ["standupless", "github"]
+
+
+APP_ENVIRON: Mapping[str, str] = {
+    "OMNISSIAH_E2E_SANDBOX_REPO": "o/sandbox",
+    "OMNISSIAH_E2E_GITHUB_APP_ID": "123",
+    "OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY": "pem",
+}
+
+
+async def test_the_github_app_tenant_needs_repo_id_and_key() -> None:
+    """The App tenant is configured only with the repository, App ID and private key."""
+    tenant = github_app_tenant(APP_ENVIRON)
+    assert tenant is not None
+    assert tenant.repo.full_name == "o/sandbox"
+    assert tenant.app_id == "123"
+    resolved = await tenant.resolve()
+    assert resolved is not None
+    assert resolved.reveal() == "pem"
+    assert github_app_tenant({**APP_ENVIRON, "OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY": ""}) is None
+    assert github_app_tenant({"OMNISSIAH_E2E_SANDBOX_REPO": "o/sandbox"}) is None
+
+
+def test_the_github_app_tenant_rejects_a_malformed_repository() -> None:
+    """A sandbox repository that is not `owner/name` fails loudly instead of skipping."""
+    with pytest.raises(ValueError, match="owner/name"):
+        github_app_tenant({**APP_ENVIRON, "OMNISSIAH_E2E_SANDBOX_REPO": "sandbox"})
+
+
+async def test_open_cleaners_cleans_the_sandbox_as_the_app_without_a_token() -> None:
+    """With only App credentials the sandbox still gets a GitHub cleaner."""
+    async with AsyncExitStack() as stack:
+        cleaners = await open_cleaners(stack, APP_ENVIRON)
+        assert [cleaner.system for cleaner in cleaners] == ["github"]
+
+
+async def test_open_cleaners_builds_one_github_cleaner_when_both_are_set() -> None:
+    """A token and App credentials together still clean the sandbox once."""
+    environ = {**APP_ENVIRON, "OMNISSIAH_E2E_GITHUB_TOKEN": "gh-token"}
+    async with AsyncExitStack() as stack:
+        cleaners = await open_cleaners(stack, environ)
+        assert [cleaner.system for cleaner in cleaners] == ["github"]
 
 
 def test_the_sweeper_succeeds_with_nothing_configured(capsys: pytest.CaptureFixture[str]) -> None:
