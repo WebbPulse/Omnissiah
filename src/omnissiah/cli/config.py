@@ -21,13 +21,16 @@ from omnissiah.local.config import (
     TrackerKind,
     check,
     load_config,
+    override_variable,
     resolve_credentials,
 )
+from omnissiah.local.config_service import DAILY_BUDGET_KEY, LocalConfigService
 
 if TYPE_CHECKING:
     from omnissiah.local.config import LocalConfig
 
 config_app = typer.Typer(name="config", no_args_is_help=True, add_completion=False)
+set_app = typer.Typer(name="set", no_args_is_help=True, add_completion=False)
 
 CHECK_HELP = (
     "Validate the local config, the manifest it names and the credentials it needs, and "
@@ -36,6 +39,14 @@ CHECK_HELP = (
 CONFIG_OPTION_HELP = (
     "Config file. Defaults to $OMNISSIAH_CONFIG, then ~/.config/omnissiah/config.toml."
 )
+SET_HELP = "Change a setting in the config file, keeping the rest of the file as it is."
+DAILY_BUDGET_HELP = (
+    "Set the global daily spending cap across every SME, in US dollars, or `off` to remove "
+    "it. The file is checked before it is replaced, and an invalid value leaves it untouched."
+)
+CAP_OFF = "off"
+
+config_app.add_typer(set_app, help=SET_HELP)
 
 
 def _fail(problems: tuple[str, ...] | list[str]) -> None:
@@ -112,3 +123,41 @@ def _report_identity(loaded: LocalConfig) -> None:
     warning = human_identity_warning(me, loaded.tracker.kind)
     if warning is not None:
         typer.echo(f"warning: {warning}", err=True)
+
+
+@set_app.command(name="daily-budget", help=DAILY_BUDGET_HELP)
+def set_daily_budget(
+    usd: Annotated[str, typer.Argument(help="The cap in US dollars, or `off`.")],
+    config: Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG_OPTION_HELP)] = None,
+) -> None:
+    """Set or remove the global daily cap in the config file.
+
+    Args:
+        usd: The cap in US dollars, or `off`.
+        config: The config file, if not the default.
+
+    Raises:
+        typer.Exit: With exit code 1 if the value or the resulting config is invalid.
+    """
+    service = LocalConfigService(config, os.environ)
+    value: float | None = None
+    if usd != CAP_OFF:
+        try:
+            value = float(usd)
+        except ValueError:
+            _fail([f"{DAILY_BUDGET_KEY}: must be a positive number of US dollars or {CAP_OFF}"])
+    try:
+        cap = service.set_global_cap(value)
+    except ConfigError as error:
+        _fail(error.problems)
+        return
+    if value is None:
+        typer.echo(f"Removed {DAILY_BUDGET_KEY} from {service.config_path}.")
+    else:
+        typer.echo(f"{DAILY_BUDGET_KEY} = {value} in {service.config_path}.")
+    if cap.source == "environment":
+        typer.echo(
+            f"warning: ${override_variable(DAILY_BUDGET_KEY)} overrides the file; "
+            f"the cap in force is {cap.daily_budget_usd}",
+            err=True,
+        )
