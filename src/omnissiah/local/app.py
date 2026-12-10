@@ -951,6 +951,7 @@ class SmeTools:
             summoned=frozenset() if self._ledger is None else await self._ledger.summoned(agent_id),
             tickets=self._tickets.pop(agent_id, ()),
             app_slug=self._app_slug,
+            ledger=self._ledger,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset

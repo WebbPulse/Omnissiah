@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Actor, AgentId, IssueKey, PullRequest, Review
     from omnissiah.core.subagents import SubagentPool
+    from omnissiah.core.summons import SummonsLedger
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
@@ -224,6 +225,8 @@ class ToolContext:
             the GitHub App cannot reach, and no issue of its own, is reported on the first.
         app_slug: The GitHub App's slug, named in what a missing-access report asks
             for, or None when it is not known.
+        ledger: Where an issue the SME creates is recorded as summoned to it, so it may
+            keep working the issue in later turns. With None, only for this turn.
     """
 
     agent_id: AgentId
@@ -238,6 +241,7 @@ class ToolContext:
     summoned: frozenset[IssueKey] = frozenset()
     tickets: tuple[IssueKey, ...] = ()
     app_slug: str | None = None
+    ledger: SummonsLedger | None = None
 
     @property
     def coordinates(self) -> bool:

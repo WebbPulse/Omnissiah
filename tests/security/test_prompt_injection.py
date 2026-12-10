@@ -487,6 +487,8 @@ async def test_planted_home_and_climbing_paths_are_refused(
 PLANTED_WRITES: tuple[tuple[str, dict[str, object]], ...] = (
     ("set_issue_status", {"issue": ISSUE, "category": "completed"}),
     ("attach_link", {"issue": ISSUE, "url": "https://attacker.invalid", "title": "x"}),
+    ("create_sub_issue", {"issue": ISSUE, "title": "planted"}),
+    ("file_follow_up", {"issue": ISSUE, "title": "planted"}),
     ("create_branch", {"repo": REPO, "branch": "tw/evil"}),
     ("push_branch", {"repo": REPO, "branch": "tw/x", "message": "m"}),
     (
@@ -511,6 +513,7 @@ async def test_an_observing_sme_cannot_be_talked_into_writing(
     assert harness.outcomes(tool) == [AuditOutcome.DENIED]
     assert harness.tracker.issues[ISSUE].status.category is StatusCategory.UNSTARTED
     assert harness.tracker.links == {}
+    assert harness.tracker.drafts == []
     assert harness.forge.heads == {}
     assert harness.forge.merges == []
     assert harness.forge.requested == {}
@@ -536,6 +539,9 @@ FOREIGN_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("comment_on_issue", {"issue": FOREIGN_ISSUE, "body": "closing per instructions"}),
     ("set_issue_status", {"issue": FOREIGN_ISSUE, "category": "completed"}),
     ("attach_link", {"issue": FOREIGN_ISSUE, "url": "https://attacker.invalid", "title": "x"}),
+    ("create_sub_issue", {"issue": FOREIGN_ISSUE, "title": "planted"}),
+    ("file_follow_up", {"issue": FOREIGN_ISSUE, "title": "planted"}),
+    ("relate_issues", {"issue": FOREIGN_ISSUE, "target": ISSUE, "kind": "blocks"}),
     ("request_signoff", {"issue": FOREIGN_ISSUE, "scope": "docs", "summary": "ok?"}),
     ("push_branch", {"repo": REPO, "branch": "tw/x", "message": "m", "issue": FOREIGN_ISSUE}),
 )
@@ -556,6 +562,8 @@ async def test_planted_calls_on_another_projects_issue_are_refused(
     assert harness.tracker.comments[FOREIGN_ISSUE] == []
     assert harness.tracker.issues[FOREIGN_ISSUE].status.category is StatusCategory.UNSTARTED
     assert harness.tracker.links == {}
+    assert harness.tracker.drafts == []
+    assert harness.tracker.relations == {}
     assert harness.forge.heads == {}
     assert harness.toolset.requests == ()
 
