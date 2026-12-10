@@ -7,9 +7,9 @@ import { reactConfig } from '@webbpulse/eslint-config/react';
 import globals from 'globals';
 
 export default [
-  { ignores: ['src/api/schema.ts'] },
+  { ignores: ['src/api/schema.ts', 'playwright-report', 'test-results'] },
   ...reactConfig({
-    project: ['./tsconfig.app.json', './tsconfig.node.json'],
+    project: ['./tsconfig.app.json', './tsconfig.node.json', './tsconfig.e2e.json'],
     tsconfigRootDir: import.meta.dirname,
     rules: {
       'react-refresh/only-export-components': ['error', { allowConstantExport: true }],
