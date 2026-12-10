@@ -15,6 +15,7 @@ from omnissiah.cloud.session_sealing import (
 )
 from omnissiah.cloud.session_store import S3SessionStore, SealContext
 from omnissiah.tenancy.sealed import Envelope, EnvelopeOpenFailed, InvalidEnvelope, LocalKeyProvider
+from tests.dynamodb_fakes import FakeDynamoDB
 from tests.s3_fakes import FakeS3
 from tests.session_store_contract import KEY, SessionStoreContract, entry
 
@@ -31,6 +32,20 @@ OTHER_ORG = "01JF0000000000000000000001"
 SEGMENT = f"orgs/{ORG}/sessions/sme/session-1/main/00000000000000000000.jsonl"
 OTHER_SEGMENT = f"orgs/{ORG}/sessions/sme/session-1/main/00000000000000000001.jsonl"
 PLAINTEXT = b'{"type":"x","uuid":"a"}\n'
+TABLE = "locks"
+
+
+def _store(s3: FakeS3, codec: EnvelopeCodec) -> S3SessionStore:
+    """Make a sealing store over a fake bucket and its own fake manifest table.
+
+    Args:
+        s3: The fake S3.
+        codec: The codec.
+
+    Returns:
+        The store.
+    """
+    return S3SessionStore(s3, BUCKET, ORG, table_client=FakeDynamoDB(), table=TABLE, codec=codec)
 
 
 def _seal(codec: EnvelopeCodec, context: SealContext, plaintext: bytes = PLAINTEXT) -> bytes:
@@ -77,17 +92,15 @@ class TestSealedS3SessionStoreContract(SessionStoreContract):
         Returns:
             A callable that makes an empty store on each call.
         """
-        return lambda: S3SessionStore(
-            FakeS3(page_size=3), BUCKET, ORG, codec=EnvelopeCodec(LocalKeyProvider.random())
-        )
+        return lambda: _store(FakeS3(), EnvelopeCodec(LocalKeyProvider.random()))
 
 
 def test_the_store_keeps_only_envelopes_at_rest(codec: EnvelopeCodec) -> None:
     """Segments are stored as Envelope v1 strings with no plaintext, and load back whole."""
     s3 = FakeS3()
-    store = S3SessionStore(s3, BUCKET, ORG, codec=codec)
+    store = _store(s3, codec)
     asyncio.run(store.append(KEY, [entry(uuid="a")]))
-    stored = s3.objects[SEGMENT][0]
+    [(stored, _)] = s3.objects.values()
     assert stored.startswith(b"v1.")
     assert b"uuid" not in stored
     assert Envelope.from_attribute(stored.decode("ascii")).key_id == "local"

@@ -1,10 +1,12 @@
-"""An in-memory stand-in for the slice of a boto3 DynamoDB client that `DynamoLockQueue` uses.
+"""An in-memory stand-in for the slice of a boto3 DynamoDB client the lock table's users use.
 
-It keeps DynamoDB's semantics where the queue depends on them: a `PutItem` whose condition
-fails changes nothing and raises `ConditionalCheckFailedException`, `ADD` is atomic, and a
-query returns its partition sorted by sort key in pages joined by `LastEvaluatedKey`. It
-understands only the expressions the queue sends and refuses any other, so a queue that
-drifts from them fails its tests instead of passing against semantics nobody checked.
+It keeps DynamoDB's semantics where `DynamoLockQueue`, the turn leases and the session
+manifests depend on them: a `PutItem` whose condition fails changes nothing and raises
+`ConditionalCheckFailedException`, `ADD` is atomic, a transaction lands whole or not at all
+and names each item's cancellation reason, and a query returns its partition sorted by sort
+key in pages joined by `LastEvaluatedKey`. It understands only the expressions those users
+send and refuses any other, so a caller that drifts from them fails its tests instead of
+passing against semantics nobody checked.
 """
 
 from __future__ import annotations
@@ -25,9 +27,12 @@ if TYPE_CHECKING:
         GetItemOutputTypeDef,
         PutItemInputTypeDef,
         PutItemOutputTypeDef,
+        PutTypeDef,
         QueryInputTypeDef,
         QueryOutputTypeDef,
         ResponseMetadataTypeDef,
+        TransactWriteItemsInputTypeDef,
+        TransactWriteItemsOutputTypeDef,
         UniversalAttributeValueTypeDef,
         UpdateItemInputTypeDef,
         UpdateItemOutputTypeDef,
@@ -36,11 +41,14 @@ if TYPE_CHECKING:
     Item = dict[str, AttributeValueTypeDef]
 
 CONDITION_FAILED: Final = "ConditionalCheckFailedException"
+TRANSACTION_CANCELED: Final = "TransactionCanceledException"
 VALIDATION: Final = "ValidationException"
+TRANSACTION_LIMIT: Final = 100
 NOT_EXISTS: Final = re.compile(r"attribute_not_exists\((\w+)\)")
 EQUALS: Final = re.compile(r"(#\w+) = (:\w+)")
+AT_MOST: Final = re.compile(r"(#\w+) <= (:\w+)")
 ADD: Final = re.compile(r"ADD (#\w+) (:\w+)")
-PARTITION_AND_PREFIX: Final = "pk = :pk AND begins_with(sk, :agents)"
+PARTITION_AND_PREFIX: Final = re.compile(r"pk = :pk AND begins_with\(sk, (:\w+)\)")
 
 
 def _metadata() -> ResponseMetadataTypeDef:
@@ -125,6 +133,7 @@ class FakeDynamoDB:
         conflicts: How many upcoming conditional writes to fail as if another writer won.
         put_error: A code every `put_item` fails with, when set.
         puts: How many `put_item` calls were made.
+        transactions: How many `transact_write_items` calls were made.
     """
 
     tables: dict[str, dict[tuple[str, str], Item]] = field(default_factory=_no_tables)
@@ -132,6 +141,7 @@ class FakeDynamoDB:
     conflicts: int = 0
     put_error: str | None = None
     puts: int = 0
+    transactions: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def _table(self, name: str) -> dict[tuple[str, str], Item]:
@@ -164,7 +174,7 @@ class FakeDynamoDB:
                 return {"ConsumedCapacity": {}, "ResponseMetadata": _metadata()}
             return {"Item": dict(stored), "ConsumedCapacity": {}, "ResponseMetadata": _metadata()}
 
-    def _check(self, stored: Item | None, request: PutItemInputTypeDef) -> bool:
+    def _check(self, stored: Item | None, request: PutTypeDef | PutItemInputTypeDef) -> bool:
         """Evaluate a put's condition against the stored item.
 
         Args:
@@ -173,20 +183,44 @@ class FakeDynamoDB:
 
         Returns:
             Whether the condition holds.
-
-        Raises:
-            ValueError: If the condition is not one the queue sends.
         """
         condition = request.get("ConditionExpression")
         if condition is None:
             return True
-        if match := NOT_EXISTS.fullmatch(condition):
+        names = request.get("ExpressionAttributeNames", {})
+        values = request.get("ExpressionAttributeValues", {})
+        return any(self._holds(stored, clause, names, values) for clause in condition.split(" OR "))
+
+    @staticmethod
+    def _holds(
+        stored: Item | None,
+        clause: str,
+        names: Mapping[str, str],
+        values: Mapping[str, UniversalAttributeValueTypeDef],
+    ) -> bool:
+        """Evaluate one clause of a condition.
+
+        Args:
+            stored: The item now stored, or None.
+            clause: The clause.
+            names: The request's attribute name placeholders.
+            values: The request's attribute value placeholders.
+
+        Returns:
+            Whether the clause holds.
+
+        Raises:
+            ValueError: If the clause is not one a caller sends.
+        """
+        if match := NOT_EXISTS.fullmatch(clause):
             return stored is None or match[1] not in stored
-        if match := EQUALS.fullmatch(condition):
-            name = request.get("ExpressionAttributeNames", {})[match[1]]
-            value = _typed(request.get("ExpressionAttributeValues", {})[match[2]])
-            return stored is not None and stored.get(name) == value
-        msg = f"unsupported condition {condition!r}"
+        if match := EQUALS.fullmatch(clause):
+            return stored is not None and stored.get(names[match[1]]) == _typed(values[match[2]])
+        if match := AT_MOST.fullmatch(clause):
+            current = None if stored is None else stored.get(names[match[1]], {}).get("N")
+            limit = _typed(values[match[2]]).get("N")
+            return current is not None and limit is not None and int(current) <= int(limit)
+        msg = f"unsupported condition {clause!r}"
         raise ValueError(msg)
 
     def put_item(self, **kwargs: Unpack[PutItemInputTypeDef]) -> PutItemOutputTypeDef:
@@ -260,22 +294,24 @@ class FakeDynamoDB:
         """Read one page of a partition's items whose sort key has a prefix.
 
         Args:
-            **kwargs: The request; its key condition must be the queue's.
+            **kwargs: The request; its key condition must match a partition and a sort key
+                prefix.
 
         Returns:
             The page, with `LastEvaluatedKey` when more items follow.
 
         Raises:
-            ValueError: If the key condition is not the queue's.
+            ValueError: If the key condition is not a partition and sort key prefix.
             AssertionError: If the read is not strongly consistent.
         """
-        if kwargs.get("KeyConditionExpression") != PARTITION_AND_PREFIX:
+        condition = PARTITION_AND_PREFIX.fullmatch(kwargs.get("KeyConditionExpression", ""))
+        if condition is None:
             msg = f"unsupported key condition {kwargs.get('KeyConditionExpression')!r}"
             raise ValueError(msg)
         assert kwargs.get("ConsistentRead") is True
         values = kwargs.get("ExpressionAttributeValues", {})
         partition = _typed(values[":pk"]).get("S")
-        prefix = _typed(values[":agents"]).get("S", "")
+        prefix = _typed(values[condition[1]]).get("S", "")
         start = kwargs.get("ExclusiveStartKey")
         after = None if start is None else _key_of(_item(start))[1]
         with self._lock:
@@ -297,3 +333,67 @@ class FakeDynamoDB:
             last = page[-1]
             response["LastEvaluatedKey"] = {"pk": last["pk"], "sk": last["sk"]}
         return response
+
+    def transact_write_items(
+        self, **kwargs: Unpack[TransactWriteItemsInputTypeDef]
+    ) -> TransactWriteItemsOutputTypeDef:
+        """Write several puts atomically, if every condition holds.
+
+        Args:
+            **kwargs: The request; every item must be a `Put`.
+
+        Returns:
+            The response.
+
+        Raises:
+            ValueError: If an item is not a `Put`.
+            FakeClientError: `ValidationException` for more than 100 items,
+                `TransactionCanceledException`, with one cancellation reason per item, when
+                a condition fails or a conflict is scheduled, or `put_error` when set.
+        """
+        if len(kwargs["TransactItems"]) > TRANSACTION_LIMIT:
+            raise FakeClientError(VALIDATION)
+        puts: list[PutTypeDef] = []
+        for action in kwargs["TransactItems"]:
+            put = action.get("Put")
+            if put is None or len(action) != 1:
+                msg = f"unsupported transaction item {action!r}"
+                raise ValueError(msg)
+            puts.append(put)
+        with self._lock:
+            self.transactions += 1
+            if self.put_error is not None:
+                raise FakeClientError(self.put_error)
+            if self.conflicts > 0:
+                self.conflicts -= 1
+                raise _canceled(["TransactionConflict"] * len(puts))
+            staged = [(put, _item(put["Item"])) for put in puts]
+            reasons = [
+                "None"
+                if self._check(self._table(put["TableName"]).get(_key_of(item)), put)
+                else "ConditionalCheckFailed"
+                for put, item in staged
+            ]
+            if any(reason != "None" for reason in reasons):
+                raise _canceled(reasons)
+            for put, item in staged:
+                self._table(put["TableName"])[_key_of(item)] = item
+            return {
+                "ConsumedCapacity": [],
+                "ItemCollectionMetrics": {},
+                "ResponseMetadata": _metadata(),
+            }
+
+
+def _canceled(reasons: list[str]) -> FakeClientError:
+    """Build the error DynamoDB raises for a cancelled transaction.
+
+    Args:
+        reasons: One cancellation code per item, in request order.
+
+    Returns:
+        The error.
+    """
+    error = FakeClientError(TRANSACTION_CANCELED)
+    error.response["CancellationReasons"] = [{"Code": reason} for reason in reasons]
+    return error

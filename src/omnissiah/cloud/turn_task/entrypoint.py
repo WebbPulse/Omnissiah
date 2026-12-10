@@ -4,7 +4,7 @@ The task reads its wiring from the environment:
 
 - `ORG_ID` and `AGENT_ID`: the org and agent, set by the router's launcher per task.
 - `SESSIONS_BUCKET`: the bucket holding `orgs/<org_id>/sessions/`.
-- `LEASE_TABLE`: the agents' turn leases.
+- `LEASE_TABLE`: the agents' turn leases, and the session manifests and fences.
 - `AGENT_QUEUE_PREFIX`: the name prefix of the agents' own queues.
 - `BEDROCK_OPUS_MODEL` and `BEDROCK_FABLE_MODEL`: the Bedrock inference profiles each
   registry model runs on.
@@ -36,8 +36,7 @@ from omnissiah.runtime.agent_sdk import AgentSdkRuntime, default_client
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from omnissiah.cloud.lock_queue import LockTableClient
-    from omnissiah.cloud.session_store import S3Client
+    from omnissiah.cloud.session_store import S3Client, SessionTableClient
     from omnissiah.cloud.turn_task.inbox import InboxClient
     from omnissiah.core.interfaces import RegistryStore
     from omnissiah.core.manifest import Manifest
@@ -174,7 +173,7 @@ def build(  # noqa: PLR0913
     *,
     s3: S3Client,
     sqs: InboxClient,
-    dynamodb: LockTableClient,
+    dynamodb: SessionTableClient,
     registry: RegistryStore,
     manifest: Manifest,
     tools: ToolsetFactory | None = None,
@@ -188,7 +187,8 @@ def build(  # noqa: PLR0913
         settings: What the task runs for.
         s3: An S3 client for the sessions bucket.
         sqs: An SQS client for the agent's queue.
-        dynamodb: A DynamoDB client for the lease table.
+        dynamodb: A DynamoDB client for the lease table, which also holds the session
+            manifests.
         registry: The SME registry.
         manifest: The scope manifest.
         tools: Builds each turn's toolset, or None to run turns without tools.
@@ -199,7 +199,14 @@ def build(  # noqa: PLR0913
     Returns:
         The task.
     """
-    store = S3SessionStore(s3, settings.sessions_bucket, settings.org_id)
+    store = S3SessionStore(
+        s3,
+        settings.sessions_bucket,
+        settings.org_id,
+        table_client=dynamodb,
+        table=settings.lease_table,
+        clock=clock,
+    )
     sessions = LeaseFencedSessionStore(store, clock)
     inbox = AgentInbox(
         client=sqs, prefix=settings.queue_prefix, org_id=settings.org_id, agent_id=settings.agent_id
