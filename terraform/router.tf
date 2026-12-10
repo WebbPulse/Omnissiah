@@ -271,11 +271,11 @@ resource "aws_lambda_function" "router" {
       TURN_SUBNETS          = join(",", data.aws_subnets.default.ids)
       TURN_SECURITY_GROUP   = aws_security_group.turns.id
 
-      GITHUB_APP_ID                 = var.github_app_id
-      GITHUB_APP_PRIVATE_KEY_SECRET = aws_secretsmanager_secret.github_app_private_key.name
+      GITHUB_APP_ID                    = var.github_app_id
+      GITHUB_APP_PRIVATE_KEY_PARAMETER = aws_ssm_parameter.github_app_private_key.name
 
-      STANDUPLESS_SECRET = aws_secretsmanager_secret.tracker_credentials["standupless"].name
-      LINEAR_SECRET      = aws_secretsmanager_secret.tracker_credentials["linear"].name
+      STANDUPLESS_PARAMETER = aws_ssm_parameter.tracker_credentials["standupless"].name
+      LINEAR_PARAMETER      = aws_ssm_parameter.tracker_credentials["linear"].name
     }
   }
 

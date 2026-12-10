@@ -24,7 +24,7 @@ from omnissiah.core.events import decode_event
 from omnissiah.core.models import IssueKey, StatusCategory, WakeReason
 from omnissiah.observability.redaction import Redactor
 from tests.fakes import ManualClock
-from tests.qa_account_fakes import FakeSecretsManager
+from tests.ingress.support import FakeSsm
 from tests.router.support import (
     BUILDER,
     NOW,
@@ -608,17 +608,17 @@ def test_a_live_change_whose_tracker_cannot_be_read_is_parked(issues: FakeIssues
     assert [decode_change(b) for u, b, _, _ in rig.sqs.sent if u == PARKED_URL] == [source]
 
 
-def test_tracker_issues_are_wired_only_when_a_secret_is_named() -> None:
-    """Tracker reads are wired from the environment's secrets, and off without them."""
-    secrets, redactor = FakeSecretsManager(), Redactor()
-    environ = {"STANDUPLESS_SECRET": "s", "STANDUPLESS_API_URL": "https://api.example.test"}
+def test_tracker_issues_are_wired_only_when_a_parameter_is_named() -> None:
+    """Tracker reads are wired from the environment's parameters, and off without them."""
+    ssm, redactor = FakeSsm(), Redactor()
+    environ = {"STANDUPLESS_PARAMETER": "s", "STANDUPLESS_API_URL": "https://api.example.test"}
 
-    source = tracker_issues(environ, secrets=secrets, redactor=redactor)
+    source = tracker_issues(environ, ssm=ssm, redactor=redactor)
 
     assert isinstance(source, TrackerIssuesSource)
     assert (source.standupless_secret, source.linear_secret) == ("s", "")
     assert source.standupless_api_url == "https://api.example.test"
-    assert tracker_issues({}, secrets=secrets, redactor=redactor) is None
+    assert tracker_issues({}, ssm=ssm, redactor=redactor) is None
 
 
 def test_build_wires_the_handler_from_the_environment() -> None:

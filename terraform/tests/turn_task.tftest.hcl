@@ -68,26 +68,26 @@ override_resource {
 
 
 override_resource {
-  target          = aws_secretsmanager_secret.github_app_private_key
+  target          = aws_ssm_parameter.github_app_private_key
   override_during = plan
   values = {
-    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf"
+    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key"
   }
 }
 
 override_resource {
-  target          = aws_secretsmanager_secret.tracker_credentials["standupless"]
+  target          = aws_ssm_parameter.tracker_credentials["standupless"]
   override_during = plan
   values = {
-    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/standupless-AbCdEf"
+    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless"
   }
 }
 
 override_resource {
-  target          = aws_secretsmanager_secret.tracker_credentials["linear"]
+  target          = aws_ssm_parameter.tracker_credentials["linear"]
   override_during = plan
   values = {
-    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/linear-AbCdEf"
+    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear"
   }
 }
 
@@ -206,8 +206,8 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   }
 
   assert {
-    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "AgentSecrets"]) == toset(["arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/standupless-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/linear-AbCdEf"])
-    error_message = "A turn reads the GitHub App key and each tracker credential, and no other secret."
+    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "AgentSecrets"]) == toset(["arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key", "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless", "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear"])
+    error_message = "A turn reads the GitHub App key and each tracker credential parameter, and no other secret."
   }
 
   assert {
