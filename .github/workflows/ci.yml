@@ -209,10 +209,29 @@ jobs:
       - run: uv sync --locked --only-group lint
       - run: uv run --no-sync python scripts/dependency_pins.py --repo-root . --allowlist .github/dependency-pins.toml
 
+  image:
+    name: image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the turn-runtime image
+        run: docker build --platform linux/arm64 --provenance=false --pull --tag turn-runtime:ci .
+      - name: Smoke-test the image
+        run: |
+          set -euo pipefail
+          docker run --rm turn-runtime:ci --help > /dev/null
+          docker run --rm --entrypoint python turn-runtime:ci -c "import claude_agent_sdk, omnissiah.cli"
+          test "$(docker run --rm --entrypoint id turn-runtime:ci -u)" = "10001"
+
   all-checks-passed:
     name: all-checks-passed
     if: always()
-    needs: [lint, typecheck, test, smoke, bandit, actionlint, zizmor, terraform, dependency-pins]
+    needs: [lint, typecheck, test, smoke, bandit, actionlint, zizmor, terraform, dependency-pins, image]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

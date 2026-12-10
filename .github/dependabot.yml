@@ -41,3 +41,16 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: deps
+
+  - package-ecosystem: docker
+    directory: /
+    target-branch: staging
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      docker:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps
