@@ -14,6 +14,10 @@ so every agent gets an explicit list of them and a permission check over each ca
   agent can neither read a repository's credentials and config nor rewrite its hooks.
   Every Grep also carries an exclusion of `.git`, so a recursive search that names no
   path stays out of it whatever the CLI's search tool skips by default.
+- No path or Glob pattern may start with `~`, after the surrounding white space the CLI
+  trims, since the CLI reads `~` and `~/` from the home directory. The guard refuses them
+  rather than expanding them. No Glob pattern may hold a `..` component, since a glob
+  engine can climb out of a root after a wildcard that the guard cannot resolve.
 
 Every refused call is audited as denied.
 """
@@ -46,6 +50,13 @@ GLOB_CHARACTERS = frozenset("*?[{")
 GIT_DIRECTORY = ".git"
 PATTERN_ARGUMENTS = {"Glob": "pattern", "Grep": "glob"}
 GIT_EXCLUSION = "!.[gG][iI][tT]"
+HOME_PREFIX = "~"
+PARENT_DIRECTORY = ".."
+PATTERN_SEPARATORS = ("/", "\\")
+CLI_TRIMMED = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008"
+    "\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +97,9 @@ class BuiltinPolicy:
             return None
         if tool not in self.tools:
             return f"{tool} is not available to this agent"
+        reason = _spelling_refusal(tool, arguments)
+        if reason is not None:
+            return reason
         roots = self.write_roots if tool in EDIT_TOOLS else self.read_roots
         for target in self.targets(tool, arguments):
             containing = [root for root in roots if _within(target, root)]
@@ -93,9 +107,6 @@ class BuiltinPolicy:
                 return f"{tool} may not reach {target}"
             if any(_inside_git(target, root) for root in containing):
                 return f"{tool} may not reach {target}: it is inside a .git path"
-        pattern = arguments.get(PATTERN_ARGUMENTS.get(tool, ""))
-        if isinstance(pattern, str) and _names_git(pattern):
-            return f"{tool} may not match .git paths with {pattern}"
         return None
 
     def scoped_input(self, tool: str, arguments: Mapping[str, object]) -> dict[str, object] | None:
@@ -127,20 +138,87 @@ class BuiltinPolicy:
             arguments: The call's input.
 
         Returns:
-            The paths, resolved against the working directory and through any symlinks.
-            A call without a path reaches the working directory, and a Glob pattern also
-            reaches the directory its fixed leading part names.
+            The paths, trimmed of the white space the CLI trims, then resolved against the
+            working directory and through any symlinks. A call without a path reaches the
+            working directory, and a Glob pattern also reaches the directory its fixed
+            leading part names.
         """
         workdir = self.read_roots[0]
         found = [
-            (workdir / value).resolve()
+            (workdir / trimmed).resolve()
             for key in PATH_ARGUMENTS
-            if isinstance(value := arguments.get(key), str) and value
+            if isinstance(value := arguments.get(key), str) and (trimmed := _trimmed(value))
         ] or [workdir.resolve()]
         pattern = arguments.get("pattern")
         if tool == "Glob" and isinstance(pattern, str):
-            found.append((found[0] / _fixed_prefix(pattern)).resolve())
+            found.append((found[0] / _fixed_prefix(_trimmed(pattern))).resolve())
         return tuple(found)
+
+
+def _trimmed(value: str) -> str:
+    """Trim a path the way the CLI does before it reads it.
+
+    Args:
+        value: The path as the agent gave it.
+
+    Returns:
+        The path without the leading and trailing white space JavaScript's `trim` removes.
+    """
+    return value.strip(CLI_TRIMMED)
+
+
+def _spellings(tool: str, arguments: Mapping[str, object]) -> tuple[str, ...]:
+    """Collect the paths and Glob pattern of a call, trimmed as the CLI trims them.
+
+    Args:
+        tool: The tool's name.
+        arguments: The call's input.
+
+    Returns:
+        Every path argument, and a Glob call's pattern, after trimming.
+    """
+    keys = (*PATH_ARGUMENTS, "pattern") if tool == "Glob" else PATH_ARGUMENTS
+    return tuple(_trimmed(value) for key in keys if isinstance(value := arguments.get(key), str))
+
+
+def _spelling_refusal(tool: str, arguments: Mapping[str, object]) -> str | None:
+    """Refuse a call for how it spells its paths, before any of them is resolved.
+
+    Args:
+        tool: The tool's name.
+        arguments: The call's input.
+
+    Returns:
+        Why the call is refused, or None if its spelling is acceptable.
+    """
+    home = next(
+        (value for value in _spellings(tool, arguments) if value.startswith(HOME_PREFIX)), None
+    )
+    if home is not None:
+        return f"{tool} may not reach {home}: a path starting with ~ is refused"
+    pattern = arguments.get(PATTERN_ARGUMENTS.get(tool, ""))
+    if not isinstance(pattern, str):
+        return None
+    if tool == "Glob" and _climbs(pattern):
+        return f"{tool} may not climb out of a directory with {pattern}"
+    if _names_git(pattern):
+        return f"{tool} may not match .git paths with {pattern}"
+    return None
+
+
+def _climbs(pattern: str) -> bool:
+    """Tell whether a glob pattern holds a `..` component anywhere.
+
+    Args:
+        pattern: The pattern.
+
+    Returns:
+        True if splitting it on either path separator yields a `..` component.
+    """
+    parts = [pattern]
+    for separator in PATTERN_SEPARATORS:
+        parts = [piece for part in parts for piece in part.split(separator)]
+    return PARENT_DIRECTORY in parts
 
 
 def _fixed_prefix(pattern: str) -> PurePath:
