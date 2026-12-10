@@ -13,17 +13,25 @@ back the threshold the SDK actually applies.
 When the runtime is given a toolset factory, each turn gets a fresh `SmeToolset` for its
 SME, served in process under `mcp_servers` and pre-approved through `allowed_tools`. The
 factory's caller keeps the toolset to collect the re-wakes and requests made in the turn.
+
+Pre-approving those tools means the SDK never consults `can_use_tool` for them, which it
+reports as a `CanUseToolShadowedWarning` on every turn. That is intended: the callback only
+gates the CLI's built-in tools, and each toolset tool checks autonomy and audits its own
+calls in its handler. The runtime silences the warning only when every tool it names is
+one of Omnissiah's own, so a built-in pre-approved by mistake still warns.
 """
 
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ClaudeSDKError,
@@ -119,6 +127,23 @@ SDK_MANAGED_ENV = frozenset(
         "CLAUDE_CODE_SDK_READS_SESSION_STATE",
     }
 )
+
+OWN_TOOLS_SHADOWED = (
+    r"can_use_tool will not be invoked for: "
+    rf"mcp__{SERVER_NAME}__\w+(, mcp__{SERVER_NAME}__\w+)*\. "
+)
+
+
+def silence_own_tools_shadowing() -> None:
+    """Stop the SDK warning that `can_use_tool` is shadowed for the toolset's own tools.
+
+    The filter matches only a warning whose every tool is served by Omnissiah's MCP
+    server, so a built-in pre-approved in `allowed_tools` still warns. Adding it again
+    replaces the earlier copy rather than stacking.
+    """
+    warnings.filterwarnings(
+        "ignore", message=OWN_TOOLS_SHADOWED, category=CanUseToolShadowedWarning
+    )
 
 
 class SdkClient(Protocol):
@@ -515,6 +540,7 @@ class AgentSdkRuntime:
         self._environ = os.environ if environ is None else environ
         self._tools = tools
         self._max_turns = max_turns
+        silence_own_tools_shadowing()
         self._inbox = inbox
 
     def project_key(self, agent_id: AgentId) -> str:
