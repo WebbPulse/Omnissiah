@@ -35,6 +35,8 @@ from omnissiah.adapters.standupless._wire import (
     strings,
     timestamp,
 )
+from omnissiah.core.directive import directive_from_description
+from omnissiah.core.manifest import TrackerScopeKind
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -57,8 +59,10 @@ if TYPE_CHECKING:
 
     from omnissiah.adapters.polling import PollTiming
     from omnissiah.core.interfaces import CredentialProvider
+    from omnissiah.core.manifest import TrackerScope
     from omnissiah.core.models import (
         AgentActivity,
+        Directive,
         FileUpload,
         IssueDraft,
         PlanStep,
@@ -68,6 +72,10 @@ if TYPE_CHECKING:
     )
 
 DEFAULT_API_URL = "https://api.standupless.dev"
+DIRECTIVE_COLLECTIONS = {
+    TrackerScopeKind.PROJECT: "projects",
+    TrackerScopeKind.INITIATIVE: "initiatives",
+}
 DEFAULT_WEB_URL = "https://standupless.dev"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 PAGE_LIMIT = 100
@@ -486,6 +494,36 @@ class StanduplessTracker:
         attachment_id = quote(identifier(committed, "attachment_id"), safe="")
         base = self._config.api_url.rstrip("/")
         return f"{base}{self._workspace_path}/attachments/{attachment_id}/content"
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the directive in a project's or initiative's description.
+
+        The API does not say who last edited a description, so the directive's author is
+        unknown and it is never trusted as instructions; see STUP-964.
+
+        Args:
+            scope: The project or initiative.
+
+        Returns:
+            The directive, or None if the scope is ad hoc or the description has no
+            non-empty `Agent directive` section.
+
+        Raises:
+            KeyError: If the workspace has no such project or initiative.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        if scope.kind not in DIRECTIVE_COLLECTIONS:
+            return None
+        collection = DIRECTIVE_COLLECTIONS[scope.kind]
+        path = f"{self._workspace_path}/{collection}/{quote(scope.id, safe='')}"
+        row = await self._http.request("GET", path, missing=scope.id)
+        return directive_from_description(
+            optional_string(row, "description"),
+            updated_at=timestamp(row, "updated_at"),
+            author_ids=(),
+            author_is_human=False,
+            url=await self._web_url(collection, scope.id),
+        )
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List the documents of a project or initiative, with their content.
@@ -940,11 +978,23 @@ class StanduplessTracker:
         Returns:
             The issue's URL in the web app.
         """
+        return await self._web_url("issues", key)
+
+    async def _web_url(self, collection: str, entity_id: str) -> str:
+        """Build an entity's web URL from the workspace's slug.
+
+        Args:
+            collection: The entity's collection in the web app, such as "issues".
+            entity_id: The entity's key or ID.
+
+        Returns:
+            The entity's URL in the web app.
+        """
         if self._slug is None:
             workspace = await self._http.request("GET", self._workspace_path, missing="workspace")
             self._slug = string(workspace, "slug")
         base = self._config.web_url.rstrip("/")
-        return f"{base}/w/{quote(self._slug, safe='')}/issues/{quote(key, safe='')}"
+        return f"{base}/w/{quote(self._slug, safe='')}/{collection}/{quote(entity_id, safe='')}"
 
 
 def _project_state(row: JsonObject) -> TrackerScopeState:

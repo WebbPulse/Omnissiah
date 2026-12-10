@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from datetime import datetime, timedelta
     from pathlib import Path
 
-    from omnissiah.core.manifest import Autonomy, VerificationCheck
+    from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
     from omnissiah.core.models import (
         Actor,
         AgentActivity,
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         AuthMode,
         CheckRun,
         Comment,
+        Directive,
         Document,
         EventPage,
         FileUpload,
@@ -259,6 +260,24 @@ class Tracker(Protocol):
 
         Returns:
             The documents, with their content.
+
+        Raises:
+            KeyError: If the tracker has no such project or initiative.
+        """
+        ...
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the standing directive of a tracker project or initiative.
+
+        The directive is the `Agent directive` section of its long-form description; see
+        `omnissiah.core.directive`. The author fields name who last edited the
+        description, and are unknown when the tracker cannot say.
+
+        Args:
+            scope: The project or initiative. An ad-hoc scope has no directive.
+
+        Returns:
+            The directive, or None if the description has no non-empty such section.
 
         Raises:
             KeyError: If the tracker has no such project or initiative.

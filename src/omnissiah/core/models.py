@@ -339,6 +339,31 @@ class Document:
     content: str
 
 
+@dataclass(frozen=True, slots=True)
+class Directive:
+    """The standing directive a tracker project or initiative carries for its agent.
+
+    It is the `Agent directive` section of the project's or initiative's description.
+
+    Attributes:
+        text: The section's text, without its heading.
+        version: Identifies this text at this edit: a content hash and the edit time.
+        updated_at: When the description was last edited, timezone-aware.
+        author_ids: The tracker users whose edits made the current description, or empty
+            if the tracker cannot say.
+        author_is_human: Whether every one of them is an active, non-guest human member
+            of the workspace. False when any is an app or an agent, or none is known.
+        url: Where a person edits the description in the tracker, or an empty string.
+    """
+
+    text: str
+    version: str
+    updated_at: datetime
+    author_ids: tuple[str, ...]
+    author_is_human: bool
+    url: str = ""
+
+
 class IssuePriority(StrEnum):
     """How urgent a new issue is, in the scale both Linear and Standupless share."""
 

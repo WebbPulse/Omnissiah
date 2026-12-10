@@ -37,6 +37,7 @@ from omnissiah.core import (
     merged_not_before,
     unseen_entries,
 )
+from omnissiah.core.directive import directive_from_description
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
         AuditEvent,
         CheckRun,
         CredentialProvider,
+        Directive,
         Document,
         Event,
         FileUpload,
@@ -73,7 +75,7 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
-    from omnissiah.core.manifest import Autonomy, VerificationCheck
+    from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -191,6 +193,8 @@ class InMemoryTracker:
         self.drafts: list[IssueDraft] = []
         self.uploads: dict[IssueKey, list[FileUpload]] = {}
         self.priorities: dict[IssueKey, IssuePriority] = {}
+        self.directives: dict[str, Directive | None] = {}
+        self.directive_reads: list[str] = []
         self._ids = itertools.count(1)
 
     def add_project(self, project: TrackerProject) -> None:
@@ -421,6 +425,42 @@ class InMemoryTracker:
             The documents.
         """
         return tuple(self.documents[project_id])
+
+    def describe_scope(
+        self,
+        scope_id: str,
+        description: str | None,
+        *,
+        author_ids: tuple[str, ...] = ("user-owner",),
+        author_is_human: bool = True,
+    ) -> None:
+        """Store a project's or initiative's description, as edited now.
+
+        Args:
+            scope_id: The project or initiative.
+            description: Its Markdown description, or None for none.
+            author_ids: Who edited it, or empty if unknown.
+            author_is_human: Whether those authors are human members of the workspace.
+        """
+        self.directives[scope_id] = directive_from_description(
+            description,
+            updated_at=self.clock(),
+            author_ids=author_ids,
+            author_is_human=author_is_human,
+            url=f"https://tracker.test/{scope_id}",
+        )
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the directive of a project or initiative given a description.
+
+        Args:
+            scope: The project or initiative.
+
+        Returns:
+            Its directive, or None if it has no description or no directive section.
+        """
+        self.directive_reads.append(scope.id)
+        return self.directives.get(scope.id)
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
         """Open, or reuse, the agent session on an issue.

@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+from omnissiah.core.directive import DirectiveSource
 from omnissiah.core.manifest import Manifest, RepoRule, Scope, TrackerScopeKind
 from omnissiah.core.models import (
     SessionRef,
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from datetime import datetime
 
+    from omnissiah.core.directive import DirectiveResolver, EffectiveDirective
     from omnissiah.core.fencing import TurnFence
     from omnissiah.core.interfaces import RegistryStore, Runtime, SessionStore, StopSignal
     from omnissiah.core.models import AgentId, AgentSessionRef, Event, Wake
@@ -58,11 +60,14 @@ class TurnProfile:
         model: The model identifier to run on, as the SDK expects it.
         system_prompt: The SME's system prompt.
         limits: The hard ceilings the runtime stops the turn at.
+        directive_version: The version of the directive the system prompt carries, or
+            `manifest` or `none`.
     """
 
     model: str
     system_prompt: str
     limits: TurnLimits = field(default_factory=TurnLimits)
+    directive_version: str = DirectiveSource.NONE.value
 
 
 type ProfileResolver = Callable[[AgentId], Awaitable[TurnProfile]]
@@ -169,7 +174,11 @@ def sme_scope(sme: Sme, manifest: Manifest) -> Scope:
 
 
 def sme_system_prompt(
-    sme: Sme, manifest: Manifest, version: PromptVersion = LATEST_PROMPT_VERSION
+    sme: Sme,
+    manifest: Manifest,
+    version: PromptVersion = LATEST_PROMPT_VERSION,
+    *,
+    directive: EffectiveDirective | None = None,
 ) -> str:
     """Build an SME's system prompt from its manifest scopes.
 
@@ -177,6 +186,9 @@ def sme_system_prompt(
         sme: The SME.
         manifest: The scope manifest.
         version: The prompt version to render.
+        directive: The directive this turn runs under. One from the tracker is rendered
+            as the prompt's `Directive` section; otherwise, or with None, the manifest
+            description is used as before.
 
     Returns:
         The system prompt.
@@ -188,16 +200,29 @@ def sme_system_prompt(
     others = tuple(other for other in manifest.scopes if other.id not in sme.scope_ids)
     if scope.id not in sme.scope_ids:
         manifest = Manifest(version=manifest.version, scopes=(*others, scope))
-    return build_prompt(manifest, scope.id, sme_role(scope), version)
+    text = (
+        directive.text
+        if directive is not None and directive.source is DirectiveSource.TRACKER
+        else None
+    )
+    return build_prompt(manifest, scope.id, sme_role(scope), version, directive=text)
 
 
-def sme_profile(sme: Sme, manifest: Manifest, *, model_prefix: str = "") -> TurnProfile:
+def sme_profile(
+    sme: Sme,
+    manifest: Manifest,
+    *,
+    model_prefix: str = "",
+    directive: EffectiveDirective | None = None,
+) -> TurnProfile:
     """Build the profile an SME's turns run with.
 
     Args:
         sme: The SME.
         manifest: The scope manifest.
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
+        directive: The directive this turn runs under, or None to use the manifest
+            description without reading the tracker.
 
     Returns:
         The SME's model, system prompt, and the strictest turn limits of its scopes; for
@@ -213,13 +238,37 @@ def sme_profile(sme: Sme, manifest: Manifest, *, model_prefix: str = "") -> Turn
     )
     return TurnProfile(
         model=f"{model_prefix}{sme.model.value}",
-        system_prompt=sme_system_prompt(sme, manifest),
+        system_prompt=sme_system_prompt(sme, manifest, directive=directive),
         limits=limits,
+        directive_version=_directive_version(sme, manifest, directive),
     )
 
 
+def _directive_version(sme: Sme, manifest: Manifest, directive: EffectiveDirective | None) -> str:
+    """Name the directive an SME's prompt carries.
+
+    Args:
+        sme: The SME.
+        manifest: The scope manifest.
+        directive: The directive read for this turn, or None if none was read.
+
+    Returns:
+        The directive's version, or `manifest` when the prompt carries the manifest
+        description, or `none`.
+    """
+    if directive is not None:
+        return directive.version
+    if sme_scope(sme, manifest).description:
+        return DirectiveSource.MANIFEST.value
+    return DirectiveSource.NONE.value
+
+
 def registry_profiles(
-    registry: RegistryStore, manifest: Manifest, *, model_prefix: str = ""
+    registry: RegistryStore,
+    manifest: Manifest,
+    *,
+    model_prefix: str = "",
+    directives: DirectiveResolver | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile from the registry at the start of its turn.
 
@@ -227,6 +276,8 @@ def registry_profiles(
         registry: The SME registry, read on every call so model changes apply at once.
         manifest: The scope manifest.
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
+        directives: Reads each SME's directive from the tracker for every turn, so an
+            edit applies to the next turn, or None to use the manifest descriptions.
 
     Returns:
         A resolver from agent ID to profile.
@@ -241,7 +292,13 @@ def registry_profiles(
         Returns:
             The SME's profile.
         """
-        return sme_profile(await registry.get(agent_id), manifest, model_prefix=model_prefix)
+        sme = await registry.get(agent_id)
+        directive = (
+            None
+            if directives is None
+            else await directives(sme.agent_id, sme.tracker, sme_scope(sme, manifest).description)
+        )
+        return sme_profile(sme, manifest, model_prefix=model_prefix, directive=directive)
 
     return resolve
 
