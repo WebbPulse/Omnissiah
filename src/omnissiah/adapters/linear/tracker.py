@@ -38,6 +38,7 @@ from omnissiah.core.models import (
     Issue,
     IssueKey,
     IssuePriority,
+    RelationKind,
     StatusCategory,
     TrackerCapability,
     check_session_update,
@@ -73,6 +74,8 @@ CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
 EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
 TRIAGE_STATE_TYPE: Final = "triage"
+BLOCKS_RELATION: Final = "blocks"
+RELATED_RELATION: Final = "related"
 UPLOAD_CACHE_CONTROL: Final = "public, max-age=31536000"
 PRIORITIES: Final = {
     IssuePriority.NONE: 0,
@@ -314,7 +317,8 @@ class LinearTracker:
         """Create an issue, creating any label the team cannot see first.
 
         A triage draft goes to the team's triage state when the team has triage turned
-        on, and to the team's default state otherwise.
+        on, and to the team's default state otherwise. A draft with a parent is filed as
+        that issue's sub-issue.
 
         Args:
             draft: What to create, and where.
@@ -323,7 +327,8 @@ class LinearTracker:
             The created issue.
 
         Raises:
-            KeyError: If Linear has no team with the draft's key.
+            KeyError: If Linear has no team with the draft's key, or no issue with the
+                draft's parent key.
         """
         labels = list(dict.fromkeys(draft.labels))
         data = await self._client.execute(
@@ -353,10 +358,62 @@ class LinearTracker:
                 issue_input["stateId"] = field_id(state, "id")
         if draft.project_id is not None:
             issue_input["projectId"] = draft.project_id
+        if draft.parent is not None:
+            issue_input["parentId"] = await self._issue_id(draft.parent)
         created = await self._client.execute(
             "IssueCreate", queries.ISSUE_CREATE, {"input": issue_input}
         )
         return self._written_issue(field_object(_succeeded("issueCreate", created), "issue"))
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate one issue to another unless Linear already holds the relation.
+
+        Linear stores `blocks` and `related` relations once and shows each from both
+        issues, so `blocked_by` is written as the target blocking the issue.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            KeyError: If Linear has no such issue or target.
+            ValueError: If the issue and the target are the same issue.
+        """
+        if issue == target:
+            msg = f"issue {issue} cannot be related to itself"
+            raise ValueError(msg)
+        data = await self._client.execute("IssueRelations", queries.ISSUE_RELATIONS, {"id": issue})
+        node = field_optional_object(data, "issue")
+        if node is None:
+            raise LinearNotFoundError(issue)
+        issue_id = field_id(node, "id")
+        target_id = await self._issue_id(target)
+        outgoing = {
+            (field_str(relation, "type"), field_id(field_object(relation, "relatedIssue"), "id"))
+            for relation in connection_nodes(node, "relations")
+        }
+        incoming = {
+            (field_str(relation, "type"), field_id(field_object(relation, "issue"), "id"))
+            for relation in connection_nodes(node, "inverseRelations")
+        }
+        if kind is RelationKind.BLOCKS:
+            held = (BLOCKS_RELATION, target_id) in outgoing
+            source, related, relation_type = issue_id, target_id, BLOCKS_RELATION
+        elif kind is RelationKind.BLOCKED_BY:
+            held = (BLOCKS_RELATION, target_id) in incoming
+            source, related, relation_type = target_id, issue_id, BLOCKS_RELATION
+        else:
+            held = (RELATED_RELATION, target_id) in outgoing | incoming
+            source, related, relation_type = issue_id, target_id, RELATED_RELATION
+        if held:
+            return
+        created = await self._client.execute(
+            "IssueRelationCreate",
+            queries.ISSUE_RELATION_CREATE,
+            {"input": {"issueId": source, "relatedIssueId": related, "type": relation_type}},
+        )
+        _succeeded("issueRelationCreate", created)
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Upload a file to Linear's storage and attach it to an issue.

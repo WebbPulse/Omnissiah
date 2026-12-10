@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         FileUpload,
         IssueDraft,
         PlanStep,
+        RelationKind,
         Scope,
         SessionLink,
     )
@@ -442,7 +443,8 @@ class StanduplessTracker:
     async def create_issue(self, draft: IssueDraft) -> Issue:
         """Create an issue, creating any label the team lacks first.
 
-        A triage draft goes to the team's triage queue.
+        A triage draft goes to the team's triage queue, and a draft with a parent is
+        filed as that issue's sub-issue.
 
         Args:
             draft: What to create, and where.
@@ -451,10 +453,14 @@ class StanduplessTracker:
             The created issue.
 
         Raises:
-            KeyError: If the workspace has no team with the draft's key prefix.
+            KeyError: If the workspace has no team with the draft's key prefix, or no
+                issue with the draft's parent key.
             StanduplessAPIError: If the API refuses a request.
         """
         team_id = await self._team_id(draft.team_key)
+        parent_id = (
+            None if draft.parent is None else string(await self._read_issue(draft.parent), "id")
+        )
         payload: JsonObject = {
             "team_id": team_id,
             "title": draft.title,
@@ -465,10 +471,40 @@ class StanduplessTracker:
         }
         if draft.project_id is not None:
             payload["project_id"] = draft.project_id
+        if parent_id is not None:
+            payload["parent_id"] = parent_id
         created = await self._http.request(
             "POST", f"{self._workspace_path}/issues", json=payload, missing=draft.team_key
         )
         return await self.issue_from_wire(created)
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate one issue to another through the issue's links.
+
+        Standupless stores the inverse on the target itself, and answers a link it already
+        holds with that link, so repeating a call is safe.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            KeyError: If the workspace has no such issue or target.
+            ValueError: If the issue and the target are the same issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        if issue == target:
+            msg = f"issue {issue} cannot be related to itself"
+            raise ValueError(msg)
+        issue_id = string(await self._read_issue(issue), "id")
+        target_id = string(await self._read_issue(target), "id")
+        await self._http.request(
+            "POST",
+            f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/links",
+            json={"type": kind.value, "target_issue_id": target_id},
+            missing=issue,
+        )
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Upload a file to the workspace's attachment store and attach it to an issue.
@@ -763,6 +799,29 @@ class StanduplessTracker:
             actor_id=identifier(me, "id"), name=string(me, "display_name"), kind=_user_kind(me)
         )
 
+    async def _parent_key(self, raw: JsonObject) -> str | None:
+        """Find the key of an issue's parent, reading the parent when the issue lacks it.
+
+        Standupless names the parent's key only on its list routes; a single-issue read or
+        a create answer carries the parent's id alone (STUP-966).
+
+        Args:
+            raw: The issue as the API returns it.
+
+        Returns:
+            The parent's key, or None if the issue has no parent or its parent is gone.
+        """
+        parent_key = optional_identifier(raw, "parent_key")
+        parent_id = optional_identifier(raw, "parent_id")
+        if parent_key is not None or parent_id is None:
+            return parent_key
+        path = f"{self._workspace_path}/issues/{quote(parent_id, safe='')}"
+        try:
+            parent = await self._http.request("GET", path, missing=parent_id)
+        except KeyError:
+            return None
+        return identifier(parent, "key")
+
     async def _read_issue(self, key: IssueKey) -> JsonObject:
         """Read an issue's raw representation by key.
 
@@ -814,7 +873,7 @@ class StanduplessTracker:
         key = identifier(raw, "key")
         team_id = identifier(raw, "team_id")
         assignee_id = optional_identifier(raw, "assignee_id")
-        parent_key = optional_identifier(raw, "parent_key")
+        parent_key = await self._parent_key(raw)
         return Issue(
             key=IssueKey(key),
             title=string(raw, "title"),

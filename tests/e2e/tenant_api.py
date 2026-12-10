@@ -18,7 +18,7 @@ from omnissiah.adapters.linear.parse import (
     field_object,
     field_str,
 )
-from omnissiah.core import IssuePriority
+from omnissiah.core import IssueKey, IssuePriority, RelationKind
 from tests.e2e.live import LINEAR_E2E_DELEGATOR_APP_NAME, STANDUPLESS_DELEGATOR_API_KEY
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     import httpx
 
     from omnissiah.adapters.linear import LinearClient
-    from omnissiah.core import IssueKey
     from tests.e2e.live import StanduplessTenant
 
 LINEAR_PROJECT_CREATE: Final = """
@@ -74,6 +73,22 @@ mutation E2eInitiativeProject($initiative: String!, $project: String!) {
   initiativeToProjectCreate(input: {initiativeId: $initiative, projectId: $project}) { success }
 }
 """
+LINEAR_ISSUE_RELATIONS: Final = """
+query E2eIssueRelations($id: String!) {
+  issue(id: $id) {
+    relations(first: 250) { nodes { type relatedIssue { identifier } } }
+    inverseRelations(first: 250) { nodes { type issue { identifier } } }
+  }
+}
+"""
+LINEAR_OUTGOING_RELATIONS: Final = {
+    "blocks": RelationKind.BLOCKS,
+    "related": RelationKind.RELATES_TO,
+}
+LINEAR_INCOMING_RELATIONS: Final = {
+    "blocks": RelationKind.BLOCKED_BY,
+    "related": RelationKind.RELATES_TO,
+}
 LINEAR_PRIORITIES: Final = {
     0: IssuePriority.NONE,
     1: IssuePriority.URGENT,
@@ -251,6 +266,33 @@ async def standupless_priority(
         The issue's priority.
     """
     return IssuePriority(field_str(await _standupless_issue(http, tenant, key), "priority"))
+
+
+async def standupless_relations(
+    http: httpx.AsyncClient, tenant: StanduplessTenant, key: IssueKey
+) -> list[tuple[RelationKind, IssueKey]]:
+    """Read the blocking and related links a Standupless issue holds, from its own side.
+
+    Args:
+        http: A client for the e2e workspace.
+        tenant: The workspace.
+        key: The issue.
+
+    Returns:
+        Each relation's kind and the other issue's key, sorted.
+    """
+    workspace = quote(tenant.workspace_id, safe="")
+    issue_id = quote(field_str(await _standupless_issue(http, tenant, key), "id"), safe="")
+    response = await http.get(f"/api/workspaces/{workspace}/issues/{issue_id}/links")
+    response.raise_for_status()
+    kinds = {kind.value: kind for kind in RelationKind}
+    rows = as_list(as_object(response.json(), "links").get("links"), "links")
+    links = [as_object(row, "link") for row in rows]
+    return sorted(
+        (kinds[field_str(link, "type")], IssueKey(field_str(link, "target_key")))
+        for link in links
+        if field_str(link, "type") in kinds
+    )
 
 
 async def standupless_triage_enabled(http: httpx.AsyncClient, tenant: StanduplessTenant) -> bool:
@@ -453,6 +495,34 @@ async def linear_priority(client: LinearClient, key: IssueKey) -> IssuePriority:
     """
     data = await client.execute("E2eIssuePriority", LINEAR_ISSUE_PRIORITY, {"id": key})
     return LINEAR_PRIORITIES[int(field_float(field_object(data, "issue"), "priority"))]
+
+
+async def linear_relations(
+    client: LinearClient, key: IssueKey
+) -> list[tuple[RelationKind, IssueKey]]:
+    """Read the blocking and related relations a Linear issue holds, from its own side.
+
+    Args:
+        client: The e2e client.
+        key: The issue's identifier.
+
+    Returns:
+        Each relation's kind and the other issue's identifier, sorted.
+    """
+    data = await client.execute("E2eIssueRelations", LINEAR_ISSUE_RELATIONS, {"id": key})
+    issue = field_object(data, "issue")
+    relations: list[tuple[RelationKind, IssueKey]] = []
+    for field, other, kinds in (
+        ("relations", "relatedIssue", LINEAR_OUTGOING_RELATIONS),
+        ("inverseRelations", "issue", LINEAR_INCOMING_RELATIONS),
+    ):
+        for raw in as_list(field_object(issue, field).get("nodes"), field):
+            relation = as_object(raw, field)
+            kind = kinds.get(field_str(relation, "type"))
+            if kind is not None:
+                other_key = field_str(field_object(relation, other), "identifier")
+                relations.append((kind, IssueKey(other_key)))
+    return sorted(relations)
 
 
 async def linear_triage_enabled(client: LinearClient, team_id: str) -> bool:

@@ -21,6 +21,7 @@ from omnissiah.core import (
     IssueDraft,
     IssueKey,
     IssuePriority,
+    RelationKind,
     Scope,
     StatusCategory,
 )
@@ -68,6 +69,8 @@ class TrackerBackend:
             title and its content, without going through `tracker`, and returns its id.
         add_initiative: Creates an initiative holding a project, given a tagged name and
             the project, without going through `tracker`, and returns its id.
+        relations: Reads the relations an issue holds, read from its own side, without
+            going through `tracker`.
     """
 
     tracker: Tracker
@@ -81,6 +84,7 @@ class TrackerBackend:
     attachments: Callable[[IssueKey], Awaitable[Sequence[str]]]
     add_document: Callable[[str, str, str], Awaitable[str]]
     add_initiative: Callable[[str, str], Awaitable[str]]
+    relations: Callable[[IssueKey], Awaitable[Sequence[tuple[RelationKind, IssueKey]]]]
 
 
 def _draft(backend: TrackerBackend, title: str, body: str = "") -> IssueDraft:
@@ -286,3 +290,57 @@ class TrackerContract:
         assert listed.name == name
         assert listed.state is TrackerScopeState.OPEN
         assert backend.project_id in listed.project_ids
+
+    async def test_sub_issue_reads_back_with_its_parent(self, backend: TrackerBackend) -> None:
+        """A draft with a parent is filed under it, and reads back naming it."""
+        parent = await _file(backend, "Parent")
+        child = await backend.tracker.create_issue(
+            replace(_draft(backend, "Child"), parent=parent.key)
+        )
+        assert child.parent == parent.key
+        read = await backend.tracker.get_issue(child.key)
+        assert read.parent == parent.key
+        assert read.project_id == backend.project_id
+
+    async def test_unknown_parent_raises_key_error(self, backend: TrackerBackend) -> None:
+        """A draft whose parent does not exist is refused as a KeyError."""
+        missing = IssueKey(f"{backend.team_key}-{UNKNOWN_NUMBER}")
+        with pytest.raises(KeyError):
+            await backend.tracker.create_issue(replace(_draft(backend, "Orphan"), parent=missing))
+
+    @pytest.mark.parametrize("kind", list(RelationKind))
+    async def test_relation_reads_back_from_both_sides(
+        self, backend: TrackerBackend, kind: RelationKind
+    ) -> None:
+        """A relation reads from its issue as asked, and from the target as its inverse."""
+        issue = await _file(backend, f"Relation {kind.value}")
+        target = await _file(backend, f"Relation {kind.value} target")
+        await backend.tracker.relate_issues(issue.key, target.key, kind)
+        assert (kind, target.key) in await backend.relations(issue.key)
+        assert (kind.inverse, issue.key) in await backend.relations(target.key)
+
+    async def test_relating_twice_keeps_one_relation(self, backend: TrackerBackend) -> None:
+        """A relation made twice is held once, read from either side."""
+        issue = await _file(backend, "Relate twice")
+        target = await _file(backend, "Relate twice target")
+        await backend.tracker.relate_issues(issue.key, target.key, RelationKind.BLOCKS)
+        await backend.tracker.relate_issues(issue.key, target.key, RelationKind.BLOCKS)
+        await backend.tracker.relate_issues(target.key, issue.key, RelationKind.BLOCKED_BY)
+        assert list(await backend.relations(issue.key)) == [(RelationKind.BLOCKS, target.key)]
+
+    async def test_relating_an_issue_to_itself_raises_value_error(
+        self, backend: TrackerBackend
+    ) -> None:
+        """An issue cannot be related to itself."""
+        issue = await _file(backend, "Self relation")
+        with pytest.raises(ValueError, match="itself"):
+            await backend.tracker.relate_issues(issue.key, issue.key, RelationKind.RELATES_TO)
+
+    async def test_relating_to_an_unknown_issue_raises_key_error(
+        self, backend: TrackerBackend
+    ) -> None:
+        """A relation to an issue that does not exist is refused as a KeyError."""
+        issue = await _file(backend, "Unknown target")
+        missing = IssueKey(f"{backend.team_key}-{UNKNOWN_NUMBER}")
+        with pytest.raises(KeyError):
+            await backend.tracker.relate_issues(issue.key, missing, RelationKind.BLOCKS)

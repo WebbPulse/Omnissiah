@@ -32,6 +32,7 @@ from omnissiah.core.models import (
     IssuePriority,
     PlanStep,
     PlanStepStatus,
+    RelationKind,
     Scope,
     Secret,
     SessionLink,
@@ -120,6 +121,7 @@ class FakeLinear:
     stale_reads: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     lagging: bool = False
     ticks: int = 0
+    relations: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
 
     def stamp(self) -> str:
         """Return the next `updatedAt`, one second after the last, as Linear formats it."""
@@ -282,6 +284,44 @@ class FakeLinear:
         nodes = [{"id": f"att-{url}"} for url in urls if url == variables.get("url")]
         return {"data": {"issue": {"id": issue["id"], "attachments": {"nodes": nodes}}}}
 
+    def _op_IssueRelations(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue { relations inverseRelations }`."""
+        issue = self._issue_for(variables)
+        if issue is None:
+            return {"data": {"issue": None}}
+        own = issue["id"]
+        outgoing = [
+            {"type": kind, "relatedIssue": {"id": related}}
+            for source, related, kind in self.relations
+            if source == own
+        ]
+        incoming = [
+            {"type": kind, "issue": {"id": source}}
+            for source, related, kind in self.relations
+            if related == own
+        ]
+        return {
+            "data": {
+                "issue": {
+                    "id": own,
+                    "relations": {"nodes": outgoing},
+                    "inverseRelations": {"nodes": incoming},
+                }
+            }
+        }
+
+    def _op_IssueRelationCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issueRelationCreate`, storing the relation once per call."""
+        relation = field_object(variables, "input")
+        self.relations.append(
+            (
+                field_str(relation, "issueId"),
+                field_str(relation, "relatedIssueId"),
+                field_str(relation, "type"),
+            )
+        )
+        return {"data": {"issueRelationCreate": {"success": True}}}
+
     def _op_AttachmentLinkUrl(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `attachmentLinkURL`."""
         issue = self._issue_for({"id": variables.get("issueId")})
@@ -340,8 +380,10 @@ class FakeLinear:
         assert isinstance(label_ids, list)
         names = [{"name": label["name"]} for label in self.labels if label["id"] in label_ids]
         project_id = issue_input.get("projectId")
+        parent = self._issue_for({"id": issue_input.get("parentId")})
         issue = self.add_issue(
             key,
+            parent=None if parent is None else {"identifier": parent["identifier"]},
             title=issue_input["title"],
             description=issue_input["description"],
             state={"name": state_type.title(), "type": state_type},
@@ -1090,6 +1132,76 @@ async def test_create_issue_raises_key_error_for_an_unknown_team(
 
     with pytest.raises(KeyError):
         await tracker.create_issue(IssueDraft("NOPE", "Crash"))
+
+
+async def test_create_issue_files_a_sub_issue_under_its_parent(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A draft with a parent sends the parent's UUID and reads back naming its key."""
+    linear.add_team("ENG")
+    linear.add_issue("ENG-1")
+
+    issue = await tracker.create_issue(IssueDraft("ENG", "Part", parent=IssueKey("ENG-1")))
+
+    assert field_object(linear.variables[-1], "input")["parentId"] == "uuid-ENG-1"
+    assert issue.parent == "ENG-1"
+
+
+async def test_create_issue_raises_key_error_for_an_unknown_parent(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A parent Linear lacks is a KeyError, and nothing is created."""
+    linear.add_team("ENG")
+
+    with pytest.raises(KeyError):
+        await tracker.create_issue(IssueDraft("ENG", "Part", parent=IssueKey("ENG-9")))
+
+    assert "IssueCreate" not in linear.operations
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored"),
+    [
+        (RelationKind.BLOCKS, ("uuid-ENG-1", "uuid-ENG-2", "blocks")),
+        (RelationKind.BLOCKED_BY, ("uuid-ENG-2", "uuid-ENG-1", "blocks")),
+        (RelationKind.RELATES_TO, ("uuid-ENG-1", "uuid-ENG-2", "related")),
+    ],
+)
+async def test_relate_issues_stores_the_relation_linear_holds(
+    linear: FakeLinear,
+    tracker: LinearTracker,
+    kind: RelationKind,
+    stored: tuple[str, str, str],
+) -> None:
+    """Each kind is written as Linear's own relation, and a repeat writes nothing."""
+    linear.add_issue("ENG-1")
+    linear.add_issue("ENG-2")
+
+    await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-2"), kind)
+    await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-2"), kind)
+    await tracker.relate_issues(IssueKey("ENG-2"), IssueKey("ENG-1"), kind.inverse)
+
+    assert linear.relations == [stored]
+
+
+async def test_relate_issues_raises_key_error_for_an_unknown_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An issue or target Linear lacks is a KeyError, and nothing is written."""
+    linear.add_issue("ENG-1")
+
+    with pytest.raises(KeyError):
+        await tracker.relate_issues(IssueKey("ENG-9"), IssueKey("ENG-1"), RelationKind.BLOCKS)
+    with pytest.raises(KeyError):
+        await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-9"), RelationKind.BLOCKS)
+
+    assert not linear.relations
+
+
+async def test_relate_issues_refuses_an_issue_related_to_itself(tracker: LinearTracker) -> None:
+    """An issue cannot be related to itself, and nothing is sent."""
+    with pytest.raises(ValueError, match="itself"):
+        await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-1"), RelationKind.BLOCKS)
 
 
 async def test_upload_attachment_puts_the_file_and_attaches_its_asset(

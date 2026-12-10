@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 
-from omnissiah.core import Actor, ActorKind, Document, IssuePriority
+from omnissiah.core import Actor, ActorKind, Document, IssuePriority, RelationKind
 from omnissiah.core.registry import TrackerInitiative, TrackerProject
 from tests.fakes import InMemoryTracker
 from tests.tracker_contract import TrackerBackend, TrackerContract
@@ -101,6 +101,17 @@ class TestInMemoryTrackerContract(TrackerContract):
             )
             return initiative_id
 
+        async def relations(key: IssueKey) -> Sequence[tuple[RelationKind, IssueKey]]:
+            """Read the relations the fake stored for an issue.
+
+            Args:
+                key: The issue.
+
+            Returns:
+                The issue's relations, read from its side.
+            """
+            return sorted(tracker.relations.get(key, set()))
+
         return TrackerBackend(
             tracker=tracker,
             team_key="CON",
@@ -113,4 +124,5 @@ class TestInMemoryTrackerContract(TrackerContract):
             attachments=attachments,
             add_document=add_document,
             add_initiative=add_initiative,
+            relations=relations,
         )

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         PlanStep,
         PullRequest,
         PullRequestDraft,
+        RelationKind,
         Reservation,
         Review,
         RuntimeStatus,
@@ -225,7 +226,8 @@ class Tracker(Protocol):
         """Create an issue.
 
         Labels the team lacks are created on the team first. A tracker or team without
-        a triage queue files a triage draft into the team's default status.
+        a triage queue files a triage draft into the team's default status. A draft with
+        a parent is filed as that issue's sub-issue, and reads back with it as `parent`.
 
         Args:
             draft: What to create, and where.
@@ -234,7 +236,26 @@ class Tracker(Protocol):
             The created issue.
 
         Raises:
-            KeyError: If the tracker has no team with the draft's team key.
+            KeyError: If the tracker has no team with the draft's team key, or no issue
+                with the draft's parent key.
+        """
+        ...
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate one issue to another, such as marking that it blocks the other.
+
+        The relation reads back from the target as its inverse: `A blocks B` reads from B
+        as `B blocked_by A`. Adapters skip a relation the tracker already holds, so
+        repeating a call is safe.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            KeyError: If the tracker has no such issue or target.
+            ValueError: If the issue and the target are the same issue.
         """
         ...
 

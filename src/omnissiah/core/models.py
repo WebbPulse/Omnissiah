@@ -374,6 +374,29 @@ class IssuePriority(StrEnum):
     LOW = "low"
 
 
+class RelationKind(StrEnum):
+    """How one issue relates to another, read from the first issue's side.
+
+    Attributes:
+        BLOCKS: The issue must be done before the other can be.
+        BLOCKED_BY: The other issue must be done before this one can be.
+        RELATES_TO: The issues are related, with no order between them.
+    """
+
+    BLOCKS = "blocks"
+    BLOCKED_BY = "blocked_by"
+    RELATES_TO = "relates_to"
+
+    @property
+    def inverse(self) -> "RelationKind":
+        """The same relation read from the other issue's side."""
+        if self is RelationKind.BLOCKS:
+            return RelationKind.BLOCKED_BY
+        if self is RelationKind.BLOCKED_BY:
+            return RelationKind.BLOCKS
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class IssueDraft:
     """An issue to create in a tracker.
@@ -387,6 +410,8 @@ class IssueDraft:
         triage: Whether to file it into the team's triage queue rather than its
             default status.
         project_id: The project to put it in, or None.
+        parent: The issue to file it under as a sub-issue, or None. It must be in the
+            same team.
     """
 
     team_key: str
@@ -396,12 +421,14 @@ class IssueDraft:
     priority: IssuePriority = IssuePriority.NONE
     triage: bool = False
     project_id: str | None = None
+    parent: IssueKey | None = None
 
     def __post_init__(self) -> None:
         """Validate the draft.
 
         Raises:
-            ValueError: If the team key or the title is blank, or a label name is.
+            ValueError: If the team key or the title is blank, a label name is, or the
+                parent is in another team.
         """
         if not self.team_key.strip():
             msg = "an issue draft needs a team key"
@@ -411,6 +438,9 @@ class IssueDraft:
             raise ValueError(msg)
         if any(not label.strip() for label in self.labels):
             msg = "an issue draft's label names must not be blank"
+            raise ValueError(msg)
+        if self.parent is not None and self.parent.rpartition("-")[0] != self.team_key:
+            msg = f"a sub-issue must be in its parent {self.parent}'s team, not {self.team_key}"
             raise ValueError(msg)
 
 
