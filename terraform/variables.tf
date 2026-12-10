@@ -192,3 +192,31 @@ variable "bedrock_models" {
     error_message = "Each bedrock_models entry must be a us. or global. Anthropic inference profile id such as us.anthropic.claude-opus-5-5."
   }
 }
+
+variable "model_invocation_enabled" {
+  description = "Whether the router starts SME turns and the turn task calls Bedrock, set as OMNISSIAH_MODEL_INVOCATION_ENABLED. Off by default so no environment spends model tokens until it is turned on deliberately; Bedrock access stays wired either way."
+  type        = bool
+  default     = false
+}
+
+variable "bedrock_monthly_budget_usd" {
+  description = "Monthly Amazon Bedrock spend, in USD, that the account's Bedrock cost budget alerts against."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.bedrock_monthly_budget_usd > 0 && var.bedrock_monthly_budget_usd <= 1000
+    error_message = "bedrock_monthly_budget_usd must be more than 0 and at most 1000."
+  }
+}
+
+variable "budget_alert_email" {
+  description = "Address the Bedrock cost budget emails at 80% of actual and 100% of forecast spend: the account's owner email from the AWS Organization, set as a workspace variable. Null creates the budget without notifications."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.budget_alert_email == null || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.budget_alert_email))
+    error_message = "budget_alert_email must be null or an email address."
+  }
+}

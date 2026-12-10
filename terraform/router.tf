@@ -271,6 +271,8 @@ resource "aws_lambda_function" "router" {
       TURN_SUBNETS          = join(",", data.aws_subnets.default.ids)
       TURN_SECURITY_GROUP   = aws_security_group.turns.id
 
+      OMNISSIAH_MODEL_INVOCATION_ENABLED = tostring(var.model_invocation_enabled)
+
       GITHUB_APP_ID                    = var.github_app_id
       GITHUB_APP_PRIVATE_KEY_PARAMETER = aws_ssm_parameter.github_app_private_key.name
 

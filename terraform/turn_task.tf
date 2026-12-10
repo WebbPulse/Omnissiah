@@ -304,6 +304,7 @@ resource "aws_ecs_task_definition" "turn" {
         { name = "AGENT_QUEUE_PREFIX", value = local.agent_queue_prefix },
         { name = "BEDROCK_OPUS_MODEL", value = var.bedrock_models.opus },
         { name = "BEDROCK_FABLE_MODEL", value = var.bedrock_models.fable },
+        { name = "OMNISSIAH_MODEL_INVOCATION_ENABLED", value = tostring(var.model_invocation_enabled) },
       ]
       logConfiguration = {
         logDriver = "awslogs"

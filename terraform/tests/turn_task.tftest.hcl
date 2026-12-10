@@ -143,6 +143,7 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   assert {
     condition = toset([for env in jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment : env.name]) == toset([
       "SESSIONS_BUCKET", "LEASE_TABLE", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
+      "OMNISSIAH_MODEL_INVOCATION_ENABLED",
     ])
     error_message = "The entrypoint reads exactly these settings from its environment."
   }

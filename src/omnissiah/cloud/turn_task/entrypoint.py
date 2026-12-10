@@ -9,6 +9,8 @@ The task reads its wiring from the environment:
 - `BEDROCK_OPUS_MODEL` and `BEDROCK_FABLE_MODEL`: the Bedrock inference profiles each
   registry model runs on.
 - `AWS_REGION`: the region, which Fargate sets.
+- `OMNISSIAH_MODEL_INVOCATION_ENABLED`, optional: `true` lets turns call Bedrock. Unset or
+  anything else, every turn ends without opening a model client.
 
 The SME registry and scope manifest have no cloud store yet (OMNI-50), so `build` takes
 them from its caller.
@@ -22,9 +24,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Protocol
 
+from omnissiah.cloud.model_invocation import model_invocation_enabled
 from omnissiah.cloud.session_store import S3SessionStore
 from omnissiah.cloud.telemetry import start_telemetry
 from omnissiah.cloud.turn_task.inbox import AgentInbox
+from omnissiah.cloud.turn_task.invocation import gate_client_factory
 from omnissiah.cloud.turn_task.leases import DynamoLeases
 from omnissiah.cloud.turn_task.task import TaskOutcome, TurnTask
 from omnissiah.core.fencing import LeaseFencedSessionStore, TurnFence
@@ -87,6 +91,8 @@ class TurnTaskSettings:
         queue_prefix: The name prefix of the agents' queues.
         region: The AWS region Bedrock is called in.
         models: The Bedrock inference profile each registry model runs on.
+        model_invocation: Whether turns may call a model; off unless the environment
+            turns it on.
     """
 
     org_id: str
@@ -96,6 +102,7 @@ class TurnTaskSettings:
     queue_prefix: str
     region: str
     models: Mapping[Model, str]
+    model_invocation: bool = False
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> TurnTaskSettings:
@@ -121,6 +128,7 @@ class TurnTaskSettings:
                 Model.OPUS: environ["BEDROCK_OPUS_MODEL"],
                 Model.FABLE: environ["BEDROCK_FABLE_MODEL"],
             },
+            model_invocation=model_invocation_enabled(environ),
         )
 
 
@@ -192,7 +200,8 @@ def build(  # noqa: PLR0913
         registry: The SME registry.
         manifest: The scope manifest.
         tools: Builds each turn's toolset, or None to run turns without tools.
-        client_factory: Creates Agent SDK clients.
+        client_factory: Creates Agent SDK clients. Unless `settings.model_invocation` is
+            set, every client refuses to call a model instead.
         clock: The current time.
         holder: Who the lease is held as. Defaults to a fresh random ID.
 
@@ -220,7 +229,7 @@ def build(  # noqa: PLR0913
         BedrockCredentials(),
         sessions,
         bedrock_profiles(registry_profiles(registry, manifest), settings.models),
-        client_factory=client_factory,
+        client_factory=gate_client_factory(client_factory, enabled=settings.model_invocation),
         tools=tools,
         inbox=inbox,
     )
