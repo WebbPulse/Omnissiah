@@ -1,0 +1,11 @@
+version: 1
+scopes:
+  - id: sandbox
+    description: The e2e sandbox repository, worked from tickets in the "Prototype sandbox" project of the Standupless staging workspace "test".
+    tracker: {kind: project, id: PENDING-STAGING-PROTOTYPE-SANDBOX-PROJECT-ID}
+    repos:
+      - repo: WebbPulse/omnissiah-e2e-sandbox
+        paths: ["**"]
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
