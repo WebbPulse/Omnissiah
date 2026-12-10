@@ -23,6 +23,7 @@ from omnissiah.mcp.backend import (
     LogsReport,
     PauseReport,
     PlanReport,
+    ScopeEnabledReport,
     StatusReport,
     WakeReport,
 )
@@ -35,8 +36,9 @@ if TYPE_CHECKING:
 SERVER_NAME = "omnissiah"
 INSTRUCTIONS = (
     "Operate an Omnissiah deployment: list its SMEs, wake one with a message, pause or "
-    "resume them, override a scope's autonomy, read the structured log, find how to resume "
-    "an SME's session, check the config and rehearse `omnissiah up`. Start with `status`."
+    "resume them, override a scope's autonomy, opt a scope in or out, read the structured "
+    "log, find how to resume an SME's session, check the config and rehearse `omnissiah up`. "
+    "Start with `status`."
 )
 MAX_LOG_LINES = 1000
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -156,6 +158,27 @@ def build_server(backend: ControlBackend) -> MCPServer:
             The level the scope now runs at.
         """
         return await _run(backend.set_autonomy(scope, level))
+
+    @server.tool(
+        description="Opt a manifest scope in (`enabled: true`) or out (`enabled: false`) by "
+        "writing its `enabled` flag to the manifest. An opted-out scope gets no SME; a "
+        "running `up` applies the change when it reloads the manifest.",
+        annotations=WRITES,
+    )
+    async def scope_enabled(
+        scope: Annotated[str, Field(description="The manifest scope id.")],
+        enabled: Annotated[bool, Field(description="True to opt in, False to opt out.")],
+    ) -> ScopeEnabledReport:
+        """Opt a manifest scope in or out.
+
+        Args:
+            scope: The manifest scope id.
+            enabled: True to opt in, False to opt out.
+
+        Returns:
+            The scope's flag afterwards, and whether the manifest changed.
+        """
+        return await _run(backend.set_scope_enabled(scope, enabled=enabled))
 
     @server.tool(
         description="Read the last lines of the structured log, the record of recent turns "

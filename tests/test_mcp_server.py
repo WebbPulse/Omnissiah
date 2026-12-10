@@ -65,6 +65,7 @@ TOOLS = {
     "pause",
     "resume",
     "autonomy",
+    "scope_enabled",
     "logs",
     "attach",
     "config_check",
@@ -317,6 +318,29 @@ def test_autonomy_levels_match_the_enum() -> None:
     assert set(get_args(AutonomyLevel)) == {level.value for level in Autonomy} | {MANIFEST_LEVEL}
 
 
+def test_scope_enabled_opts_a_scope_out_and_back_in(tmp_path: Path) -> None:
+    """`scope_enabled` writes the manifest flag as `omnissiah scope disable` and `enable` do."""
+    backend = _backend(_setup(tmp_path))
+    manifest = tmp_path / "manifest.yaml"
+    report = _ok(backend, "scope_enabled", {"scope": "omnissiah", "enabled": False})
+    assert report == {"scope_id": "omnissiah", "enabled": False, "changed": True}
+    assert manifest.read_text() == MANIFEST.replace(
+        "  - id: omnissiah\n", "  - id: omnissiah\n    enabled: false\n"
+    )
+    report = _ok(backend, "scope_enabled", {"scope": "omnissiah", "enabled": False})
+    assert report == {"scope_id": "omnissiah", "enabled": False, "changed": False}
+    report = _ok(backend, "scope_enabled", {"scope": "omnissiah", "enabled": True})
+    assert report == {"scope_id": "omnissiah", "enabled": True, "changed": True}
+    assert "enabled: true" in manifest.read_text()
+
+
+def test_scope_enabled_refuses_an_unknown_scope(tmp_path: Path) -> None:
+    """An unknown scope is a tool error naming it, and the manifest is unchanged."""
+    backend = _backend(_setup(tmp_path))
+    assert "nope" in _error(backend, "scope_enabled", {"scope": "nope", "enabled": False})
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
+
+
 def test_logs_filters_by_sme_and_count(tmp_path: Path) -> None:
     """`logs` returns the last lines, only the named SME's when asked."""
     backend = _backend(_setup(tmp_path, with_sme=False))
@@ -377,6 +401,7 @@ def test_plan_summarises_scopes_and_repos(tmp_path: Path) -> None:
     report = _ok(_backend(_setup(tmp_path), READY_ENV), "plan")
     assert report["scopes"][0]["agent_id"] == CORE
     assert report["scopes"][0]["tracker"] == "project OMNI"
+    assert report["scopes"][0]["enabled"] is True
     assert report["repos"][0]["problem"]
     assert report["unlisted"] == 2
     assert report["problems"] == ["repo WebbPulse/Omnissiah: the GitHub App is not installed on it"]

@@ -64,6 +64,21 @@
         ],
         "type": "string"
       },
+      "EnabledUpdate": {
+        "additionalProperties": false,
+        "description": "A requested opt-in flag for a scope.\n\nAttributes:\n    enabled: True to opt the scope in, False to opt it out.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "EnabledUpdate",
+        "type": "object"
+      },
       "GlobalCap": {
         "additionalProperties": false,
         "description": "The global daily spending cap across every SME.\n\nAttributes:\n    daily_budget_usd: The cap in force, in US dollars, or None for no cap.\n    source: `environment` when an `OMNISSIAH_` variable sets it over the file, `file`\n        when the config file does, `unset` when neither does.",
@@ -174,6 +189,31 @@
           "detail"
         ],
         "title": "Problem",
+        "type": "object"
+      },
+      "ScopeEnabled": {
+        "additionalProperties": false,
+        "description": "A scope's opt-in flag after it is set.\n\nAttributes:\n    scope_id: The manifest scope.\n    enabled: Whether the scope is opted in.\n    changed: Whether the manifest file was rewritten; False when the flag already\n        had that value.",
+        "properties": {
+          "changed": {
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "enabled",
+          "changed"
+        ],
+        "title": "ScopeEnabled",
         "type": "object"
       },
       "ScopeList": {
@@ -478,6 +518,66 @@
           }
         },
         "summary": "Set Scope Autonomy"
+      }
+    },
+    "/api/scopes/{scope_id}/enabled": {
+      "put": {
+        "description": "Opt a scope in or out by writing its `enabled` flag to the manifest.",
+        "operationId": "setScopeEnabled",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnabledUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeEnabled"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Scope Enabled"
       }
     },
     "/api/scopes/{scope_id}/pause": {

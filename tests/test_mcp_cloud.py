@@ -24,6 +24,7 @@ from omnissiah.mcp import build_server
 from omnissiah.mcp.cloud import (
     ATTACH_UNAVAILABLE,
     PLAN_UNAVAILABLE,
+    SCOPE_ENABLED_UNAVAILABLE,
     CloudBackend,
     CloudClients,
     CloudConfig,
@@ -577,6 +578,14 @@ def test_attach_and_plan_have_no_cloud_equivalent(tmp_path: Path) -> None:
     backend = _deploy(tmp_path, World())
     assert ATTACH_UNAVAILABLE in _error(backend, "attach", {"sme": CORE})
     assert PLAN_UNAVAILABLE in _error(backend, "plan")
+
+
+def test_scope_opt_in_has_no_cloud_equivalent(tmp_path: Path) -> None:
+    """Scope opt-in explains that a cloud manifest is republished, and writes nothing."""
+    backend = _deploy(tmp_path, World())
+    arguments = {"scope": "omnissiah", "enabled": False}
+    assert SCOPE_ENABLED_UNAVAILABLE in _error(backend, "scope_enabled", arguments)
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST
 
 
 def test_config_check_passes_for_a_reachable_deployment(tmp_path: Path) -> None:

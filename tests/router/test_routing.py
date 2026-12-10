@@ -21,8 +21,10 @@ from omnissiah.cloud.router.routing import (
     mentions,
     needs_tracker,
     route,
+    without_opted_out,
 )
 from omnissiah.core.events import event_key
+from omnissiah.core.manifest import parse_manifest
 from omnissiah.core.models import AgentId, IssueKey, Scope, StatusCategory, WakeReason
 from tests.ingress.support import github_payload
 from tests.router.support import (
@@ -574,3 +576,73 @@ def test_encoding_sorts_every_list() -> None:
         "linear": ["builder-app"],
         "standupless": ["Builder"],
     }
+
+
+OPT_MANIFEST: Final = """\
+version: 1
+scopes:
+  - id: eng
+    enabled: false
+    tracker: {kind: project, id: ENG}
+    repos: [{repo: acme/api, paths: ["**"]}]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: review-docs
+    enabled: false
+    tracker: {kind: project, id: REVIEW}
+    repos: [{repo: acme/api, paths: ["docs/**"]}]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: review-code
+    tracker: {kind: project, id: REVIEW}
+    repos: [{repo: acme/api, paths: ["src/**"]}]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+"""
+OPTED_OUT: Final = AgentId("project-ENG")
+SHARED: Final = AgentId("project-REVIEW")
+UNNAMED: Final = AgentId("adhoc-summons")
+OPT_TABLE: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            OPTED_OUT, repos=frozenset({"acme/api"}), scope=Scope(team_keys=frozenset({"ENG"}))
+        ),
+        AgentRoute(
+            SHARED, repos=frozenset({"acme/api"}), scope=Scope(labels=frozenset({"review"}))
+        ),
+        AgentRoute(UNNAMED, app_user_ids=frozenset({"app-adhoc"})),
+    ),
+    repo_owners=frozenset({("acme/api", OPTED_OUT), ("acme/api", SHARED)}),
+)
+
+
+def test_an_opted_out_scope_gets_no_routing_entry() -> None:
+    """An opted-out scope's agent leaves the table, its routes and its repository ownership."""
+    table = without_opted_out(OPT_TABLE, parse_manifest(OPT_MANIFEST))
+
+    assert [agent.agent_id for agent in table.agents] == [SHARED, UNNAMED]
+    assert table.repo_owners == frozenset({("acme/api", SHARED)})
+    assert decode_table(encode_table(table)) == table
+
+
+def test_a_change_in_an_opted_out_scope_wakes_no_sme() -> None:
+    """An issue change in an opted-out scope wakes nothing; an opted-in agent is still woken."""
+    table = without_opted_out(OPT_TABLE, parse_manifest(OPT_MANIFEST))
+    source = change(ChangeKind.ISSUE, event_id=None)
+
+    assert route(source, OPT_TABLE, issue=tracker_issue("ENG-1")).events
+    assert route(source, table, issue=tracker_issue("ENG-1")) == Routed()
+    (event,) = route(source, table, issue=tracker_issue("ENG-1", labels=("review",))).events
+    assert event.agent_id == SHARED
+    pull_request = route(change(ChangeKind.PULL_REQUEST, repo="acme/api"), table)
+    assert [event.agent_id for event in pull_request.events] == [SHARED]
+
+
+def test_a_manifest_with_every_scope_opted_in_keeps_the_table() -> None:
+    """Without an opted-out scope the table is unchanged."""
+    manifest = parse_manifest(OPT_MANIFEST.replace("    enabled: false\n", ""))
+
+    assert without_opted_out(OPT_TABLE, manifest) == OPT_TABLE

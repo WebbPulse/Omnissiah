@@ -92,6 +92,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/scopes/{scope_id}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Scope Enabled
+         * @description Opt a scope in or out by writing its `enabled` flag to the manifest.
+         */
+        put: operations["setScopeEnabled"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scopes/{scope_id}/pause": {
         parameters: {
             query?: never;
@@ -183,6 +203,17 @@ export interface components {
         /** @enum {string} */
         CapSource: "file" | "environment" | "unset";
         /**
+         * EnabledUpdate
+         * @description A requested opt-in flag for a scope.
+         *
+         *     Attributes:
+         *         enabled: True to opt the scope in, False to opt it out.
+         */
+        EnabledUpdate: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /**
          * GlobalCap
          * @description The global daily spending cap across every SME.
          *
@@ -250,6 +281,24 @@ export interface components {
              * @default []
              */
             problems: string[];
+        };
+        /**
+         * ScopeEnabled
+         * @description A scope's opt-in flag after it is set.
+         *
+         *     Attributes:
+         *         scope_id: The manifest scope.
+         *         enabled: Whether the scope is opted in.
+         *         changed: Whether the manifest file was rewritten; False when the flag already
+         *             had that value.
+         */
+        ScopeEnabled: {
+            /** Changed */
+            changed: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Scope Id */
+            scope_id: string;
         };
         /**
          * ScopeList
@@ -470,6 +519,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AutonomySetting"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    setScopeEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnabledUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeEnabled"];
                 };
             };
             /** @description Not Found */

@@ -377,6 +377,57 @@ def test_plan_command_prints_each_scope_and_fails_on_problems(
     assert "error: scope missing" in result.output
 
 
+def test_plan_command_marks_an_opted_out_scope_and_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An opted-out scope prints as opted out, not as missing, and is not a problem."""
+    config = _write(tmp_path, STANDUPLESS_CONFIG)
+    result_plan = UpPlan(
+        scopes=(
+            ScopePlan(
+                "local",
+                TrackerScope(TrackerScopeKind.PROJECT, "P-LOCAL"),
+                Autonomy.OBSERVE,
+                AgentId("project-P-LOCAL"),
+                "Local mode",
+            ),
+            ScopePlan(
+                "parked",
+                TrackerScope(TrackerScopeKind.PROJECT, "P-PARKED"),
+                Autonomy.OBSERVE,
+                None,
+                "",
+                enabled=False,
+            ),
+        ),
+        unlisted=0,
+    )
+
+    async def fake_run_plan(*_args: object, **_kwargs: object) -> UpPlan:
+        """Return the canned plan.
+
+        Returns:
+            The plan.
+        """
+        return result_plan
+
+    monkeypatch.setattr(importlib.import_module("omnissiah.cli.app"), "run_plan", fake_run_plan)
+    environ = {
+        "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+        "CLAUDE_CODE_OAUTH_TOKEN": "c",
+        "STANDUPLESS_API_TOKEN": "s",
+    }
+    result = CliRunner().invoke(app, ["plan", "-c", str(config)], env=environ)
+    assert result.exit_code == 0
+    assert "scope local: project-P-LOCAL 'Local mode' (observe)" in result.output
+    assert (
+        "scope parked: project P-PARKED OPTED OUT, no SME "
+        "(`omnissiah scope enable parked` opts it in)" in result.output
+    )
+    assert "NOT OPEN" not in result.output
+    assert "error:" not in result.output
+
+
 def test_plan_command_refuses_a_config_without_credentials(tmp_path: Path) -> None:
     """`plan` runs the same start-up checks as `up` and never reaches the tracker without them."""
     config = _write(tmp_path, STANDUPLESS_CONFIG)
