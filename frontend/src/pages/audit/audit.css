@@ -31,32 +31,3 @@
 .audit-turn th {
   background: color-mix(in srgb, currentColor 6%, transparent);
 }
-
-.audit-chip {
-  display: inline-block;
-  padding: 0 0.5rem;
-  border-radius: 999px;
-  border: 1px solid currentColor;
-  font-size: 0.85em;
-}
-
-.audit-chip-done {
-  color: #1a7f37;
-}
-
-.audit-chip-denied {
-  color: #9a6700;
-}
-
-.audit-chip-failed {
-  color: #cf222e;
-}
-
-.audit-chip-shadowed {
-  color: #6e7781;
-}
-
-.audit-flag {
-  font-size: 0.85em;
-  opacity: 0.75;
-}

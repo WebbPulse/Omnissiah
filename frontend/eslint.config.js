@@ -17,6 +17,29 @@ export default [
     },
   }),
   {
+    files: ['**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['@webbpulse/ui', '@webbpulse/ui/*'],
+              message:
+                'The local UI is self-installable: import the vendored copy in src/vendor/webbpulse-ui instead.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/vendor/webbpulse-ui/src/*.tsx'],
+    rules: {
+      'react-refresh/only-export-components': 'off',
+    },
+  },
+  {
     files: ['**/*.js'],
     ...js.configs.recommended,
     languageOptions: {

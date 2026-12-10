@@ -5,3 +5,4 @@ src/api/openapi.json
 src/api/schema.ts
 playwright-report
 test-results
+src/vendor/webbpulse-ui

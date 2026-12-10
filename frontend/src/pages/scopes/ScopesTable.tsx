@@ -6,6 +6,7 @@
 import { useState, type ChangeEvent, type ReactElement } from 'react';
 
 import { AUTONOMY_LEVELS, type AutonomyLevel } from '../../api/contract';
+import { Button } from '../../vendor/webbpulse-ui/src';
 import type { AdhocSummary, ScopeDirective, ScopeRow } from './api';
 import { AUTONOMY_DESCRIPTIONS, CONFIRMED_LEVEL } from './autonomy';
 import { StandingDirectiveCell } from './StandingDirectiveCell';
@@ -116,23 +117,25 @@ function AutonomyControl({ scope, busy, onChange }: AutonomyControlProps): React
       {confirming ? (
         <div role="alertdialog" aria-label={`Confirm act for ${scope.scope_id}`}>
           <p>Act lets this scope&apos;s SME merge its own pull requests. Set it?</p>
-          <button
-            type="button"
+          <Button
+            variant="destructive"
+            size="sm"
             onClick={() => {
               setConfirming(false);
               onChange(CONFIRMED_LEVEL);
             }}
           >
             Allow merging
-          </button>
-          <button
-            type="button"
+          </Button>{' '}
+          <Button
+            variant="outline"
+            size="sm"
             onClick={() => {
               setConfirming(false);
             }}
           >
             Cancel
-          </button>
+          </Button>
         </div>
       ) : null}
     </div>
@@ -216,8 +219,9 @@ export function ScopesTable({
                 />
               </td>
               <td>
-                <button
-                  type="button"
+                <Button
+                  variant="outline"
+                  size="sm"
                   aria-pressed={scope.paused}
                   disabled={busy || blocker !== null}
                   title={blocker ?? undefined}
@@ -226,7 +230,7 @@ export function ScopesTable({
                   }}
                 >
                   {scope.paused ? `Resume ${scope.scope_id}` : `Pause ${scope.scope_id}`}
-                </button>
+                </Button>
                 {blocker === null ? null : <p className="scopes-muted">{blocker}</p>}
               </td>
               <StandingDirectiveCell scope={scope} loadDirective={loadDirective} />

@@ -1,10 +1,37 @@
 :root {
-  color-scheme: light dark;
-  font-family: system-ui, sans-serif;
+  color-scheme: light;
+  font-family: var(--wp-font-sans);
+}
+
+[data-theme='dark'],
+.dark {
+  color-scheme: dark;
 }
 
 body {
   margin: 0;
+  background-color: var(--wp-color-background);
+  color: var(--wp-color-foreground);
+}
+
+a {
+  color: var(--wp-color-primary);
+}
+
+input,
+select {
+  font: inherit;
+  color: var(--wp-color-foreground);
+  background-color: var(--wp-color-background);
+  border: 1px solid var(--wp-color-input);
+  border-radius: var(--wp-radius-md);
+  padding: var(--wp-space-1) var(--wp-space-2);
+}
+
+input:focus-visible,
+select:focus-visible {
+  outline: var(--wp-focus-ring-width) solid var(--wp-color-ring);
+  outline-offset: var(--wp-focus-ring-offset);
 }
 
 .shell-header {
@@ -12,7 +39,7 @@ body {
   align-items: center;
   gap: 2rem;
   padding: 0.75rem 1.5rem;
-  border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  border-bottom: 1px solid var(--wp-color-border);
 }
 
 .shell-brand {

@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 
+import { Spinner } from '../../vendor/webbpulse-ui/src';
 import { agentFromHash, agentRowId } from '../audit/links';
 import { AgentsTable } from './AgentsTable';
 import type { AgentAction, AgentsApi } from './api';
@@ -91,7 +92,7 @@ export function AgentsScreen({
       )}
       {agents === null ? (
         error === null ? (
-          <p role="status">Loading agents…</p>
+          <Spinner label="Loading agents…" showLabel />
         ) : null
       ) : agents.agents.length === 0 ? (
         <p>

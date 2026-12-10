@@ -7,6 +7,7 @@
 
 import { useEffect, useState, type ReactElement } from 'react';
 
+import { Spinner } from '../../vendor/webbpulse-ui/src';
 import type { ScopeDirective, ScopeRow, TrackerKind } from './api';
 
 /** The tracker names the edit link uses. */
@@ -155,9 +156,7 @@ export function StandingDirectiveCell({
   return (
     <td data-slot="standing-directive" data-scope-id={scopeId}>
       {read.state === 'loading' ? (
-        <p role="status" className="scopes-muted">
-          Reading the directive…
-        </p>
+        <Spinner size="sm" label="Reading the directive…" showLabel />
       ) : null}
       {read.state === 'failed' ? (
         <p role="alert" className="scopes-error">

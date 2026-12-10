@@ -4,9 +4,17 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
 
-import type { AuditApi, AuditEntry, AuditFilters } from './api';
+import { Badge, Button, Spinner, type BadgeVariant } from '../../vendor/webbpulse-ui/src';
+import type { AuditApi, AuditEntry, AuditFilters, AuditOutcome } from './api';
 import { formatAt, groupByTurn, outcomeLabel, type TurnGroup } from './format';
 import { agentHref, auditHref, NO_FILTERS } from './links';
+
+const OUTCOME_BADGES: Readonly<Record<AuditOutcome, BadgeVariant>> = {
+  done: 'success',
+  denied: 'warning',
+  failed: 'destructive',
+  shadowed: 'neutral',
+};
 
 /** How many actions one page holds. */
 export const PAGE_SIZE = 100;
@@ -48,11 +56,19 @@ function EntryRow({ entry }: { entry: AuditEntry }): ReactElement {
         <code>{entry.tool}</code>
       </th>
       <td>
-        <span className={`audit-chip audit-chip-${entry.outcome}`}>
-          {outcomeLabel(entry.outcome)}
-        </span>
-        {entry.writes ? <span className="audit-flag"> write</span> : null}
-        {entry.shadow ? <span className="audit-flag"> shadow</span> : null}
+        <Badge variant={OUTCOME_BADGES[entry.outcome]}>{outcomeLabel(entry.outcome)}</Badge>
+        {entry.writes ? (
+          <>
+            {' '}
+            <Badge variant="outline">write</Badge>
+          </>
+        ) : null}
+        {entry.shadow ? (
+          <>
+            {' '}
+            <Badge variant="outline">shadow</Badge>
+          </>
+        ) : null}
       </td>
       <td>{entry.issue ?? '—'}</td>
       <td>{entry.target === '' ? '—' : entry.target}</td>
@@ -88,15 +104,16 @@ function TurnBody({
           {group.turn === '' ? null : (
             <>
               {' '}
-              <button
-                type="button"
+              <Button
+                variant="link"
+                size="sm"
                 aria-label={`Only turn ${group.turn}`}
                 onClick={() => {
                   onOnlyTurn(group.turn);
                 }}
               >
                 Only this turn
-              </button>
+              </Button>
             </>
           )}
         </th>
@@ -200,29 +217,29 @@ export function AuditScreen({
             />
           </label>
         ))}
-        <button type="submit">Filter</button>{' '}
-        <button
-          type="button"
+        <Button type="submit">Filter</Button>{' '}
+        <Button
+          variant="outline"
           onClick={() => {
             apply(NO_FILTERS);
           }}
         >
           Clear
-        </button>{' '}
-        <button
-          type="button"
+        </Button>{' '}
+        <Button
+          variant="outline"
           onClick={() => {
             setLoaded(null);
             void load(filters, null);
           }}
         >
           Refresh
-        </button>
+        </Button>
       </form>
       {error === null ? null : <p role="alert">Could not read the audit log: {error}</p>}
       {loaded === null ? (
         error === null ? (
-          <p role="status">Loading the audit log…</p>
+          <Spinner label="Loading the audit log…" showLabel />
         ) : null
       ) : loaded.entries.length === 0 ? (
         <p>No recorded actions match.</p>
@@ -250,15 +267,15 @@ export function AuditScreen({
         </table>
       )}
       {loaded?.nextBefore === null || loaded === null ? null : (
-        <button
-          type="button"
-          disabled={loading}
+        <Button
+          variant="outline"
+          loading={loading}
           onClick={() => {
             void load(filters, loaded.nextBefore);
           }}
         >
           Older
-        </button>
+        </Button>
       )}
     </section>
   );

@@ -5,6 +5,8 @@
 import type { ErrorFallbackProps } from '@webbpulse/app-shell';
 import type { ReactElement } from 'react';
 
+import { Button, Spinner } from './vendor/webbpulse-ui/src';
+
 /**
  * Renders the error state, or a loading line while a stale-chunk reload runs.
  *
@@ -13,14 +15,12 @@ import type { ReactElement } from 'react';
  */
 export function ErrorFallback({ retry, reloading }: ErrorFallbackProps): ReactElement {
   if (reloading) {
-    return <p role="status">Loading the latest version…</p>;
+    return <Spinner label="Loading the latest version…" showLabel />;
   }
   return (
     <div role="alert">
       <p>Something went wrong loading this page.</p>
-      <button type="button" onClick={retry}>
-        Try again
-      </button>
+      <Button onClick={retry}>Try again</Button>
     </div>
   );
 }

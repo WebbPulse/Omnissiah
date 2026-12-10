@@ -6,6 +6,7 @@
 import { useMemo, type ReactElement } from 'react';
 
 import { loadOmnissiahConfig } from '../config';
+import { Spinner } from '../vendor/webbpulse-ui/src';
 import type { PageProps } from './PageProps';
 import { createScopesApi, type ScopesApi } from './scopes/api';
 import { ScopesTable } from './scopes/ScopesTable';
@@ -45,7 +46,7 @@ export default function ScopesPage({ api }: ScopesPageProps): ReactElement {
       )}
       {state.listing === null ? (
         state.loadError === null ? (
-          <p role="status">Loading scopes…</p>
+          <Spinner label="Loading scopes…" showLabel />
         ) : null
       ) : (
         <ScopesTable

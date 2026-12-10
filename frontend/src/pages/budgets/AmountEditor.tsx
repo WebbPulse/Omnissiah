@@ -5,6 +5,7 @@
 
 import { useId, useState, type FormEvent, type ReactElement } from 'react';
 
+import { Button } from '../../vendor/webbpulse-ui/src';
 import { parseUsdInput } from './format';
 
 /** Props for {@link AmountEditor}. */
@@ -75,12 +76,12 @@ export function AmountEditor({
           setText(event.target.value);
         }}
       />
-      <button type="submit" disabled={busy}>
+      <Button type="submit" size="sm" loading={busy}>
         Save
-      </button>
-      <button type="button" disabled={busy} onClick={onCancel}>
+      </Button>
+      <Button variant="outline" size="sm" disabled={busy} onClick={onCancel}>
         Cancel
-      </button>
+      </Button>
       {problem === null ? null : (
         <p id={problemId} role="alert" className="budgets-error">
           {problem}

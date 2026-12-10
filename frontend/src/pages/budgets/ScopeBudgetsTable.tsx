@@ -5,6 +5,7 @@
 
 import { useState, type ReactElement } from 'react';
 
+import { Button } from '../../vendor/webbpulse-ui/src';
 import { AmountEditor } from './AmountEditor';
 import type { ScopeBudget } from './api';
 import { formatUsd } from './format';
@@ -113,15 +114,16 @@ function ScopeBudgetRow({ scope, error, busy, onChange }: ScopeBudgetRowProps): 
         ) : (
           <div className="budgets-amount">
             {formatUsd(budget)}
-            <button
-              type="button"
+            <Button
+              variant="outline"
+              size="sm"
               disabled={busy}
               onClick={() => {
                 setEditing(true);
               }}
             >
               Edit <span className="budgets-visually-hidden">{scope.scope_id} budget</span>
-            </button>
+            </Button>
           </div>
         )}
       </td>
