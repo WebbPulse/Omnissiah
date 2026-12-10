@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import contextlib
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
@@ -13,8 +14,9 @@ from omnissiah.cloud.ingress.changes import ChangeKind, decode_change, encode_ch
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables, queue_name
 from omnissiah.cloud.router.entrypoint import build
+from omnissiah.cloud.router.files import PullRequestFilesError
 from omnissiah.cloud.router.handler import RouterHandler, records
-from omnissiah.cloud.router.routing import encode_table
+from omnissiah.cloud.router.routing import AgentRoute, RoutingTable, encode_table
 from omnissiah.cloud.router.turns import UndeployedRuntime, WakeOutcome, WakeResult
 from omnissiah.cloud.router.wakes import DueWake, SqsWakeScheduler, decode_due, encode_due
 from omnissiah.core.events import decode_event
@@ -32,6 +34,9 @@ from tests.router.support import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Sequence
+
+    from omnissiah.cloud.router.files import FilesSource, PullRequestFiles
     from omnissiah.core.models import AgentId
 
 pytestmark = pytest.mark.component
@@ -92,6 +97,57 @@ class RecordingStarter:
 
 
 @dataclass
+class FakeFilesSource:
+    """Pull request files from a mapping, counting sessions and reads.
+
+    Attributes:
+        files: Each pull request's files, by repository and number.
+        reads: Each read's repository and number, in order.
+        sessions: How many sessions were opened.
+        closed: How many sessions were closed.
+    """
+
+    files: dict[tuple[str, int], tuple[str, ...]] = field(
+        default_factory=dict[tuple[str, int], tuple[str, ...]]
+    )
+    reads: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    sessions: int = 0
+    closed: int = 0
+
+    async def list_files(self, repo: str, number: int) -> Sequence[str]:
+        """List a pull request's files.
+
+        Args:
+            repo: The repository.
+            number: The pull request number.
+
+        Returns:
+            Its files.
+
+        Raises:
+            PullRequestFilesError: If the mapping does not hold the pull request.
+        """
+        self.reads.append((repo, number))
+        if (repo, number) not in self.files:
+            msg = f"{repo}#{number} is unknown"
+            raise PullRequestFilesError(msg)
+        return self.files[repo, number]
+
+    @contextlib.asynccontextmanager
+    async def session(self) -> AsyncGenerator[PullRequestFiles]:
+        """Open a session over the mapping.
+
+        Yields:
+            This source.
+        """
+        self.sessions += 1
+        try:
+            yield self
+        finally:
+            self.closed += 1
+
+
+@dataclass
 class Rig:
     """A router handler over in-memory AWS clients.
 
@@ -100,16 +156,20 @@ class Rig:
         sqs: The queues.
         clock: The clock.
         starter: The turn starter.
+        table: The test org's routing table.
+        files: Where pull requests' files come from, or None to route by repository.
     """
 
     s3: FakeS3 = field(default_factory=FakeS3)
     sqs: FakeQueues = field(default_factory=FakeQueues)
     clock: ManualClock = field(default_factory=lambda: ManualClock(NOW))
     starter: RecordingStarter = field(default_factory=RecordingStarter)
+    table: RoutingTable = TABLE
+    files: FilesSource | None = None
 
     def __post_init__(self) -> None:
         """Store the routing table for the test org."""
-        self.s3.objects[BUCKET, f"orgs/{ORG}/routing.json"] = encode_table(TABLE).encode()
+        self.s3.objects[BUCKET, f"orgs/{ORG}/routing.json"] = encode_table(self.table).encode()
 
     @property
     def handler(self) -> RouterHandler:
@@ -126,6 +186,7 @@ class Rig:
             scheduler=SqsWakeScheduler(client=self.sqs, queue_url=WAKE_URL, clock=self.clock),
             wake_queue_arn=WAKE_ARN,
             clock=self.clock,
+            files=self.files,
         )
 
     def agent_bodies(self, agent_id: AgentId) -> list[str]:
@@ -169,6 +230,93 @@ def test_a_change_is_queued_for_each_agent_then_wakes_it() -> None:
     assert [decode_event(b).agent_id for b in rig.agent_bodies(BUILDER)] == [BUILDER]
     assert [decode_event(b).agent_id for b in rig.agent_bodies(REVIEWER)] == [REVIEWER]
     assert rig.starter.woken == [(ORG, BUILDER), (ORG, REVIEWER)]
+
+
+PATH_TABLE: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            BUILDER, repos=frozenset({"acme/api"}), paths=frozenset({("acme/api", "src/**")})
+        ),
+        AgentRoute(
+            REVIEWER, repos=frozenset({"acme/api"}), paths=frozenset({("acme/api", "web/**")})
+        ),
+    ),
+    repo_owners=frozenset({("acme/api", REVIEWER)}),
+)
+
+
+def pull_request(event_id: str, head_sha: str | None = "a" * 40) -> str:
+    """Encode a change to pull request 7 on `acme/api`.
+
+    Args:
+        event_id: Its idempotency key.
+        head_sha: The pull request's head commit.
+
+    Returns:
+        The message body.
+    """
+    found = change(ChangeKind.PULL_REQUEST, event_id=event_id, repo="acme/api")
+    return encode_change(replace(found, head_sha=head_sha))
+
+
+def test_a_pull_request_wakes_only_the_agent_owning_its_paths() -> None:
+    """A pull request touching only one agent's paths wakes only that agent."""
+    files = FakeFilesSource({("acme/api", 7): ("src/main.py",)})
+    rig = Rig(table=PATH_TABLE, files=files)
+
+    response = rig.handler.handle(sqs_event((pull_request("e1"), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert rig.starter.woken == [(ORG, BUILDER)]
+    assert rig.agent_bodies(REVIEWER) == []
+
+
+def test_a_pull_request_no_agent_owns_reaches_the_repo_owner() -> None:
+    """A pull request whose paths no agent owns reaches the repository's owner."""
+    files = FakeFilesSource({("acme/api", 7): ("README.md",)})
+    rig = Rig(table=PATH_TABLE, files=files)
+
+    rig.handler.handle(sqs_event((pull_request("e1"), INGRESS_ARN)))
+
+    assert rig.starter.woken == [(ORG, REVIEWER)]
+
+
+def test_a_batch_reads_a_pull_requests_files_once_per_head_commit() -> None:
+    """Changes to one pull request at one head commit share one read and one session."""
+    files = FakeFilesSource({("acme/api", 7): ("src/main.py",)})
+    rig = Rig(table=PATH_TABLE, files=files)
+
+    rig.handler.handle(
+        sqs_event(
+            (pull_request("e1"), INGRESS_ARN),
+            (pull_request("e2"), INGRESS_ARN),
+            (pull_request("e3", head_sha="b" * 40), INGRESS_ARN),
+        )
+    )
+
+    assert files.reads == [("acme/api", 7), ("acme/api", 7)]
+    assert (files.sessions, files.closed) == (1, 1)
+
+
+def test_unreadable_files_route_a_pull_request_by_repo() -> None:
+    """When its files cannot be read, a pull request reaches every agent on its repository."""
+    rig = Rig(table=PATH_TABLE, files=FakeFilesSource())
+
+    response = rig.handler.handle(sqs_event((pull_request("e1"), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert rig.starter.woken == [(ORG, BUILDER), (ORG, REVIEWER)]
+
+
+def test_a_pull_request_on_a_repo_no_agent_is_on_reads_no_files() -> None:
+    """A pull request no agent's repositories name is not read at all."""
+    files = FakeFilesSource()
+    rig = Rig(files=files)
+    body = encode_change(change(ChangeKind.PULL_REQUEST, repo="acme/elsewhere"))
+
+    rig.handler.handle(sqs_event((body, INGRESS_ARN)))
+
+    assert files.reads == []
 
 
 def test_a_change_needing_a_tracker_read_is_parked() -> None:
@@ -285,6 +433,7 @@ def test_build_wires_the_handler_from_the_environment() -> None:
 
     assert isinstance(handler.starter, UndeployedRuntime)
     assert handler.wake_queue_arn == WAKE_ARN
+    assert handler.files is None
 
 
 def test_build_requires_every_variable() -> None:

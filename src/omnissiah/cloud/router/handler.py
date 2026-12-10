@@ -2,7 +2,8 @@
 
 The router's Lambda reads two queues:
 
-- The ingress FIFO queue. Each change is routed through its org's routing table: every
+- The ingress FIFO queue. Each change is routed through its org's routing table, and a
+  pull request change by the files it touches when a `FilesSource` is wired: every
   agent event goes to the agent's own queue and then wakes the agent; a change that
   needs a tracker read to route goes to the parked queue, though the agents it mentions
   are still woken. An org with no routing table, or a message that does not decode,
@@ -22,13 +23,15 @@ wake continues the trace that scheduled it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from opentelemetry.trace import SpanKind
 
-from omnissiah.cloud.ingress.changes import decode_change
+from omnissiah.cloud.ingress.changes import ChangeKind, decode_change
+from omnissiah.cloud.router.files import ChangedFiles
 from omnissiah.cloud.router.routing import route
 from omnissiah.cloud.router.wakes import decode_due
 from omnissiah.cloud.telemetry import change_fields, record_carrier
@@ -47,6 +50,7 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
     from omnissiah.cloud.ingress.changes import IngressChange
+    from omnissiah.cloud.router.files import FilesSource
     from omnissiah.cloud.router.routing import RoutingTable
     from omnissiah.cloud.router.turns import TurnStarter, WakeScheduler
     from omnissiah.core.models import Event
@@ -147,6 +151,8 @@ class RouterHandler:
         scheduler: What sends a due wake again when it is not yet due.
         wake_queue_arn: The wake queue's ARN, which tells its records apart.
         clock: The current time.
+        files: Where pull requests' files are read, or None to route pull requests by
+            repository alone.
     """
 
     tables: RoutingTables
@@ -156,6 +162,7 @@ class RouterHandler:
     scheduler: WakeScheduler
     wake_queue_arn: str
     clock: Callable[[], datetime]
+    files: FilesSource | None = None
 
     def handle(self, event: Mapping[str, object]) -> BatchResponse:
         """Handle one SQS batch.
@@ -178,24 +185,32 @@ class RouterHandler:
             The records SQS should deliver again.
         """
         failures: list[ItemFailure] = []
-        for record in records(event):
-            if failures:
-                failures.append({"itemIdentifier": record.message_id})
-                continue
-            try:
-                await self.process(record)
-            except Exception as error:  # noqa: BLE001
-                logger.warning(
-                    "record %s failed: %s: %s", record.message_id, type(error).__name__, error
-                )
-                failures.append({"itemIdentifier": record.message_id})
+        async with contextlib.AsyncExitStack() as stack:
+            files = (
+                None
+                if self.files is None
+                else ChangedFiles(await stack.enter_async_context(self.files.session()))
+            )
+            for record in records(event):
+                if failures:
+                    failures.append({"itemIdentifier": record.message_id})
+                    continue
+                try:
+                    await self.process(record, files)
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(
+                        "record %s failed: %s: %s", record.message_id, type(error).__name__, error
+                    )
+                    failures.append({"itemIdentifier": record.message_id})
         return {"batchItemFailures": failures}
 
-    async def process(self, record: Record) -> None:
+    async def process(self, record: Record, files: ChangedFiles | None = None) -> None:
         """Process one record inside a CONSUMER span that continues the sender's trace.
 
         Args:
             record: The record.
+            files: This invocation's cache of pull requests' files, or None to route pull
+                requests by repository alone.
         """
         with traced(
             SpanName.DEQUEUE,
@@ -205,13 +220,14 @@ class RouterHandler:
             if record.source_arn == self.wake_queue_arn:
                 await self._due(record, span)
             else:
-                await self._change(record)
+                await self._change(record, files)
 
-    async def _change(self, record: Record) -> None:
+    async def _change(self, record: Record, files: ChangedFiles | None) -> None:
         """Route one ingress change and wake the agents it reaches.
 
         Args:
             record: The record, whose body is an encoded `IngressChange`.
+            files: This invocation's cache of pull requests' files, if any.
 
         Raises:
             MissingRoutingTableError: If the change's org has no routing table.
@@ -223,7 +239,7 @@ class RouterHandler:
             if table is None:
                 msg = f"org {org_id} has no routing table"
                 raise MissingRoutingTableError(msg)
-            routed = route(change, table)
+            routed = route(change, table, files=await _files_of(change, table, files))
             if routed.parked:
                 self.parked.send(change)
                 logger.info("change %s parked for a tracker read", record.message_id)
@@ -255,6 +271,31 @@ class RouterHandler:
                 return
             result = await self.starter.due(due.org_id, due.agent_id)
             logger.info("due wake for %s/%s: %s", due.org_id, due.agent_id, result.outcome.value)
+
+
+async def _files_of(
+    change: IngressChange, table: RoutingTable, files: ChangedFiles | None
+) -> tuple[str, ...] | None:
+    """Read the files a pull request change touches, when they can narrow its routing.
+
+    Args:
+        change: The change.
+        table: The org's routing table.
+        files: This invocation's cache of pull requests' files, if any.
+
+    Returns:
+        The files, or None for any other change, a repository no agent is on, or files
+        that cannot be read.
+    """
+    if (
+        files is None
+        or change.kind is not ChangeKind.PULL_REQUEST
+        or change.repo is None
+        or change.pull_request is None
+        or not table.by_repo(change.repo)
+    ):
+        return None
+    return await files.of(change.repo, change.pull_request, change.head_sha)
 
 
 def records(event: Mapping[str, object]) -> list[Record]:

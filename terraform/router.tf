@@ -227,6 +227,9 @@ resource "aws_lambda_function" "router" {
       PARKED_QUEUE_URL      = aws_sqs_queue.parked.url
       WAKE_QUEUE_URL        = aws_sqs_queue.wakes.url
       WAKE_QUEUE_ARN        = aws_sqs_queue.wakes.arn
+
+      GITHUB_APP_ID                 = var.github_app_id
+      GITHUB_APP_PRIVATE_KEY_SECRET = aws_secretsmanager_secret.github_app_private_key.name
     }
   }
 

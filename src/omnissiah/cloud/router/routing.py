@@ -12,13 +12,15 @@ turn an unrouted `IngressChange` into per-agent `Event`s without reading upstrea
       "agent_id": "sme-...",
       "app_user_ids": ["<tracker app user>"],
       "repos": ["owner/name"],
+      "paths": {"owner/name": ["<manifest path glob>"]},
       "handles": {
         "github": ["<app slug>"],
         "linear": ["<app user name>"],
         "standupless": ["<app handle>"]
       }
     }
-  ]
+  ],
+  "repo_owners": {"owner/name": ["<agent ID>"]}
 }
 ```
 
@@ -26,12 +28,22 @@ turn an unrouted `IngressChange` into per-agent `Event`s without reading upstrea
 GitHub App's slug, the Linear app actor's user name, and the Standupless app user's
 handle.
 
+`paths` is optional, and holds the agent's manifest path globs for some of its repos. An
+agent with no globs for one of its repos owns all of it, as if it held `**` there.
+
+`repo_owners` is optional, and names the agents a pull request falls back to when it
+touches no path any agent's globs own.
+
 `route` decides from the change and the table alone:
 
 - A session or prompt goes to the agents that own its app user.
-- A pull request change, or a comment on one, goes to the agents with a manifest rule on
-  its repository. Path-level ownership needs the pull request's files, which only a forge
-  read can give, so every agent on the repository is woken.
+- A pull request change goes to the agents that own the files it changes, by the
+  manifest's rule: for each file, the agents whose matching glob is the most specific own
+  it. A pull request whose files no agent owns goes to the repository's owners, or, when
+  it has none, to every agent on the repository. Without its files, which only a forge
+  read gives, it goes to every agent on the repository, or to the repository's owners
+  when no agent is on it.
+- A comment on a pull request goes to the agents with a manifest rule on its repository.
 - A comment inside an agent session goes to the agents that own the session's app users.
 - A comment by one of Omnissiah's own actors is dropped.
 - A comment that mentions an agent's handle on its provider wakes that agent with a
@@ -51,10 +63,11 @@ from typing import TYPE_CHECKING, Final, cast
 
 from omnissiah.cloud.ingress.changes import ChangeKind
 from omnissiah.cloud.ingress.signatures import Provider
+from omnissiah.core.manifest import matches, normalize_path, specificity
 from omnissiah.core.models import AgentId, Event, IssueKey, WakeReason
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
     from omnissiah.cloud.ingress.changes import IngressChange
 
@@ -62,7 +75,9 @@ ROUTING_VERSION: Final = 1
 
 _TABLE_FIELDS: Final = frozenset({"version", "own_actor_ids", "agents"})
 _AGENT_FIELDS: Final = frozenset({"agent_id", "app_user_ids", "repos"})
-_OPTIONAL_AGENT_FIELDS: Final = frozenset({"handles"})
+_OPTIONAL_TABLE_FIELDS: Final = frozenset({"repo_owners"})
+_OPTIONAL_AGENT_FIELDS: Final = frozenset({"handles", "paths"})
+_WHOLE_REPO: Final = "**"
 _BOT_SUFFIX: Final = "[bot]"
 _CODE: Final = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`", re.DOTALL)
 _AT_HANDLE: Final = re.compile(r"(?<![\w@/])@([A-Za-z0-9][A-Za-z0-9_-]*)(?:\[bot\])?")
@@ -82,12 +97,31 @@ class AgentRoute:
         app_user_ids: The tracker app users whose agent sessions are this agent's.
         repos: The repositories, as `owner/name`, a manifest rule of the agent covers.
         handles: The handles a comment mentions the agent by, as provider and handle.
+        paths: The agent's manifest path globs, as repository and glob. A repository in
+            `repos` with no glob here is owned whole.
     """
 
     agent_id: AgentId
     app_user_ids: frozenset[str] = frozenset()
     repos: frozenset[str] = frozenset()
     handles: frozenset[tuple[Provider, str]] = frozenset()
+    paths: frozenset[tuple[str, str]] = frozenset()
+
+    def globs(self, repo: str) -> tuple[str, ...]:
+        """List the agent's path globs on one repository.
+
+        Args:
+            repo: The repository, as `owner/name`, matched case-insensitively.
+
+        Returns:
+            The globs, sorted; `**` when the agent is on the repository with no globs for
+            it, and none when it is not on the repository.
+        """
+        wanted = repo.casefold()
+        if not any(r.casefold() == wanted for r in self.repos):
+            return ()
+        globs = sorted(glob for r, glob in self.paths if r.casefold() == wanted)
+        return tuple(globs) if globs else (_WHOLE_REPO,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,10 +131,13 @@ class RoutingTable:
     Attributes:
         agents: Each agent's route.
         own_actor_ids: The actor IDs Omnissiah acts as, whose comments wake no one.
+        repo_owners: The agents a pull request falls back to when no agent owns a file it
+            changes, as repository and agent.
     """
 
     agents: tuple[AgentRoute, ...] = ()
     own_actor_ids: frozenset[str] = frozenset()
+    repo_owners: frozenset[tuple[str, AgentId]] = frozenset()
 
     def by_app_users(self, app_user_ids: Iterable[str]) -> frozenset[AgentId]:
         """Find the agents that own any of some app users.
@@ -129,6 +166,48 @@ class RoutingTable:
         return frozenset(
             a.agent_id for a in self.agents if any(r.casefold() == wanted for r in a.repos)
         )
+
+    def by_paths(self, repo: str, paths: Iterable[str]) -> frozenset[AgentId]:
+        """Find the agents that own any of some files, by the manifest's rule.
+
+        A file is owned by the agents whose matching glob on the repository is the most
+        specific; several when they tie, and none when no glob matches.
+
+        Args:
+            repo: The repository, as `owner/name`, matched case-insensitively.
+            paths: Repository-relative file paths.
+
+        Returns:
+            The agents.
+        """
+        rules = [(agent.agent_id, glob) for agent in self.agents for glob in agent.globs(repo)]
+        owners: set[AgentId] = set()
+        for path in paths:
+            normalized = normalize_path(path)
+            best: tuple[int, int, int, int] | None = None
+            winners: set[AgentId] = set()
+            for agent_id, glob in rules:
+                if not matches(glob, normalized):
+                    continue
+                rank = specificity(glob)
+                if best is None or rank > best:
+                    best, winners = rank, {agent_id}
+                elif rank == best:
+                    winners.add(agent_id)
+            owners |= winners
+        return frozenset(owners)
+
+    def owners_of_repo(self, repo: str) -> frozenset[AgentId]:
+        """Find the agents a repository's unowned pull requests fall back to.
+
+        Args:
+            repo: The repository, as `owner/name`, matched case-insensitively.
+
+        Returns:
+            The agents.
+        """
+        wanted = repo.casefold()
+        return frozenset(agent for r, agent in self.repo_owners if r.casefold() == wanted)
 
     def by_handles(self, provider: Provider, handles: Iterable[str]) -> frozenset[AgentId]:
         """Find the agents some handles on one provider mention.
@@ -166,12 +245,15 @@ class Routed:
     parked: bool = False
 
 
-def route(change: IngressChange, table: RoutingTable) -> Routed:
+def route(
+    change: IngressChange, table: RoutingTable, *, files: Sequence[str] | None = None
+) -> Routed:
     """Route one change through its org's routing table.
 
     Args:
         change: The change.
         table: The org's routing table.
+        files: The files a pull request change touches, or None when they are unknown.
 
     Returns:
         The events to enqueue, and whether the change is parked. A change that wakes no
@@ -179,7 +261,7 @@ def route(change: IngressChange, table: RoutingTable) -> Routed:
     """
     if change.actor is not None and change.actor.actor_id in table.own_actor_ids:
         return Routed()
-    targets = _targets(change, table)
+    targets = _targets(change, table, files)
     parked = targets is None
     if change.event_id is None:
         return Routed(parked=parked)
@@ -195,12 +277,15 @@ def route(change: IngressChange, table: RoutingTable) -> Routed:
     )
 
 
-def _targets(change: IngressChange, table: RoutingTable) -> frozenset[AgentId] | None:
+def _targets(
+    change: IngressChange, table: RoutingTable, files: Sequence[str] | None
+) -> frozenset[AgentId] | None:
     """Find the agents a change goes to.
 
     Args:
         change: The change.
         table: The org's routing table.
+        files: The files a pull request change touches, or None when they are unknown.
 
     Returns:
         The agents, or None when finding them needs a tracker read.
@@ -210,7 +295,7 @@ def _targets(change: IngressChange, table: RoutingTable) -> frozenset[AgentId] |
             apps = () if change.app_user_id is None else (change.app_user_id,)
             return table.by_app_users(apps)
         case ChangeKind.PULL_REQUEST:
-            return frozenset() if change.repo is None else table.by_repo(change.repo)
+            return _pull_request_targets(change.repo, table, files)
         case ChangeKind.COMMENT:
             if change.session_apps:
                 return table.by_app_users(change.session_apps)
@@ -219,6 +304,28 @@ def _targets(change: IngressChange, table: RoutingTable) -> frozenset[AgentId] |
             return None
         case ChangeKind.ISSUE:
             return None
+
+
+def _pull_request_targets(
+    repo: str | None, table: RoutingTable, files: Sequence[str] | None
+) -> frozenset[AgentId]:
+    """Find the agents a pull request change goes to.
+
+    Args:
+        repo: The pull request's repository, as `owner/name`.
+        table: The org's routing table.
+        files: The files the pull request touches, or None when they are unknown.
+
+    Returns:
+        The agents that own its files, or every agent on the repository when the files
+        are unknown. Failing those, the repository's owners, and when it has none, every
+        agent on the repository, so a pull request on a routed repository is never dropped.
+    """
+    if repo is None:
+        return frozenset()
+    on_repo = table.by_repo(repo)
+    owners = on_repo if files is None else table.by_paths(repo, files)
+    return owners or table.owners_of_repo(repo) or on_repo
 
 
 def _mentioned(change: IngressChange, table: RoutingTable) -> frozenset[AgentId]:
@@ -316,9 +423,11 @@ def encode_table(table: RoutingTable) -> str:
                     "app_user_ids": sorted(agent.app_user_ids),
                     "repos": sorted(agent.repos),
                     "handles": _encode_handles(agent.handles),
+                    "paths": _encode_pairs(agent.paths),
                 }
                 for agent in table.agents
             ],
+            "repo_owners": _encode_pairs(table.repo_owners),
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -344,7 +453,7 @@ def decode_table(data: str | bytes) -> RoutingTable:
         msg = "the routing table is not JSON"
         raise RoutingError(msg) from None
     body = _object(raw, "routing table")
-    _fields(body, _TABLE_FIELDS, "routing table")
+    _fields(body, _TABLE_FIELDS, "routing table", optional=_OPTIONAL_TABLE_FIELDS)
     version = body["version"]
     if isinstance(version, bool) or version != ROUTING_VERSION:
         msg = f"the routing table version is not {ROUTING_VERSION}"
@@ -358,7 +467,18 @@ def decode_table(data: str | bytes) -> RoutingTable:
     if len(set(ids)) != len(ids):
         msg = "the routing table names an agent twice"
         raise RoutingError(msg)
-    return RoutingTable(agents=agents, own_actor_ids=_strings(body, "own_actor_ids", "table"))
+    repo_owners = frozenset(
+        (repo, AgentId(agent))
+        for repo, agent in _pairs(body.get("repo_owners", {}), "routing table.repo_owners")
+    )
+    if not {agent for _, agent in repo_owners} <= set(ids):
+        msg = "routing table repo_owners names an agent the table does not"
+        raise RoutingError(msg)
+    return RoutingTable(
+        agents=agents,
+        own_actor_ids=_strings(body, "own_actor_ids", "table"),
+        repo_owners=repo_owners,
+    )
 
 
 def _agent(value: object) -> AgentRoute:
@@ -379,11 +499,18 @@ def _agent(value: object) -> AgentRoute:
     if not isinstance(agent_id, str) or not agent_id:
         msg = "agent.agent_id is not a non-empty string"
         raise RoutingError(msg)
+    repos = _strings(body, "repos", "agent")
+    paths = _pairs(body.get("paths", {}), "agent.paths")
+    folded = {repo.casefold() for repo in repos}
+    if any(repo.casefold() not in folded for repo, _ in paths):
+        msg = "agent.paths names a repository the agent's repos do not"
+        raise RoutingError(msg)
     return AgentRoute(
         agent_id=AgentId(agent_id),
         app_user_ids=_strings(body, "app_user_ids", "agent"),
-        repos=_strings(body, "repos", "agent"),
+        repos=repos,
         handles=_handles(body.get("handles", {})),
+        paths=paths,
     )
 
 
@@ -401,6 +528,39 @@ def _encode_handles(handles: frozenset[tuple[Provider, str]]) -> dict[str, list[
         for provider in sorted(Provider, key=lambda p: p.value)
         if any(p is provider for p, _ in handles)
     }
+
+
+def _encode_pairs[V: str](pairs: frozenset[tuple[str, V]]) -> dict[str, list[V]]:
+    """Encode key and value pairs as sorted lists keyed by sorted key.
+
+    Args:
+        pairs: The pairs.
+
+    Returns:
+        Each key, in order, and its sorted values.
+    """
+    return {key: sorted(v for k, v in pairs if k == key) for key in sorted({k for k, _ in pairs})}
+
+
+def _pairs(value: object, where: str) -> frozenset[tuple[str, str]]:
+    """Read an object of lists of non-empty strings as key and value pairs.
+
+    Args:
+        value: The decoded object.
+        where: What the object is, for the error.
+
+    Returns:
+        The pairs.
+
+    Raises:
+        RoutingError: If the value is not an object of non-empty keys, each a list of
+            non-empty strings.
+    """
+    body = _object(value, where)
+    if any(not key for key in body):
+        msg = f"{where} has an empty key"
+        raise RoutingError(msg)
+    return frozenset((key, item) for key in body for item in _strings(body, key, where))
 
 
 def _handles(value: object) -> frozenset[tuple[Provider, str]]:

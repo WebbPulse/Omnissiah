@@ -33,8 +33,22 @@ resource "aws_iam_role_policy" "router_secrets" {
   policy = data.aws_iam_policy_document.router_secrets.json
 }
 
+data "aws_iam_policy_document" "router_github_app_key" {
+  statement {
+    sid       = "GitHubAppPrivateKey"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.github_app_private_key.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "router_github_app_key" {
+  name   = "router-github-app-key"
+  role   = aws_iam_role.router.name
+  policy = data.aws_iam_policy_document.router_github_app_key.json
+}
+
 output "github_app_private_key_secret_arn" {
-  description = "ARN of the Secrets Manager secret holding the GitHub App private key. Only the agent turn task reads it; grant it secretsmanager:GetSecretValue on this ARN."
+  description = "ARN of the Secrets Manager secret holding the GitHub App private key. The router reads it to list pull requests' files; grant the agent turn task secretsmanager:GetSecretValue on this ARN too."
   value       = aws_secretsmanager_secret.github_app_private_key.arn
 }
 

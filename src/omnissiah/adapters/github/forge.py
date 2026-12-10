@@ -207,6 +207,7 @@ class GitHubForge:
         *,
         client: httpx.AsyncClient,
         api_url: str = GITHUB_API_URL,
+        permissions: Mapping[str, PermissionLevel] = FORGE_PERMISSIONS,
     ) -> None:
         """Bind the forge to a repository.
 
@@ -215,9 +216,11 @@ class GitHubForge:
             app: The App whose installation tokens authenticate every request.
             client: The HTTP client to call GitHub with.
             api_url: The GitHub REST API root, for GitHub Enterprise Server.
+            permissions: What its installation tokens are narrowed to; a read-only caller
+                passes read levels.
         """
         self.repo = repo
-        self._auth = app.httpx_auth(repo, permissions=FORGE_PERMISSIONS)
+        self._auth = app.httpx_auth(repo, permissions=permissions)
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._base = f"{self._api_root}repos/{repo.owner}/{repo.name}"
