@@ -23,11 +23,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
+    from omnissiah.core.interfaces import AutonomyOverrides, RegistryStore
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.models import AgentId
     from omnissiah.core.registry import KillSwitchState, Sme
     from omnissiah.core.traffic import TrafficStore
-    from omnissiah.local.autonomy import FileAutonomyOverrides
     from omnissiah.local.lock_queue import SqliteLockQueue
     from omnissiah.local.registry_store import SqliteRegistryStore
     from omnissiah.local.session_store import LocalSessionStore
@@ -129,7 +129,7 @@ async def status_rows(
     return rows
 
 
-async def _require(store: SqliteRegistryStore, agent_id: AgentId) -> Sme:
+async def _require(store: RegistryStore, agent_id: AgentId) -> Sme:
     """Fetch an SME that must exist.
 
     Args:
@@ -206,7 +206,7 @@ async def wake(
     return event
 
 
-async def set_paused(store: SqliteRegistryStore, target: str, *, paused: bool) -> list[Sme]:
+async def set_paused(store: RegistryStore, target: str, *, paused: bool) -> list[Sme]:
     """Pause or resume one SME, or every live SME.
 
     A paused SME takes no turns. Its wakes stay queued and run once it is resumed.
@@ -267,7 +267,7 @@ class UnknownScopeError(LookupError):
 
 
 async def set_autonomy(
-    overrides: FileAutonomyOverrides,
+    overrides: AutonomyOverrides,
     manifest: Manifest,
     scope_id: str,
     autonomy: Autonomy | None,
