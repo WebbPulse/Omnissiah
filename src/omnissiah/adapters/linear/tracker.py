@@ -19,6 +19,7 @@ from omnissiah.adapters.linear.parse import (
     connection_next_cursor,
     connection_nodes,
     field_bool,
+    field_datetime,
     field_float,
     field_id,
     field_object,
@@ -43,6 +44,7 @@ from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerSc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from datetime import datetime
 
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.core.models import (
@@ -76,6 +78,11 @@ class LinearTracker:
 
     It acts as whatever the client's token represents. Installed with `actor=app`, that
     is the app user, which receives delegated issues and owns native agent sessions.
+
+    Linear's reads lag its writes: an `issue` query sent right after an `issueUpdate` can
+    still answer the state from before it. The tracker remembers the issue each of its own
+    writes returned, stamped with Linear's `updatedAt`, and `get_issue` answers that
+    instead of a read stamped earlier, so a caller always reads its own writes.
     """
 
     def __init__(self, client: LinearClient) -> None:
@@ -88,6 +95,7 @@ class LinearTracker:
         self._me: Actor | None = None
         self._issue_ids: dict[IssueKey, str] = {}
         self._sessions: dict[IssueKey, AgentSessionRef] = {}
+        self._written: dict[IssueKey, tuple[datetime, Issue]] = {}
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
@@ -112,7 +120,8 @@ class LinearTracker:
             key: The issue's identifier, such as "ENG-12".
 
         Returns:
-            The issue.
+            The issue, or the one this tracker's last write to it returned if Linear's read
+            is stamped earlier than that write.
 
         Raises:
             KeyError: If Linear has no such issue.
@@ -121,7 +130,11 @@ class LinearTracker:
         node = field_optional_object(data, "issue")
         if node is None:
             raise LinearNotFoundError(key)
-        return self._issue(node)
+        issue = self._issue(node)
+        written = self._written.get(issue.key)
+        if written is not None and field_datetime(node, "updatedAt") < written[0]:
+            return written[1]
+        return issue
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues inside a scope.
@@ -216,7 +229,7 @@ class LinearTracker:
             queries.ISSUE_UPDATE,
             {"id": field_id(issue, "id"), "input": {"stateId": field_id(state, "id")}},
         )
-        return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+        return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
     async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
         """Move an issue into another project.
@@ -237,7 +250,7 @@ class LinearTracker:
             queries.ISSUE_UPDATE,
             {"id": await self._issue_id(key), "input": {"projectId": project_id}},
         )
-        return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+        return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link to an issue unless the issue already holds it.
@@ -311,7 +324,7 @@ class LinearTracker:
         created = await self._client.execute(
             "IssueCreate", queries.ISSUE_CREATE, {"input": issue_input}
         )
-        return self._issue(field_object(_succeeded("issueCreate", created), "issue"))
+        return self._written_issue(field_object(_succeeded("issueCreate", created), "issue"))
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Upload a file to Linear's storage and attach it to an issue.
@@ -646,6 +659,19 @@ class LinearTracker:
         """
         issue = issue_from_node(node)
         self._issue_ids[issue.key] = field_id(node, "id")
+        return issue
+
+    def _written_issue(self, node: Mapping[str, object]) -> Issue:
+        """Convert the issue node a write returned and remember it for later reads.
+
+        Args:
+            node: The issue node, with its `updatedAt`.
+
+        Returns:
+            The issue.
+        """
+        issue = self._issue(node)
+        self._written[issue.key] = (field_datetime(node, "updatedAt"), issue)
         return issue
 
     async def _paginate(  # noqa: PLR0913

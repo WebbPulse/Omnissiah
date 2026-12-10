@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -51,6 +52,7 @@ APP_ID = "app-user-1"
 PAGE = 2
 STORE_URL = "https://uploads.example.test/signed"
 ASSET_URL = "https://uploads.example.test/assets"
+STAMPED_FROM = datetime(2026, 12, 10, 2, 21, tzinfo=UTC)
 
 type Json = dict[str, object]
 type Handler = Callable[[Mapping[str, object]], Json]
@@ -115,6 +117,21 @@ class FakeLinear:
     stored: list[httpx.Request] = field(default_factory=list[httpx.Request])
     store_status: int = 200
     file_attachments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    stale_reads: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    lagging: bool = False
+    ticks: int = 0
+
+    def stamp(self) -> str:
+        """Return the next `updatedAt`, one second after the last, as Linear formats it."""
+        self.ticks += 1
+        moment = STAMPED_FROM + timedelta(seconds=self.ticks)
+        return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def touch(self, issue: Json) -> None:
+        """Stamp an issue as just updated, keeping its old version readable if Linear lags."""
+        if self.lagging:
+            self.stale_reads.setdefault(str(issue["identifier"]), []).append(dict(issue))
+        issue["updatedAt"] = self.stamp()
 
     def add_issue(self, key: str, **overrides: object) -> Json:
         """Store an issue with sensible defaults."""
@@ -130,6 +147,7 @@ class FakeLinear:
             "labels": {"nodes": []},
             "project": None,
             "parent": None,
+            "updatedAt": self.stamp(),
             "team_key": key.rpartition("-")[0],
         }
         issue.update(overrides)
@@ -168,9 +186,13 @@ class FakeLinear:
         return {"data": {"viewer": _user(APP_ID, "Omnissiah", app=True)}}
 
     def _op_Issue(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issue`."""
+        """Answer `issue`, serving a version from before a lagging write first."""
         issue = self._issue_for(variables)
-        return _not_found("Issue") if issue is None else {"data": {"issue": self._public(issue)}}
+        if issue is None:
+            return _not_found("Issue")
+        stale = self.stale_reads.get(str(issue["identifier"]))
+        served = stale.pop(0) if stale else issue
+        return {"data": {"issue": self._public(served)}}
 
     def _op_IssueId(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `issue { id }`."""
@@ -232,6 +254,7 @@ class FakeLinear:
         if issue is None:
             return _not_found("Issue")
         update = field_object(variables, "input")
+        self.touch(issue)
         if "projectId" in update:
             issue["project"] = {"id": field_str(update, "projectId")}
         else:
@@ -635,6 +658,52 @@ async def test_set_status_rejects_a_category_the_team_lacks(
     linear.states = [{"id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0}]
     with pytest.raises(ValueError, match="triage"):
         await tracker.set_status(IssueKey("ENG-1"), StatusCategory.TRIAGE)
+
+
+async def test_get_issue_reads_its_own_status_write_when_linear_lags(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A read stamped before the tracker's own write answers the written status instead."""
+    linear.add_issue("ENG-1")
+    linear.states = [
+        {"id": "s-todo", "name": "Todo", "type": "unstarted", "position": 1.0},
+        {"id": "s-progress", "name": "In Progress", "type": "started", "position": 2.0},
+        {"id": "s-done", "name": "Done", "type": "completed", "position": 3.0},
+    ]
+    linear.lagging = True
+    for category in (StatusCategory.STARTED, StatusCategory.COMPLETED):
+        moved = await tracker.set_status(IssueKey("ENG-1"), category)
+        read = await tracker.get_issue(IssueKey("ENG-1"))
+        assert read.status.category is category
+        assert read == moved
+    assert linear.operations.count("Issue") == 2
+
+
+async def test_get_issue_reads_its_own_project_move_when_linear_lags(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A move to another project is visible on the next read even when Linear lags."""
+    linear.add_issue("ENG-1", project={"id": "proj-1"})
+    linear.lagging = True
+    await tracker.move_to_project(IssueKey("ENG-1"), "proj-2")
+    read = await tracker.get_issue(IssueKey("ENG-1"))
+    assert read.project_id == "proj-2"
+
+
+async def test_get_issue_prefers_a_read_newer_than_the_trackers_write(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A change made elsewhere after the tracker's write is what the next read answers."""
+    linear.add_issue("ENG-1")
+    linear.states = [
+        {"id": "s-progress", "name": "In Progress", "type": "started", "position": 2.0}
+    ]
+    await tracker.set_status(IssueKey("ENG-1"), StatusCategory.STARTED)
+    issue = linear.issues["ENG-1"]
+    issue["state"] = {"name": "Done", "type": "completed"}
+    issue["updatedAt"] = linear.stamp()
+    read = await tracker.get_issue(IssueKey("ENG-1"))
+    assert read.status.category is StatusCategory.COMPLETED
 
 
 async def test_move_to_project_updates_the_issue_by_uuid(
