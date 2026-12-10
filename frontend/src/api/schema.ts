@@ -157,6 +157,16 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * AdhocView
+         * @description The ad-hoc SME, which a summons outside every enabled scope wakes.
+         *
+         *     Attributes:
+         *         autonomy: The autonomy the manifest gives it.
+         */
+        AdhocView: {
+            autonomy: components["schemas"]["Autonomy"];
+        };
+        /**
          * Autonomy
          * @description How far a scope's SME may act without a human, least first.
          *
@@ -283,6 +293,23 @@ export interface components {
             problems: string[];
         };
         /**
+         * ScopeDetail
+         * @description What the manifest says about a scope beyond its controls.
+         *
+         *     Attributes:
+         *         scope_id: The manifest scope.
+         *         description: The manifest's description of it; empty when it has none.
+         *         repos: The repositories its SME may touch, in manifest order.
+         */
+        ScopeDetail: {
+            /** Description */
+            description: string;
+            /** Repos */
+            repos: string[];
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
          * ScopeEnabled
          * @description A scope's opt-in flag after it is set.
          *
@@ -302,12 +329,17 @@ export interface components {
         };
         /**
          * ScopeList
-         * @description Every manifest scope, in manifest order.
+         * @description Every manifest scope, in manifest order, and the ad-hoc SME.
          *
          *     Attributes:
          *         scopes: One entry per scope.
+         *         details: The manifest details of each scope, in the same order.
+         *         adhoc: The ad-hoc SME's settings.
          */
         ScopeList: {
+            adhoc: components["schemas"]["AdhocView"];
+            /** Details */
+            details: components["schemas"]["ScopeDetail"][];
             /** Scopes */
             scopes: components["schemas"]["ScopeView"][];
         };

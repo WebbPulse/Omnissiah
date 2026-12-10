@@ -1,6 +1,20 @@
 {
   "components": {
     "schemas": {
+      "AdhocView": {
+        "additionalProperties": false,
+        "description": "The ad-hoc SME, which a summons outside every enabled scope wakes.\n\nAttributes:\n    autonomy: The autonomy the manifest gives it.",
+        "properties": {
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          }
+        },
+        "required": [
+          "autonomy"
+        ],
+        "title": "AdhocView",
+        "type": "object"
+      },
       "Autonomy": {
         "description": "How far a scope's SME may act without a human, least first.\n\nThe levels are the promotion ladder a scope climbs: shadow, comment-only, PR-only and\nmerge-when-allowed.\n\nAttributes:\n    SHADOW: Read, and attempt anything up to `PROPOSE`, but every write is recorded in\n        the audit log instead of performed.\n    OBSERVE: Comment-only. Read code and the tracker, and comment. No pushes.\n    PROPOSE: PR-only. Also push branches and open pull requests, but never merge.\n    ACT: Merge-when-allowed. Also merge its own pull requests once every required check\n        passes.",
         "enum": [
@@ -191,6 +205,34 @@
         "title": "Problem",
         "type": "object"
       },
+      "ScopeDetail": {
+        "additionalProperties": false,
+        "description": "What the manifest says about a scope beyond its controls.\n\nAttributes:\n    scope_id: The manifest scope.\n    description: The manifest's description of it; empty when it has none.\n    repos: The repositories its SME may touch, in manifest order.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "repos": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Repos",
+            "type": "array"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "description",
+          "repos"
+        ],
+        "title": "ScopeDetail",
+        "type": "object"
+      },
       "ScopeEnabled": {
         "additionalProperties": false,
         "description": "A scope's opt-in flag after it is set.\n\nAttributes:\n    scope_id: The manifest scope.\n    enabled: Whether the scope is opted in.\n    changed: Whether the manifest file was rewritten; False when the flag already\n        had that value.",
@@ -218,8 +260,18 @@
       },
       "ScopeList": {
         "additionalProperties": false,
-        "description": "Every manifest scope, in manifest order.\n\nAttributes:\n    scopes: One entry per scope.",
+        "description": "Every manifest scope, in manifest order, and the ad-hoc SME.\n\nAttributes:\n    scopes: One entry per scope.\n    details: The manifest details of each scope, in the same order.\n    adhoc: The ad-hoc SME's settings.",
         "properties": {
+          "adhoc": {
+            "$ref": "#/components/schemas/AdhocView"
+          },
+          "details": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeDetail"
+            },
+            "title": "Details",
+            "type": "array"
+          },
           "scopes": {
             "items": {
               "$ref": "#/components/schemas/ScopeView"
@@ -229,7 +281,9 @@
           }
         },
         "required": [
-          "scopes"
+          "scopes",
+          "details",
+          "adhoc"
         ],
         "title": "ScopeList",
         "type": "object"

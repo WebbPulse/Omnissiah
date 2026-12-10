@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, HTTPException, status
 
-from omnissiah.core.manifest import Autonomy
+from omnissiah.core.manifest import Autonomy, Manifest
 from omnissiah.local.config_service import (
     AutonomySetting,
     LocalConfigService,
@@ -15,14 +15,42 @@ from omnissiah.local.control import UnknownScopeError
 from omnissiah.local.http.problems import CONFLICT, INVALID, NOT_FOUND, problems
 
 
+class ScopeDetail(View):
+    """What the manifest says about a scope beyond its controls.
+
+    Attributes:
+        scope_id: The manifest scope.
+        description: The manifest's description of it; empty when it has none.
+        repos: The repositories its SME may touch, in manifest order.
+    """
+
+    scope_id: str
+    description: str
+    repos: tuple[str, ...]
+
+
+class AdhocView(View):
+    """The ad-hoc SME, which a summons outside every enabled scope wakes.
+
+    Attributes:
+        autonomy: The autonomy the manifest gives it.
+    """
+
+    autonomy: Autonomy
+
+
 class ScopeList(View):
-    """Every manifest scope, in manifest order.
+    """Every manifest scope, in manifest order, and the ad-hoc SME.
 
     Attributes:
         scopes: One entry per scope.
+        details: The manifest details of each scope, in the same order.
+        adhoc: The ad-hoc SME's settings.
     """
 
     scopes: tuple[ScopeView, ...]
+    details: tuple[ScopeDetail, ...]
+    adhoc: AdhocView
 
 
 class AutonomyUpdate(View):
@@ -94,6 +122,25 @@ async def _set_scope_paused(
         raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from None
 
 
+def _details(manifest: Manifest) -> tuple[ScopeDetail, ...]:
+    """Describe each manifest scope's description and repositories.
+
+    Args:
+        manifest: The manifest.
+
+    Returns:
+        One detail per scope, in manifest order.
+    """
+    return tuple(
+        ScopeDetail(
+            scope_id=scope.id,
+            description=scope.description,
+            repos=tuple(rule.repo for rule in scope.repos),
+        )
+        for scope in manifest.scopes
+    )
+
+
 def build_router(service: LocalConfigService) -> APIRouter:
     """Build the scopes section's routes over one config service.
 
@@ -108,7 +155,13 @@ def build_router(service: LocalConfigService) -> APIRouter:
     @router.get("/scopes", operation_id="listScopes")
     async def list_scopes() -> ScopeList:
         """List every manifest scope with its effective autonomy and pause state."""
-        return ScopeList(scopes=tuple(await service.scopes()))
+        views = tuple(await service.scopes())
+        manifest = service.manifest()
+        return ScopeList(
+            scopes=views,
+            details=_details(manifest),
+            adhoc=AdhocView(autonomy=manifest.adhoc.autonomy),
+        )
 
     @router.put(
         "/scopes/{scope_id}/autonomy",
