@@ -2,8 +2,9 @@
 
 Each test creates two tagged projects in its tracker's e2e workspace, runs the whole
 local process with that tracker's real poller, files a tagged ticket in the worker's
-project, and reads the outcome back from the tracker. On Linear a separate delegator app
-also delegates the ticket to the agent's app, since only a summons wakes the agent there.
+project, and reads the outcome back from the tracker. Only a summons wakes the agent, so
+the ticket is then delegated to it by someone else: on Linear a separate delegator app, on
+Standupless a member other than the agent.
 The repository is the in-memory forge and the model is the scripted runtime in
 `tests.e2e.scenario`.
 """
@@ -26,6 +27,7 @@ from tests.e2e.tenant_api import (
     linear_project,
     linear_team_key,
     linear_viewer_id,
+    standupless_delegate,
     standupless_links,
     standupless_project,
     standupless_team_key,
@@ -63,9 +65,9 @@ async def _comments(tracker: Tracker, trace: ScenarioTrace) -> tuple[IssueKey, l
 
 
 async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_request(
-    standupless: StanduplessTenant, e2e_run: E2eRun, tmp_path: Path
+    standupless: StanduplessTenant, standupless_delegator: Secret, e2e_run: E2eRun, tmp_path: Path
 ) -> None:
-    """A tagged Standupless ticket wakes its SME once and ends Done, linked and audited."""
+    """A tagged Standupless ticket delegated by a person wakes its SME once and ends Done."""
     namespace = e2e_run.namespace
     config = StanduplessConfig(workspace_id=standupless.workspace_id, api_url=standupless.api_url)
     credentials = StaticCredentialProvider(AuthMode.API_KEY, standupless.api_key)
@@ -76,7 +78,7 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
         team_key = await standupless_team_key(http, standupless)
 
         async def file_ticket() -> IssueKey:
-            """File the tagged ticket in the worker's project.
+            """File the tagged ticket in the worker's project and delegate it as a person.
 
             Returns:
                 The ticket.
@@ -84,7 +86,11 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
             draft = IssueDraft(
                 team_key=team_key, title=namespace.title(TICKET_TITLE), project_id=worker
             )
-            return (await tracker.create_issue(draft)).key
+            key = (await tracker.create_issue(draft)).key
+            agent = await tracker.whoami()
+            async with standupless.client(standupless_delegator) as delegator:
+                await standupless_delegate(delegator, standupless, key, agent.actor_id)
+            return key
 
         def source(scopes: ScopeReader) -> EventSource:
             """Build the workspace's real poller.
@@ -107,12 +113,20 @@ async def test_standupless_ticket_ends_done_with_a_merged_signed_off_pull_reques
                 data_dir=tmp_path / "data",
                 run="standupless",
                 timeout=TIMEOUT_SECONDS,
+                start=WakeReason.DELEGATION,
             )
         )
         ticket, comments = await _comments(tracker, trace)
         links = await standupless_links(http, standupless, ticket)
     issue = await tracker.get_issue(ticket)
-    check_outcome(trace, sandbox, status=issue.status.category, links=links, comments=comments)
+    check_outcome(
+        trace,
+        sandbox,
+        status=issue.status.category,
+        links=links,
+        comments=comments,
+        start=WakeReason.DELEGATION,
+    )
 
 
 async def test_linear_ticket_ends_done_with_a_merged_signed_off_pull_request(

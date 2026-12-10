@@ -19,7 +19,7 @@ from omnissiah.adapters.linear.parse import (
     field_str,
 )
 from omnissiah.core import IssuePriority
-from tests.e2e.live import LINEAR_E2E_DELEGATOR_APP_NAME
+from tests.e2e.live import LINEAR_E2E_DELEGATOR_APP_NAME, STANDUPLESS_DELEGATOR_API_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -136,6 +136,49 @@ async def _standupless_issue(
     issue = await http.get(f"/api/workspaces/{workspace}/issues/by-key/{quote(key, safe='')}")
     issue.raise_for_status()
     return as_object(issue.json(), "issue")
+
+
+async def standupless_user_id(http: httpx.AsyncClient) -> str:
+    """Read the id of the member a client's key acts as.
+
+    Args:
+        http: A client for the e2e workspace.
+
+    Returns:
+        The member's user id.
+    """
+    response = await http.get("/api/users/me")
+    response.raise_for_status()
+    return field_str(as_object(response.json(), "me"), "id")
+
+
+async def standupless_delegate(
+    delegator: httpx.AsyncClient, tenant: StanduplessTenant, key: IssueKey, agent_id: str
+) -> None:
+    """Delegate a Standupless issue to the agent as a member other than the agent.
+
+    Args:
+        delegator: A client sending the delegator's key.
+        tenant: The workspace.
+        key: The issue.
+        agent_id: The user id the agent acts as.
+
+    Raises:
+        AssertionError: If the delegator is the agent itself, or Standupless refused the
+            delegation.
+    """
+    delegator_id = await standupless_user_id(delegator)
+    assert delegator_id != agent_id, (
+        f"{STANDUPLESS_DELEGATOR_API_KEY} acts as the agent's own user {agent_id}; "
+        "the agent ignores its own changes, so it must be another member's key"
+    )
+    issue_id = field_str(await _standupless_issue(delegator, tenant, key), "id")
+    workspace = quote(tenant.workspace_id, safe="")
+    response = await delegator.patch(
+        f"/api/workspaces/{workspace}/issues/{quote(issue_id, safe='')}",
+        json={"delegate_id": agent_id},
+    )
+    assert response.is_success, f"delegating {key} answered {response.status_code}"
 
 
 async def _standupless_attachments(

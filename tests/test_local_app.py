@@ -1145,6 +1145,178 @@ async def test_build_pollers_records_a_linear_summons_and_routes_its_follow_up(
     store.close()
 
 
+STANDUPLESS_API = "https://api.standupless.dev"
+STANDUPLESS_WS = "/api/workspaces/ws-1"
+
+
+@dataclass
+class UnscopedStandupless:
+    """A Standupless workspace with an issue outside every scope, delegated, then replied to.
+
+    Attributes:
+        delegated: Whether the issue is delegated to the bot yet.
+        comments: The comments on the issue.
+    """
+
+    delegated: bool = False
+    comments: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
+    def issue(self) -> dict[str, object]:
+        """Build the unscoped issue's row.
+
+        Returns:
+            The row of WEB-1, in no project any scope routes.
+        """
+        return {
+            "id": "issue-web-1",
+            "key": "WEB-1",
+            "title": "t",
+            "team_id": "team-web",
+            "status_id": "st-todo",
+            "body": "",
+            "label_ids": [],
+            "assignee_id": None,
+            "delegate_id": BOT.actor_id if self.delegated else None,
+            "project_id": None,
+            "parent_key": None,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+
+    def delegate(self) -> None:
+        """Delegate the issue to the bot."""
+        self.delegated = True
+
+    def reply(self) -> None:
+        """Have a person comment on the issue."""
+        self.comments.append(
+            {
+                "comment_id": "comment-1",
+                "issue_id": "issue-web-1",
+                "body": "Any news?",
+                "parent_comment_id": None,
+                "author_id": "user-1",
+                "author": {"user_id": "user-1", "display_name": "Operator"},
+                "mentions": [],
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def issues(self, request: httpx.Request) -> httpx.Response:
+        """Answer an issue list read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The open issues, all of them changed.
+        """
+        del request
+        body = {
+            "issues": [self.issue()],
+            "removed_ids": [],
+            "resync_required": False,
+            "synced_at": datetime.now(UTC).isoformat(),
+            "next_cursor": None,
+        }
+        return httpx.Response(200, json=body)
+
+    def activity(self, request: httpx.Request) -> httpx.Response:
+        """Answer the issue's activity read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The delegation by a person.
+        """
+        del request
+        row = {
+            "activity_id": "activity-1",
+            "actor_id": "user-1",
+            "actor_kind": "user",
+            "created_at": datetime.now(UTC).isoformat(),
+            "field": "delegate_id",
+            "from": None,
+            "to": BOT.actor_id,
+            "kind": "field_changed",
+        }
+        return httpx.Response(200, json={"activity": [row], "next_cursor": None})
+
+    def comment_page(self, request: httpx.Request) -> httpx.Response:
+        """Answer the issue's comment read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The comments.
+        """
+        del request
+        return httpx.Response(200, json={"comments": self.comments, "next_cursor": None})
+
+    def mock(self, api: respx.MockRouter) -> None:
+        """Route the workspace's reads to this fake.
+
+        Args:
+            api: The mock router.
+        """
+        statuses = [{"id": "st-todo", "name": "Todo", "category": "unstarted", "position": 1}]
+        api.get(STANDUPLESS_WS).respond(json={"id": "ws-1", "slug": "acme", "name": "Acme"})
+        api.get("/api/users/me").respond(json={"id": BOT.actor_id, "display_name": BOT.name})
+        api.get(f"{STANDUPLESS_WS}/teams/team-web/statuses").respond(json={"statuses": statuses})
+        api.get(f"{STANDUPLESS_WS}/teams/team-web/labels").respond(json={"labels": []})
+        api.get(f"{STANDUPLESS_WS}/members").respond(
+            json={"members": [{"user_id": "user-1", "display_name": "Operator"}]}
+        )
+        api.get(f"{STANDUPLESS_WS}/inbox").respond(json={"notifications": [], "next_cursor": None})
+        api.get(f"{STANDUPLESS_WS}/issues").mock(side_effect=self.issues)
+        api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/activity").mock(side_effect=self.activity)
+        api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/comments").mock(side_effect=self.comment_page)
+
+
+async def test_build_pollers_records_a_standupless_summons_and_routes_its_follow_up(
+    tmp_path: Path,
+) -> None:
+    """A Standupless delegation outside every scope is recorded for the ad-hoc SME's replies."""
+    config = _config(tmp_path)
+    store = SqliteRegistryStore(config.data_dir)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    ledger = SqliteSummonsLedger(config.data_dir)
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    upstream = UnscopedStandupless()
+    with respx.mock(base_url=STANDUPLESS_API, assert_all_called=False) as api:
+        upstream.mock(api)
+        async with AsyncExitStack() as stack:
+            http = await stack.enter_async_context(httpx.AsyncClient())
+            inputs = PollerInputs(
+                config, parse_manifest(MANIFEST), store, queue, _credentials(), None, http
+            )
+            inputs = replace(inputs, ledger=ledger)
+            (poller, *_) = await build_pollers(inputs, stack)
+            assert isinstance(poller, PollLoop)
+            await poller.poll_once()
+            upstream.delegate()
+            await poller.poll_once()
+            summoned = await queue.claim("test", timedelta(minutes=1))
+            assert summoned is not None
+            await queue.complete(summoned)
+            upstream.reply()
+            await poller.poll_once()
+    followed = await queue.claim("test", timedelta(minutes=1))
+    assert summoned.wake.agent_id == ADHOC_AGENT_ID
+    assert [(e.reason, e.actor) for e in summoned.wake.events] == [
+        (WakeReason.DELEGATION, Actor("user-1", "Operator", ActorKind.HUMAN))
+    ]
+    assert await ledger.summoned(ADHOC_AGENT_ID) == {IssueKey("WEB-1")}
+    assert followed is not None
+    assert followed.wake.agent_id == ADHOC_AGENT_ID
+    assert [(e.reason, e.issue) for e in followed.wake.events] == [
+        (WakeReason.COMMENT, IssueKey("WEB-1"))
+    ]
+    ledger.close()
+    store.close()
+
+
 async def test_open_tracker_needs_a_linear_token(tmp_path: Path) -> None:
     """A Linear tracker with no token refuses to start; Standupless opens without a call."""
     async with AsyncExitStack() as stack:
