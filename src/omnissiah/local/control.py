@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from claude_agent_sdk import project_key_for_directory
 
@@ -27,8 +27,8 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.models import AgentId
     from omnissiah.core.registry import KillSwitchState, Sme
-    from omnissiah.core.traffic import TrafficStore
-    from omnissiah.local.lock_queue import SqliteLockQueue
+    from omnissiah.core.traffic import TrafficState
+    from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
     from omnissiah.local.registry_store import SqliteRegistryStore
     from omnissiah.local.session_store import LocalSessionStore
     from omnissiah.runtime.agent_sdk import WorkdirResolver
@@ -49,6 +49,45 @@ class UnknownSmeError(LookupError):
         """
         super().__init__(f"no SME {agent_id!r}: run `omnissiah status` to list them")
         self.agent_id = agent_id
+
+
+class SmeLister(Protocol):
+    """Lists the registry's SMEs, as `status_rows` reads them."""
+
+    async def list_smes(self) -> list[Sme]:
+        """List every SME, retired ones included.
+
+        Returns:
+            The SMEs, sorted by agent ID.
+        """
+        ...
+
+
+class QueueSnapshotter(Protocol):
+    """Reads every agent's place in the lock queue, as `status_rows` reads it."""
+
+    async def snapshot(self) -> list[QueueEntry]:
+        """Read every agent's pending wake and live lease.
+
+        Returns:
+            One entry per agent the queue has seen, sorted by agent ID.
+        """
+        ...
+
+
+class TrafficReader(Protocol):
+    """Reads an agent's traffic state, as `status_rows` reads it."""
+
+    async def load(self, agent_id: AgentId) -> TrafficState:
+        """Read an agent's state.
+
+        Args:
+            agent_id: The agent.
+
+        Returns:
+            The stored state, or a fresh one if none was saved.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,11 +125,11 @@ class SmeRow:
 
 
 async def status_rows(
-    store: SqliteRegistryStore,
-    queue: SqliteLockQueue,
+    store: SmeLister,
+    queue: QueueSnapshotter,
     manifest: Manifest,
     overrides: Mapping[str, Autonomy],
-    traffic: TrafficStore | None = None,
+    traffic: TrafficReader | None = None,
 ) -> list[SmeRow]:
     """Describe every SME with its effective autonomy, queue depth, lease and caps.
 

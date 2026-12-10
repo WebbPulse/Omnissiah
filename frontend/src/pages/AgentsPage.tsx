@@ -1,19 +1,22 @@
 /**
- * The agents page: a placeholder until the agents screen lands.
+ * The agents page: every SME's status, today's spend, and wake, pause and resume.
  */
 
-import type { ReactElement } from 'react';
+import { useMemo, type ReactElement } from 'react';
+
+import { loadOmnissiahConfig } from '../config';
+import { createAgentsApi } from './agents/api';
+import { AgentsScreen } from './agents/AgentsScreen';
 
 /**
- * Renders the placeholder agents page.
+ * Renders the agents screen against the configured API.
  *
  * @returns The page.
  */
 export default function AgentsPage(): ReactElement {
-  return (
-    <section aria-labelledby="agents-heading">
-      <h2 id="agents-heading">Agents</h2>
-      <p>Each agent's status and spend will be shown here.</p>
-    </section>
+  const api = useMemo(
+    () => createAgentsApi({ baseUrl: loadOmnissiahConfig(import.meta.env).apiBaseUrl }),
+    [],
   );
+  return <AgentsScreen api={api} />;
 }
