@@ -14,6 +14,7 @@ from omnissiah.adapters.linear.normalize import (
     LinearPrompted,
     LinearSessionCreated,
     normalize,
+    session_summons,
 )
 from omnissiah.adapters.linear.parse import LinearResponseError
 from omnissiah.adapters.linear.poller import (
@@ -42,4 +43,5 @@ __all__ = [
     "linear_poll_loop",
     "linear_pushback",
     "normalize",
+    "session_summons",
 ]

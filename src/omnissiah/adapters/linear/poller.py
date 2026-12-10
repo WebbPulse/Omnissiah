@@ -2,35 +2,37 @@
 
 Each poll reads the agent sessions Linear most recently updated, newest first, until it
 passes the cursor, the prompt activities created since the cursor, the issues updated
-since the cursor, and the comments created since the cursor. They become events through
-`omnissiah.adapters.linear.normalize`, the same path webhook ingress uses, so a change
-carries one idempotency key however it was seen.
+since the cursor, and the comments created since the cursor. They become summonses and
+events through `omnissiah.adapters.linear.normalize`, the same path webhook ingress uses,
+so a change carries one idempotency key however it was seen.
+
+Only a summons wakes an SME for an issue, anywhere in the workspace: a new agent session
+of the app, from an @mention or a delegation, an issue newly delegated to the app, or a
+comment that @mentions it. Each summons goes to the summons router, which picks the scope
+SME whose scope holds the issue or the ad-hoc SME, and remembers the issue. An issue
+entering a scope wakes nothing. An issue newly delegated to the app is recognized by the
+issue stream; one whose agent session this poll also read is left to the session, so a
+delegation wakes once.
 
 The routing scopes are read again on every poll, so an SME that is resumed or newly
-registered is routed from the next poll without a restart. The poller tracks which
-agents' scopes hold each open issue. When an issue is created inside a scope, moved into
-one by a team, project or label change, or reopened, each agent that newly holds it gets
-one `issue_entered_scope` event keyed by the issue's `updatedAt`, matching the
-Standupless poller. When an agent's scope grows, each open issue that newly falls inside
-it sends one `issue_entered_scope` event, once. The first poll reads every scope to learn
-who holds what and sends none of these, so a fresh install does not wake every SME.
-
-Every new comment on an open issue inside a scope wakes its agents, classified as on
-Standupless: a `mention` of the app or a plain `comment`, never a sign-off or advice
-request, which only the SME tools deliver.
+registered is routed from the next poll without a restart. A follow-up prompt in one of
+the app's sessions wakes the agents whose scope holds the issue, or the ad-hoc SME when
+none does. A plain comment on an open issue wakes the agents whose scope holds it, or the
+ad-hoc SME when it was summoned to the issue, classified as on Standupless: never a
+sign-off or advice request, which only the SME tools deliver.
 This works with an API key as well as with an OAuth app actor, which has agent sessions.
 A comment that belongs to one of the app's agent sessions is left to the session and
-prompt streams. The first poll starts the comment stream at the clock rather than
-`lookback` ago, so the comments already written are history.
+prompt streams. The first poll starts the comment stream at the clock and the issue stream
+one settle window before it, rather than `lookback` ago, so the comments and delegations
+already made are history.
 
 The cursor is an opaque JSON string holding, for each stream, a `Mark`: the time the
 next poll reads from and the ID and stamp of everything returned since, so a later poll
 can ask for everything at or after it and still skip what it already returned; the
-scopes the poll routed by; and the agents holding each tracked issue. The caller keeps
-it as local operational state, in a `CursorFile`, and saves it only after the events are
-delivered. A cursor from before issues were tracked is upgraded in place by reading
-every scope once, and one from before comments were read starts the comment stream at
-the clock.
+issues delegated to the app, so only a new delegation summons it. `LinearCursor` defines
+it. The local runtime keeps it as local operational state, in a `CursorFile`, and saves it
+only after the events are delivered. A cursor from an earlier version is upgraded in
+place: the streams it lacks start at the clock.
 
 No stream's mark passes `settle` before the poll that wrote it. Linear stamps
 `createdAt` and `updatedAt` before a change is visible, so a change stamped earlier than
@@ -53,53 +55,54 @@ from typing import TYPE_CHECKING, Final, cast
 
 from omnissiah.adapters.linear import queries
 from omnissiah.adapters.linear.client import LinearError, LinearRateLimitedError
-from omnissiah.adapters.linear.nodes import actor_from_node, is_open, issue_from_node, scope_filter
+from omnissiah.adapters.linear.nodes import actor_from_node
 from omnissiah.adapters.linear.normalize import (
     LINEAR_SOURCE,
-    LinearChange,
     LinearCommented,
     LinearIssueUpdated,
     LinearPrompted,
     LinearSessionCreated,
     comment_events,
     comment_from_stream_node,
-    holders,
-    issue_entered,
+    comment_summons,
+    delegation_summons,
+    is_delegated_to,
     issue_update_from_node,
     normalize,
     prompt_from_node,
     session_from_node,
+    session_summons,
 )
 from omnissiah.adapters.linear.parse import (
     LinearResponseError,
-    as_object,
     connection_next_cursor,
     connection_nodes,
     field_datetime,
-    field_id,
     field_object,
-    field_optional_object,
     field_optional_str,
 )
 from omnissiah.adapters.marks import Mark, MarkError
 from omnissiah.adapters.polling import PollLoop, PollSchedule, Pushback
-from omnissiah.core.events import event_key
-from omnissiah.core.models import AgentId, Event, EventPage, IssueKey, Scope, WakeReason
+from omnissiah.core.models import EventPage, IssueKey
 from omnissiah.core.scheduling import drop_own_events, event_order
+from omnissiah.core.summons import route_summons
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.adapters.polling import CursorFile, EventSink, PollTiming
     from omnissiah.core.interfaces import EventSource
-    from omnissiah.core.models import Actor, Issue
+    from omnissiah.core.models import Actor, AgentId, Event, Scope
+    from omnissiah.core.summons import Summons, SummonsRouter
 
 type ScopeProvider = Callable[[], Awaitable[Mapping[AgentId, Scope]]]
+type SummonedProvider = Callable[[], Awaitable[frozenset[IssueKey]]]
 
-CURSOR_VERSION: Final = 3
+CURSOR_VERSION: Final = 4
 UNTRACKED_CURSOR_VERSION: Final = 1
 UNCOMMENTED_CURSOR_VERSION: Final = 2
+SCOPED_CURSOR_VERSION: Final = 3
 DEFAULT_LOOKBACK: Final = timedelta(hours=1)
 DEFAULT_SETTLE: Final = timedelta(minutes=1)
 DEFAULT_INTERVAL_SECONDS: Final = 30.0
@@ -112,41 +115,24 @@ class LinearCursorError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class Held:
-    """An open issue inside at least one agent's scope.
-
-    Attributes:
-        key: The issue's key when last seen.
-        agents: The agents whose scope holds it, sorted.
-    """
-
-    key: IssueKey
-    agents: tuple[AgentId, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class LinearCursor:
     """The poller's position in every stream.
 
     Attributes:
         sessions: How far new agent sessions have been read.
         prompts: How far prompt activities have been read.
-        scopes: Each agent's scope as the last poll routed by, or None if no poll has
-            recorded them yet.
         issues: How far issue updates have been read, by `updatedAt`, or None if no poll
-            has tracked issues yet.
-        held: The agents holding each open issue inside a scope, by issue UUID, or None
-            if no poll has tracked issues yet.
+            has read issues yet.
         comments: How far new comments have been read, or None if no poll has read
             comments yet.
+        delegated: The UUIDs of the issues last seen delegated to the app.
     """
 
     sessions: Mark
     prompts: Mark
-    scopes: Mapping[AgentId, Scope] | None = None
     issues: Mark | None = None
-    held: Mapping[str, Held] | None = None
     comments: Mark | None = None
+    delegated: frozenset[str] = frozenset()
 
     def encode(self) -> str:
         """Serialize the cursor.
@@ -158,29 +144,21 @@ class LinearCursor:
             "v": CURSOR_VERSION,
             "sessions": _mark_body(self.sessions),
             "prompts": _mark_body(self.prompts),
+            "delegated": sorted(self.delegated),
         }
-        if self.scopes is not None:
-            body["scopes"] = {
-                agent_id: _scope_body(scope) for agent_id, scope in self.scopes.items()
-            }
         if self.issues is not None:
             body["issues"] = _mark_body(self.issues)
         if self.comments is not None:
             body["comments"] = _mark_body(self.comments)
-        if self.held is not None:
-            body["held"] = {
-                issue_id: {"key": entry.key, "agents": list(entry.agents)}
-                for issue_id, entry in self.held.items()
-            }
         return json.dumps(body, separators=(",", ":"), sort_keys=True)
 
     @classmethod
     def decode(cls, raw: str) -> LinearCursor:
-        """Parse a cursor that `encode` produced.
+        """Parse a cursor that `encode` produced, or that an earlier version did.
 
-        A cursor from before issues were tracked carries no issue stream, so the poll
-        that reads it learns who holds what afresh. One from before comments were read
-        carries no comment stream, so the poll that reads it starts that stream.
+        A cursor from before issues were read for delegations carries no issue stream,
+        and one from before comments were read carries no comment stream, so the poll
+        that reads it starts that stream at the clock.
 
         Args:
             raw: The serialized cursor.
@@ -203,20 +181,22 @@ class LinearCursor:
         version = fields.get("v")
         if not isinstance(version, int) or version not in {
             CURSOR_VERSION,
+            SCOPED_CURSOR_VERSION,
             UNCOMMENTED_CURSOR_VERSION,
             UNTRACKED_CURSOR_VERSION,
         }:
             msg = f"unsupported cursor version {version!r}"
             raise LinearCursorError(msg)
-        tracked = version != UNTRACKED_CURSOR_VERSION
+        current = version == CURSOR_VERSION
         try:
             return cls(
                 sessions=_mark_from(fields, "sessions"),
                 prompts=_mark_from(fields, "prompts"),
-                scopes=_scopes_from(fields),
-                issues=_mark_from(fields, "issues") if tracked else None,
-                held=_held_from(fields) if tracked else None,
-                comments=_mark_from(fields, "comments") if version == CURSOR_VERSION else None,
+                issues=_mark_from(fields, "issues") if current else None,
+                comments=_mark_from(fields, "comments")
+                if version >= SCOPED_CURSOR_VERSION
+                else None,
+                delegated=_strings(fields, "delegated") if current else frozenset(),
             )
         except (LinearResponseError, ValueError) as error:
             msg = f"cursor is malformed: {error}"
@@ -233,86 +213,6 @@ def _mark_body(mark: Mark) -> dict[str, object]:
         The body, with the time and each kept entity's stamp in ISO 8601 UTC.
     """
     return {"at": mark.at.astimezone(UTC).isoformat(), "ids": mark.ids_body()}
-
-
-def _scope_body(scope: Scope) -> dict[str, list[str]]:
-    """Convert a scope into its JSON body.
-
-    Args:
-        scope: The scope.
-
-    Returns:
-        The body, with each constraint's values sorted.
-    """
-    return {
-        "team_keys": sorted(scope.team_keys),
-        "project_ids": sorted(scope.project_ids),
-        "labels": sorted(scope.labels),
-    }
-
-
-def _scopes_from(body: Mapping[str, object]) -> dict[AgentId, Scope] | None:
-    """Read the recorded scopes from a cursor's JSON body.
-
-    Args:
-        body: The cursor's body.
-
-    Returns:
-        Each agent's scope, or None for a cursor written before scopes were recorded.
-
-    Raises:
-        LinearCursorError: If a scope is malformed.
-        LinearResponseError: If the scopes field is not an object.
-        ValueError: If a scope sets no constraint.
-    """
-    recorded = field_optional_object(body, "scopes")
-    if recorded is None:
-        return None
-    return {AgentId(agent_id): _scope_from(raw) for agent_id, raw in recorded.items()}
-
-
-def _held_from(body: Mapping[str, object]) -> dict[str, Held]:
-    """Read the tracked issues from a cursor's JSON body.
-
-    Args:
-        body: The cursor's body.
-
-    Returns:
-        The agents holding each tracked issue, by issue UUID.
-
-    Raises:
-        LinearCursorError: If an entry is malformed.
-        LinearResponseError: If the field or an entry is not an object.
-    """
-    held: dict[str, Held] = {}
-    for issue_id, raw in field_object(body, "held").items():
-        entry = as_object(raw, "cursor held issue")
-        held[issue_id] = Held(
-            key=IssueKey(field_id(entry, "key")),
-            agents=tuple(AgentId(agent_id) for agent_id in sorted(_strings(entry, "agents"))),
-        )
-    return held
-
-
-def _scope_from(raw: object) -> Scope:
-    """Read one recorded scope from a cursor's JSON body.
-
-    Args:
-        raw: The scope's JSON body.
-
-    Returns:
-        The scope.
-
-    Raises:
-        LinearResponseError: If the body is not an object.
-        ValueError: If the scope sets no constraint.
-    """
-    body = as_object(raw, "cursor scope")
-    return Scope(
-        team_keys=_strings(body, "team_keys"),
-        project_ids=_strings(body, "project_ids"),
-        labels=_strings(body, "labels"),
-    )
 
 
 def _strings(body: Mapping[str, object], key: str) -> frozenset[str]:
@@ -362,16 +262,14 @@ def _mark_from(body: Mapping[str, object], key: str) -> Mark:
 
 
 class LinearEventSource:
-    """Polls Linear for agent sessions, prompts and issues entering an agent's scope.
+    """Polls Linear for summonses of the agent, session prompts and comments.
 
-    Events are routed to every agent whose scope contains the issue, with the scopes
-    read again on every poll. Sessions and prompts the app caused itself are dropped. A
-    first poll without a cursor starts `lookback` before the clock, so a fresh install
-    does not replay Linear's history, and reads every scope to learn which agents hold
-    which open issues without waking them. From then on an issue created in a scope,
-    moved into one or reopened wakes each agent that newly holds it once, and an agent
-    whose scope grows gets one `issue_entered_scope` event for each open issue that
-    newly falls inside it.
+    A summons, from an agent session, a delegation or an @mention, goes to the summons
+    router wherever its issue lives. Prompts and comments go to every agent whose scope
+    contains the issue, with the scopes read again on every poll, or to the ad-hoc SME
+    on an issue outside every scope that it answered. Sessions, prompts and comments the
+    app caused itself are dropped. A first poll without a cursor starts `lookback`
+    before the clock, so a fresh install does not replay Linear's history.
     """
 
     def __init__(  # noqa: PLR0913
@@ -379,6 +277,8 @@ class LinearEventSource:
         client: LinearClient,
         scopes: ScopeProvider,
         *,
+        summons: SummonsRouter | None = None,
+        summoned: SummonedProvider | None = None,
         source: str = LINEAR_SOURCE,
         lookback: timedelta = DEFAULT_LOOKBACK,
         settle: timedelta = DEFAULT_SETTLE,
@@ -390,6 +290,10 @@ class LinearEventSource:
             client: The client that sends GraphQL operations to Linear.
             scopes: Returns each agent's scope, used to route events and read again on
                 every poll.
+            summons: Routes each summons to the SME it wakes and remembers it, or None to
+                route it by `scopes` alone, ties by agent ID, remembering nothing.
+            summoned: Returns the issues the ad-hoc SME was summoned to, read on every
+                poll, or None for none.
             source: The upstream stream name stamped on events, shared with webhook ingress.
             lookback: How far before the clock a poll without a cursor starts.
             settle: How long before a poll every stream is read again on the next one,
@@ -398,6 +302,8 @@ class LinearEventSource:
         """
         self._client = client
         self._scopes = scopes
+        self._summons = summons
+        self._summoned = summoned
         self._source = source
         self._lookback = lookback
         self._settle = settle
@@ -405,7 +311,7 @@ class LinearEventSource:
         self._viewer: tuple[Actor, str | None] | None = None
 
     async def poll(self, cursor: str | None) -> EventPage:
-        """Read the sessions, prompts and issue changes after a cursor.
+        """Read the summonses, prompts and comments after a cursor.
 
         Args:
             cursor: The cursor from the previous page, or None to start `lookback` ago.
@@ -425,31 +331,46 @@ class LinearEventSource:
         app_id = me.actor_id
         sessions = await self._new_sessions(position.sessions, app_id)
         prompts = await self._new_prompts(position.prompts, app_id)
-        changes: list[LinearChange] = [*sessions, *prompts]
-        events = drop_own_events(
-            [event for change in changes for event in normalize(change, scopes, self._source)],
-            {app_id},
-        )
+        summonses = [session_summons(session, self._source) for session in sessions]
+        events = [event for prompt in prompts for event in normalize(prompt, scopes, self._source)]
         if position.comments is None:
             comments = Mark(at=started)
         else:
             commented = await self._new_comments(position.comments)
-            events.extend(
-                event
-                for change in commented
-                for event in comment_events(change, scopes, me, me_url=me_url, source=self._source)
-            )
+            summoned = frozenset[IssueKey]() if self._summoned is None else await self._summoned()
+            for change in commented:
+                mention = comment_summons(change, me, me_url=me_url, source=self._source)
+                if mention is not None:
+                    summonses.append(mention)
+                events.extend(
+                    comment_events(
+                        change, scopes, me, me_url=me_url, summoned=summoned, source=self._source
+                    )
+                )
             comments = position.comments.advance(
                 [(c.comment.comment_id, c.comment.created_at) for c in commented], settled
             )
-        held, entered = await self._rescope(position, scopes)
-        events.extend(entered)
-        if position.issues is None or position.held is None:
+        delegated = position.delegated
+        if position.issues is None:
             issues = Mark(at=settled)
         else:
             updates = await self._updated_issues(position.issues)
-            events.extend(self._moved(updates, scopes, held))
+            sessioned = {
+                summons.issue.key
+                for summons in summonses
+                if summons.agent_session_id is not None
+                and (summons.actor is None or summons.actor.actor_id != app_id)
+            }
+            delegated, delegations = self._delegations(updates, delegated, sessioned, app_id)
+            summonses.extend(delegations)
             issues = position.issues.advance([(u.issue_id, u.updated_at) for u in updates], settled)
+        events.extend(
+            [
+                await self._route(summons, scopes)
+                for summons in summonses
+                if summons.actor is None or summons.actor.actor_id != app_id
+            ]
+        )
         after = LinearCursor(
             sessions=position.sessions.advance(
                 [(s.session_id, s.created_at) for s in sessions], settled
@@ -457,141 +378,77 @@ class LinearEventSource:
             prompts=position.prompts.advance(
                 [(p.activity_id, p.created_at) for p in prompts], settled
             ),
-            scopes=scopes,
             issues=issues,
-            held=held,
             comments=comments,
+            delegated=delegated,
         )
         return EventPage(
-            events=tuple(sorted(events, key=event_order)), cursor=after.encode(), has_more=False
+            events=tuple(sorted(drop_own_events(events, {app_id}), key=event_order)),
+            cursor=after.encode(),
+            has_more=False,
         )
 
     def _start(self) -> LinearCursor:
         """Build the cursor a first poll starts from.
 
         Returns:
-            A cursor at `lookback` before now for both streams.
+            A cursor at `lookback` before now for the session and prompt streams.
         """
         mark = Mark(at=(self._clock() - self._lookback).astimezone(UTC))
         return LinearCursor(sessions=mark, prompts=mark)
 
-    async def _rescope(
-        self, position: LinearCursor, scopes: Mapping[AgentId, Scope]
-    ) -> tuple[dict[str, Held], list[Event]]:
-        """Bring the tracked issues up to date with the agents' scopes.
-
-        Without tracked issues, as on the first poll, every scope is read and nothing
-        wakes. Otherwise only the scopes that changed are read again, and each open issue
-        inside an agent's scope now that was outside it before, or that belongs to an
-        agent not routed before, sends one `issue_entered_scope` event.
+    async def _route(self, summons: Summons, scopes: Mapping[AgentId, Scope]) -> Event:
+        """Route one summons to the SME it wakes.
 
         Args:
-            position: The cursor the poll started from.
-            scopes: Each agent's scope now.
+            summons: The summons.
+            scopes: Each agent's scope now, used when no summons router was given.
 
         Returns:
-            The agents holding each tracked issue, and the events for issues that fell
-            inside a grown scope.
+            The event that wakes the SME.
         """
-        at = self._clock().astimezone(UTC)
-        before = position.scopes
-        tracking = position.held is not None
-        held = _release(position.held or {}, lambda agent_id: agent_id not in scopes)
-        events: list[Event] = []
-        for agent_id, scope in sorted(scopes.items()):
-            previous = None if before is None else before.get(agent_id)
-            if tracking and previous == scope:
-                continue
-            held = _release(held, lambda holder, agent=agent_id: holder == agent)
-            for issue_id, issue in await self._list_scope(scope):
-                _hold(held, issue_id, issue, agent_id)
-                if before is None or previous == scope:
-                    continue
-                if previous is not None and previous.contains(issue):
-                    continue
-                events.append(self._scope_grew(issue, agent_id, at))
-        return held, events
+        if self._summons is not None:
+            return await self._summons(summons)
+        return route_summons(summons, sorted(scopes.items()))
 
-    def _scope_grew(self, issue: Issue, agent_id: AgentId, at: datetime) -> Event:
-        """Describe an open issue that fell inside an agent's grown scope.
-
-        Args:
-            issue: The issue.
-            agent_id: The agent whose scope grew.
-            at: When the poll saw the scope change.
-
-        Returns:
-            The `issue_entered_scope` event, keyed by the time the poll saw it.
-        """
-        reason = WakeReason.ISSUE_ENTERED_SCOPE
-        return Event(
-            event_id=event_key(reason, self._source, issue.key, agent_id, at.isoformat()),
-            agent_id=agent_id,
-            reason=reason,
-            occurred_at=at,
-            subject=issue.title,
-            issue=issue.key,
-            source=self._source,
-        )
-
-    def _moved(
+    def _delegations(
         self,
         updates: Sequence[LinearIssueUpdated],
-        scopes: Mapping[AgentId, Scope],
-        held: dict[str, Held],
-    ) -> list[Event]:
-        """Describe the issue changes that put an open issue inside a scope.
-
-        Updates `held` in place to match each issue's state after the change.
+        delegated: frozenset[str],
+        sessioned: Collection[IssueKey],
+        app_id: str,
+    ) -> tuple[frozenset[str], list[Summons]]:
+        """Find the issue changes that newly delegated an issue to the app.
 
         Args:
             updates: The issues changed since the last poll.
-            scopes: Each agent's scope now.
-            held: The agents holding each tracked issue before the changes.
+            delegated: The UUIDs of the issues delegated to the app before the changes.
+            sessioned: The issues a session read by this poll, and not started by the
+                app itself, already summons the agent to.
+            app_id: The app user's ID.
 
         Returns:
-            One `issue_entered_scope` event per agent that newly holds a changed issue.
+            The UUIDs of the issues delegated to the app after the changes, and one
+            summons for each issue newly delegated that no session read here is on.
         """
-        events: list[Event] = []
+        now = set(delegated)
+        found: list[Summons] = []
         for update in updates:
-            entry = held.get(update.issue_id)
-            before = () if entry is None else entry.agents
-            events.extend(issue_entered(update, before, scopes, self._source))
-            now = holders(update.issue, scopes)
-            if now:
-                held[update.issue_id] = Held(key=update.issue.key, agents=tuple(now))
-            else:
-                held.pop(update.issue_id, None)
-        return events
-
-    async def _list_scope(self, scope: Scope) -> list[tuple[str, Issue]]:
-        """Read the open issues inside a scope.
-
-        Args:
-            scope: The scope.
-
-        Returns:
-            Each open issue inside it, with its UUID.
-        """
-        found: list[tuple[str, Issue]] = []
-        after: str | None = None
-        while True:
-            data = await self._client.execute(
-                "Issues", queries.ISSUES, {"filter": scope_filter(scope), "after": after}
-            )
-            for node in connection_nodes(data, "issues"):
-                issue = issue_from_node(node)
-                if is_open(issue) and scope.contains(issue):
-                    found.append((field_id(node, "id"), issue))
-            after = connection_next_cursor(data, "issues")
-            if after is None:
-                return found
+            if not is_delegated_to(update.issue, app_id):
+                now.discard(update.issue_id)
+                continue
+            if update.issue_id in now:
+                continue
+            now.add(update.issue_id)
+            if update.issue.key not in sessioned:
+                found.append(delegation_summons(update, self._source))
+        return frozenset(now), found
 
     async def _updated_issues(self, mark: Mark) -> list[LinearIssueUpdated]:
         """Read the issues created or changed since a mark, in any state.
 
-        Closed issues are read too, so that closing an issue releases it and reopening
-        it later counts as entering a scope.
+        Closed issues are read too, so that taking a closed issue's delegation back is
+        seen and a later delegation summons again.
 
         Args:
             mark: How far issue updates have been read.
@@ -714,38 +571,6 @@ class LinearEventSource:
             after = connection_next_cursor(data, "agentActivities")
             if after is None:
                 return found
-
-
-def _release(held: Mapping[str, Held], drop: Callable[[AgentId], bool]) -> dict[str, Held]:
-    """Remove agents from the tracked issues, forgetting issues no agent holds.
-
-    Args:
-        held: The agents holding each tracked issue.
-        drop: Says which agents to remove.
-
-    Returns:
-        A new map without those agents.
-    """
-    kept: dict[str, Held] = {}
-    for issue_id, entry in held.items():
-        agents = tuple(agent_id for agent_id in entry.agents if not drop(agent_id))
-        if agents:
-            kept[issue_id] = Held(key=entry.key, agents=agents)
-    return kept
-
-
-def _hold(held: dict[str, Held], issue_id: str, issue: Issue, agent_id: AgentId) -> None:
-    """Record that an agent's scope holds an issue.
-
-    Args:
-        held: The agents holding each tracked issue, updated in place.
-        issue_id: The issue's UUID.
-        issue: The issue.
-        agent_id: The agent.
-    """
-    entry = held.get(issue_id)
-    agents = {agent_id} if entry is None else {*entry.agents, agent_id}
-    held[issue_id] = Held(key=issue.key, agents=tuple(sorted(agents)))
 
 
 def linear_pushback(error: Exception) -> Pushback | None:

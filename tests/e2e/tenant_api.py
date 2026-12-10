@@ -36,6 +36,14 @@ mutation E2eProjectCreate($name: String!, $team: String!) {
 LINEAR_TEAM_KEY: Final = """
 query E2eTeamKey($team: String!) { team(id: $team) { key } }
 """
+LINEAR_VIEWER_ID: Final = """
+query E2eViewerId { viewer { id } }
+"""
+LINEAR_ISSUE_DELEGATE: Final = """
+mutation E2eIssueDelegate($id: String!, $delegate: String!) {
+  issueUpdate(id: $id, input: {delegateId: $delegate}) { success }
+}
+"""
 LINEAR_ISSUE_LINKS: Final = """
 query E2eIssueLinks($id: String!) {
   issue(id: $id) { attachments(first: 50) { nodes { url title } } }
@@ -300,6 +308,24 @@ async def linear_team_key(client: LinearClient, team_id: str) -> str:
     """
     team = await client.execute("E2eTeamKey", LINEAR_TEAM_KEY, {"team": team_id})
     return field_str(field_object(team, "team"), "key")
+
+
+async def linear_delegate(client: LinearClient, key: IssueKey) -> None:
+    """Delegate a Linear issue to the app the e2e client acts as.
+
+    Args:
+        client: The e2e client, holding the app's actor token.
+        key: The issue.
+
+    Raises:
+        AssertionError: If Linear did not apply the delegation.
+    """
+    viewer = await client.execute("E2eViewerId", LINEAR_VIEWER_ID)
+    app_id = field_str(field_object(viewer, "viewer"), "id")
+    updated = await client.execute(
+        "E2eIssueDelegate", LINEAR_ISSUE_DELEGATE, {"id": key, "delegate": app_id}
+    )
+    assert field_bool(field_object(updated, "issueUpdate"), "success"), key
 
 
 async def _linear_attachments(client: LinearClient, key: IssueKey) -> list[Mapping[str, object]]:

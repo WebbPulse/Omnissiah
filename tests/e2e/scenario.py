@@ -1,7 +1,8 @@
-"""The main e2e scenario: a ticket enters scope and ends Done with a merged pull request.
+"""The main e2e scenario: a ticket wakes its SME and ends Done with a merged pull request.
 
 Two SMEs share one repository. The worker's scope owns `app/**` and `shared/**`; the
 owner's scope owns `shared/**`. A ticket filed in the worker's project wakes the worker,
+by entering its scope or, on Linear, by being delegated to the app,
 which spawns a subagent, pushes its branch and opens a pull request that changes
 `shared/e2e.py`. The pull request needs the owner's sign-off, so a first merge is
 refused and the owner is woken to sign off. Once it has, the worker merges, moves the
@@ -293,6 +294,7 @@ class ScenarioRuntime:
         *,
         worker: AgentId,
         owner: AgentId,
+        start: WakeReason = WakeReason.ISSUE_ENTERED_SCOPE,
     ) -> None:
         """Create the runtime.
 
@@ -303,6 +305,7 @@ class ScenarioRuntime:
             deliver: Queues the review event GitHub would raise for a sign-off.
             worker: The SME the ticket is filed for.
             owner: The SME that owns the shared path.
+            start: The reason the ticket wakes the worker with.
         """
         self._tools = tools
         self._sandbox = sandbox
@@ -310,6 +313,7 @@ class ScenarioRuntime:
         self._deliver = deliver
         self._worker = worker
         self._owner = owner
+        self._start_reason = start
 
     async def preflight(self) -> RuntimeStatus:
         """Report a subscription login, as local mode requires.
@@ -334,7 +338,7 @@ class ScenarioRuntime:
         reasons = {event.reason for event in wake.events}
         try:
             if wake.agent_id == self._worker:
-                if WakeReason.ISSUE_ENTERED_SCOPE in reasons:
+                if self._start_reason in reasons:
                     await self._start(toolset, wake)
                 if WakeReason.PR_REVIEW in reasons:
                     await self._finish(toolset)
@@ -388,12 +392,12 @@ class ScenarioRuntime:
 
         Args:
             toolset: The worker's toolset.
-            wake: The wake, whose scope-entry event names the ticket.
+            wake: The wake, whose starting event names the ticket.
         """
         (ticket,) = {
             event.issue
             for event in wake.events
-            if event.reason is WakeReason.ISSUE_ENTERED_SCOPE and event.issue is not None
+            if event.reason is self._start_reason and event.issue is not None
         }
         name = f"e2e-{ticket.lower()}"
         await self._call(toolset, "spawn_subagent", repo=REPO, name=name, task=f"Fix {ticket}")
@@ -499,6 +503,8 @@ class ScenarioInputs:
         data_dir: Where the local stores live.
         run: The run's identifier, for the failure dump.
         timeout: How long the scenario may take.
+        start: The reason the ticket wakes the worker with: entering its scope, or a
+            summons such as a Linear delegation.
     """
 
     tracker: Tracker
@@ -509,6 +515,7 @@ class ScenarioInputs:
     data_dir: Path
     run: str
     timeout: float
+    start: WakeReason = WakeReason.ISSUE_ENTERED_SCOPE
 
 
 class WatchedSource:
@@ -586,7 +593,9 @@ async def run_main_scenario(inputs: ScenarioInputs) -> tuple[ScenarioTrace, Sand
             repos=repos,
         )
         deliver = lock_queue_sink(queue)
-        runtime = ScenarioRuntime(tools, sandbox, trace, deliver, worker=worker, owner=owner)
+        runtime = ScenarioRuntime(
+            tools, sandbox, trace, deliver, worker=worker, owner=owner, start=inputs.start
+        )
         source = WatchedSource(inputs.source(registry_scopes(store)))
         poller = PollLoop(
             source,
@@ -626,13 +635,14 @@ async def run_main_scenario(inputs: ScenarioInputs) -> tuple[ScenarioTrace, Sand
 AUDIT_HEADING: Final = "**Omnissiah audit**"
 
 
-def check_outcome(
+def check_outcome(  # noqa: PLR0913
     trace: ScenarioTrace,
     sandbox: Sandbox,
     *,
     status: StatusCategory,
     links: Collection[str],
     comments: Sequence[str],
+    start: WakeReason = WakeReason.ISSUE_ENTERED_SCOPE,
 ) -> None:
     """Check the scenario's acceptance: what happened, and what the ticket now shows.
 
@@ -642,6 +652,7 @@ def check_outcome(
         status: The ticket's status category, as the tracker reports it.
         links: The URLs linked on the ticket.
         comments: The bodies of the ticket's comments.
+        start: The reason the ticket woke the worker with, which it must have done once.
 
     Raises:
         AssertionError: If any part of the scenario did not hold, with the trace.
@@ -649,7 +660,9 @@ def check_outcome(
     dump = trace.dump()
     worker = next(wake.agent_id for wake in trace.wakes)
     assert not trace.failures, dump
-    assert trace.reasons(worker).count(WakeReason.ISSUE_ENTERED_SCOPE) == 1, dump
+    assert trace.reasons(worker).count(start) == 1, dump
+    if start is not WakeReason.ISSUE_ENTERED_SCOPE:
+        assert WakeReason.ISSUE_ENTERED_SCOPE not in trace.reasons(worker), dump
     owners = {wake.agent_id for wake in trace.wakes} - {worker}
     assert len(owners) == 1, dump
     (owner,) = owners

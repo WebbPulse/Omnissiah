@@ -34,6 +34,7 @@ import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
@@ -108,7 +109,13 @@ from omnissiah.core.qa_accounts import (
     SecretReader,
     StaticCredentialProvisioner,
 )
-from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, sync_registry
+from omnissiah.core.registry import (
+    ADHOC_AGENT_ID,
+    PauseOrigin,
+    SmeStatus,
+    effective_autonomy,
+    sync_registry,
+)
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
@@ -1360,6 +1367,31 @@ def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
     return deliver
 
 
+def linear_source(
+    client: LinearClient, registry: RegistryStore, ledger: SummonsLedger | None
+) -> LinearEventSource:
+    """Build the Linear poller, routing its summonses through the ledger when there is one.
+
+    Args:
+        client: The Linear client.
+        registry: The SME registry, read for routing scopes and summons owners.
+        ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
+            None to route summonses by scope alone.
+
+    Returns:
+        The Linear event source.
+    """
+    scopes = registry_scopes(registry)
+    if ledger is None:
+        return LinearEventSource(client, scopes)
+    return LinearEventSource(
+        client,
+        scopes,
+        summons=summons_router(registry, ledger),
+        summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
+    )
+
+
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
     """Wire the tracker poller, and the GitHub poller when configured, to the queue.
 
@@ -1380,7 +1412,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     scopes = registry_scopes(inputs.registry)
     pollers: list[Poller] = []
     if inputs.linear is not None:
-        source = LinearEventSource(inputs.linear, scopes)
+        source = linear_source(inputs.linear, inputs.registry, inputs.ledger)
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
