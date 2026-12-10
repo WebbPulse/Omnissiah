@@ -15,8 +15,9 @@ from omnissiah.cloud.turn_task.leases import DynamoLeases, lease_key
 from omnissiah.cloud.turn_task.task import TaskOutcome, TurnTask
 from omnissiah.core.models import TurnOutcome, TurnResult
 from omnissiah.core.scheduling import LeaseLostError
+from tests.dynamodb_fakes import FakeDynamoDB
 from tests.fakes import ManualClock
-from tests.turn_task.support import BUILDER, NOW, ORG, FakeDynamo, FakeQueue, event
+from tests.turn_task.support import BUILDER, NOW, ORG, FakeQueue, event
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -81,10 +82,10 @@ class Rig:
             turns: The turn runner.
         """
         self.clock = ManualClock(NOW)
-        self.table = FakeDynamo()
+        self.table = FakeDynamoDB()
         self.queue = FakeQueue(name=queue_name(PREFIX, ORG, BUILDER))
         self.leases = DynamoLeases(
-            client=self.table, table="leases", org_id=ORG, clock=self.clock, ttl=TTL
+            client=self.table, table="locks", org_id=ORG, clock=self.clock, ttl=TTL
         )
         self.inbox = AgentInbox(client=self.queue, prefix=PREFIX, org_id=ORG, agent_id=BUILDER)
         self.turns = turns or ScriptedTurns()
@@ -231,9 +232,9 @@ async def test_a_lease_lost_mid_turn_cancels_the_turn() -> None:
         Returns:
             Never.
         """
-        item = rig.table.items[lease_key(ORG, BUILDER)]
+        item = rig.table.tables["locks"][(f"queue#{ORG}", lease_key(BUILDER))]
         item["holder"] = {"S": "task-other"}
-        item["fence"] = {"N": str(int(item["fence"]["N"]) + 1)}
+        item["fence"] = {"N": "99"}
         started.set()
         await asyncio.sleep(60)
         return TurnResult(BUILDER, TurnOutcome.COMPLETED, None, 0)

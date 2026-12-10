@@ -19,9 +19,10 @@ from omnissiah.core.manifest import Model, TrackerScope, TrackerScopeKind, parse
 from omnissiah.core.models import AgentId, AuthMode
 from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
 from omnissiah.core.turn import TurnProfile
+from tests.dynamodb_fakes import FakeDynamoDB
 from tests.fakes import InMemoryRegistryStore, ManualClock
 from tests.s3_fakes import FakeS3
-from tests.turn_task.support import BUILDER, NOW, ORG, FakeDynamo, FakeQueue
+from tests.turn_task.support import BUILDER, NOW, ORG, FakeQueue
 
 pytestmark = [pytest.mark.anyio, pytest.mark.unit]
 
@@ -154,7 +155,7 @@ def built(queue: FakeQueue) -> TurnTask:
         settings(),
         s3=FakeS3(),
         sqs=queue,
-        dynamodb=FakeDynamo(),
+        dynamodb=FakeDynamoDB(),
         registry=registry,
         manifest=parse_manifest(MANIFEST),
         clock=ManualClock(NOW),

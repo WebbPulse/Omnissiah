@@ -36,9 +36,9 @@ from omnissiah.runtime.agent_sdk import AgentSdkRuntime, default_client
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from omnissiah.cloud.lock_queue import LockTableClient
     from omnissiah.cloud.session_store import S3Client
     from omnissiah.cloud.turn_task.inbox import InboxClient
-    from omnissiah.cloud.turn_task.leases import LeaseClient
     from omnissiah.core.interfaces import RegistryStore
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Lease, Secret, TurnResult, Wake
@@ -174,7 +174,7 @@ def build(  # noqa: PLR0913
     *,
     s3: S3Client,
     sqs: InboxClient,
-    dynamodb: LeaseClient,
+    dynamodb: LockTableClient,
     registry: RegistryStore,
     manifest: Manifest,
     tools: ToolsetFactory | None = None,

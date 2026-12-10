@@ -1,8 +1,13 @@
-"""Each agent's turn lease in DynamoDB, so at most one turn of an agent runs at a time.
+"""Each agent's turn lease in the locks table, so at most one turn of an agent runs at a time.
 
-Every lease carries a fencing token, the item's `fence` counter, which each new lease
-increments. The token fences the agent's session writes (OMNI-17), so the item is never
-deleted: giving a lease up only ends it, and its expiry is not the table's TTL attribute.
+The leases share the locks table and its per-org partition, `pk = queue#<org>`, with
+`DynamoLockQueue`. Each agent's lease is one item, `sk = lease#<agent_id>`, and its fencing
+token comes from the partition's fence counter, `sk = fence`, which never expires, so every
+lease's token is larger than any issued before it in the org.
+
+Every change is a read followed by a `PutItem` conditioned on the version read, as in
+`DynamoLockQueue`. A held lease lapses at `lease_until`; only an ended lease carries
+`expires_at`, the table's TTL attribute, so the table never drops a lease while it is held.
 """
 
 from __future__ import annotations
@@ -10,83 +15,39 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final
 
 from omnissiah.cloud.ingress.aws import StoreError, error_code
+from omnissiah.cloud.lock_queue import FENCE_KEY, IDLE_RETENTION, QUEUE_PREFIX
 from omnissiah.core.models import Lease
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from types_boto3_dynamodb.type_defs import AttributeValueTypeDef
+
+    from omnissiah.cloud.lock_queue import LockTableClient
     from omnissiah.core.models import AgentId, Wake
 
 LEASE_TTL: Final = timedelta(minutes=10)
+LEASE_PREFIX: Final = "lease#"
 CONDITION_FAILED: Final = "ConditionalCheckFailedException"
+_NEW_ITEM: Final = "attribute_not_exists(pk)"
+_SAME_VERSION: Final = "#version = :version"
 
-type AttributeValue = Mapping[str, str]
-
-
-class LeaseClient(Protocol):
-    """The slice of a boto3 DynamoDB client the leases use."""
-
-    def update_item(  # noqa: PLR0913
-        self,
-        *,
-        TableName: str,  # noqa: N803
-        Key: Mapping[str, AttributeValue],  # noqa: N803
-        UpdateExpression: str,  # noqa: N803
-        ConditionExpression: str,  # noqa: N803
-        ExpressionAttributeValues: Mapping[str, AttributeValue],  # noqa: N803
-        ReturnValues: str,  # noqa: N803
-    ) -> Mapping[str, object]:
-        """Update an item if a condition holds.
-
-        Args:
-            TableName: The table.
-            Key: The item's key.
-            UpdateExpression: The update.
-            ConditionExpression: The condition.
-            ExpressionAttributeValues: The expressions' values.
-            ReturnValues: Which attributes to return.
-
-        Returns:
-            The response, holding `Attributes` as `ReturnValues` asked.
-        """
-        ...
-
-    def get_item(
-        self,
-        *,
-        TableName: str,  # noqa: N803
-        Key: Mapping[str, AttributeValue],  # noqa: N803
-        ConsistentRead: bool,  # noqa: N803
-    ) -> Mapping[str, object]:
-        """Read an item.
-
-        Args:
-            TableName: The table.
-            Key: The item's key.
-            ConsistentRead: Whether the read sees every earlier write.
-
-        Returns:
-            The response, holding `Item` if it exists.
-        """
-        ...
+type Item = Mapping[str, AttributeValueTypeDef]
 
 
-def lease_key(org_id: str, agent_id: AgentId) -> str:
-    """Key an agent's lease.
-
-    The org leads the key, so each org's task role can reach only its own leases.
+def lease_key(agent_id: AgentId) -> str:
+    """Name an agent's lease item within its org's partition.
 
     Args:
-        org_id: The org.
         agent_id: The agent.
 
     Returns:
-        `<org_id>#lease#<agent_id>`.
+        `lease#<agent_id>`.
     """
-    return f"{org_id}#lease#{agent_id}"
+    return LEASE_PREFIX + agent_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +57,7 @@ class TurnLease:
     Attributes:
         agent_id: The agent.
         holder: Who holds it.
-        token: Its fencing token, larger than every earlier lease's on the agent.
+        token: Its fencing token, larger than every earlier lease's in the org.
         expires_at: When it lapses unless renewed.
     """
 
@@ -123,23 +84,46 @@ class TurnLease:
         )
 
 
-def _number(item: object, name: str) -> int | None:
+@dataclass(frozen=True, slots=True)
+class _Stored:
+    """An agent's lease item as read.
+
+    Attributes:
+        version: The item's version, 0 if it does not exist.
+        holder: Who last held the lease, if anyone.
+        token: The last lease's fencing token, if any.
+        until: When the last lease lapses, in Unix seconds; 0 once ended.
+    """
+
+    version: int = 0
+    holder: str | None = None
+    token: int | None = None
+    until: int = 0
+
+    def holds(self, lease: TurnLease) -> bool:
+        """Tell whether the item still records a lease.
+
+        Args:
+            lease: The lease.
+
+        Returns:
+            Whether the item names the lease's holder and token.
+        """
+        return self.holder == lease.holder and self.token == lease.token
+
+
+def _number(item: Item, name: str) -> int | None:
     """Read a number attribute from a DynamoDB item.
 
     Args:
-        item: The item, as boto3 returned it.
+        item: The item.
         name: The attribute.
 
     Returns:
-        The number, or None if the item or attribute is missing or not an integer.
+        The number, or None if the attribute is missing or not an integer.
     """
-    if not isinstance(item, dict):
-        return None
-    value = cast("dict[str, object]", item).get(name)
-    if not isinstance(value, dict):
-        return None
-    number = cast("dict[str, object]", value).get("N")
-    if not isinstance(number, str) or not number.isdecimal():
+    number = item.get(name, {}).get("N")
+    if number is None or not number.isdecimal():
         return None
     return int(number)
 
@@ -154,28 +138,28 @@ class DynamoLeases:
 
     Attributes:
         client: A DynamoDB client.
-        table: The lease table.
-        org_id: The org.
+        table: The locks table.
+        org_id: The org, whose partition holds its agents' leases.
         clock: The current time.
         ttl: How long a lease lasts unless renewed.
     """
 
-    client: LeaseClient
+    client: LockTableClient
     table: str
     org_id: str
     clock: Callable[[], datetime]
     ttl: timedelta = LEASE_TTL
 
-    def _key(self, agent_id: AgentId) -> dict[str, AttributeValue]:
-        """Build an agent's item key.
+    def _key(self, sort_key: str) -> dict[str, AttributeValueTypeDef]:
+        """Key an item in the org's partition.
 
         Args:
-            agent_id: The agent.
+            sort_key: The item's sort key.
 
         Returns:
             The key.
         """
-        return {"pk": {"S": lease_key(self.org_id, agent_id)}}
+        return {"pk": {"S": QUEUE_PREFIX + self.org_id}, "sk": {"S": sort_key}}
 
     def _now(self) -> int:
         """Read the clock in Unix seconds.
@@ -185,44 +169,165 @@ class DynamoLeases:
         """
         return int(self.clock().timestamp())
 
-    async def _update(
-        self,
-        agent_id: AgentId,
-        update: str,
-        condition: str,
-        values: Mapping[str, AttributeValue],
-    ) -> Mapping[str, object] | None:
-        """Update an agent's lease item if a condition holds.
+    def _read(self, agent_id: AgentId) -> _Stored:
+        """Read an agent's lease item.
 
         Args:
             agent_id: The agent.
-            update: The update expression.
-            condition: The condition expression.
-            values: The expressions' values.
 
         Returns:
-            The item after the update, or None if the condition failed.
+            The item, or an empty one if the agent has never been leased.
+
+        Raises:
+            StoreError: If the table cannot be read.
+        """
+        try:
+            response = self.client.get_item(
+                TableName=self.table, Key=self._key(lease_key(agent_id)), ConsistentRead=True
+            )
+        except Exception as error:  # noqa: BLE001
+            msg = f"reading {agent_id}'s lease failed with {type(error).__name__}"
+            raise StoreError(msg) from None
+        item = response.get("Item")
+        if item is None:
+            return _Stored()
+        holder = item.get("holder", {}).get("S")
+        return _Stored(
+            version=_number(item, "version") or 0,
+            holder=holder,
+            token=_number(item, "fence"),
+            until=_number(item, "lease_until") or 0,
+        )
+
+    def _next_fence(self) -> int:
+        """Raise the org's fence counter.
+
+        Returns:
+            A fencing token larger than any issued before in the org.
+
+        Raises:
+            StoreError: If the counter cannot be raised or is not a number.
+        """
+        try:
+            response = self.client.update_item(
+                TableName=self.table,
+                Key=self._key(FENCE_KEY),
+                UpdateExpression="ADD #fence :one",
+                ExpressionAttributeNames={"#fence": "fence"},
+                ExpressionAttributeValues={":one": {"N": "1"}},
+                ReturnValues="UPDATED_NEW",
+            )
+        except Exception as error:  # noqa: BLE001
+            msg = f"raising the fence counter failed with {type(error).__name__}"
+            raise StoreError(msg) from None
+        fence = _number(response.get("Attributes", {}), "fence")
+        if fence is None:
+            msg = f"the fence counter of {self.org_id} is not a number"
+            raise StoreError(msg)
+        return fence
+
+    def _write(
+        self, agent_id: AgentId, read: _Stored, item: dict[str, AttributeValueTypeDef]
+    ) -> bool:
+        """Store an agent's lease item if it is still at the version it was read at.
+
+        Args:
+            agent_id: The agent.
+            read: The item as read.
+            item: The item's attributes, without its key or version.
+
+        Returns:
+            Whether the write landed; False if another writer changed the item first.
 
         Raises:
             StoreError: If the table cannot be written.
         """
+        stored = {**self._key(lease_key(agent_id)), **item}
+        stored["version"] = {"N": str(read.version + 1)}
         try:
-            response = await asyncio.to_thread(
-                self.client.update_item,
-                TableName=self.table,
-                Key=self._key(agent_id),
-                UpdateExpression=update,
-                ConditionExpression=condition,
-                ExpressionAttributeValues=values,
-                ReturnValues="ALL_NEW",
-            )
+            if read.version == 0:
+                self.client.put_item(
+                    TableName=self.table, Item=stored, ConditionExpression=_NEW_ITEM
+                )
+            else:
+                self.client.put_item(
+                    TableName=self.table,
+                    Item=stored,
+                    ConditionExpression=_SAME_VERSION,
+                    ExpressionAttributeNames={"#version": "version"},
+                    ExpressionAttributeValues={":version": {"N": str(read.version)}},
+                )
         except Exception as error:  # noqa: BLE001
             if error_code(error) == CONDITION_FAILED:
-                return None
+                return False
             msg = f"writing {agent_id}'s lease failed with {type(error).__name__}"
             raise StoreError(msg) from None
-        attributes = response.get("Attributes")
-        return cast("Mapping[str, object]", attributes) if isinstance(attributes, dict) else {}
+        return True
+
+    def _held(self, lease: TurnLease, until: int) -> dict[str, AttributeValueTypeDef]:
+        """Encode a lease's attributes.
+
+        Args:
+            lease: The lease.
+            until: When it lapses, in Unix seconds.
+
+        Returns:
+            The attributes.
+        """
+        return {
+            "holder": {"S": lease.holder},
+            "fence": {"N": str(lease.token)},
+            "lease_until": {"N": str(until)},
+        }
+
+    def _acquire(self, agent_id: AgentId, holder: str) -> TurnLease | None:
+        """Take an agent's lease, blocking on the table.
+
+        Args:
+            agent_id: The agent.
+            holder: Who takes it.
+
+        Returns:
+            The lease, or None if another lease on the agent has not lapsed.
+        """
+        now = self._now()
+        read = self._read(agent_id)
+        if read.until > now:
+            return None
+        until = now + int(self.ttl.total_seconds())
+        lease = TurnLease(agent_id, holder, self._next_fence(), datetime.fromtimestamp(until, UTC))
+        return lease if self._write(agent_id, read, self._held(lease, until)) else None
+
+    def _renew(self, lease: TurnLease) -> TurnLease | None:
+        """Extend a lease, blocking on the table.
+
+        Args:
+            lease: The lease.
+
+        Returns:
+            The extended lease, or None if a later lease superseded it.
+        """
+        read = self._read(lease.agent_id)
+        if not read.holds(lease):
+            return None
+        until = self._now() + int(self.ttl.total_seconds())
+        if not self._write(lease.agent_id, read, self._held(lease, until)):
+            return None
+        return replace(lease, expires_at=datetime.fromtimestamp(until, UTC))
+
+    def _release(self, lease: TurnLease) -> None:
+        """End a lease, blocking on the table.
+
+        Args:
+            lease: The lease.
+        """
+        read = self._read(lease.agent_id)
+        if not read.holds(lease):
+            return
+        ended = self._held(lease, 0)
+        idle_until = self.clock() + IDLE_RETENTION
+        ended["expires_at"] = {"N": str(int(idle_until.timestamp()))}
+        self._write(lease.agent_id, read, ended)
 
     async def acquire(self, agent_id: AgentId, holder: str) -> TurnLease | None:
         """Take an agent's lease with a new fencing token, unless it is held unexpired.
@@ -235,28 +340,9 @@ class DynamoLeases:
             The lease, or None if another lease on the agent has not lapsed.
 
         Raises:
-            StoreError: If the table cannot be written or answers without a token.
+            StoreError: If the table cannot be read or written.
         """
-        now = self._now()
-        until = now + int(self.ttl.total_seconds())
-        item = await self._update(
-            agent_id,
-            "SET holder = :holder, lease_until = :until ADD fence :one",
-            "attribute_not_exists(pk) OR lease_until <= :now",
-            {
-                ":holder": {"S": holder},
-                ":until": {"N": str(until)},
-                ":one": {"N": "1"},
-                ":now": {"N": str(now)},
-            },
-        )
-        if item is None:
-            return None
-        token = _number(item, "fence")
-        if token is None:
-            msg = f"{agent_id}'s lease came back without a fencing token"
-            raise StoreError(msg)
-        return TurnLease(agent_id, holder, token, datetime.fromtimestamp(until, UTC))
+        return await asyncio.to_thread(self._acquire, agent_id, holder)
 
     async def renew(self, lease: TurnLease) -> TurnLease | None:
         """Extend a lease the holder still has.
@@ -268,42 +354,23 @@ class DynamoLeases:
             The extended lease, or None if it lapsed and another lease superseded it.
 
         Raises:
-            StoreError: If the table cannot be written.
+            StoreError: If the table cannot be read or written.
         """
-        until = self._now() + int(self.ttl.total_seconds())
-        item = await self._update(
-            lease.agent_id,
-            "SET lease_until = :until",
-            "holder = :holder AND fence = :fence",
-            {
-                ":holder": {"S": lease.holder},
-                ":fence": {"N": str(lease.token)},
-                ":until": {"N": str(until)},
-            },
-        )
-        if item is None:
-            return None
-        return replace(lease, expires_at=datetime.fromtimestamp(until, UTC))
+        return await asyncio.to_thread(self._renew, lease)
 
     async def release(self, lease: TurnLease) -> None:
-        """End a lease, if no later lease superseded it, keeping its fencing token.
+        """End a lease, if no later lease superseded it.
+
+        The ended item expires after `IDLE_RETENTION`; the org's fence counter does not, so
+        a later lease still gets a larger token.
 
         Args:
             lease: The lease.
 
         Raises:
-            StoreError: If the table cannot be written.
+            StoreError: If the table cannot be read or written.
         """
-        await self._update(
-            lease.agent_id,
-            "SET lease_until = :zero",
-            "holder = :holder AND fence = :fence",
-            {
-                ":holder": {"S": lease.holder},
-                ":fence": {"N": str(lease.token)},
-                ":zero": {"N": "0"},
-            },
-        )
+        await asyncio.to_thread(self._release, lease)
 
     async def held(self, agent_id: AgentId) -> bool:
         """Tell whether an agent's lease is held and unexpired.
@@ -317,15 +384,5 @@ class DynamoLeases:
         Raises:
             StoreError: If the table cannot be read.
         """
-        try:
-            response = await asyncio.to_thread(
-                self.client.get_item,
-                TableName=self.table,
-                Key=self._key(agent_id),
-                ConsistentRead=True,
-            )
-        except Exception as error:  # noqa: BLE001
-            msg = f"reading {agent_id}'s lease failed with {type(error).__name__}"
-            raise StoreError(msg) from None
-        until = _number(response.get("Item"), "lease_until")
-        return until is not None and until > self._now()
+        read = await asyncio.to_thread(self._read, agent_id)
+        return read.until > self._now()

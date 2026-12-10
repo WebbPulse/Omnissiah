@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
@@ -17,11 +16,8 @@ if TYPE_CHECKING:
 ORG: Final = "acme"
 NOW: Final = datetime(2026, 1, 1, 0, 10, tzinfo=UTC)
 BUILDER: Final = AgentId("sme-builder")
-CONDITION_FAILED: Final = "ConditionalCheckFailedException"
 NO_SUCH_QUEUE: Final = "AWS.SimpleQueueService.NonExistentQueue"
 TRACEPARENT: Final = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
-
-type Item = dict[str, dict[str, str]]
 
 
 def event(event_id: str, agent_id: AgentId = BUILDER) -> Event:
@@ -216,145 +212,3 @@ class FakeQueue:
         if self.fail is not None:
             raise self.fail
         return {"Attributes": {"ApproximateNumberOfMessages": str(len(self.messages))}}
-
-
-_COMPARISON: Final = re.compile(r"(\w+) (<=|=) (:\w+)")
-_ABSENT: Final = re.compile(r"attribute_not_exists\((\w+)\)")
-
-
-def _number_or_string(value: Mapping[str, str]) -> int | str:
-    """Unwrap a DynamoDB number or string.
-
-    Args:
-        value: The attribute value.
-
-    Returns:
-        The number or string.
-    """
-    return int(value["N"]) if "N" in value else value["S"]
-
-
-def _holds(term: str, item: Item | None, values: Mapping[str, Mapping[str, str]]) -> bool:
-    """Evaluate one comparison of a condition.
-
-    Args:
-        term: The comparison.
-        item: The item, or None if absent.
-        values: The expression's values.
-
-    Returns:
-        Whether it holds.
-
-    Raises:
-        ValueError: For a comparison the fake does not understand.
-    """
-    if absent := _ABSENT.fullmatch(term):
-        return item is None or absent.group(1) not in item
-    comparison = _COMPARISON.fullmatch(term)
-    if comparison is None:
-        msg = f"unsupported condition {term!r}"
-        raise ValueError(msg)
-    name, operator, placeholder = comparison.groups()
-    if item is None or name not in item:
-        return False
-    left = _number_or_string(item[name])
-    right = _number_or_string(values[placeholder])
-    if operator == "=":
-        return left == right
-    return isinstance(left, int) and isinstance(right, int) and left <= right
-
-
-def _condition(text: str, item: Item | None, values: Mapping[str, Mapping[str, str]]) -> bool:
-    """Evaluate a condition of comparisons joined all by OR or all by AND.
-
-    Args:
-        text: The condition.
-        item: The item, or None if absent.
-        values: The expression's values.
-
-    Returns:
-        Whether it holds.
-    """
-    if " OR " in text:
-        return any(_holds(term, item, values) for term in text.split(" OR "))
-    return all(_holds(term, item, values) for term in text.split(" AND "))
-
-
-@dataclass
-class FakeDynamo:
-    """A DynamoDB table keyed by `pk` that understands the leases' expressions.
-
-    Attributes:
-        items: Each item by its `pk`.
-        fail: An error every call raises instead, if set.
-    """
-
-    items: dict[str, Item] = field(default_factory=dict[str, Item])
-    fail: Exception | None = None
-
-    def update_item(  # noqa: PLR0913
-        self,
-        *,
-        TableName: str,  # noqa: ARG002, N803
-        Key: Mapping[str, Mapping[str, str]],  # noqa: N803
-        UpdateExpression: str,  # noqa: N803
-        ConditionExpression: str,  # noqa: N803
-        ExpressionAttributeValues: Mapping[str, Mapping[str, str]],  # noqa: N803
-        ReturnValues: str,  # noqa: ARG002, N803
-    ) -> Mapping[str, object]:
-        """Update an item if its condition holds.
-
-        Args:
-            TableName: The table.
-            Key: The item's key.
-            UpdateExpression: `SET a = :x, ...` optionally followed by `ADD n :y`.
-            ConditionExpression: The condition.
-            ExpressionAttributeValues: The expressions' values.
-            ReturnValues: Which attributes to return; always all of them.
-
-        Returns:
-            The item after the update.
-
-        Raises:
-            AwsError: If the condition fails.
-        """
-        if self.fail is not None:
-            raise self.fail
-        pk = Key["pk"]["S"]
-        current = self.items.get(pk)
-        if not _condition(ConditionExpression, current, ExpressionAttributeValues):
-            raise AwsError(CONDITION_FAILED)
-        item: Item = {"pk": {"S": pk}, **(current or {})}
-        sets, _, adds = UpdateExpression.removeprefix("SET ").partition(" ADD ")
-        for assignment in sets.split(", "):
-            name, placeholder = assignment.split(" = ")
-            item[name] = dict(ExpressionAttributeValues[placeholder])
-        if adds:
-            name, placeholder = adds.split(" ")
-            total = int(item.get(name, {"N": "0"})["N"])
-            total += int(ExpressionAttributeValues[placeholder]["N"])
-            item[name] = {"N": str(total)}
-        self.items[pk] = item
-        return {"Attributes": item}
-
-    def get_item(
-        self,
-        *,
-        TableName: str,  # noqa: ARG002, N803
-        Key: Mapping[str, Mapping[str, str]],  # noqa: N803
-        ConsistentRead: bool,  # noqa: ARG002, N803
-    ) -> Mapping[str, object]:
-        """Read an item.
-
-        Args:
-            TableName: The table.
-            Key: The item's key.
-            ConsistentRead: Whether the read is consistent.
-
-        Returns:
-            The response.
-        """
-        if self.fail is not None:
-            raise self.fail
-        item = self.items.get(Key["pk"]["S"])
-        return {} if item is None else {"Item": item}
