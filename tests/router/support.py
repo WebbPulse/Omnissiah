@@ -15,6 +15,8 @@ from tests.ingress.support import AwsError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from omnissiah.cloud.telemetry import MessageAttributeValue
+
 ORG: Final = "acme"
 NOW: Final = datetime(2026, 1, 1, 0, 10, tzinfo=UTC)
 BUILDER: Final = AgentId("sme-builder")
@@ -142,6 +144,8 @@ class FakeQueues:
         queues: Each queue's attributes and tags by name.
         sent: Each FIFO message's queue URL, body, group and deduplication ID.
         delayed: Each delayed message's queue URL, body and delay.
+        attributes: Each message's queue URL and attributes, FIFO or delayed, in send
+            order.
         lookups: How many URL lookups were made.
         fail: An error every call raises instead, if set.
     """
@@ -151,6 +155,9 @@ class FakeQueues:
     )
     sent: list[tuple[str, str, str, str]] = field(default_factory=list[tuple[str, str, str, str]])
     delayed: list[tuple[str, str, int]] = field(default_factory=list[tuple[str, str, int]])
+    attributes: list[tuple[str, Mapping[str, MessageAttributeValue]]] = field(
+        default_factory=list["tuple[str, Mapping[str, MessageAttributeValue]]"]
+    )
     lookups: int = 0
     fail: Exception | None = None
 
@@ -195,7 +202,7 @@ class FakeQueues:
         self.queues[QueueName] = (Attributes, tags)
         return {"QueueUrl": f"https://sqs/{QueueName}"}
 
-    def send_message(
+    def send_message(  # noqa: PLR0913
         self,
         *,
         QueueUrl: str,  # noqa: N803
@@ -203,6 +210,7 @@ class FakeQueues:
         MessageGroupId: str = "",  # noqa: N803
         MessageDeduplicationId: str = "",  # noqa: N803
         DelaySeconds: int | None = None,  # noqa: N803
+        MessageAttributes: Mapping[str, MessageAttributeValue] | None = None,  # noqa: N803
     ) -> Mapping[str, object]:
         """Record a message.
 
@@ -212,6 +220,7 @@ class FakeQueues:
             MessageGroupId: The FIFO group.
             MessageDeduplicationId: The FIFO deduplication ID.
             DelaySeconds: The delay, for a standard queue.
+            MessageAttributes: The attributes.
 
         Returns:
             An empty response.
@@ -222,6 +231,7 @@ class FakeQueues:
             self.sent.append((QueueUrl, MessageBody, MessageGroupId, MessageDeduplicationId))
         else:
             self.delayed.append((QueueUrl, MessageBody, DelaySeconds))
+        self.attributes.append((QueueUrl, MessageAttributes or {}))
         return {}
 
 

@@ -12,14 +12,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
+from opentelemetry.trace import SpanKind
+
 from omnissiah.cloud.ingress.aws import StoreError, error_code
 from omnissiah.cloud.router.routing import decode_table
+from omnissiah.cloud.telemetry import event_fields, trace_attributes
 from omnissiah.core.events import encode_event
+from omnissiah.observability import SpanName, traced
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from omnissiah.cloud.router.routing import RoutingTable
+    from omnissiah.cloud.telemetry import MessageAttributeValue
     from omnissiah.core.models import AgentId, Event
 
 TABLE_TTL: Final = timedelta(minutes=5)
@@ -165,6 +170,7 @@ class SqsClient(Protocol):
         MessageBody: str,  # noqa: N803
         MessageGroupId: str,  # noqa: N803
         MessageDeduplicationId: str,  # noqa: N803
+        MessageAttributes: Mapping[str, MessageAttributeValue],  # noqa: N803
     ) -> Mapping[str, object]:
         """Send a message to a FIFO queue.
 
@@ -173,6 +179,7 @@ class SqsClient(Protocol):
             MessageBody: The body.
             MessageGroupId: The ordering group.
             MessageDeduplicationId: The deduplication ID.
+            MessageAttributes: The message attributes, which carry the trace context.
 
         Returns:
             The response.
@@ -231,7 +238,7 @@ class AgentQueues:
     _urls: dict[str, str] = field(default_factory=dict[str, str])
 
     def send(self, org_id: str, event: Event) -> None:
-        """Send one event to its agent's queue.
+        """Send one event to its agent's queue inside a PRODUCER span it carries.
 
         Args:
             org_id: The org the agent belongs to.
@@ -240,17 +247,19 @@ class AgentQueues:
         Raises:
             StoreError: If the queue cannot be found, created or sent to.
         """
-        url = self.url(org_id, event.agent_id)
-        try:
-            self.client.send_message(
-                QueueUrl=url,
-                MessageBody=encode_event(event),
-                MessageGroupId=SME_GROUP,
-                MessageDeduplicationId=event_deduplication_id(org_id, event),
-            )
-        except Exception as error:  # noqa: BLE001
-            msg = f"queueing an agent event failed with {type(error).__name__}"
-            raise StoreError(msg) from None
+        with traced(SpanName.ENQUEUE, kind=SpanKind.PRODUCER, **event_fields(event)):
+            url = self.url(org_id, event.agent_id)
+            try:
+                self.client.send_message(
+                    QueueUrl=url,
+                    MessageBody=encode_event(event),
+                    MessageGroupId=SME_GROUP,
+                    MessageDeduplicationId=event_deduplication_id(org_id, event),
+                    MessageAttributes=trace_attributes(),
+                )
+            except Exception as error:  # noqa: BLE001
+                msg = f"queueing an agent event failed with {type(error).__name__}"
+                raise StoreError(msg) from None
 
     def url(self, org_id: str, agent_id: AgentId) -> str:
         """Find an agent's queue, creating it if it does not exist.
