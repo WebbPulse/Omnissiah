@@ -13,29 +13,37 @@ from omnissiah.cloud.ingress.aws import ChangeQueue
 from omnissiah.cloud.ingress.changes import ChangeKind, decode_change, encode_change
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables, queue_name
-from omnissiah.cloud.router.entrypoint import build
+from omnissiah.cloud.router.entrypoint import build, tracker_issues
 from omnissiah.cloud.router.files import PullRequestFilesError
 from omnissiah.cloud.router.handler import RouterHandler, records
+from omnissiah.cloud.router.issues import TrackerIssuesSource
 from omnissiah.cloud.router.routing import AgentRoute, RoutingTable, encode_table
 from omnissiah.cloud.router.turns import UndeployedRuntime, WakeOutcome, WakeResult
 from omnissiah.cloud.router.wakes import DueWake, SqsWakeScheduler, decode_due, encode_due
 from omnissiah.core.events import decode_event
-from omnissiah.core.models import WakeReason
+from omnissiah.core.models import IssueKey, StatusCategory, WakeReason
+from omnissiah.observability.redaction import Redactor
 from tests.fakes import ManualClock
+from tests.qa_account_fakes import FakeSecretsManager
 from tests.router.support import (
     BUILDER,
     NOW,
     ORG,
     REVIEWER,
+    SCOPE_TABLE,
     TABLE,
+    WORKSPACE,
+    FakeIssues,
     FakeQueues,
     FakeS3,
     change,
+    tracker_issue,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
+    from omnissiah.cloud.ingress.changes import IngressChange
     from omnissiah.cloud.router.files import FilesSource, PullRequestFiles
     from omnissiah.core.models import AgentId
 
@@ -44,6 +52,7 @@ pytestmark = pytest.mark.component
 BUCKET: Final = "omnissiah-config"
 INGRESS_ARN: Final = "arn:aws:sqs:us-east-1:123456789012:omnissiah-ingress.fifo"
 WAKE_ARN: Final = "arn:aws:sqs:us-east-1:123456789012:omnissiah-wakes"
+PARKED_ARN: Final = "arn:aws:sqs:us-east-1:123456789012:omnissiah-parked.fifo"
 DLQ_ARN: Final = "arn:aws:sqs:us-east-1:123456789012:omnissiah-sme-dlq.fifo"
 PARKED_URL: Final = "https://sqs/omnissiah-parked.fifo"
 WAKE_URL: Final = "https://sqs/omnissiah-wakes"
@@ -158,6 +167,7 @@ class Rig:
         starter: The turn starter.
         table: The test org's routing table.
         files: Where pull requests' files come from, or None to route by repository.
+        issues: Where tracker issues come from, or None to park every change needing one.
     """
 
     s3: FakeS3 = field(default_factory=FakeS3)
@@ -166,6 +176,7 @@ class Rig:
     starter: RecordingStarter = field(default_factory=RecordingStarter)
     table: RoutingTable = TABLE
     files: FilesSource | None = None
+    issues: FakeIssues | None = None
 
     def __post_init__(self) -> None:
         """Store the routing table for the test org."""
@@ -187,6 +198,8 @@ class Rig:
             wake_queue_arn=WAKE_ARN,
             clock=self.clock,
             files=self.files,
+            issues=self.issues,
+            parked_queue_arn=PARKED_ARN,
         )
 
     def agent_bodies(self, agent_id: AgentId) -> list[str]:
@@ -417,6 +430,197 @@ def test_records_skip_entries_without_a_message_id() -> None:
     assert records({}) == []
 
 
+def scoped(issues: FakeIssues) -> Rig:
+    """Build a rig over the scope table, reading issues from a fake tracker.
+
+    Args:
+        issues: The fake tracker.
+
+    Returns:
+        The rig.
+    """
+    return Rig(table=SCOPE_TABLE, issues=issues)
+
+
+def parked(source: IngressChange) -> dict[str, object]:
+    """Build an event of one record from the parked queue.
+
+    Args:
+        source: The parked change.
+
+    Returns:
+        The event.
+    """
+    return sqs_event((encode_change(source), PARKED_ARN))
+
+
+@pytest.mark.parametrize("provider", [Provider.LINEAR, Provider.STANDUPLESS])
+def test_a_parked_issue_change_reaches_its_scopes_agent_queue(provider: Provider) -> None:
+    """A parked issue change is read from its tracker and queued for the agent in scope."""
+    issues = FakeIssues({(provider, "ENG-1"): tracker_issue("ENG-1")})
+    rig = scoped(issues)
+    source = change(ChangeKind.ISSUE, event_id=None, provider=provider)
+
+    response = rig.handler.handle(parked(source))
+
+    assert response == {"batchItemFailures": []}
+    assert issues.reads == [(provider, "ENG-1", WORKSPACE)]
+    ((body,),) = [rig.agent_bodies(BUILDER)]
+    event = decode_event(body)
+    assert (event.reason, event.issue) == (WakeReason.ISSUE_ENTERED_SCOPE, IssueKey("ENG-1"))
+    assert rig.agent_bodies(REVIEWER) == []
+    assert rig.starter.woken == [(ORG, BUILDER)]
+    assert all(url != PARKED_URL for url, _, _, _ in rig.sqs.sent)
+    assert (issues.sessions, issues.closed) == (1, 1)
+
+
+def test_a_parked_linear_change_is_read_by_its_issue_id() -> None:
+    """A parked Linear change carrying only the issue's ID is read by that ID."""
+    issues = FakeIssues({(Provider.LINEAR, "uuid-1"): tracker_issue("ENG-1")})
+    rig = scoped(issues)
+    source = replace(
+        change(ChangeKind.ISSUE, event_id=None), issue=None, upstream_issue_id="uuid-1"
+    )
+
+    rig.handler.handle(parked(source))
+
+    assert [decode_event(b).issue for b in rig.agent_bodies(BUILDER)] == [IssueKey("ENG-1")]
+
+
+def test_a_batch_reads_each_issue_once() -> None:
+    """Two parked changes to one issue read it once per invocation."""
+    issues = FakeIssues({(Provider.LINEAR, "ENG-1"): tracker_issue("ENG-1")})
+    rig = scoped(issues)
+    first = change(ChangeKind.ISSUE, event_id=None)
+    second = replace(first, occurred_at=NOW + timedelta(minutes=1))
+
+    response = rig.handler.handle(
+        sqs_event((encode_change(first), PARKED_ARN), (encode_change(second), PARKED_ARN))
+    )
+
+    assert response == {"batchItemFailures": []}
+    assert len(issues.reads) == 1
+    assert len(rig.agent_bodies(BUILDER)) == 2
+
+
+def test_a_drained_comment_skips_the_agent_it_already_woke_by_mention() -> None:
+    """A parked comment reaches its scope, minus the agent woken by mention when parked."""
+    issue = tracker_issue("ENG-1", labels=("review",))
+    rig = scoped(FakeIssues({(Provider.STANDUPLESS, "ENG-1"): issue}))
+    source = change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body="@builder look")
+
+    rig.handler.handle(parked(source))
+
+    assert rig.agent_bodies(BUILDER) == []
+    assert [decode_event(b).reason for b in rig.agent_bodies(REVIEWER)] == [WakeReason.COMMENT]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not a change",
+        encode_change(change(ChangeKind.PULL_REQUEST, repo="acme/api")),
+        encode_change(change(ChangeKind.ISSUE, event_id=None, provider=Provider.GITHUB)),
+        encode_change(replace(change(ChangeKind.ISSUE, event_id=None), issue=None)),
+        encode_change(change(ChangeKind.ISSUE, event_id=None, provider=Provider.STANDUPLESS)),
+    ],
+)
+def test_an_unroutable_parked_record_is_acknowledged(body: str) -> None:
+    """A parked record that can never route is acknowledged, not retried forever."""
+    rig = scoped(FakeIssues())
+
+    response = rig.handler.handle(sqs_event((body, PARKED_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert rig.sqs.sent == []
+
+
+def test_a_parked_change_for_an_org_without_a_table_is_acknowledged() -> None:
+    """A parked change whose org has no routing table is acknowledged."""
+    rig = scoped(FakeIssues())
+    rig.s3.objects.clear()
+
+    response = rig.handler.handle(parked(change(ChangeKind.ISSUE, event_id=None)))
+
+    assert response == {"batchItemFailures": []}
+
+
+@pytest.mark.parametrize("issues", [FakeIssues(unavailable=True), FakeIssues(failing=True), None])
+def test_a_parked_change_whose_tracker_cannot_be_read_is_retried(
+    issues: FakeIssues | None,
+) -> None:
+    """A parked change whose tracker cannot be read yet fails, so it is received again."""
+    rig = Rig(table=SCOPE_TABLE, issues=issues)
+
+    response = rig.handler.handle(parked(change(ChangeKind.ISSUE, event_id=None)))
+
+    assert response == {"batchItemFailures": [{"itemIdentifier": "m0"}]}
+    assert rig.sqs.sent == []
+
+
+def test_a_live_issue_change_is_routed_by_scope_without_parking() -> None:
+    """A live issue change is read from its tracker and routed by scope, not parked."""
+    issue = tracker_issue("ENG-1", labels=("review",))
+    rig = scoped(FakeIssues({(Provider.LINEAR, "ENG-1"): issue}))
+
+    response = rig.handler.handle(
+        sqs_event((encode_change(change(ChangeKind.ISSUE, event_id=None)), INGRESS_ARN))
+    )
+
+    assert response == {"batchItemFailures": []}
+    assert all(url != PARKED_URL for url, _, _, _ in rig.sqs.sent)
+    assert rig.starter.woken == [(ORG, BUILDER), (ORG, REVIEWER)]
+
+
+def test_a_live_change_on_a_closed_issue_wakes_no_one() -> None:
+    """A live change on a completed issue wakes no agent and is not parked."""
+    issue = tracker_issue("ENG-1", category=StatusCategory.COMPLETED)
+    rig = scoped(FakeIssues({(Provider.LINEAR, "ENG-1"): issue}))
+
+    rig.handler.handle(
+        sqs_event((encode_change(change(ChangeKind.ISSUE, event_id=None)), INGRESS_ARN))
+    )
+
+    assert rig.sqs.sent == []
+
+
+def test_a_live_change_on_a_missing_issue_is_not_parked() -> None:
+    """A live comment on an issue the tracker lacks wakes only its mention, and is not parked."""
+    rig = scoped(FakeIssues())
+    source = change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body="@builder look")
+
+    response = rig.handler.handle(sqs_event((encode_change(source), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert all(url != PARKED_URL for url, _, _, _ in rig.sqs.sent)
+    assert rig.starter.woken == [(ORG, BUILDER)]
+
+
+@pytest.mark.parametrize("issues", [FakeIssues(unavailable=True), FakeIssues(failing=True)])
+def test_a_live_change_whose_tracker_cannot_be_read_is_parked(issues: FakeIssues) -> None:
+    """A live change whose tracker cannot be read is parked, as before credentials existed."""
+    rig = scoped(issues)
+    source = change(ChangeKind.ISSUE, event_id=None)
+
+    response = rig.handler.handle(sqs_event((encode_change(source), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert [decode_change(b) for u, b, _, _ in rig.sqs.sent if u == PARKED_URL] == [source]
+
+
+def test_tracker_issues_are_wired_only_when_a_secret_is_named() -> None:
+    """Tracker reads are wired from the environment's secrets, and off without them."""
+    secrets, redactor = FakeSecretsManager(), Redactor()
+    environ = {"STANDUPLESS_SECRET": "s", "STANDUPLESS_API_URL": "https://api.example.test"}
+
+    source = tracker_issues(environ, secrets=secrets, redactor=redactor)
+
+    assert isinstance(source, TrackerIssuesSource)
+    assert (source.standupless_secret, source.linear_secret) == ("s", "")
+    assert source.standupless_api_url == "https://api.example.test"
+    assert tracker_issues({}, secrets=secrets, redactor=redactor) is None
+
+
 def test_build_wires_the_handler_from_the_environment() -> None:
     """The entry point wires the handler from the environment, with no runtime deployed."""
     sqs, s3 = FakeQueues(), FakeS3()
@@ -434,6 +638,8 @@ def test_build_wires_the_handler_from_the_environment() -> None:
     assert isinstance(handler.starter, UndeployedRuntime)
     assert handler.wake_queue_arn == WAKE_ARN
     assert handler.files is None
+    assert handler.issues is None
+    assert handler.parked_queue_arn == ""
 
 
 def test_build_requires_every_variable() -> None:

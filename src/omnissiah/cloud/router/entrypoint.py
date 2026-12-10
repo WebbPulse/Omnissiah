@@ -6,15 +6,21 @@ The function reads its wiring from the environment:
 - `AGENT_QUEUE_PREFIX`: the name prefix of the agents' own queues.
 - `AGENT_DEAD_LETTER_ARN`: the dead-letter queue every agent queue redrives to.
 - `PARKED_QUEUE_URL`: the FIFO queue changes wait on until they can be routed.
+- `PARKED_QUEUE_ARN`, optional: the parked queue's ARN, whose records the router drains.
 - `WAKE_QUEUE_URL` and `WAKE_QUEUE_ARN`: the standard queue that delivers due wakes.
 - `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_SECRET`, optional together: the GitHub
   App the router reads pull requests' files as, and the Secrets Manager secret holding
   its private key. Without them, pull requests route by repository alone.
+- `STANDUPLESS_SECRET` and `LINEAR_SECRET`, optional: the Secrets Manager secrets holding
+  each tracker's credential, through which issue changes and tracker comments are routed
+  by scope. Without either, those changes are parked.
+- `STANDUPLESS_API_URL`, optional: the Standupless API's base URL.
 - `LOG_LEVEL` and `OMNISSIAH_TRACES_EXPORTER`, optional: see
   `omnissiah.cloud.telemetry.start_telemetry`.
 
-Logging and tracing start once per execution environment. The App's private key and
-every installation token it mints are registered with the telemetry's redactor.
+Logging and tracing start once per execution environment. The App's private key,
+every installation token it mints, and every tracker credential and token are registered
+with the telemetry's redactor.
 
 No turn runtime is deployed yet, so no turn starts: events wait on the agents' queues.
 """
@@ -32,6 +38,7 @@ from omnissiah.cloud.ingress.aws import ChangeQueue
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables
 from omnissiah.cloud.router.files import GitHubFilesSource, SecretsManagerPrivateKey
 from omnissiah.cloud.router.handler import RouterHandler
+from omnissiah.cloud.router.issues import TrackerIssuesSource
 from omnissiah.cloud.router.turns import UndeployedRuntime
 from omnissiah.cloud.router.wakes import SqsWakeScheduler
 from omnissiah.cloud.telemetry import Telemetry, start_telemetry
@@ -82,6 +89,32 @@ def github_files(
     )
 
 
+def tracker_issues(
+    environ: Mapping[str, str], *, secrets: SecretsManagerClient, redactor: Redactor
+) -> TrackerIssuesSource | None:
+    """Wire the trackers that issues are read from, if the environment names any.
+
+    Args:
+        environ: The process environment.
+        secrets: A Secrets Manager client.
+        redactor: Where every tracker credential and token is registered for masking.
+
+    Returns:
+        The source, or None when neither tracker's secret is set.
+    """
+    standupless = environ.get("STANDUPLESS_SECRET", "")
+    linear = environ.get("LINEAR_SECRET", "")
+    if not standupless and not linear:
+        return None
+    source = TrackerIssuesSource(
+        secrets=secrets, redactor=redactor, standupless_secret=standupless, linear_secret=linear
+    )
+    api_url = environ.get("STANDUPLESS_API_URL", "")
+    if api_url:
+        source.standupless_api_url = api_url
+    return source
+
+
 def build(  # noqa: PLR0913
     environ: Mapping[str, str],
     *,
@@ -90,6 +123,7 @@ def build(  # noqa: PLR0913
     parked_sqs: FifoClient,
     wake_sqs: DelayQueueClient,
     files: GitHubFilesSource | None = None,
+    issues: TrackerIssuesSource | None = None,
 ) -> RouterHandler:
     """Wire the handler from the environment.
 
@@ -100,6 +134,7 @@ def build(  # noqa: PLR0913
         parked_sqs: An SQS client for the parked queue.
         wake_sqs: An SQS client for the wake queue.
         files: Where pull requests' files are read, or None to route them by repository.
+        issues: Where tracker issues are read, or None to park every change needing one.
 
     Returns:
         The handler.
@@ -120,6 +155,8 @@ def build(  # noqa: PLR0913
         wake_queue_arn=environ["WAKE_QUEUE_ARN"],
         clock=now,
         files=files,
+        issues=issues,
+        parked_queue_arn=environ.get("PARKED_QUEUE_ARN", ""),
     )
 
 
@@ -141,11 +178,16 @@ def _handler() -> RouterHandler:
         The handler.
     """
     sqs = boto3.client("sqs")
-    files = github_files(
-        os.environ, secrets=boto3.client("secretsmanager"), redactor=_telemetry().redactor
-    )
+    secrets = boto3.client("secretsmanager")
+    redactor = _telemetry().redactor
     return build(
-        os.environ, s3=boto3.client("s3"), sqs=sqs, parked_sqs=sqs, wake_sqs=sqs, files=files
+        os.environ,
+        s3=boto3.client("s3"),
+        sqs=sqs,
+        parked_sqs=sqs,
+        wake_sqs=sqs,
+        files=github_files(os.environ, secrets=secrets, redactor=redactor),
+        issues=tracker_issues(os.environ, secrets=secrets, redactor=redactor),
     )
 
 

@@ -43,18 +43,23 @@ run "the_router_reads_the_ingress_queue_once_deployed" {
   }
 
   assert {
-    condition     = aws_lambda_function.router.timeout * 6 <= aws_sqs_queue.ingress.visibility_timeout_seconds && aws_lambda_function.router.timeout * 6 <= aws_sqs_queue.wakes.visibility_timeout_seconds
+    condition     = aws_lambda_function.router.timeout * 6 <= aws_sqs_queue.ingress.visibility_timeout_seconds && aws_lambda_function.router.timeout * 6 <= aws_sqs_queue.wakes.visibility_timeout_seconds && aws_lambda_function.router.timeout * 6 <= aws_sqs_queue.parked.visibility_timeout_seconds
     error_message = "Each queue the router reads must hide a message for at least six times the router's timeout."
   }
 
   assert {
-    condition     = !aws_lambda_event_source_mapping.router_ingress.enabled && !aws_lambda_event_source_mapping.router_wakes.enabled
+    condition     = !aws_lambda_event_source_mapping.router_ingress.enabled && !aws_lambda_event_source_mapping.router_wakes.enabled && !aws_lambda_event_source_mapping.router_parked.enabled
     error_message = "The mappings start disabled, so the placeholder never burns a message's receives; the deploy workflow enables them."
   }
 
   assert {
-    condition     = aws_lambda_event_source_mapping.router_ingress.function_response_types == toset(["ReportBatchItemFailures"]) && aws_lambda_event_source_mapping.router_wakes.function_response_types == toset(["ReportBatchItemFailures"])
+    condition     = aws_lambda_event_source_mapping.router_ingress.function_response_types == toset(["ReportBatchItemFailures"]) && aws_lambda_event_source_mapping.router_wakes.function_response_types == toset(["ReportBatchItemFailures"]) && aws_lambda_event_source_mapping.router_parked.function_response_types == toset(["ReportBatchItemFailures"])
     error_message = "The router reports partial batch failures."
+  }
+
+  assert {
+    condition     = aws_lambda_function.router.environment[0].variables["STANDUPLESS_SECRET"] == "omnissiah/trackers/standupless" && aws_lambda_function.router.environment[0].variables["LINEAR_SECRET"] == "omnissiah/trackers/linear"
+    error_message = "The router reads issues with the tracker credentials."
   }
 
   assert {

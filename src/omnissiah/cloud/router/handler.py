@@ -1,14 +1,22 @@
 """The router's SQS batch handler.
 
-The router's Lambda reads two queues:
+The router's Lambda reads three queues:
 
 - The ingress FIFO queue. Each change is routed through its org's routing table, and a
   pull request change by the files it touches when a `FilesSource` is wired: every
-  agent event goes to the agent's own queue and then wakes the agent; a change that
-  needs a tracker read to route goes to the parked queue, though the agents it mentions
-  are still woken. An org with no routing table, or a message that does not decode,
-  fails its record, so after the queue's receive limit the change lands in the ingress
-  dead-letter queue, whose alarm fires.
+  agent event goes to the agent's own queue and then wakes the agent. An issue change,
+  or a comment on a tracker issue, is routed by the issue's scope when an
+  `IssuesSource` can read it from its tracker; when it cannot, the change goes to the
+  parked queue, though the agents it mentions are still woken. An issue the tracker
+  does not have wakes only the agents mentioned. An org with no routing table, or a
+  message that does not decode, fails its record, so after the queue's receive limit
+  the change lands in the ingress dead-letter queue, whose alarm fires.
+- The parked FIFO queue. Each change is routed by its issue's scope, now read from the
+  tracker, to the agents it did not already reach by mention. A change that cannot be
+  routed at all (a message that does not decode, an org with no routing table, a change
+  on no tracker issue, or an issue the tracker does not have) is acknowledged and
+  logged. A change whose tracker cannot be read yet, for want of a credential or because
+  the read failed, fails its record and is retried until the queue's retention drops it.
 - The wake queue, which holds due wakes. One not yet due is sent again; one that is due
   wakes its agent.
 
@@ -30,9 +38,15 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from opentelemetry.trace import SpanKind
 
-from omnissiah.cloud.ingress.changes import ChangeKind, decode_change
+from omnissiah.cloud.ingress.changes import ChangeKind, MessageError, decode_change
+from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.files import ChangedFiles
-from omnissiah.cloud.router.routing import route
+from omnissiah.cloud.router.issues import (
+    IssueLookupError,
+    LookedUpIssues,
+    TrackerUnavailableError,
+)
+from omnissiah.cloud.router.routing import mentioned, needs_tracker, route
 from omnissiah.cloud.router.wakes import decode_due
 from omnissiah.cloud.telemetry import change_fields, record_carrier
 from omnissiah.observability import (
@@ -44,16 +58,17 @@ from omnissiah.observability import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from datetime import datetime
 
     from opentelemetry.trace import Span
 
     from omnissiah.cloud.ingress.changes import IngressChange
     from omnissiah.cloud.router.files import FilesSource
+    from omnissiah.cloud.router.issues import IssuesSource
     from omnissiah.cloud.router.routing import RoutingTable
     from omnissiah.cloud.router.turns import TurnStarter, WakeScheduler
-    from omnissiah.core.models import Event
+    from omnissiah.core.models import Event, Issue
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +137,22 @@ class MissingRoutingTableError(LookupError):
     """A change arrived for an org with no routing table."""
 
 
+_TRACKERS = frozenset({Provider.LINEAR, Provider.STANDUPLESS})
+
+
+@dataclass(frozen=True, slots=True)
+class _Lookups:
+    """One invocation's caches of upstream reads.
+
+    Attributes:
+        files: Pull requests' files, or None to route pull requests by repository alone.
+        issues: Tracker issues, or None when no tracker can be read.
+    """
+
+    files: ChangedFiles | None = None
+    issues: LookedUpIssues | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Record:
     """The parts of an SQS record the router reads.
@@ -153,6 +184,10 @@ class RouterHandler:
         clock: The current time.
         files: Where pull requests' files are read, or None to route pull requests by
             repository alone.
+        issues: Where tracker issues are read, or None to park every change that needs
+            one.
+        parked_queue_arn: The parked queue's ARN, which tells its records apart, or an
+            empty string when the router does not read it.
     """
 
     tables: RoutingTables
@@ -163,6 +198,8 @@ class RouterHandler:
     wake_queue_arn: str
     clock: Callable[[], datetime]
     files: FilesSource | None = None
+    issues: IssuesSource | None = None
+    parked_queue_arn: str = ""
 
     def handle(self, event: Mapping[str, object]) -> BatchResponse:
         """Handle one SQS batch.
@@ -186,17 +223,20 @@ class RouterHandler:
         """
         failures: list[ItemFailure] = []
         async with contextlib.AsyncExitStack() as stack:
-            files = (
-                None
+            lookups = _Lookups(
+                files=None
                 if self.files is None
-                else ChangedFiles(await stack.enter_async_context(self.files.session()))
+                else ChangedFiles(await stack.enter_async_context(self.files.session())),
+                issues=None
+                if self.issues is None
+                else LookedUpIssues(await stack.enter_async_context(self.issues.session())),
             )
             for record in records(event):
                 if failures:
                     failures.append({"itemIdentifier": record.message_id})
                     continue
                 try:
-                    await self.process(record, files)
+                    await self.process(record, lookups.files, lookups.issues)
                 except Exception as error:  # noqa: BLE001
                     logger.warning(
                         "record %s failed: %s: %s", record.message_id, type(error).__name__, error
@@ -204,13 +244,20 @@ class RouterHandler:
                     failures.append({"itemIdentifier": record.message_id})
         return {"batchItemFailures": failures}
 
-    async def process(self, record: Record, files: ChangedFiles | None = None) -> None:
+    async def process(
+        self,
+        record: Record,
+        files: ChangedFiles | None = None,
+        issues: LookedUpIssues | None = None,
+    ) -> None:
         """Process one record inside a CONSUMER span that continues the sender's trace.
 
         Args:
             record: The record.
             files: This invocation's cache of pull requests' files, or None to route pull
                 requests by repository alone.
+            issues: This invocation's cache of tracker issues, or None when no tracker
+                can be read.
         """
         with traced(
             SpanName.DEQUEUE,
@@ -219,15 +266,20 @@ class RouterHandler:
         ) as span:
             if record.source_arn == self.wake_queue_arn:
                 await self._due(record, span)
+            elif self.parked_queue_arn and record.source_arn == self.parked_queue_arn:
+                await self._unpark(record, issues)
             else:
-                await self._change(record, files)
+                await self._change(record, files, issues)
 
-    async def _change(self, record: Record, files: ChangedFiles | None) -> None:
+    async def _change(
+        self, record: Record, files: ChangedFiles | None, issues: LookedUpIssues | None
+    ) -> None:
         """Route one ingress change and wake the agents it reaches.
 
         Args:
             record: The record, whose body is an encoded `IngressChange`.
             files: This invocation's cache of pull requests' files, if any.
+            issues: This invocation's cache of tracker issues, if any.
 
         Raises:
             MissingRoutingTableError: If the change's org has no routing table.
@@ -239,22 +291,74 @@ class RouterHandler:
             if table is None:
                 msg = f"org {org_id} has no routing table"
                 raise MissingRoutingTableError(msg)
-            routed = route(change, table, files=await _files_of(change, table, files))
-            if routed.parked:
+            issue, read = await _live_issue(change, table, issues)
+            routed = route(change, table, files=await _files_of(change, table, files), issue=issue)
+            if routed.parked and read:
+                logger.info("change %s is on no issue its tracker has", record.message_id)
+            elif routed.parked:
                 self.parked.send(change)
                 logger.info("change %s parked for a tracker read", record.message_id)
-            for agent_event in routed.events:
-                self.agents.send(org_id, agent_event)
-            for agent_event in routed.events:
-                with log_context(sme_id=agent_event.agent_id, event_id=agent_event.event_id):
-                    result = await self.starter.wake(org_id, agent_event.agent_id)
-                    logger.info(
-                        "event %s for %s/%s: %s",
-                        agent_event.event_id,
-                        org_id,
-                        agent_event.agent_id,
-                        result.outcome.value,
-                    )
+            await self._deliver(org_id, routed.events)
+
+    async def _unpark(self, record: Record, issues: LookedUpIssues | None) -> None:
+        """Route one parked change by its issue's scope, now read from the tracker.
+
+        Args:
+            record: The record, whose body is an encoded `IngressChange`.
+            issues: This invocation's cache of tracker issues, if any.
+
+        Raises:
+            TrackerUnavailableError: If the change's tracker cannot be read yet.
+        """
+        try:
+            change = decode_change(record.body)
+        except MessageError as error:
+            logger.warning("parked record %s dropped: %s", record.message_id, error)
+            return
+        with traced(SpanName.ROUTE, **change_fields(change)):
+            org_id = change.origin.org_id
+            table = self.tables.table(org_id)
+            key = change.issue or change.upstream_issue_id
+            if table is None or key is None or not _parkable(change):
+                logger.warning(
+                    "parked change %s dropped: it has no routing table or tracker issue",
+                    record.message_id,
+                )
+                return
+            if issues is None:
+                msg = "the router reads no tracker"
+                raise TrackerUnavailableError(msg)
+            issue = await issues.of(change.origin.provider, key, table.standupless_workspace_id)
+            if issue is None:
+                logger.warning("parked change %s dropped: no issue %s", record.message_id, key)
+                return
+            already = mentioned(change, table)
+            routed = route(change, table, issue=issue)
+            events = [e for e in routed.events if e.agent_id not in already]
+            if not events:
+                logger.info("parked change %s reaches no agent's scope", record.message_id)
+            await self._deliver(org_id, events)
+
+    async def _deliver(self, org_id: str, events: Iterable[Event]) -> None:
+        """Send events to their agents' queues, then wake each agent.
+
+        Args:
+            org_id: The org.
+            events: The events.
+        """
+        events = tuple(events)
+        for agent_event in events:
+            self.agents.send(org_id, agent_event)
+        for agent_event in events:
+            with log_context(sme_id=agent_event.agent_id, event_id=agent_event.event_id):
+                result = await self.starter.wake(org_id, agent_event.agent_id)
+                logger.info(
+                    "event %s for %s/%s: %s",
+                    agent_event.event_id,
+                    org_id,
+                    agent_event.agent_id,
+                    result.outcome.value,
+                )
 
     async def _due(self, record: Record, span: Span) -> None:
         """Deliver one due wake, or send it again if it is not yet due.
@@ -271,6 +375,44 @@ class RouterHandler:
                 return
             result = await self.starter.due(due.org_id, due.agent_id)
             logger.info("due wake for %s/%s: %s", due.org_id, due.agent_id, result.outcome.value)
+
+
+def _parkable(change: IngressChange) -> bool:
+    """Report whether a change is one the parked queue can route.
+
+    Args:
+        change: The change.
+
+    Returns:
+        True for a change from a tracker that needs its issue read.
+    """
+    return change.origin.provider in _TRACKERS and needs_tracker(change)
+
+
+async def _live_issue(
+    change: IngressChange, table: RoutingTable, issues: LookedUpIssues | None
+) -> tuple[Issue | None, bool]:
+    """Read the issue a live change is on, when routing it needs one and it can be read.
+
+    Args:
+        change: The change.
+        table: The org's routing table.
+        issues: This invocation's cache of tracker issues, if any.
+
+    Returns:
+        The issue, or None, and whether the tracker was read: an issue that is None
+        after a read is one the tracker does not have. A change whose tracker cannot be
+        read, or whose read fails, reports no read, so it is parked.
+    """
+    key = change.issue or change.upstream_issue_id
+    if issues is None or key is None or not _parkable(change):
+        return None, False
+    try:
+        issue = await issues.of(change.origin.provider, key, table.standupless_workspace_id)
+    except (TrackerUnavailableError, IssueLookupError) as error:
+        logger.info("cannot read issue %s yet: %s", key, error)
+        return None, False
+    return issue, True
 
 
 async def _files_of(
