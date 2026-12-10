@@ -199,6 +199,24 @@ variable "model_invocation_enabled" {
   default     = false
 }
 
+variable "stripe_api_key" {
+  description = "Restricted Stripe key the stripe provider manages Hosted Omnissiah's billing objects with: test mode on staging, live mode on production, for account acct_1UkxkMIJAqfPXhJd. Set by hand as a sensitive workspace variable, never committed. Null leaves Stripe billing and its tenant foundation unmanaged."
+  type        = string
+  default     = null
+  sensitive   = true
+
+  validation {
+    condition     = var.stripe_api_key == null || can(regex("^rk_(test|live)_[0-9A-Za-z]+$", coalesce(var.stripe_api_key, "rk_test_x")))
+    error_message = "stripe_api_key must be a restricted Stripe key, rk_test_ or rk_live_, never a standard secret key."
+  }
+}
+
+variable "stripe_live_enabled" {
+  description = "Whether production creates live-mode Stripe objects. It stays false until OWN-6 activates the Stripe account and the staging billing flow has passed; staging manages its test-mode objects whenever stripe_api_key is set."
+  type        = bool
+  default     = false
+}
+
 variable "bedrock_monthly_budget_usd" {
   description = "Monthly Amazon Bedrock spend, in USD, that the account's Bedrock cost budget alerts against."
   type        = number
@@ -218,5 +236,16 @@ variable "budget_alert_email" {
   validation {
     condition     = var.budget_alert_email == null || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.budget_alert_email))
     error_message = "budget_alert_email must be null or an email address."
+  }
+}
+
+variable "stripe_sme_monthly_unit_amount" {
+  description = "Monthly price of one SME in US cents, from the pricing decision on OWN-12 (formerly OMNI-120). Null creates no price until that decision is recorded."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.stripe_sme_monthly_unit_amount == null || (floor(coalesce(var.stripe_sme_monthly_unit_amount, 1)) == coalesce(var.stripe_sme_monthly_unit_amount, 1) && coalesce(var.stripe_sme_monthly_unit_amount, 1) > 0)
+    error_message = "stripe_sme_monthly_unit_amount must be a positive whole number of cents, or null."
   }
 }

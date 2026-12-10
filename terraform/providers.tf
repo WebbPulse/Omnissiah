@@ -9,3 +9,7 @@ provider "aws" {
     }
   }
 }
+
+provider "stripe" {
+  api_key = var.stripe_api_key
+}
