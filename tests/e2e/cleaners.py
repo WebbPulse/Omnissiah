@@ -115,7 +115,7 @@ def _json(response: httpx.Response) -> object:
 
 
 class StanduplessCleaner:
-    """Archives tagged issues and projects, and deletes tagged labels, documents and initiatives."""
+    """Archives tagged issues, and deletes tagged projects, labels, documents and initiatives."""
 
     def __init__(self, http: httpx.AsyncClient, workspace_id: str, team_id: str) -> None:
         """Create a cleaner.
@@ -160,6 +160,9 @@ class StanduplessCleaner:
     async def leftovers(self) -> list[Leftover]:
         """List the tagged issues, projects, labels, documents and initiatives.
 
+        Projects are listed archived ones included, so the projects earlier runs
+        archived are found and deleted too.
+
         Returns:
             The tagged objects.
         """
@@ -167,7 +170,9 @@ class StanduplessCleaner:
         issues = await self._pages(
             "/issues", "issues", {"team_id": self._team_id, "content": TAG_PREFIX, "limit": limit}
         )
-        projects = await self._pages("/projects", "projects", {"limit": limit})
+        projects = await self._pages(
+            "/projects", "projects", {"limit": limit, "include_archived": "true"}
+        )
         documents = await self._pages("/documents", "documents", {})
         initiatives = await self._pages(
             "/initiatives", "initiatives", {"team_id": self._team_id, "limit": limit}
@@ -224,10 +229,13 @@ class StanduplessCleaner:
         return [leftover for leftover in found if leftover is not None]
 
     async def remove(self, leftover: Leftover) -> None:
-        """Archive a tagged issue or project, or delete a tagged label, document or initiative.
+        """Archive a tagged issue, or delete a tagged project, label, document or initiative.
 
-        Archiving hides an object from every listing, and needs only write access to
-        the team, where deleting an issue or project needs a team administrator.
+        An issue is archived because deleting one needs its creator or a team
+        administrator. A project is deleted rather than archived, because the
+        server reads a bounded number of project rows, archived ones included, so
+        archived projects would crowd new ones out of every listing; deleting one
+        needs an administrator of its team and leaves its issues in place.
 
         Args:
             leftover: The object.
@@ -240,9 +248,10 @@ class StanduplessCleaner:
             response = await self._http.delete(f"{self._base}/documents/{ident}")
         elif leftover.kind is LeftoverKind.INITIATIVE:
             response = await self._http.delete(f"{self._base}/initiatives/{ident}")
+        elif leftover.kind is LeftoverKind.PROJECT:
+            response = await self._http.delete(f"{self._base}/projects/{ident}")
         else:
-            collection = "issues" if leftover.kind is LeftoverKind.ISSUE else "projects"
-            response = await self._http.post(f"{self._base}/{collection}/{ident}/archive")
+            response = await self._http.post(f"{self._base}/issues/{ident}/archive")
         if response.status_code != 404:
             response.raise_for_status()
 

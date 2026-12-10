@@ -28,6 +28,7 @@ TAG_PREFIX: Final = "omx-e2e"
 STAMP_FORMAT: Final = "%Y%m%dT%H%M%SZ"
 NONCE_BYTES: Final = 4
 SWEEP_AGE: Final = timedelta(hours=24)
+SWEEP_PASSES: Final = 50
 NONCE_DIGITS: Final = NONCE_BYTES * 2
 TAG_PATTERN: Final = re.compile(
     rf"{TAG_PREFIX}-(?P<stamp>\d{{8}}T\d{{6}}Z)"
@@ -312,6 +313,33 @@ async def sweep(cleaners: Sequence[Cleaner], select: RunFilter) -> SweepReport:
             else:
                 report.removed.append(leftover)
     return report
+
+
+async def sweep_until_settled(
+    cleaners: Sequence[Cleaner], select: RunFilter, passes: int = SWEEP_PASSES
+) -> SweepReport:
+    """Sweep again and again until a pass removes nothing, fails, or the passes run out.
+
+    A service may list only a bounded window of its objects, as Standupless does
+    with projects, so one pass can leave objects the window did not reach. Each
+    pass that removes something frees room for the next to list more.
+
+    Args:
+        cleaners: One cleaner per live service.
+        select: Which runs' objects to remove.
+        passes: The most passes to make.
+
+    Returns:
+        Every pass's removals, with what the last pass kept and failed on.
+    """
+    removed: list[Leftover] = []
+    report = SweepReport()
+    for _ in range(passes):
+        report = await sweep(cleaners, select)
+        removed.extend(report.removed)
+        if not report.removed or not report.ok:
+            break
+    return SweepReport(removed=removed, kept=report.kept, failed=report.failed)
 
 
 class Teardown:

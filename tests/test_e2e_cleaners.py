@@ -15,7 +15,14 @@ from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.linear.parse import as_object
 from omnissiah.core.models import Secret
 from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, StanduplessCleaner
-from tests.e2e.isolation import LeftoverKind, RunNamespace, older_than, only, sweep
+from tests.e2e.isolation import (
+    LeftoverKind,
+    RunNamespace,
+    older_than,
+    only,
+    sweep,
+    sweep_until_settled,
+)
 from tests.e2e.live import (
     github_app_tenant,
     github_tenant,
@@ -54,10 +61,15 @@ def _body(request: httpx.Request) -> Json:
 class StanduplessServer:
     """An in-memory Standupless workspace API, paging issues two at a time.
 
+    Like the real server, the projects listing reads only the first `project_rows`
+    project rows, archived ones included, before it drops the archived ones.
+
     Attributes:
         issues: Issue id to title, in the e2e team.
         foreign: Issue id to title, in another team.
-        projects: Project id to name.
+        projects: Project id to name, archived ones included, in row order.
+        archived: The ids of the archived projects.
+        project_rows: How many project rows the listing reads.
         labels: Label id to name, in the e2e team.
         documents: Document id to title, in the workspace.
         initiatives: Initiative id to name, led by the e2e team.
@@ -67,6 +79,8 @@ class StanduplessServer:
     issues: dict[str, str] = field(default_factory=dict[str, str])
     foreign: dict[str, str] = field(default_factory=dict[str, str])
     projects: dict[str, str] = field(default_factory=dict[str, str])
+    archived: set[str] = field(default_factory=set[str])
+    project_rows: int = 1000
     labels: dict[str, str] = field(default_factory=dict[str, str])
     documents: dict[str, str] = field(default_factory=dict[str, str])
     initiatives: dict[str, str] = field(default_factory=dict[str, str])
@@ -90,8 +104,9 @@ class StanduplessServer:
             return self._archive(path)
         if path == "/issues":
             return self._issues(request.url.params)
+        if path == "/projects":
+            return self._projects(request.url.params)
         listings = {
-            "/projects": ("projects", "project_id", "name", self.projects),
             "/documents": ("documents", "document_id", "title", self.documents),
             "/initiatives": ("initiatives", "initiative_id", "name", self.initiatives),
         }
@@ -124,32 +139,53 @@ class StanduplessServer:
         cursor = str(end) if end < len(matching) else None
         return httpx.Response(200, json={"issues": matching[start:end], "next_cursor": cursor})
 
-    def _archive(self, path: str) -> httpx.Response:
-        """Archive an issue or project, hiding it from listings.
+    def _projects(self, params: httpx.QueryParams) -> httpx.Response:
+        """List the projects among the first rows, archived ones only when asked.
 
         Args:
-            path: The object's archive path.
+            params: The query.
+
+        Returns:
+            Every listed project, in one page.
+        """
+        include_archived = params.get("include_archived") == "true"
+        rows = list(self.projects.items())[: self.project_rows]
+        items = [
+            {"project_id": key, "name": name}
+            for key, name in rows
+            if include_archived or key not in self.archived
+        ]
+        return httpx.Response(200, json={"projects": items, "next_cursor": None})
+
+    def _archive(self, path: str) -> httpx.Response:
+        """Archive an issue, hiding it from listings.
+
+        Args:
+            path: The issue's archive path.
 
         Returns:
             200, or 404 if it does not exist.
         """
         kind, _, ident = path.removesuffix("/archive").rpartition("/")
-        store = {"/issues": self.issues, "/projects": self.projects}[kind]
-        if store.pop(ident, None) is None:
+        assert kind == "/issues"
+        if self.issues.pop(ident, None) is None:
             return httpx.Response(404, json={"detail": "not found"})
         return httpx.Response(200, json={})
 
     def _delete(self, path: str) -> httpx.Response:
-        """Delete a label, document or initiative; an issue or project needs an administrator.
+        """Delete a project, label, document or initiative; an issue needs an administrator.
 
         Args:
             path: The object's path.
 
         Returns:
-            204, 403 for an issue or project, or 404 if the object is already gone.
+            204, 403 for an issue, or 404 if the object is already gone.
         """
         kind, _, ident = path.rpartition("/")
+        if kind == "/projects":
+            self.archived.discard(ident)
         stores = {
+            "/projects": self.projects,
             f"/teams/{TEAM}/labels": self.labels,
             "/documents": self.documents,
             "/initiatives": self.initiatives,
@@ -225,10 +261,114 @@ async def test_sweeping_standupless_by_age_spares_fresh_runs_and_untagged_object
     assert server.labels == {}
     assert server.documents == {"d2": "Design notes"}
     assert server.initiatives == {"n2": FRESH.name("initiative")}
-    project_archive = server.seen.index("POST /projects/p1/archive")
-    assert server.seen.index("POST /issues/i1/archive") < project_archive
-    assert server.seen.index("DELETE /documents/d1") < project_archive
-    assert server.seen.index("DELETE /initiatives/n1") < project_archive
+    project_delete = server.seen.index("DELETE /projects/p1")
+    assert server.seen.index("POST /issues/i1/archive") < project_delete
+    assert server.seen.index("DELETE /documents/d1") < project_delete
+    assert server.seen.index("DELETE /initiatives/n1") < project_delete
+    assert not any(line.startswith("POST /projects") for line in server.seen)
+
+
+async def test_standupless_cleaner_deletes_archived_projects_of_old_runs() -> None:
+    """Projects an earlier cleaner archived are listed and deleted; untagged ones stay."""
+    server = StanduplessServer(
+        projects={
+            "p1": OLD.name("archived project"),
+            "p2": OLD.name("live project"),
+            "p3": "Archived roadmap",
+            "p4": FRESH.name("archived project"),
+        },
+        archived={"p1", "p3", "p4"},
+    )
+    async with _standupless(server) as http:
+        report = await sweep([StanduplessCleaner(http, WORKSPACE, TEAM)], older_than(NOW))
+
+    assert report.ok, report.summary()
+    assert server.projects == {"p3": "Archived roadmap", "p4": FRESH.name("archived project")}
+    assert server.archived == {"p3", "p4"}
+    assert [item.ident for item in report.kept] == ["p4"]
+
+
+async def test_sweeping_until_settled_reaches_projects_past_the_listing_window() -> None:
+    """Each pass deletes the old projects in the window, letting the next pass see more."""
+    old_projects = {f"p{index}": OLD.name(f"project {index}") for index in range(7)}
+    server = StanduplessServer(
+        projects={"real": "Roadmap", **old_projects, "fresh": FRESH.name("project")},
+        archived=set(old_projects),
+        project_rows=3,
+    )
+    async with _standupless(server) as http:
+        cleaner = StanduplessCleaner(http, WORKSPACE, TEAM)
+        report = await sweep_until_settled([cleaner], older_than(NOW))
+
+    assert report.ok, report.summary()
+    assert server.projects == {"real": "Roadmap", "fresh": FRESH.name("project")}
+    assert sorted(item.ident for item in report.removed) == sorted(old_projects)
+    assert [item.ident for item in report.kept] == ["fresh"]
+
+
+async def test_sweeping_until_settled_stops_at_the_first_failing_pass() -> None:
+    """A pass that fails ends the sweep and its failures are reported once."""
+    server = StanduplessServer(issues={"i1": OLD.title("a")})
+
+    def refuse_archive(request: httpx.Request) -> httpx.Response:
+        """Serve the workspace, but refuse every archive.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        if request.method == "POST":
+            server.seen.append(f"POST {request.url.path.removeprefix(BASE)}")
+            return httpx.Response(403, json={"detail": "forbidden"})
+        return server.handle(request)
+
+    async with httpx.AsyncClient(
+        base_url="https://sl.test",
+        headers={"Authorization": "Bearer sl-key"},
+        transport=httpx.MockTransport(refuse_archive),
+    ) as http:
+        cleaner = StanduplessCleaner(http, WORKSPACE, TEAM)
+        report = await sweep_until_settled([cleaner], older_than(NOW), passes=5)
+
+    assert len(report.failed) == 1
+    assert report.removed == []
+    assert server.seen.count("POST /issues/i1/archive") == 1
+
+
+async def test_a_project_without_administrator_rights_is_a_reported_failure() -> None:
+    """A refused project delete lands in the report rather than falling back to archiving."""
+
+    def refuse_delete(request: httpx.Request) -> httpx.Response:
+        """Serve one tagged project and refuse to delete it.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        if request.method == "DELETE":
+            return httpx.Response(403, json={"detail": "team administrators only"})
+        return httpx.Response(
+            200,
+            json={
+                "issues": [],
+                "projects": [{"project_id": "p1", "name": OLD.name("project")}],
+                "labels": [],
+                "documents": [],
+                "initiatives": [],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://sl.test", transport=httpx.MockTransport(refuse_delete)
+    ) as http:
+        report = await sweep([StanduplessCleaner(http, WORKSPACE, TEAM)], only(OLD))
+
+    assert [what for what, _ in report.failed] == [f"standupless project {OLD.name('project')}"]
+    assert "403" in report.failed[0][1]
 
 
 async def test_standupless_removal_of_an_already_gone_object_succeeds() -> None:
