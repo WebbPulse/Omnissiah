@@ -269,6 +269,7 @@ export interface components {
          *     Attributes:
          *         scope_id: The manifest scope.
          *         tracker: The tracker scope it stands for, as `kind id`.
+         *         enabled: Whether the scope is opted in. An opted-out scope gets no SME.
          *         manifest_autonomy: The autonomy the manifest gives it.
          *         autonomy: The autonomy its SME's next turn runs at.
          *         source: `override` when an operator override sets that autonomy, else `manifest`.
@@ -280,6 +281,8 @@ export interface components {
             /** Agent Id */
             agent_id: string | null;
             autonomy: components["schemas"]["Autonomy"];
+            /** Enabled */
+            enabled: boolean;
             manifest_autonomy: components["schemas"]["Autonomy"];
             /** Paused */
             paused: boolean;

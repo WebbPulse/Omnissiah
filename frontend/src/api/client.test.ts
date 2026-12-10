@@ -45,6 +45,7 @@ describe('createApiClient', () => {
       {
         scope_id: 'platform',
         tracker: 'project PLAT',
+        enabled: true,
         manifest_autonomy: 'propose',
         autonomy: 'propose',
         source: 'manifest',
@@ -55,6 +56,7 @@ describe('createApiClient', () => {
       {
         scope_id: 'billing',
         tracker: 'initiative BILL',
+        enabled: true,
         manifest_autonomy: 'observe',
         autonomy: 'shadow',
         source: 'override',
@@ -86,6 +88,7 @@ describe('createApiClient', () => {
         {
           scope_id: 'x',
           tracker: 'project X',
+          enabled: true,
           manifest_autonomy: 'observe',
           autonomy: 'yolo',
           source: 'manifest',

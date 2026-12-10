@@ -196,7 +196,7 @@
       },
       "ScopeView": {
         "additionalProperties": false,
-        "description": "One manifest scope as the operator controls it.\n\nAttributes:\n    scope_id: The manifest scope.\n    tracker: The tracker scope it stands for, as `kind id`.\n    manifest_autonomy: The autonomy the manifest gives it.\n    autonomy: The autonomy its SME's next turn runs at.\n    source: `override` when an operator override sets that autonomy, else `manifest`.\n    agent_id: The SME it attaches to, or None before `omnissiah up` creates it.\n    sme_status: That SME's status, or None when there is no SME yet.\n    paused: Whether that SME is paused.",
+        "description": "One manifest scope as the operator controls it.\n\nAttributes:\n    scope_id: The manifest scope.\n    tracker: The tracker scope it stands for, as `kind id`.\n    enabled: Whether the scope is opted in. An opted-out scope gets no SME.\n    manifest_autonomy: The autonomy the manifest gives it.\n    autonomy: The autonomy its SME's next turn runs at.\n    source: `override` when an operator override sets that autonomy, else `manifest`.\n    agent_id: The SME it attaches to, or None before `omnissiah up` creates it.\n    sme_status: That SME's status, or None when there is no SME yet.\n    paused: Whether that SME is paused.",
         "properties": {
           "agent_id": {
             "anyOf": [
@@ -211,6 +211,10 @@
           },
           "autonomy": {
             "$ref": "#/components/schemas/Autonomy"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
           },
           "manifest_autonomy": {
             "$ref": "#/components/schemas/Autonomy"
@@ -244,6 +248,7 @@
         "required": [
           "scope_id",
           "tracker",
+          "enabled",
           "manifest_autonomy",
           "autonomy",
           "source",

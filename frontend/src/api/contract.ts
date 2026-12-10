@@ -104,12 +104,15 @@ function parseScope(entry: unknown, index: number): ScopeSummary {
   if (!isRecord(entry)) {
     throw new ApiContractError(`${where}: expected an object`);
   }
-  const { scope_id, tracker, agent_id, paused } = entry;
+  const { scope_id, tracker, enabled, agent_id, paused } = entry;
   if (typeof scope_id !== 'string' || scope_id === '') {
     throw new ApiContractError(`${where}.scope_id: expected a non-empty string`);
   }
   if (typeof tracker !== 'string') {
     throw new ApiContractError(`${where}.tracker: expected a string`);
+  }
+  if (typeof enabled !== 'boolean') {
+    throw new ApiContractError(`${where}.enabled: expected a boolean`);
   }
   const autonomy = oneOf(AUTONOMY_LEVELS, entry['autonomy']);
   const manifestAutonomy = oneOf(AUTONOMY_LEVELS, entry['manifest_autonomy']);
@@ -133,6 +136,7 @@ function parseScope(entry: unknown, index: number): ScopeSummary {
   return {
     scope_id,
     tracker,
+    enabled,
     manifest_autonomy: manifestAutonomy,
     autonomy,
     source,

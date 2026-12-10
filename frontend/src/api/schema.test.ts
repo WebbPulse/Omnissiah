@@ -1,4 +1,3 @@
-// @vitest-environment node
 import openapiTS, { astToString, COMMENT_HEADER } from 'openapi-typescript';
 import { describe, expect, it } from 'vitest';
 

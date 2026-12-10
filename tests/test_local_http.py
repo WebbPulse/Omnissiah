@@ -243,6 +243,7 @@ def test_scopes_list_every_manifest_scope(tmp_path: Path) -> None:
     assert scopes[0] == {
         "scope_id": "omnissiah",
         "tracker": "project OMNI",
+        "enabled": True,
         "manifest_autonomy": "propose",
         "autonomy": "propose",
         "source": "manifest",
