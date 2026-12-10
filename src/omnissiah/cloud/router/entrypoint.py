@@ -16,6 +16,8 @@ The function reads its wiring from the environment:
   each tracker's credential, through which issue changes and tracker comments are routed
   by scope. Without either, those changes are parked.
 - `STANDUPLESS_API_URL`, optional: the Standupless API's base URL.
+- `OMNISSIAH_MODEL_INVOCATION_ENABLED`, optional: `true` lets the router start turns.
+  Unset or anything else, no turn starts and events wait on the agents' queues.
 - `LOG_LEVEL` and `OMNISSIAH_TRACES_EXPORTER`, optional: see
   `omnissiah.cloud.telemetry.start_telemetry`.
 
@@ -36,6 +38,7 @@ from typing import TYPE_CHECKING, Final
 import boto3
 
 from omnissiah.cloud.ingress.aws import ChangeQueue
+from omnissiah.cloud.model_invocation import gate_turns
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables
 from omnissiah.cloud.router.files import GitHubFilesSource, ParameterStorePrivateKey
 from omnissiah.cloud.router.handler import RouterHandler
@@ -151,7 +154,7 @@ def build(  # noqa: PLR0913
             dead_letter_arn=environ["AGENT_DEAD_LETTER_ARN"],
         ),
         parked=ChangeQueue(client=parked_sqs, queue_url=environ["PARKED_QUEUE_URL"]),
-        starter=UndeployedRuntime(),
+        starter=gate_turns(UndeployedRuntime(), environ),
         scheduler=SqsWakeScheduler(client=wake_sqs, queue_url=environ["WAKE_QUEUE_URL"], clock=now),
         wake_queue_arn=environ["WAKE_QUEUE_ARN"],
         clock=now,

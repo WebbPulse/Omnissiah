@@ -10,7 +10,8 @@ recorded and none is performed.
   surface, and scores them. Golden tickets without a cassette are listed as unrecorded.
 * `--live` is opt-in. It runs each ticket on each model with the credential in
   `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, and spends real money. `--record`
-  also saves each turn as a cassette for replay.
+  also saves each turn as a cassette for replay. It runs only by hand, locally, on a
+  Claude Code subscription; no workflow runs it.
 
 The report prints one line per case and a pass rate per model. The exit status is 1 when
 a case failed.

@@ -96,6 +96,13 @@ def test_settings_map_each_registry_model_to_its_inference_profile() -> None:
         "omnissiah",
     )
     assert read.models == {Model.OPUS: OPUS, Model.FABLE: FABLE}
+    assert read.model_invocation is False
+
+
+def test_settings_turn_model_invocation_on_only_when_asked() -> None:
+    """The task calls a model only when its environment turns invocation on."""
+    read = TurnTaskSettings.from_environ({**ENVIRON, "OMNISSIAH_MODEL_INVOCATION_ENABLED": "true"})
+    assert read.model_invocation is True
 
 
 def test_settings_need_every_variable() -> None:

@@ -11,18 +11,21 @@ host load can make one example slow, and a property test must not fail on time. 
 CI (the `CI` environment variable is set, as GitHub Actions does) the `ci` profile also
 derandomizes, so a run is reproducible and a pull request cannot go red on an example that an
 unrelated change happened to draw. Set `HYPOTHESIS_PROFILE` to pick a profile explicitly.
+
+Every test runs under `tests.model_guard.block_real_models`, so a test that reaches a real
+model client fails instead of spending model tokens.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
+import pytest
 from hypothesis import settings
 
-if TYPE_CHECKING:
-    import pytest
+from tests.model_guard import block_real_models
 
 SUITES: Final = {
     "unit": "one module at a time, no I/O beyond temporary files",
@@ -58,3 +61,13 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             continue
         suite = "e2e" if item.path.is_relative_to(E2E_DIR) else "unit"
         item.add_marker(suite)
+
+
+@pytest.fixture(autouse=True)
+def no_model_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test that reaches a real model client.
+
+    Args:
+        monkeypatch: The test's monkeypatch.
+    """
+    block_real_models(monkeypatch)
