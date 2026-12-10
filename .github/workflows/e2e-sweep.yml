@@ -20,7 +20,7 @@ jobs:
     name: e2e sweep
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     environment: e2e
     permissions:
       contents: read

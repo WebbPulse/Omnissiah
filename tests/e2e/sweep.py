@@ -2,7 +2,9 @@
 
 Run as `python -m tests.e2e.sweep`. It removes every tagged object whose run started
 more than 24 hours ago, which no live run can still be using, and leaves younger runs
-alone so it can overlap a run in flight. It exits non-zero if anything failed.
+alone so it can overlap a run in flight. It sweeps again while a pass still removes
+something, because a service may list only a bounded window of its objects. It exits
+non-zero if anything failed.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from tests.e2e.isolation import SWEEP_AGE, older_than, sweep
+from tests.e2e.isolation import SWEEP_AGE, older_than, sweep_until_settled
 from tests.e2e.live import open_cleaners
 
 if TYPE_CHECKING:
@@ -25,7 +27,7 @@ if TYPE_CHECKING:
 
 
 async def run_sweep(environ: Mapping[str, str], age: timedelta, now: datetime) -> SweepReport:
-    """Sweep every configured tenant.
+    """Sweep every configured tenant until a pass removes nothing.
 
     Args:
         environ: The environment naming the tenants and their credentials.
@@ -37,7 +39,7 @@ async def run_sweep(environ: Mapping[str, str], age: timedelta, now: datetime) -
     """
     async with AsyncExitStack() as stack:
         cleaners = await open_cleaners(stack, environ)
-        return await sweep(cleaners, older_than(now, age))
+        return await sweep_until_settled(cleaners, older_than(now, age))
 
 
 def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> int:
