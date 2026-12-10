@@ -19,7 +19,6 @@ from omnissiah.adapters.linear import (
     LinearTracker,
 )
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
-from omnissiah.core.events import mark_own
 from omnissiah.core.models import (
     ActivityKind,
     Actor,
@@ -590,11 +589,10 @@ async def test_comment_posts_a_reply_to_the_issue(
     """A reply is posted against the issue's UUID and returned."""
     linear.add_issue("ENG-1")
     posted = await tracker.comment(IssueKey("ENG-1"), "On it", parent_id="c1")
-    assert posted.body == mark_own("On it")
+    assert posted.body == "On it"
     assert posted.parent_id == "c1"
     assert posted.author.kind is ActorKind.APP
     assert field_object(linear.variables[-1], "input")["issueId"] == "uuid-ENG-1"
-    assert field_object(linear.variables[-1], "input")["body"] == mark_own("On it")
 
 
 async def test_set_status_moves_to_the_first_state_of_the_category(

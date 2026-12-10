@@ -34,7 +34,6 @@ from omnissiah.adapters.standupless._wire import (
     strings,
     timestamp,
 )
-from omnissiah.core.events import mark_own
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -273,9 +272,6 @@ class StanduplessTracker:
     async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
         """Post a comment on an issue as the API key's actor.
 
-        The body carries Omnissiah's invisible own-comment marker, so the poller can tell
-        its comments from those of the person a personal key acts as.
-
         Args:
             key: The key of the issue to comment on.
             body: The text of the comment, as Markdown.
@@ -289,7 +285,7 @@ class StanduplessTracker:
             StanduplessAPIError: If the API refuses the request.
         """
         issue_id = string(await self._read_issue(key), "id")
-        payload: JsonObject = {"body": mark_own(body)}
+        payload: JsonObject = {"body": body}
         if parent_id is not None:
             payload["parent_comment_id"] = parent_id
         path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/comments"

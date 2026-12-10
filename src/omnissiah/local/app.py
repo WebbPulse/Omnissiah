@@ -86,7 +86,6 @@ from omnissiah.core.charter import SecretStore
 from omnissiah.core.events import event_key, human_identity_warning
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
 from omnissiah.core.models import (
-    ActorKind,
     Event,
     RuntimeConfig,
     Scope,
@@ -1175,11 +1174,9 @@ def traffic_policies(
     """Resolve each SME's traffic policy from the manifest scopes it serves.
 
     An SME serving several scopes gets the strictest of their policies, and one serving
-    none gets the default. Omnissiah's own tracker actor is one of its own actors when it
-    is an app, so its comments and edits never wake an SME. When it resolves to a human
-    member, that person's changes must still wake the SME, so the actor is left out and
-    the tracker poller drops Omnissiah's own comments by their marker instead. The GitHub
-    poller already drops changes the App made, by its slug.
+    none gets the default. Omnissiah's own tracker actor is always one of its own
+    actors, so its comments and edits never wake an SME. The GitHub poller already drops
+    changes the App made, by its slug.
 
     Args:
         tracker: The tracker, asked once for the actor Omnissiah acts as.
@@ -1199,12 +1196,10 @@ def traffic_policies(
             agent_id: The SME.
 
         Returns:
-            Its policy, with Omnissiah's own tracker actor among its own actors when
-            that actor is an app.
+            Its policy, with Omnissiah's own tracker actor among its own actors.
         """
         if not own:
-            me = await tracker.whoami()
-            own.append(frozenset({me.actor_id}) if me.kind is ActorKind.APP else frozenset())
+            own.append(frozenset({(await tracker.whoami()).actor_id}))
         smes = {sme.agent_id: sme for sme in await registry.list_smes()}
         sme = smes.get(agent_id)
         scope_ids = sme.scope_ids if sme is not None else ()

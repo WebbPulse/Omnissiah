@@ -38,7 +38,6 @@ from omnissiah.core import (
     StatusCategory,
     Tracker,
 )
-from omnissiah.core.events import mark_own
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
 if TYPE_CHECKING:
@@ -481,10 +480,7 @@ async def test_comment_posts_a_reply(api: respx.MockRouter, tracker: Standupless
 
     assert posted.comment_id == "c9"
     assert posted.parent_id == "c1"
-    assert json.loads(route.calls.last.request.read()) == {
-        "body": mark_own("hello"),
-        "parent_comment_id": "c1",
-    }
+    assert route.calls.last.request.read() == b'{"body":"hello","parent_comment_id":"c1"}'
 
 
 async def test_set_status_picks_the_first_visible_status_in_the_category(
@@ -660,7 +656,7 @@ async def test_agent_sessions_are_synthetic_and_post_only_final_activities(
     assert session == again
     assert session.issue == "OMNI-1"
     assert route.call_count == 1
-    assert json.loads(route.calls.last.request.read()) == {"body": mark_own("done")}
+    assert route.calls.last.request.read() == b'{"body":"done"}'
 
 
 async def test_update_agent_session_is_a_checked_no_op(

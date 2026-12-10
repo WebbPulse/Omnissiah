@@ -37,7 +37,7 @@ from omnissiah.core import (
     Secret,
     WakeReason,
 )
-from omnissiah.core.events import event_key, mark_own
+from omnissiah.core.events import event_key
 from tests.fakes import InMemoryLockQueue, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
@@ -265,20 +265,11 @@ def workspace() -> FakeWorkspace:
 
 
 @pytest.fixture
-def me_kind() -> str | None:
-    """The `kind` `/api/users/me` reports for the key: an agent's, unless a test overrides it."""
-    return "app"
-
-
-@pytest.fixture
-def api(workspace: FakeWorkspace, me_kind: str | None) -> Iterator[respx.MockRouter]:
+def api(workspace: FakeWorkspace) -> Iterator[respx.MockRouter]:
     """Mock the Standupless API around the fake workspace."""
-    me: Json = {"id": ME, "display_name": "omni"}
-    if me_kind is not None:
-        me["kind"] = me_kind
     with respx.mock(base_url=API, assert_all_called=False) as router:
         router.get(BASE).respond(json={"id": WS, "slug": "acme", "name": "Acme"})
-        router.get("/api/users/me").respond(json=me)
+        router.get("/api/users/me").respond(json={"id": ME, "display_name": "omni"})
         router.get(f"{BASE}/teams/team-omni/statuses").respond(
             json={
                 "statuses": [
@@ -428,29 +419,6 @@ async def test_new_comments_are_classified(
     assert page.events[0].occurred_at == T0 + timedelta(minutes=1)
     assert page.events[0].issue == "OMNI-1"
     assert (await poller.poll(page.cursor)).events == ()
-
-
-@pytest.mark.parametrize("me_kind", [None])
-@pytest.mark.usefixtures("api")
-async def test_a_human_key_still_wakes_on_its_persons_comments_but_not_on_marked_ones(
-    workspace: FakeWorkspace, poller: StanduplessPoller
-) -> None:
-    """With a personal key, the person's comments wake the SME; the SME's marked ones do not."""
-    workspace.add(issue_json("OMNI-1"))
-    cursor = (await poller.poll(None)).cursor
-    workspace.comment("OMNI-1", comment_json("c-1", created=1, author=ME, body="Please look"))
-    workspace.comment(
-        "OMNI-1", comment_json("c-2", created=2, author=ME, body=mark_own("Working on it"))
-    )
-    workspace.comment("OMNI-1", comment_json("c-3", created=3, body=mark_own("Copied text")))
-
-    page = await poller.poll(cursor)
-
-    assert reasons(page.events) == [
-        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-1"), OMNI_SME),
-        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-3"), OMNI_SME),
-    ]
-    assert page.events[0].actor == Actor(ME, "omni", ActorKind.HUMAN)
 
 
 @pytest.mark.usefixtures("api")
