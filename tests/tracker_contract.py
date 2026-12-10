@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final
 import pytest
 
 from omnissiah.core import IssueDraft, IssueKey, Scope, StatusCategory
-from omnissiah.core.events import mark_own
+from omnissiah.core.events import OWN_COMMENT_MARKER, is_own_comment
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -109,7 +109,7 @@ class TrackerContract:
         assert created.key not in {issue.key for issue in await backend.tracker.list_scope(scope)}
 
     async def test_comment_is_attributed_and_listed(self, backend: TrackerBackend) -> None:
-        """A comment is posted as `whoami`, listed on its issue, and a reply keeps its parent."""
+        """A comment is posted as `whoami`, listed as its own, and a reply keeps its parent."""
         created = await _file(backend, "Comments")
         me = await backend.tracker.whoami()
         top = await backend.tracker.comment(created.key, "Top-level contract comment.")
@@ -123,7 +123,10 @@ class TrackerContract:
             comment.comment_id: comment
             for comment in await backend.tracker.list_comments(created.key)
         }
-        assert listed[top.comment_id].body.strip() == mark_own("Top-level contract comment.")
+        listed_top = listed[top.comment_id]
+        visible = listed_top.body.strip().removesuffix(OWN_COMMENT_MARKER).rstrip()
+        assert visible == "Top-level contract comment."
+        assert is_own_comment(listed_top, me)
         assert listed[top.comment_id].author.actor_id == me.actor_id
         assert listed[reply.comment_id].parent_id == top.comment_id
 
