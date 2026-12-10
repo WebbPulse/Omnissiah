@@ -1202,12 +1202,31 @@ class SmeToolset:
         Returns:
             The posted comment.
         """
+        key = await self._issue_key(arguments)
+        parent_id = optional_text(arguments, "parent_id")
+        if parent_id is not None:
+            parent_id = await self._thread_root(key, parent_id)
         comment = await self._context.tracker.comment(
-            await self._issue_key(arguments),
-            text(arguments, "body"),
-            parent_id=optional_text(arguments, "parent_id"),
+            key, text(arguments, "body"), parent_id=parent_id
         )
         return render(comment)
+
+    async def _thread_root(self, key: IssueKey, comment_id: str) -> str:
+        """Find the top-level comment of the thread a comment belongs to.
+
+        Trackers hold threads one level deep, so a reply to a reply goes to its root.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to reply to.
+
+        Returns:
+            The comment's parent when it is a reply, else the comment itself.
+        """
+        for comment in await self._context.tracker.list_comments(key):
+            if comment.comment_id == comment_id:
+                return comment.parent_id or comment_id
+        return comment_id
 
     async def _set_issue_status(self, arguments: Arguments) -> str:
         """Move an issue.
