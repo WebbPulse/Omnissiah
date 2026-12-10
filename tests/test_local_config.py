@@ -1,5 +1,6 @@
 """Tests for local-mode config loading, credentials, checks and `omnissiah config check`."""
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import keyring
@@ -7,6 +8,9 @@ import pytest
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
+from omnissiah.cli import config as config_cli
+from omnissiah.core.models import Actor, ActorKind
+from omnissiah.local.app import UpError
 from omnissiah.local.config import (
     OAUTH_VAR,
     AuthMode,
@@ -50,6 +54,43 @@ scopes:
 SENTINEL = "sk-ant-oat01-SENTINEL-must-never-leak"
 TRACKER_ENV = {"STANDUPLESS_API_TOKEN": "tracker-value"}
 NULL_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
+
+
+AGENT = Actor("u-omni", "Omnissiah", ActorKind.APP)
+PERSON = Actor("u-tyler", "Tyler", ActorKind.HUMAN)
+
+
+def _identity(actor: Actor | None) -> Callable[..., Awaitable[Actor]]:
+    """Build a stand-in for the tracker identity probe.
+
+    Args:
+        actor: The actor it answers, or None to fail as an unreachable tracker would.
+
+    Returns:
+        The stand-in.
+    """
+
+    async def identity(*_: object) -> Actor:
+        """Answer the fixed actor, or fail.
+
+        Returns:
+            The actor.
+
+        Raises:
+            UpError: When no actor was given.
+        """
+        if actor is None:
+            msg = "unreachable"
+            raise UpError(msg)
+        return actor
+
+    return identity
+
+
+@pytest.fixture(autouse=True)
+def agent_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the tracker identity probe with an agent, so no test reaches the network."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(AGENT))
 
 
 STORED = InMemoryKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
@@ -365,6 +406,43 @@ def test_cli_config_check_reports_linear_app_mode(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "tracker:  linear via app (token found in $LINEAR_CLIENT_SECRET)" in result.output
     assert SENTINEL not in result.output
+
+
+def test_cli_config_check_reports_an_agent_identity_without_warning(tmp_path: Path) -> None:
+    """An agent tracker identity is named and draws no warning."""
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: Omnissiah (app)" in result.output
+    assert "warning" not in result.output
+
+
+def test_cli_config_check_flags_a_human_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracker credential that acts as a human member is flagged, without failing the check."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(PERSON))
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: Tyler (human)" in result.output
+    assert "warning: the standupless credential acts as 'Tyler' (u-tyler)" in result.output
+    assert "human member" in result.output
+    assert "tracker-value" not in result.output
+
+
+def test_cli_config_check_reports_an_unreachable_tracker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracker that cannot be asked is reported, not treated as a config problem."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(None))
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: not checked (UpError)" in result.output
 
 
 def test_cli_config_check_fails(tmp_path: Path) -> None:

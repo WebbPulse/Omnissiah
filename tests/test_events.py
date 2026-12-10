@@ -28,7 +28,12 @@ from omnissiah.core import (
     event_key,
     key_family,
 )
-from omnissiah.core.events import comment_reason
+from omnissiah.core.events import (
+    OWN_COMMENT_MARKER,
+    comment_reason,
+    human_identity_warning,
+    mark_own,
+)
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 SOURCES = ("github:WebbPulse/omnissiah", "standupless:OMNI", "timer")
@@ -347,3 +352,45 @@ def test_comment_reason_classifies_every_tracker_the_same_way(
     comment = Comment("c-1", IssueKey("ENG-1"), author, body, EPOCH)
 
     assert comment_reason(comment, mentions, ME) == reason
+
+
+HUMAN_ME = Actor("me", "Tyler", ActorKind.HUMAN)
+
+
+@pytest.mark.parametrize(
+    ("author", "body", "reason"),
+    [
+        (HUMAN_ME, "Please pick this up", WakeReason.COMMENT),
+        (HUMAN_ME, mark_own("Working on it"), None),
+        (HUMAN_ME, mark_own("Working on it") + "\n", None),
+        (SOMEONE, mark_own("Quoted from the SME"), WakeReason.COMMENT),
+        (HUMAN_ME, f"Quoting {OWN_COMMENT_MARKER} mid-text", WakeReason.COMMENT),
+    ],
+)
+def test_a_human_identity_counts_only_marked_comments_as_its_own(
+    author: Actor, body: str, reason: WakeReason | None
+) -> None:
+    """With a human identity, authorship alone is not self; the trailing marker is."""
+    comment = Comment("c-1", IssueKey("ENG-1"), author, body, EPOCH)
+
+    assert comment_reason(comment, set[str](), HUMAN_ME) == reason
+
+
+def test_mark_own_is_invisible_and_idempotent() -> None:
+    """The marker holds only zero-width characters and is appended once."""
+    marked = mark_own("Done")
+
+    assert marked.startswith("Done")
+    assert mark_own(marked) == marked
+    assert {ord(char) for char in OWN_COMMENT_MARKER} <= {0x200B, 0x200C, 0x2063}
+    assert OWN_COMMENT_MARKER.strip() == OWN_COMMENT_MARKER
+
+
+def test_human_identity_warning_names_only_human_actors() -> None:
+    """A human tracker identity gets a warning; an app identity does not."""
+    warning = human_identity_warning(HUMAN_ME, "standupless")
+
+    assert warning is not None
+    assert "human member" in warning
+    assert "Tyler" in warning
+    assert human_identity_warning(ME, "standupless") is None

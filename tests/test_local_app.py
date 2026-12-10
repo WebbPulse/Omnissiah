@@ -1497,6 +1497,18 @@ async def test_traffic_policies_take_the_strictest_scope_and_skip_omnissiah(
     store.close()
 
 
+async def test_traffic_policies_never_mute_a_human_tracker_identity(tmp_path: Path) -> None:
+    """A personal key's person is not one of Omnissiah's actors, so their changes still wake."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    person = Actor("u-tyler", "Tyler", ActorKind.HUMAN)
+    resolve = traffic_policies(
+        InMemoryTracker(person, clock=ManualClock(NOW)), store, parse_manifest(TWO_SCOPES)
+    )
+    assert (await resolve(CORE)).own_actor_ids == frozenset()
+    store.close()
+
+
 PLATFORM = AgentId("project-PLAT")
 TWO_SCOPES = (
     MANIFEST

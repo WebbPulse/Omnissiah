@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Final
 import pytest
 
 from omnissiah.core import IssueDraft, IssueKey, Scope, StatusCategory
+from omnissiah.core.events import mark_own
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -122,7 +123,7 @@ class TrackerContract:
             comment.comment_id: comment
             for comment in await backend.tracker.list_comments(created.key)
         }
-        assert listed[top.comment_id].body.strip() == "Top-level contract comment."
+        assert listed[top.comment_id].body.strip() == mark_own("Top-level contract comment.")
         assert listed[top.comment_id].author.actor_id == me.actor_id
         assert listed[reply.comment_id].parent_id == top.comment_id
 

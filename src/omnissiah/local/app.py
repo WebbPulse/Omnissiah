@@ -83,9 +83,16 @@ from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.charter import SecretStore
-from omnissiah.core.events import event_key
+from omnissiah.core.events import event_key, human_identity_warning
 from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
-from omnissiah.core.models import Event, RuntimeConfig, Scope, StatusCategory, WakeReason
+from omnissiah.core.models import (
+    ActorKind,
+    Event,
+    RuntimeConfig,
+    Scope,
+    StatusCategory,
+    WakeReason,
+)
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.progress import LiveSessions, SessionProgress
 from omnissiah.core.qa_accounts import (
@@ -1168,9 +1175,11 @@ def traffic_policies(
     """Resolve each SME's traffic policy from the manifest scopes it serves.
 
     An SME serving several scopes gets the strictest of their policies, and one serving
-    none gets the default. Omnissiah's own tracker actor is always one of its own
-    actors, so its comments and edits never wake an SME. The GitHub poller already drops
-    changes the App made, by its slug.
+    none gets the default. Omnissiah's own tracker actor is one of its own actors when it
+    is an app, so its comments and edits never wake an SME. When it resolves to a human
+    member, that person's changes must still wake the SME, so the actor is left out and
+    the tracker poller drops Omnissiah's own comments by their marker instead. The GitHub
+    poller already drops changes the App made, by its slug.
 
     Args:
         tracker: The tracker, asked once for the actor Omnissiah acts as.
@@ -1190,10 +1199,12 @@ def traffic_policies(
             agent_id: The SME.
 
         Returns:
-            Its policy, with Omnissiah's own tracker actor among its own actors.
+            Its policy, with Omnissiah's own tracker actor among its own actors when
+            that actor is an app.
         """
         if not own:
-            own.append(frozenset({(await tracker.whoami()).actor_id}))
+            me = await tracker.whoami()
+            own.append(frozenset({me.actor_id}) if me.kind is ActorKind.APP else frozenset())
         smes = {sme.agent_id: sme for sme in await registry.list_smes()}
         sme = smes.get(agent_id)
         scope_ids = sme.scope_ids if sme is not None else ()
@@ -1504,6 +1515,30 @@ async def open_tracker(
     return LinearTracker(client), client
 
 
+async def tracker_identity(
+    config: LocalConfig,
+    credentials: KeychainCredentials,
+    opener: TrackerOpener | None = None,
+) -> Actor:
+    """Ask the configured tracker who its credential acts as.
+
+    Args:
+        config: The local configuration.
+        credentials: The tracker token's provider.
+        opener: Opens the tracker, or None for `open_tracker`.
+
+    Returns:
+        The actor the credential acts as.
+
+    Raises:
+        UpError: If the tracker token cannot be found, or Linear will not mint one.
+    """
+    async with AsyncExitStack() as stack:
+        open_with = open_tracker if opener is None else opener
+        tracker, _ = await open_with(config, credentials, stack, Redactor())
+        return await tracker.whoami()
+
+
 async def linear_app_client(
     secret: KeychainCredentials,
     stack: AsyncExitStack,
@@ -1653,6 +1688,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     tracker, linear = await inputs.tracker_opener(
         config, inputs.tracker_token, stack, inputs.redactor
     )
+    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    if warning is not None:
+        logger.warning(warning)
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
     await sync_and_log(tracker, store, manifest)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))

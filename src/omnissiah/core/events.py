@@ -32,8 +32,12 @@ per number, so `ci_failed` and `ci_passed`, and `pr_merged` and `pr_closed`, sta
 families: the reason is part of the key.
 
 Every tracker poller classifies a new comment the same way, through `comment_reason`: a
-comment by Omnissiah's own actor is dropped, a comment mentioning that actor is a
-`mention`, and anything else is a `comment`. Comment text never makes a
+comment Omnissiah wrote itself is dropped, a comment mentioning its actor is a `mention`,
+and anything else is a `comment`. When the tracker identity is an app, its authorship is
+enough to tell Omnissiah's comments apart. When it resolves to a human member, as a
+personal key does, that person's own comments must still wake the SME, so only a comment
+by that actor that ends in `OWN_COMMENT_MARKER` counts as Omnissiah's. Every tracker
+adapter appends the marker, through `mark_own`, to each comment it posts. Comment text never makes a
 `signoff_requested` or `advice_requested`, since anyone who can comment could write it;
 the SME tools deliver those requests to the owning SME as events of their own.
 
@@ -59,6 +63,8 @@ if TYPE_CHECKING:
 
 KEY_VERSION = 1
 ENVELOPE_VERSION = 1
+
+OWN_COMMENT_MARKER = "\u2063\u200b\u2063\u200c\u2063"
 
 KEY_FAMILY: Mapping[WakeReason, WakeReason] = {WakeReason.MENTION: WakeReason.COMMENT}
 PREFERENCE: Mapping[WakeReason, int] = {WakeReason.MENTION: 1}
@@ -488,6 +494,57 @@ def _time(body: Mapping[str, object], name: str, where: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def mark_own(body: str) -> str:
+    """Append the invisible marker that identifies a comment Omnissiah wrote.
+
+    Args:
+        body: The comment's text.
+
+    Returns:
+        The text ending in `OWN_COMMENT_MARKER`, unchanged if it already does.
+    """
+    if body.endswith(OWN_COMMENT_MARKER):
+        return body
+    return f"{body}{OWN_COMMENT_MARKER}"
+
+
+def is_own_comment(comment: Comment, me: Actor) -> bool:
+    """Decide whether Omnissiah wrote a comment.
+
+    Args:
+        comment: The comment.
+        me: The actor Omnissiah acts as on the comment's tracker.
+
+    Returns:
+        True if `me` wrote it and is an app, or if `me` is a human member and the
+        comment also ends in `OWN_COMMENT_MARKER`.
+    """
+    if comment.author.actor_id != me.actor_id:
+        return False
+    if me.kind is ActorKind.APP:
+        return True
+    return comment.body.rstrip().endswith(OWN_COMMENT_MARKER)
+
+
+def human_identity_warning(me: Actor, tracker: str) -> str | None:
+    """Explain the risk of a tracker identity that resolves to a human member.
+
+    Args:
+        me: The actor Omnissiah acts as on the tracker.
+        tracker: The tracker's name, such as "standupless".
+
+    Returns:
+        The warning to show, or None when the identity is an app.
+    """
+    if me.kind is ActorKind.APP:
+        return None
+    return (
+        f"the {tracker} credential acts as {me.name!r} ({me.actor_id}), a human member: "
+        "Omnissiah's comments will be attributed to that person. Use an app or agent "
+        "credential so its actions can be told apart."
+    )
+
+
 def comment_reason(comment: Comment, mentions: Collection[str], me: Actor) -> WakeReason | None:
     """Classify a new comment on an issue inside an agent's scope.
 
@@ -498,9 +555,9 @@ def comment_reason(comment: Comment, mentions: Collection[str], me: Actor) -> Wa
 
     Returns:
         A `mention` or a `comment`, whatever the comment's text says, or None for
-        Omnissiah's own comment.
+        Omnissiah's own comment, as `is_own_comment` decides.
     """
-    if comment.author.actor_id == me.actor_id:
+    if is_own_comment(comment, me):
         return None
     if me.actor_id in mentions:
         return WakeReason.MENTION

@@ -22,14 +22,20 @@ from omnissiah.adapters.linear import (
     linear_poll_loop,
     normalize,
 )
-from omnissiah.adapters.linear.normalize import LinearIssueUpdated, issue_entered
+from omnissiah.adapters.linear.normalize import (
+    LinearCommented,
+    LinearIssueUpdated,
+    comment_events,
+    issue_entered,
+)
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
 from omnissiah.adapters.polling import CursorFile, PollLoop, PollTiming
-from omnissiah.core.events import event_key
+from omnissiah.core.events import event_key, mark_own
 from omnissiah.core.models import (
     Actor,
     ActorKind,
     AgentId,
+    Comment,
     Issue,
     IssueKey,
     Scope,
@@ -1121,7 +1127,10 @@ async def test_comment_in_another_apps_session_still_wakes(
 async def test_api_key_mode_wakes_on_comments_and_mentions(
     linear: FakeLinear, source: LinearEventSource, clock: ManualClock
 ) -> None:
-    """With a personal API key there are no sessions, yet comments and mentions still wake."""
+    """With a personal API key, comments and mentions wake, the person's own included.
+
+    Only the comment carrying Omnissiah's marker is its own.
+    """
     me_url = "https://linear.app/acme/profiles/bot"
     me: Json = {"id": "user-bot", "displayName": "Bot", "app": False}
     linear.viewer = {**me, "url": me_url}
@@ -1130,13 +1139,15 @@ async def test_api_key_mode_wakes_on_comments_and_mentions(
     at = NOW + timedelta(seconds=30)
     linear.add_comment("comment-1", issue, at, "Plain")
     linear.add_comment("comment-2", issue, at + timedelta(seconds=1), f"Hey [@Bot]({me_url})")
-    linear.add_comment("comment-3", issue, at + timedelta(seconds=2), "Mine", user=me)
+    linear.add_comment("comment-3", issue, at + timedelta(seconds=2), mark_own("Mine"), user=me)
+    linear.add_comment("comment-4", issue, at + timedelta(seconds=3), "From the person", user=me)
 
     page = await source.poll(cursor)
 
     assert [(e.reason, e.event_id) for e in page.events] == [
         (WakeReason.COMMENT, _comment_key("comment-1")),
         (WakeReason.MENTION, _comment_key("comment-2", WakeReason.MENTION)),
+        (WakeReason.COMMENT, _comment_key("comment-4")),
     ]
 
 
@@ -1173,3 +1184,20 @@ async def test_comment_webhook_and_poll_share_a_key(
     wakes = coalesce([*first, *replayed])
 
     assert [len(w.events) for w in wakes] == [1]
+
+
+@pytest.mark.parametrize(
+    ("body", "woken"),
+    [("Please look at this", [ENG]), (mark_own("Working on it"), [])],
+)
+def test_a_personal_key_wakes_on_its_persons_comments_but_not_on_marked_ones(
+    body: str, woken: list[AgentId]
+) -> None:
+    """With a human Linear identity, only a comment carrying the marker counts as its own."""
+    me = Actor("user-1", "Ada", ActorKind.HUMAN)
+    comment = Comment("c-1", IssueKey("ENG-1"), me, body, NOW)
+
+    events = comment_events(LinearCommented(comment, _issue("ENG-1"), frozenset()), SCOPES, me)
+
+    assert [event.agent_id for event in events] == woken
+    assert all(event.reason is WakeReason.COMMENT for event in events)

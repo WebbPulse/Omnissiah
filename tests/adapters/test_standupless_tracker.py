@@ -38,6 +38,7 @@ from omnissiah.core import (
     StatusCategory,
     Tracker,
 )
+from omnissiah.core.events import mark_own
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
 if TYPE_CHECKING:
@@ -176,6 +177,17 @@ async def test_whoami_returns_the_person_behind_a_personal_key(
     assert await tracker.whoami() == Actor("u-ada", "ada", ActorKind.HUMAN)
     assert route.call_count == 1
     assert route.calls.last.request.headers["Authorization"] == f"Bearer {TOKEN}"
+
+
+async def test_whoami_reports_an_agent_key_as_an_app(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An agent key's user carries `kind = "app"`, so it is an app actor, not a person."""
+    api.get("/api/users/me").respond(
+        json={"id": "u-omni", "display_name": "Omnissiah", "kind": "app"}
+    )
+
+    assert await tracker.whoami() == Actor("u-omni", "Omnissiah", ActorKind.APP)
 
 
 async def test_whoami_returns_the_service_principal_for_a_workspace_key(
@@ -469,7 +481,10 @@ async def test_comment_posts_a_reply(api: respx.MockRouter, tracker: Standupless
 
     assert posted.comment_id == "c9"
     assert posted.parent_id == "c1"
-    assert route.calls.last.request.read() == b'{"body":"hello","parent_comment_id":"c1"}'
+    assert json.loads(route.calls.last.request.read()) == {
+        "body": mark_own("hello"),
+        "parent_comment_id": "c1",
+    }
 
 
 async def test_set_status_picks_the_first_visible_status_in_the_category(
@@ -645,7 +660,7 @@ async def test_agent_sessions_are_synthetic_and_post_only_final_activities(
     assert session == again
     assert session.issue == "OMNI-1"
     assert route.call_count == 1
-    assert route.calls.last.request.read() == b'{"body":"done"}'
+    assert json.loads(route.calls.last.request.read()) == {"body": mark_own("done")}
 
 
 async def test_update_agent_session_is_a_checked_no_op(

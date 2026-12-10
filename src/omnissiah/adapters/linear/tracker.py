@@ -26,6 +26,7 @@ from omnissiah.adapters.linear.parse import (
     field_optional_str,
     field_str,
 )
+from omnissiah.core.events import mark_own
 from omnissiah.core.models import (
     ActivityKind,
     Actor,
@@ -159,6 +160,9 @@ class LinearTracker:
     async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
         """Post a comment on an issue.
 
+        The body carries Omnissiah's invisible own-comment marker, so the poller can tell
+        its comments from those of the person a personal API key acts as.
+
         Args:
             key: The issue to comment on.
             body: The comment's text, as Markdown.
@@ -170,7 +174,10 @@ class LinearTracker:
         Raises:
             KeyError: If Linear has no such issue.
         """
-        comment_input: dict[str, object] = {"issueId": await self._issue_id(key), "body": body}
+        comment_input: dict[str, object] = {
+            "issueId": await self._issue_id(key),
+            "body": mark_own(body),
+        }
         if parent_id is not None:
             comment_input["parentId"] = parent_id
         data = await self._client.execute(
