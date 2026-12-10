@@ -4,9 +4,10 @@ The router's Lambda reads two queues:
 
 - The ingress FIFO queue. Each change is routed through its org's routing table: every
   agent event goes to the agent's own queue and then wakes the agent; a change that
-  needs a tracker read to route goes to the parked queue. An org with no routing table,
-  or a message that does not decode, fails its record, so after the queue's receive
-  limit the change lands in the ingress dead-letter queue, whose alarm fires.
+  needs a tracker read to route goes to the parked queue, though the agents it mentions
+  are still woken. An org with no routing table, or a message that does not decode,
+  fails its record, so after the queue's receive limit the change lands in the ingress
+  dead-letter queue, whose alarm fires.
 - The wake queue, which holds due wakes. One not yet due is sent again; one that is due
   wakes its agent.
 
@@ -226,7 +227,6 @@ class RouterHandler:
             if routed.parked:
                 self.parked.send(change)
                 logger.info("change %s parked for a tracker read", record.message_id)
-                return
             for agent_event in routed.events:
                 self.agents.send(org_id, agent_event)
             for agent_event in routed.events:
