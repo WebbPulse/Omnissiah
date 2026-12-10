@@ -119,8 +119,11 @@ run "the_router_role_grants_only_what_the_handler_calls" {
       "sqs:CreateQueue",
       "sqs:GetQueueUrl",
       "sqs:TagQueue",
+      "ecs:RunTask",
+      "ecs:TagResource",
+      "iam:PassRole",
     ])
-    error_message = "The router role may only log, read routing tables, consume its queues and manage agent queues."
+    error_message = "The router role may only log, read routing tables, consume its queues, manage agent queues and launch turn tasks."
   }
 
   assert {

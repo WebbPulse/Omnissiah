@@ -109,3 +109,86 @@ variable "github_app_id" {
     error_message = "github_app_id must be empty, a numeric App ID or an Iv-prefixed client ID."
   }
 }
+
+variable "turn_image_digest" {
+  description = "Digest (sha256:<64 hex>) of the turn-runtime image in the turn_runtime ECR repository (OMNI-55) that the SME turn task runs. The deploy workflow pushes the image tagged with its commit SHA and passes the digest it got back, so the task definition pins one exact image. Null until an image is published; the task definition is created only once it is set."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.turn_image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.turn_image_digest))
+    error_message = "turn_image_digest must be an image digest, sha256: followed by 64 lowercase hex digits."
+  }
+}
+
+variable "turn_task_cpu" {
+  description = "Fargate CPU units for one SME turn task."
+  type        = number
+  default     = 2048
+
+  validation {
+    condition     = contains([1024, 2048, 4096, 8192, 16384], var.turn_task_cpu)
+    error_message = "turn_task_cpu must be a Fargate CPU size of 1024, 2048, 4096, 8192 or 16384."
+  }
+}
+
+variable "turn_task_memory" {
+  description = "Fargate memory in MiB for one SME turn task; it must be a size Fargate allows for turn_task_cpu."
+  type        = number
+  default     = 8192
+
+  validation {
+    condition     = floor(var.turn_task_memory / 1024) * 1024 == var.turn_task_memory && var.turn_task_memory >= 2048 && var.turn_task_memory <= 122880
+    error_message = "turn_task_memory must be a whole number of GiB, in MiB, between 2048 and 122880."
+  }
+}
+
+variable "turn_task_ephemeral_storage_gib" {
+  description = "Ephemeral storage in GiB for one SME turn task, which holds the restored session and the SME's repository clones."
+  type        = number
+  default     = 100
+
+  validation {
+    condition     = floor(var.turn_task_ephemeral_storage_gib) == var.turn_task_ephemeral_storage_gib && var.turn_task_ephemeral_storage_gib >= 21 && var.turn_task_ephemeral_storage_gib <= 200
+    error_message = "turn_task_ephemeral_storage_gib must be a whole number between 21 and 200."
+  }
+}
+
+variable "turn_log_retention_days" {
+  description = "Days the SME turn task's logs are kept."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365], var.turn_log_retention_days)
+    error_message = "turn_log_retention_days must be a CloudWatch Logs retention period up to 365 days."
+  }
+}
+
+variable "turn_org_ids" {
+  description = "Orgs that may run SME turns here. Each gets its own task role, tagged with its org_id, so a turn can reach only that org's sessions and queues."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for org_id in var.turn_org_ids : can(regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", org_id))])
+    error_message = "Each turn_org_ids entry must be an org id: a letter or digit, then up to 63 letters, digits, underscores or hyphens."
+  }
+}
+
+variable "bedrock_models" {
+  description = "Bedrock cross-region inference profile ids the turn task runs each SME model on."
+  type = object({
+    opus  = string
+    fable = string
+  })
+  default = {
+    opus  = "us.anthropic.claude-opus-5-5"
+    fable = "us.anthropic.claude-fable-5-2"
+  }
+
+  validation {
+    condition     = alltrue([for model in values(var.bedrock_models) : can(regex("^(us|global)\\.anthropic\\.claude-[a-z0-9-]+$", model))])
+    error_message = "Each bedrock_models entry must be a us. or global. Anthropic inference profile id such as us.anthropic.claude-opus-5-5."
+  }
+}
