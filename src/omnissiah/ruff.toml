@@ -1,0 +1,8 @@
+extend = "../../pyproject.toml"
+
+[lint]
+extend-select = ["TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"webbpulse".msg = "omnissiah must not import WebbPulse packages; it installs from pypi.org alone"
+"omnissiah_saas".msg = "omnissiah must not import the SaaS layer; the SaaS layer depends on omnissiah, never the reverse"

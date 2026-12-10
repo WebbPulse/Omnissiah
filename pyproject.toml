@@ -45,6 +45,7 @@ test = [
 ]
 lint = [
     "bandit>=1.8",
+    "import-linter==2.17",
     "pyright[nodejs]>=1.1.390",
     "ruff>=0.8",
     "types-boto3-lite[dynamodb,kms,secretsmanager,sqs,ssm]>=1.35",
@@ -82,6 +83,32 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004"]
+
+[tool.importlinter]
+root_packages = ["omnissiah"]
+include_external_packages = true
+exclude_type_checking_imports = false
+
+[[tool.importlinter.contracts]]
+id = "saas-boundary"
+name = "The self-installable package imports no WebbPulse or SaaS-layer module"
+type = "forbidden"
+source_modules = ["omnissiah"]
+forbidden_modules = ["webbpulse", "omnissiah_saas"]
+
+[[tool.importlinter.contracts]]
+id = "core-layering"
+name = "Core imports no adapter, deployment mode, CLI, SDK or telemetry module"
+type = "forbidden"
+source_modules = ["omnissiah.core"]
+forbidden_modules = [
+    "omnissiah.adapters",
+    "omnissiah.local",
+    "omnissiah.cloud",
+    "omnissiah.cli",
+    "claude_agent_sdk",
+    "opentelemetry",
+]
 
 [tool.pyright]
 include = ["src", "tests", "scripts"]
