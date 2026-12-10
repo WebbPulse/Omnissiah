@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      max-age-hours:
+        description: Remove objects of runs older than this many hours
+        type: number
+        default: 24
 
 permissions: {}
 
@@ -35,8 +40,9 @@ jobs:
           require-checksums: true
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync python -m tests.e2e.sweep
+      - run: uv run --no-sync python -m tests.e2e.sweep --max-age-hours "${MAX_AGE_HOURS}"
         env:
+          MAX_AGE_HOURS: ${{ inputs.max-age-hours || 24 }}
           LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
           LINEAR_E2E_CLIENT_SECRET: ${{ secrets.LINEAR_E2E_CLIENT_SECRET }}
           LINEAR_E2E_TEAM_ID: ${{ vars.LINEAR_E2E_TEAM_ID }}
