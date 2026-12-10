@@ -48,19 +48,9 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.anyio
 
-LINK_QUARANTINE: Final = (
-    "STUP-879: Standupless API keys cannot link a URL to an issue; "
-    "OMNI-191 removes this quarantine once it ships"
-)
-
-
 LABEL_QUARANTINE: Final = (
     "STUP-938: a Standupless workspace key acts as a team member, and creating a team "
     "label needs team admin; remove this quarantine once it ships"
-)
-UPLOAD_QUARANTINE: Final = (
-    "STUP-853: production Standupless refuses attachment uploads to an API key; "
-    "remove this quarantine once its release reaches production"
 )
 
 
@@ -162,22 +152,12 @@ class TestStanduplessTrackerContract(TrackerContract):
                 add_initiative=add_initiative,
             )
 
-    @pytest.mark.xfail(raises=StanduplessAPIError, reason=LINK_QUARANTINE, strict=True)
-    async def test_attach_link_is_visible_once(self, backend: TrackerBackend) -> None:
-        """A link attached twice is visible on the issue exactly once."""
-        await super().test_attach_link_is_visible_once(backend)
-
     @pytest.mark.xfail(raises=StanduplessAPIError, reason=LABEL_QUARANTINE, strict=True)
     async def test_labels_on_create_are_created_once_and_reused(
         self, backend: TrackerBackend
     ) -> None:
         """Missing labels are created on create, repeats collapse, and later issues reuse them."""
         await super().test_labels_on_create_are_created_once_and_reused(backend)
-
-    @pytest.mark.xfail(raises=StanduplessAPIError, reason=UPLOAD_QUARANTINE, strict=True)
-    async def test_uploaded_file_is_attached_to_its_issue(self, backend: TrackerBackend) -> None:
-        """An uploaded file returns a URL and is attached to its issue under its filename."""
-        await super().test_uploaded_file_is_attached_to_its_issue(backend)
 
 
 class TestLinearTrackerContract(TrackerContract):
