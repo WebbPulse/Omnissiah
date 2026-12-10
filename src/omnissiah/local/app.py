@@ -1515,6 +1515,10 @@ def standupless_source(
 async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Poller]:
     """Wire the tracker poller, and the GitHub poller when configured, to the queue.
 
+    The GitHub poller watches the manifest's repositories and every repository the App is
+    installed on, and wakes the ad-hoc SME on a mention of the App on a pull request no
+    scope owns.
+
     Args:
         inputs: The configuration and collaborators.
         stack: Closes each poller's connections when `up` exits.
@@ -1542,7 +1546,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
         pollers.append(standupless_poll_loop(poller, cursor, sink))
     repos = sorted({rule.repo for scope in inputs.manifest.scopes for rule in scope.repos})
-    if config.github is not None and repos:
+    if config.github is not None:
         app = inputs.github_app
         if app is None:
             app = github_app(config.github, inputs.http, inputs.redactor)
@@ -1552,6 +1556,8 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             app_slug=config.github.app_slug,
             router=manifest_router(inputs.manifest),
             client=inputs.http,
+            discover=app.installed_repos,
+            mention_fallback=ADHOC_AGENT_ID,
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))

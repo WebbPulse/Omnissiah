@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from omnissiah.adapters.github import (
     change_events,
     manifest_router,
 )
+from omnissiah.adapters.github.auth import GitHubAuthError
 from omnissiah.adapters.github.normalize import (
     check_run_change,
     closed_change,
@@ -37,8 +39,9 @@ from omnissiah.core.models import ActorKind, AgentId, AuthMode, Secret, WakeReas
 from tests.fakes import EPOCH, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
 
+    from omnissiah.adapters.github.poller import Discover
     from omnissiah.core.interfaces import EventSource
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
@@ -673,3 +676,176 @@ def test_the_apps_own_passing_checks_wake_no_one() -> None:
     assert change is not None
     assert change.kind is ChangeKind.CI_PASSED
     assert change_events(change, [OWNER], app_slug=SLUG) == ()
+
+
+FALLBACK = AgentId("project-ADHOC")
+
+
+def _comment(comment_id: int, body: str, user: dict[str, object] = HUMAN_USER) -> dict[str, object]:
+    """Build a conversation comment payload.
+
+    Args:
+        comment_id: The comment ID.
+        body: Its Markdown.
+        user: Who wrote it.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "id": comment_id,
+        "user": user,
+        "body": body,
+        "created_at": f"2026-01-01T00:0{comment_id % 10}:00Z",
+    }
+
+
+@asynccontextmanager
+async def _mention_poller(
+    private_pem: str,
+    clock: ManualClock,
+    *,
+    repos: Sequence[RepoRef] = (REPO,),
+    discover: Discover | None = None,
+) -> AsyncGenerator[GitHubPoller]:
+    """Make a poller that wakes the fallback agent on mentions of unowned pull requests.
+
+    Args:
+        private_pem: The App's private key.
+        clock: The test clock.
+        repos: The configured repositories.
+        discover: Lists the installed repositories, or None.
+
+    Yields:
+        The poller.
+    """
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        yield GitHubPoller(
+            repos,
+            app,
+            app_slug=SLUG,
+            router=manifest_router(parse_manifest(MANIFEST)),
+            client=client,
+            clock=clock,
+            policy=PollPolicy(min_remaining=10),
+            discover=discover,
+            mention_fallback=FALLBACK,
+        )
+
+
+async def test_a_mention_on_an_unowned_pull_request_wakes_the_fallback_agent(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """An @mention of the App on a pull request nobody owns wakes the fallback, nothing else."""
+    _serve(
+        github,
+        Served(
+            files=["README.md"],
+            reviews=[_review(11, HUMAN_USER)],
+            comments=[_comment(21, "@omnissiah[bot] can you look?"), _comment(22, "thanks")],
+        ),
+    )
+    async with _mention_poller(private_pem, clock) as poller:
+        page = await poller.poll(None)
+
+    (event,) = page.events
+    assert event.agent_id == FALLBACK
+    assert event.reason is WakeReason.MENTION
+    assert event.event_id == event_key(WakeReason.COMMENT, SOURCE, 21)
+    assert event.pull_request == 5
+    assert github.routes["checks-fresh"].call_count == 0
+
+
+async def test_a_mention_on_an_owned_pull_request_wakes_its_owner_as_a_mention(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """The owner of a pull request gets a mention in place of a comment, never the fallback."""
+    _serve(github, Served(comments=[_comment(21, "Hey @Omnissiah, rebase please")]))
+    async with _mention_poller(private_pem, clock) as poller:
+        page = await poller.poll(None)
+
+    (event,) = page.events
+    assert (event.agent_id, event.reason) == (OWNER, WakeReason.MENTION)
+
+
+async def test_a_mention_inside_code_wakes_no_one(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """A handle quoted in a code span is not a mention."""
+    _serve(github, Served(files=["README.md"], comments=[_comment(21, "run `@omnissiah`")]))
+    async with _mention_poller(private_pem, clock) as poller:
+        page = await poller.poll(None)
+
+    assert page.events == ()
+
+
+async def test_an_installed_repo_starts_from_what_it_holds_then_wakes_on_new_mentions(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """A newly discovered repository reports nothing old, then reports the mentions after it."""
+
+    async def installed() -> Sequence[RepoRef]:
+        """List the installed repositories.
+
+        Returns:
+            The test repository.
+        """
+        return (REPO,)
+
+    old = _comment(21, "@omnissiah earlier")
+    _serve(github, Served(files=["README.md"], comments=[old]))
+    async with _mention_poller(private_pem, clock, repos=(), discover=installed) as poller:
+        first = await poller.poll(None)
+        _serve(
+            github,
+            Served(files=["README.md"], comments=[old, _comment(23, "@omnissiah now please")]),
+        )
+        second = await poller.poll(first.cursor)
+
+    assert first.events == ()
+    assert REPO.full_name in json.loads(first.cursor or "{}")["repos"]
+    (event,) = second.events
+    assert event.event_id == event_key(WakeReason.MENTION, SOURCE, 23)
+    assert event.agent_id == FALLBACK
+
+
+async def test_a_failed_discovery_polls_the_configured_repos(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """When the installation listing fails, the configured repositories are still polled."""
+
+    async def refused() -> Sequence[RepoRef]:
+        """Fail like a refused installation listing.
+
+        Raises:
+            GitHubAuthError: Always.
+        """
+        msg = "GitHub refused the installations listing"
+        raise GitHubAuthError(msg)
+
+    _serve(github, Served(comments=[_comment(21, "@omnissiah")]))
+    async with _mention_poller(private_pem, clock, discover=refused) as poller:
+        page = await poller.poll(None)
+
+    (event,) = page.events
+    assert event.agent_id == OWNER
+
+
+def test_a_review_that_mentions_the_app_is_a_mention() -> None:
+    """A review body that mentions the App normalizes to a mention under the comment family."""
+    review = {**_review(11, HUMAN_USER, "COMMENTED"), "body": "cc @omnissiah"}
+    change = review_change(REPO, 5, review, app_slug=SLUG)
+    assert change is not None
+    assert change.kind is ChangeKind.MENTION
+    (event,) = change_events(change, [OWNER], app_slug=SLUG)
+    assert event.reason is WakeReason.MENTION
+    assert event.event_id == event_key(WakeReason.COMMENT, SOURCE, REPO.full_name, 11)
+
+
+def test_without_a_slug_a_mentioning_comment_stays_a_comment() -> None:
+    """Callers that pass no slug, like webhook ingress, keep reading comments as comments."""
+    change = issue_comment_change(REPO, 5, _comment(21, "@omnissiah"))
+    assert change.kind is ChangeKind.COMMENT
