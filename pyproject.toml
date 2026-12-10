@@ -71,7 +71,7 @@ members = ["saas"]
 line-length = 100
 target-version = "py313"
 src = ["src", "tests"]
-extend-exclude = [".claude"]
+extend-exclude = [".claude", ".github/vendor"]
 
 [tool.ruff.lint]
 select = [
