@@ -1208,3 +1208,110 @@ async def test_issue_stream_rereads_only_the_settle_window(
         if operation == "UpdatedIssues"
     ]
     assert since == [NOW - timedelta(minutes=1), NOW]
+
+
+async def test_session_stamped_before_one_already_read_still_wakes_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A session that shows up after a later-stamped one was read becomes one event."""
+    cursor = await _settled(source, clock)
+    linear.add_session("session-2", "ENG-2", NOW + timedelta(seconds=40))
+    first = await source.poll(cursor)
+    linear.add_session("session-1", "ENG-1", NOW + timedelta(seconds=30))
+
+    second = await source.poll(first.cursor)
+    third = await source.poll(second.cursor)
+
+    assert [e.event_id for e in first.events] == [
+        event_key(WakeReason.DELEGATION, LINEAR_SOURCE, "session-2")
+    ]
+    assert [e.event_id for e in second.events] == [
+        event_key(WakeReason.DELEGATION, LINEAR_SOURCE, "session-1")
+    ]
+    assert third.events == ()
+
+
+async def test_prompt_stamped_before_one_already_read_still_wakes_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A prompt that shows up after a later-stamped one was read becomes one event."""
+    session = linear.add_session("session-1", "ENG-1", NOW - timedelta(hours=3))
+    cursor = await _settled(source, clock)
+    linear.add_prompt("activity-2", session, NOW + timedelta(seconds=40), "second")
+    first = await source.poll(cursor)
+    linear.add_prompt("activity-1", session, NOW + timedelta(seconds=30), "first")
+
+    second = await source.poll(first.cursor)
+    third = await source.poll(second.cursor)
+
+    assert [e.event_id for e in first.events] == [
+        event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-2")
+    ]
+    assert [e.event_id for e in second.events] == [
+        event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-1")
+    ]
+    assert third.events == ()
+
+
+async def test_comment_stamped_before_one_already_read_still_wakes_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A comment that shows up after a later-stamped one was read becomes one event."""
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-2", issue, NOW + timedelta(seconds=40))
+    first = await source.poll(cursor)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30))
+
+    second = await source.poll(first.cursor)
+    third = await source.poll(second.cursor)
+
+    assert [e.event_id for e in first.events] == [_comment_key("comment-2")]
+    assert [e.event_id for e in second.events] == [_comment_key("comment-1")]
+    assert third.events == ()
+
+
+async def test_issue_stamped_before_one_already_read_wakes_only_once(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Rereading the settle window never wakes on an issue change already returned."""
+    cursor = await _settled(source, clock)
+    linear.add_issue("ENG-2", updated_at=NOW + timedelta(seconds=40))
+    first = await source.poll(cursor)
+    linear.add_issue("ENG-1", updated_at=NOW + timedelta(seconds=30))
+    second = await source.poll(first.cursor)
+
+    third = await source.poll(second.cursor)
+
+    events = [*first.events, *second.events, *third.events]
+    assert [e.issue for e in events] == [IssueKey("ENG-2"), IssueKey("ENG-1")]
+
+
+async def test_cursor_keeps_only_the_ids_inside_the_settle_window(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Each stream's mark drops the IDs it returned once the settle window passes them."""
+    issue = linear.add_issue("ENG-1")
+    session = linear.add_session("session-0", "ENG-1", NOW - timedelta(hours=3))
+    cursor = await _settled(source, clock)
+    for second in range(10, 60, 10):
+        at = NOW + timedelta(seconds=second)
+        linear.add_comment(f"comment-{second}", issue, at)
+        linear.add_prompt(f"activity-{second}", session, at, "prompt")
+        linear.add_session(f"session-{second}", "ENG-1", at)
+    first = await source.poll(cursor)
+    clock.advance(timedelta(minutes=5))
+
+    later = await source.poll(first.cursor)
+
+    def ids(raw: str | None, stream: str) -> list[str]:
+        """Read the IDs a stream's mark keeps."""
+        assert raw is not None
+        return sorted(json.loads(raw)[stream]["ids"])
+
+    streams = {"comments": "comment", "prompts": "activity", "sessions": "session"}
+    assert len(first.events) == 15
+    assert later.events == ()
+    for stream, prefix in streams.items():
+        assert ids(first.cursor, stream) == [f"{prefix}-{s}" for s in range(10, 60, 10)]
+        assert ids(later.cursor, stream) == [f"{prefix}-50"]

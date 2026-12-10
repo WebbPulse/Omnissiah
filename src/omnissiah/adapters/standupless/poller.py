@@ -16,11 +16,18 @@ Every agent whose scope holds the issue gets its own copy of the event.
 
 All poll state lives in the cursor the poll returns, an opaque versioned JSON string:
 the delta read's `synced_at`, each agent's scope, and for every tracked issue its key,
-the agents holding it and the newest comments seen. `CursorFile` keeps it on disk and
+the agents holding it and a `Mark` of the comments seen. `CursorFile` keeps it on disk and
 the loop from `standupless_poll_loop` saves it only after the events are handed off, so
 a restart neither replays nor misses events. The first poll, or a poll after a scope
 changes or the API asks for a resync, reads the open issues in full; the first one
 treats the comments already on an issue as history rather than as events.
+
+Standupless stamps `created_at` and `updated_at` before a change is visible, so a change
+stamped earlier than one already read can still appear. The delta read's `synced_at`
+already trails the newest change by the API's overlap, and reading an issue again only
+wakes an agent that did not already hold it. A comment mark never passes `settle` before
+the poll and keeps the IDs it returned from there on, so a comment shown late inside
+that window wakes its agents once.
 
 The API key is resolved before every request and sent only in its header; it never
 reaches the cursor, a log line or an error message.
@@ -32,13 +39,14 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self, cast
 from urllib.parse import quote
 
 import httpx
 
+from omnissiah.adapters.marks import Mark, MarkError
 from omnissiah.adapters.polling import PollLoop, Pushback
 from omnissiah.adapters.standupless._http import QueryValue, StanduplessRateLimitError
 from omnissiah.adapters.standupless._wire import (
@@ -79,6 +87,7 @@ if TYPE_CHECKING:
 
 SOURCE_PREFIX = "standupless:"
 CURSOR_VERSION = 1
+DEFAULT_SETTLE = timedelta(minutes=1)
 
 type ScopeProvider = Callable[[], Awaitable[Mapping[AgentId, Scope]]]
 
@@ -93,8 +102,7 @@ class _Tracked:
         key: The issue's key.
         title: The issue's title, used as its events' subject.
         agents: The agents whose scope holds the issue, sorted.
-        seen_at: When the newest comment already seen was created, or None if none was.
-        seen_ids: The IDs of the comments seen that were created at `seen_at`.
+        seen: How far the issue's comments have been read, or None if none was.
         baseline: Whether the comments on the issue are history rather than events,
             as on the first poll. Never stored in the cursor.
     """
@@ -102,8 +110,7 @@ class _Tracked:
     key: IssueKey
     title: str
     agents: tuple[AgentId, ...]
-    seen_at: datetime | None = None
-    seen_ids: tuple[str, ...] = ()
+    seen: Mark | None = None
     baseline: bool = False
 
 
@@ -135,6 +142,9 @@ class StanduplessPoller:
         config: StanduplessConfig,
         credentials: CredentialProvider,
         scopes: ScopeProvider,
+        *,
+        settle: timedelta = DEFAULT_SETTLE,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Create a poller for one workspace.
 
@@ -142,10 +152,16 @@ class StanduplessPoller:
             config: Where to reach Standupless.
             credentials: Resolves the Standupless API key before every request.
             scopes: Returns each agent's scope, read again on every poll.
+            settle: How long before a poll each issue's comments are read again on the
+                next one, so a comment Standupless stamped earlier but showed late is
+                still seen.
+            clock: Returns the current time, timezone-aware.
         """
         self._tracker = StanduplessTracker(config, credentials, rate_limit_retries=0)
         self._http = self._tracker.http
         self._scopes = scopes
+        self._settle = settle
+        self._clock = clock
         self._issues_path = f"{self._http.workspace_path}/issues"
 
     async def __aenter__(self) -> Self:
@@ -193,6 +209,7 @@ class StanduplessPoller:
             MissingCredentialError: If the credential provider returns no key.
         """
         previous = decode_cursor(cursor) if cursor is not None else None
+        horizon = self._clock().astimezone(UTC) - self._settle
         scopes = dict(await self._scopes())
         digests = {agent_id: _scope_digest(scope) for agent_id, scope in scopes.items()}
         me = await self._tracker.whoami()
@@ -230,7 +247,7 @@ class StanduplessPoller:
             if comments is None:
                 del tracked[issue_id]
                 continue
-            found, tracked[issue_id] = _new_comments(entry, comments)
+            found, tracked[issue_id] = _new_comments(entry, comments, horizon)
             if not entry.baseline:
                 events.extend(_comment_events(entry, comment, me) for comment in found)
 
@@ -407,34 +424,31 @@ def _comment_events(
 
 
 def _new_comments(
-    entry: _Tracked, comments: Sequence[tuple[Comment, JsonObject]]
+    entry: _Tracked, comments: Sequence[tuple[Comment, JsonObject]], horizon: datetime
 ) -> tuple[list[tuple[Comment, JsonObject]], _Tracked]:
-    """Pick out the comments not seen before and advance the issue's high-water mark.
+    """Pick out the comments not seen before and advance the issue's comment mark.
 
     Args:
         entry: The tracked issue.
         comments: Every comment on it.
+        horizon: The latest time the mark may move to.
 
     Returns:
         The new comments, oldest first, and the issue with its mark moved past them.
     """
-    seen_ids = set(entry.seen_ids)
+    stamped = [(comment.comment_id, _utc(comment.created_at)) for comment, _ in comments]
+    seen = entry.seen
+    if seen is None:
+        if not stamped:
+            return [], entry
+        seen = Mark(at=min([horizon, *(stamp for _, stamp in stamped)]))
     found = [
         (comment, row)
-        for comment, row in comments
-        if entry.seen_at is None
-        or _utc(comment.created_at) > entry.seen_at
-        or (_utc(comment.created_at) == entry.seen_at and comment.comment_id not in seen_ids)
+        for (comment, row), (comment_id, stamp) in zip(comments, stamped, strict=True)
+        if seen.is_new(comment_id, stamp)
     ]
-    if not comments:
-        return found, _Tracked(entry.key, entry.title, entry.agents, entry.seen_at, entry.seen_ids)
-    newest = max(_utc(comment.created_at) for comment, _ in comments)
-    if entry.seen_at is not None and newest < entry.seen_at:
-        return found, _Tracked(entry.key, entry.title, entry.agents, entry.seen_at, entry.seen_ids)
-    at_newest = {c.comment_id for c, _ in comments if _utc(c.created_at) == newest}
-    if entry.seen_at == newest:
-        at_newest |= seen_ids
-    return found, _Tracked(entry.key, entry.title, entry.agents, newest, tuple(sorted(at_newest)))
+    mark = seen.advance(stamped, horizon)
+    return found, _Tracked(entry.key, entry.title, entry.agents, mark)
 
 
 def _track(
@@ -457,11 +471,11 @@ def _track(
         The issue's new tracking record.
     """
     if known is not None:
-        return _Tracked(issue.key, issue.title, agents, known.seen_at, known.seen_ids)
+        return _Tracked(issue.key, issue.title, agents, known.seen)
     if previous is None:
         return _Tracked(issue.key, issue.title, agents, baseline=True)
     since = _parse_time(previous.synced_at)
-    return _Tracked(issue.key, issue.title, agents, seen_at=since)
+    return _Tracked(issue.key, issue.title, agents, seen=Mark(at=since))
 
 
 def _agents_holding(issue: Issue, scopes: Mapping[AgentId, Scope]) -> tuple[AgentId, ...]:
@@ -574,8 +588,8 @@ def encode_cursor(state: _State) -> str:
                 "key": entry.key,
                 "title": entry.title,
                 "agents": list(entry.agents),
-                "seen_at": None if entry.seen_at is None else entry.seen_at.isoformat(),
-                "seen_ids": list(entry.seen_ids),
+                "seen_at": None if entry.seen is None else entry.seen.at.isoformat(),
+                "seen_ids": {} if entry.seen is None else entry.seen.ids_body(),
             }
             for issue_id, entry in sorted(state.issues.items())
         },
@@ -645,12 +659,17 @@ def _decode_tracked(raw: dict[str, object]) -> _Tracked:
         CursorError: If the entry is malformed.
     """
     seen_at = raw.get("seen_at")
+    seen = None
+    if seen_at is not None:
+        try:
+            seen = Mark.parse(_parse_time(_text(seen_at, "seen_at")), raw.get("seen_ids"))
+        except MarkError as error:
+            raise CursorError(str(error)) from error
     return _Tracked(
         key=IssueKey(_text(raw.get("key"), "key")),
         title=_text(raw.get("title"), "title"),
         agents=tuple(AgentId(_text(item, "agent")) for item in _list(raw.get("agents"))),
-        seen_at=None if seen_at is None else _parse_time(_text(seen_at, "seen_at")),
-        seen_ids=tuple(_text(item, "seen id") for item in _list(raw.get("seen_ids"))),
+        seen=seen,
     )
 
 
