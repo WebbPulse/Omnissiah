@@ -184,7 +184,7 @@ data "aws_iam_policy_document" "turn_execution" {
   statement {
     sid       = "EcrPull"
     actions   = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
-    resources = [local.deploy_ecr_repository_arn]
+    resources = [aws_ecr_repository.turn_runtime.arn]
   }
 
   statement {
@@ -313,7 +313,7 @@ resource "aws_iam_role_policy" "turn_org" {
 }
 
 resource "aws_ecs_task_definition" "turn" {
-  count = var.turn_image_uri == null ? 0 : 1
+  count = var.turn_image_tag == null ? 0 : 1
 
   family                   = local.turn_name
   requires_compatibilities = ["FARGATE"]
@@ -335,7 +335,7 @@ resource "aws_ecs_task_definition" "turn" {
   container_definitions = jsonencode([
     {
       name      = local.turn_container
-      image     = var.turn_image_uri
+      image     = "${aws_ecr_repository.turn_runtime.repository_url}:${var.turn_image_tag}"
       essential = true
       command   = ["python", "-m", "omnissiah.cloud.turn_task.entrypoint"]
       environment = [

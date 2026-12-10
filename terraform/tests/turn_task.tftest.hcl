@@ -64,6 +64,15 @@ override_resource {
 }
 
 override_resource {
+  target          = aws_ecr_repository.turn_runtime
+  override_during = plan
+  values = {
+    arn            = "arn:aws:ecr:us-west-2:123456789012:repository/omnissiah-turn-runtime"
+    repository_url = "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn-runtime"
+  }
+}
+
+override_resource {
   target          = aws_dynamodb_table.leases
   override_during = plan
   values = {
@@ -102,7 +111,7 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   command = plan
 
   variables {
-    turn_image_uri = "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    turn_image_tag = "0123456789abcdef0123456789abcdef01234567"
   }
 
   assert {
@@ -116,8 +125,8 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   }
 
   assert {
-    condition     = jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].image == var.turn_image_uri
-    error_message = "The task runs the digest-pinned image it was given."
+    condition     = jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].image == "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn-runtime:0123456789abcdef0123456789abcdef01234567"
+    error_message = "The task runs the commit-tagged image from the turn-runtime repository."
   }
 
   assert {
@@ -128,14 +137,14 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   }
 }
 
-run "an_image_must_be_pinned_by_digest" {
+run "an_image_must_be_pinned_by_commit" {
   command = plan
 
   variables {
-    turn_image_uri = "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn:latest"
+    turn_image_tag = "latest"
   }
 
-  expect_failures = [var.turn_image_uri]
+  expect_failures = [var.turn_image_tag]
 }
 
 run "the_sessions_bucket_follows_the_sessions_decision" {

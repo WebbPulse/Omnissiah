@@ -110,14 +110,14 @@ variable "github_app_id" {
   }
 }
 
-variable "turn_image_uri" {
-  description = "Digest-pinned ECR image the SME turn task runs, <account>.dkr.ecr.<region>.amazonaws.com/<name_prefix>-<repo>@sha256:<digest>. Null until the image pipeline (OMNI-55) publishes one; the task definition is created only once it is set."
+variable "turn_image_tag" {
+  description = "Commit SHA tag of the turn-runtime image in the turn_runtime ECR repository (OMNI-55) that the SME turn task runs. The repository's tags are immutable, so the tag pins one image. Null until the deploy workflow publishes one; the task definition is created only once it is set."
   type        = string
   default     = null
 
   validation {
-    condition     = var.turn_image_uri == null || can(regex("^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$", var.turn_image_uri))
-    error_message = "turn_image_uri must be an ECR image pinned by digest: <account>.dkr.ecr.<region>.amazonaws.com/<repository>@sha256:<64 hex>."
+    condition     = var.turn_image_tag == null || can(regex("^[0-9a-f]{40}$", var.turn_image_tag))
+    error_message = "turn_image_tag must be a full 40-character lowercase commit SHA."
   }
 }
 
