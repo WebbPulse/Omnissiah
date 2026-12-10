@@ -12,6 +12,7 @@ IssueKey = NewType("IssueKey", str)
 MIN_AUTOCOMPACT_WINDOW_TOKENS = 100_000
 DEFAULT_AUTOCOMPACT_WINDOW_TOKENS = 218_000
 DEFAULT_RATE_LIMIT_BACKOFF = timedelta(minutes=5)
+WARNING_PAUSE_UTILIZATION = 0.9
 DEFAULT_MAX_BUDGET_USD = 5.0
 CAPPED_RESULT_SUBTYPES = frozenset({"error_max_budget_usd", "error_max_turns"})
 
@@ -1076,10 +1077,17 @@ class RateLimit:
     def accepts_new_work(self) -> bool:
         """Whether a worker should start new turns.
 
-        Workers stop taking new turns as soon as the limit warns, and finish the ones they
-        hold.
+        A rejected limit stops new turns. A warning stops them only once the reported
+        utilization reaches `WARNING_PAUSE_UTILIZATION`, because the SDK also warns far
+        below the limit. Workers always finish the turns they hold.
         """
-        return self.status is RateLimitStatus.ALLOWED
+        match self.status:
+            case RateLimitStatus.ALLOWED:
+                return True
+            case RateLimitStatus.REJECTED:
+                return False
+            case RateLimitStatus.ALLOWED_WARNING:
+                return self.utilization is None or self.utilization < WARNING_PAUSE_UTILIZATION
 
     def park_until(
         self,

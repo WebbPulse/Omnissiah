@@ -702,9 +702,9 @@ async def test_a_rate_limit_without_a_reset_time_backs_off_by_default() -> None:
 
 
 async def test_a_usage_warning_completes_the_turn_and_pauses_new_claims() -> None:
-    """A turn that saw the limit warn completes, and new turns wait for the reset."""
+    """A turn that saw the limit warn near the limit completes; new turns wait for reset."""
     resets_at = EPOCH + timedelta(hours=2)
-    limit = RateLimit(RateLimitStatus.ALLOWED_WARNING, resets_at=resets_at)
+    limit = RateLimit(RateLimitStatus.ALLOWED_WARNING, "seven_day", resets_at, 0.95)
     runtime = GatedRuntime(
         outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.COMPLETED, None, 0, limit)}
     )
@@ -717,9 +717,25 @@ async def test_a_usage_warning_completes_the_turn_and_pauses_new_claims() -> Non
     await h.shutdown()
 
 
+async def test_a_usage_warning_at_low_utilization_keeps_claiming() -> None:
+    """A warning far below the limit completes the turn without pausing new claims."""
+    limit = RateLimit(RateLimitStatus.ALLOWED_WARNING, "seven_day", EPOCH + timedelta(days=6), 0.38)
+    runtime = GatedRuntime(
+        outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.COMPLETED, None, 0, limit)}
+    )
+    h = harness(ALPHA, runtime=runtime)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert not h.queue.leases
+    assert h.supervisor.paused_until is None
+    await h.shutdown()
+
+
 async def test_a_past_reset_time_backs_off_by_default() -> None:
     """A warning whose reset time already passed pauses for the default backoff."""
-    limit = RateLimit(RateLimitStatus.ALLOWED_WARNING, resets_at=EPOCH - timedelta(hours=1))
+    limit = RateLimit(
+        RateLimitStatus.ALLOWED_WARNING, resets_at=EPOCH - timedelta(hours=1), utilization=0.95
+    )
     runtime = GatedRuntime(
         outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.COMPLETED, None, 0, limit)}
     )

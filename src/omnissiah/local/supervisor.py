@@ -13,8 +13,8 @@ holder may now own the SME's session.
 
 A turn's outcome decides what happens to its lease:
 
-- Completed: the lease is completed. If the account's usage limit warned during the
-  turn, no new turns start until the limit resets. If the supervisor was given an
+- Completed: the lease is completed. If the account's usage limit no longer accepts new
+  work after the turn, no new turns start until the limit resets. If the supervisor was given an
   `OpenWork` check and the SME still has open work, a default re-wake is scheduled.
 - Capped: the turn stopped at its per-turn spend or turn limit. It is logged as a
   warning, the `on_capped` hook records it for `omnissiah status`, and the lease is
@@ -889,7 +889,11 @@ class Supervisor:
                 self._failures.pop(held.lease.agent_id, None)
                 await self._complete(held)
                 if rate_limit is not None and not rate_limit.accepts_new_work:
-                    self._pause_claims(self._resume_time(rate_limit, now), "usage limit warned")
+                    self._pause_claims(
+                        self._resume_time(rate_limit, now),
+                        f"usage limit {rate_limit.status} on window {rate_limit.window} "
+                        f"at utilization {rate_limit.utilization}",
+                    )
                 await self._schedule_default_rewake(held.lease.agent_id)
             case TurnOutcome.CAPPED:
                 agent_id = held.lease.agent_id
