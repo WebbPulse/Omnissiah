@@ -1,0 +1,11 @@
+version: 1
+scopes:
+  - id: sandbox
+    description: The e2e sandbox repository, worked from tickets in a project in the Linear E2E team.
+    tracker: {kind: project, id: SET-TO-LINEAR-E2E-PROJECT-ID}
+    repos:
+      - repo: WebbPulse/omnissiah-e2e-sandbox
+        paths: ["**"]
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5

@@ -1,0 +1,17 @@
+manifest = "manifest-standupless.yaml"
+data_dir = "~/.local/share/omnissiah-prototype/standupless"
+
+[tracker]
+kind = "standupless"
+workspace_id = "01M3GTY1YSN5K9Y8GBE7R3PNKC"
+
+[auth]
+mode = "oauth_token"
+keychain_service = "omnissiah"
+keychain_account = "claude-oauth-token"
+
+[github]
+app_id = "6113810"
+app_slug = "omnissiah-agent"
+private_key_file = "~/.config/omnissiah/github-app.pem"
+workspace_dir = "~/.cache/omnissiah-prototype/standupless"

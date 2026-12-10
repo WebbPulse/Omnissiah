@@ -1,19 +1,34 @@
-"""Tests that the checked-in dogfood config for the OMNI team stays loadable and complete."""
+"""Tests that the checked-in dogfood and prototype configs stay loadable and complete."""
 
 from __future__ import annotations
 
 import re
 import subprocess
 from pathlib import Path
+from typing import Final
 
-from omnissiah.core.manifest import TrackerScopeKind, load_manifest
+import pytest
+
+from omnissiah.core.manifest import Autonomy, TrackerScopeKind, load_manifest
 from omnissiah.core.manifest_checks import ownership_problems, shared_glob_problems
-from omnissiah.local.config import TrackerKind, load_config
+from omnissiah.core.models import Actor, ActorKind
+from omnissiah.core.registry import TrackerProject
+from omnissiah.local.config import LinearAuth, TrackerKind, check, load_config, resolve_credentials
+from omnissiah.local.plan import resolve_scopes
+from tests.fakes import InMemoryKeychain, InMemoryTracker
 
 ROOT = Path(__file__).resolve().parents[1]
 DOGFOOD = ROOT / "dogfood" / "omni"
+PROTOTYPE = ROOT / "dogfood" / "prototype"
 REPO = "WebbPulse/Omnissiah"
+SANDBOX_REPO = "WebbPulse/omnissiah-e2e-sandbox"
 ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+KEYCHAIN_SERVICE: Final = "omnissiah"
+PROTOTYPE_KEYCHAIN_ACCOUNTS: Final = {
+    "standupless": ("claude-oauth-token", "standupless-api-token"),
+    "linear": ("claude-oauth-token", "linear-client-id", "linear-client-secret"),
+}
+PROTOTYPES: Final = tuple(PROTOTYPE_KEYCHAIN_ACCOUNTS)
 
 
 def _repo_files() -> list[str]:
@@ -59,3 +74,121 @@ def test_dogfood_manifest_gives_every_repo_file_exactly_one_owner() -> None:
     manifest = load_manifest(DOGFOOD / "manifest.yaml")
     assert shared_glob_problems(manifest) == []
     assert ownership_problems(manifest, REPO, _repo_files()) == []
+
+
+def _prototype_environ(tmp_path: Path) -> dict[str, str]:
+    """Point a prototype config's GitHub App key at a private stand-in file.
+
+    Args:
+        tmp_path: A directory the test owns.
+
+    Returns:
+        The override variables, so the check reads no file in the real home directory.
+    """
+    key = tmp_path / "github-app.pem"
+    key.write_text("stand-in key")
+    key.chmod(0o600)
+    return {"OMNISSIAH_GITHUB_PRIVATE_KEY_FILE": str(key)}
+
+
+def _keychain(accounts: tuple[str, ...]) -> InMemoryKeychain:
+    """Build a keychain holding a placeholder under each account in the Omnissiah service.
+
+    Args:
+        accounts: The keychain accounts to fill.
+
+    Returns:
+        The in-memory keychain.
+    """
+    return InMemoryKeychain({(KEYCHAIN_SERVICE, account): "placeholder" for account in accounts})
+
+
+def test_standupless_prototype_config_targets_the_omni_workspace() -> None:
+    """The Standupless prototype names the workspace and reads its token from the keychain."""
+    config = load_config(PROTOTYPE / "standupless.toml", {})
+    assert config.tracker.kind is TrackerKind.STANDUPLESS
+    assert config.tracker.workspace_id is not None
+    assert ULID.match(config.tracker.workspace_id)
+    assert config.tracker.keychain_account == "standupless-api-token"
+    assert config.manifest == PROTOTYPE / "manifest-standupless.yaml"
+
+
+def test_standupless_prototype_api_url_can_point_at_staging() -> None:
+    """The Standupless prototype takes the tracker URL from the environment."""
+    staging = "https://api.standupless.dev"
+    config = load_config(PROTOTYPE / "standupless.toml", {"OMNISSIAH_TRACKER_API_URL": staging})
+    assert config.tracker.api_url == staging
+
+
+def test_linear_prototype_config_mints_app_tokens() -> None:
+    """The Linear prototype mints its own app-actor token from the keychain client secret."""
+    config = load_config(PROTOTYPE / "linear.toml", {})
+    assert config.tracker.kind is TrackerKind.LINEAR
+    assert config.tracker.linear_auth is LinearAuth.APP
+    assert config.tracker.keychain_account == "linear-client-secret"
+    assert config.manifest == PROTOTYPE / "manifest-linear.yaml"
+
+
+@pytest.mark.parametrize("name", PROTOTYPES)
+def test_prototype_config_runs_one_propose_sme_on_the_sandbox(name: str) -> None:
+    """Each prototype runs one scope, at propose, on the whole sandbox repository."""
+    config = load_config(PROTOTYPE / f"{name}.toml", {})
+    manifest = load_manifest(config.manifest)
+    assert len(manifest.scopes) == 1
+    (scope,) = manifest.scopes
+    assert scope.tracker.kind is TrackerScopeKind.PROJECT
+    assert scope.autonomy is Autonomy.PROPOSE
+    assert scope.checks == ("all-checks-passed",)
+    assert [(rule.repo, rule.paths) for rule in scope.repos] == [(SANDBOX_REPO, ("**",))]
+    assert config.github is not None
+    assert config.auth.keychain_service == KEYCHAIN_SERVICE
+    assert config.auth.keychain_account == "claude-oauth-token"
+
+
+@pytest.mark.parametrize("name", PROTOTYPES)
+def test_prototype_config_keeps_its_state_apart_from_the_dogfood(name: str) -> None:
+    """Each prototype keeps its own data and clones, away from the OMNI dogfood and each other."""
+    dogfood = load_config(DOGFOOD / "config.toml", {})
+    config = load_config(PROTOTYPE / f"{name}.toml", {})
+    assert config.github is not None
+    assert dogfood.github is not None
+    assert config.data_dir != dogfood.data_dir
+    assert config.github.workspace_dir != dogfood.github.workspace_dir
+    assert name in config.data_dir.parts
+    assert name in config.github.workspace_dir.parts
+
+
+@pytest.mark.parametrize("name", PROTOTYPES)
+def test_prototype_config_check_passes_with_its_keychain_accounts(
+    name: str, tmp_path: Path
+) -> None:
+    """`config check` finds nothing wrong once the named keychain accounts are filled."""
+    environ = _prototype_environ(tmp_path)
+    config = load_config(PROTOTYPE / f"{name}.toml", environ)
+    keychain = _keychain(PROTOTYPE_KEYCHAIN_ACCOUNTS[name])
+    assert check(config, environ, resolve_credentials(config, environ, keychain)) == []
+
+
+@pytest.mark.parametrize("name", PROTOTYPES)
+def test_prototype_config_check_names_each_missing_keychain_account(
+    name: str, tmp_path: Path
+) -> None:
+    """With an empty keychain, `config check` names every account the config needs."""
+    environ = _prototype_environ(tmp_path)
+    config = load_config(PROTOTYPE / f"{name}.toml", environ)
+    problems = check(config, environ, resolve_credentials(config, environ, InMemoryKeychain()))
+    for account in PROTOTYPE_KEYCHAIN_ACCOUNTS[name]:
+        assert any(repr(account) in problem for problem in problems), account
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", PROTOTYPES)
+async def test_prototype_plan_reports_one_sme(name: str) -> None:
+    """`plan` attaches the one scope to one SME once its tracker project is open."""
+    manifest = load_manifest(load_config(PROTOTYPE / f"{name}.toml", {}).manifest)
+    tracker = InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP))
+    tracker.add_project(TrackerProject(manifest.scopes[0].tracker.id, "Prototype sandbox"))
+    plan = await resolve_scopes(manifest, tracker)
+    assert [scope.agent_id is not None for scope in plan.scopes] == [True]
+    assert plan.unlisted == 0
+    assert plan.problems == []
