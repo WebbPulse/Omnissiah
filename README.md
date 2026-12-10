@@ -137,11 +137,12 @@ The same steps run a Linear team: point a config's `[tracker]` at Linear and nam
 
 ### Prototype: one SME on the sandbox repository
 
-`dogfood/prototype/` holds two narrow configs for a first live run. Each runs one scope with one SME at `propose` against `WebbPulse/omnissiah-e2e-sandbox`, as the Omnissiah Agent GitHub App. Each keeps its state in its own `omnissiah-prototype` data and clone directories, apart from the OMNI dogfood.
+`dogfood/prototype/` holds narrow configs for a first live run. Each runs one scope with one SME at `propose` against `WebbPulse/omnissiah-e2e-sandbox`, as the Omnissiah Agent GitHub App. Each keeps its state in its own `omnissiah-prototype` data and clone directories, apart from the OMNI dogfood.
 
 | Config | Tracker | Picks up tickets in | Keychain accounts (service `omnissiah`) |
 |---|---|---|---|
 | `standupless.toml` | Standupless, as an agent API key | the OMNI project "Prototype sandbox" | `claude-oauth-token`, `standupless-api-token` |
+| `standupless-staging.toml` | Standupless staging (`https://api.staging.standupless.dev`), as an agent API key | the "Prototype sandbox" project in the staging workspace "test" | `claude-oauth-token`, `standupless-staging-agent-token` |
 | `linear.toml` | Linear, `linear_auth = "app"` | a project in the Linear `E2E` team | `claude-oauth-token`, `linear-client-id`, `linear-client-secret` |
 
 1. Store each account the config needs, and save the App's private key to `~/.config/omnissiah/github-app.pem`, as for the OMNI dogfood.
@@ -149,7 +150,13 @@ The same steps run a Linear team: point a config's `[tracker]` at Linear and nam
 3. `omnissiah plan -c dogfood/prototype/standupless.toml` should show the one scope attached to one SME.
 4. `omnissiah up -c dogfood/prototype/standupless.toml` starts it. File a ticket in the scope's project, and the SME answers in comments and opens a draft pull request in the sandbox.
 
-To run the Standupless prototype against Standupless staging, set `OMNISSIAH_TRACKER_API_URL`, `OMNISSIAH_TRACKER_WORKSPACE_ID` and `OMNISSIAH_MANIFEST` to a staging workspace and a manifest naming one of its projects, and store that workspace's agent key as `standupless-api-token`.
+`standupless-staging.toml` runs the same prototype against Standupless staging. It reads the staging agent key from keychain account `standupless-staging-agent-token`, or from `STANDUPLESS_STAGING_API_TOKEN`, and never from `standupless-api-token`, so storing it leaves the production key alone:
+
+```
+security add-generic-password -s omnissiah -a standupless-staging-agent-token -w
+```
+
+Its manifest names the staging project by a `PENDING-STAGING-PROTOTYPE-SANDBOX-PROJECT-ID` placeholder until the "Prototype sandbox" project exists in the staging workspace. Until then `omnissiah plan` reports the scope as not an open project. Replace the placeholder with that project's ID in `manifest-standupless-staging.yaml`.
 
 ## Branches
 

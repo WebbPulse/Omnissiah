@@ -1,0 +1,20 @@
+manifest = "manifest-standupless-staging.yaml"
+data_dir = "~/.local/share/omnissiah-prototype/standupless-staging"
+
+[tracker]
+kind = "standupless"
+api_url = "https://api.staging.standupless.dev"
+workspace_id = "01M2W4X0X0W3N82C29A3Q2AXAN"
+keychain_account = "standupless-staging-agent-token"
+credential_env = "STANDUPLESS_STAGING_API_TOKEN"
+
+[auth]
+mode = "oauth_token"
+keychain_service = "omnissiah"
+keychain_account = "claude-oauth-token"
+
+[github]
+app_id = "6113810"
+app_slug = "omnissiah-agent"
+private_key_file = "~/.config/omnissiah/github-app.pem"
+workspace_dir = "~/.cache/omnissiah-prototype/standupless-staging"

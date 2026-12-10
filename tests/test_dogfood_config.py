@@ -26,9 +26,12 @@ ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 KEYCHAIN_SERVICE: Final = "omnissiah"
 PROTOTYPE_KEYCHAIN_ACCOUNTS: Final = {
     "standupless": ("claude-oauth-token", "standupless-api-token"),
+    "standupless-staging": ("claude-oauth-token", "standupless-staging-agent-token"),
     "linear": ("claude-oauth-token", "linear-client-id", "linear-client-secret"),
 }
 PROTOTYPES: Final = tuple(PROTOTYPE_KEYCHAIN_ACCOUNTS)
+STAGING_API_URL: Final = "https://api.staging.standupless.dev"
+STAGING_WORKSPACE_ID: Final = "01M2W4X0X0W3N82C29A3Q2AXAN"
 
 
 def _repo_files() -> list[str]:
@@ -118,6 +121,42 @@ def test_standupless_prototype_api_url_can_point_at_staging() -> None:
     staging = "https://api.standupless.dev"
     config = load_config(PROTOTYPE / "standupless.toml", {"OMNISSIAH_TRACKER_API_URL": staging})
     assert config.tracker.api_url == staging
+
+
+def test_standupless_staging_prototype_targets_the_staging_test_workspace() -> None:
+    """The staging prototype names the staging API, the "test" workspace and its own manifest."""
+    config = load_config(PROTOTYPE / "standupless-staging.toml", {})
+    assert config.tracker.kind is TrackerKind.STANDUPLESS
+    assert config.tracker.api_url == STAGING_API_URL
+    assert config.tracker.workspace_id == STAGING_WORKSPACE_ID
+    assert config.tracker.keychain_account == "standupless-staging-agent-token"
+    assert config.tracker.credential_env == "STANDUPLESS_STAGING_API_TOKEN"
+    assert config.manifest == PROTOTYPE / "manifest-standupless-staging.yaml"
+
+
+def test_standupless_staging_prototype_keeps_apart_from_the_production_prototype() -> None:
+    """The staging and production prototypes share no token, workspace, project or state."""
+    production = load_config(PROTOTYPE / "standupless.toml", {})
+    staging = load_config(PROTOTYPE / "standupless-staging.toml", {})
+    assert production.github is not None
+    assert staging.github is not None
+    assert staging.tracker.keychain_account != production.tracker.keychain_account
+    assert staging.tracker.credential_env != production.tracker.credential_env
+    assert staging.tracker.workspace_id != production.tracker.workspace_id
+    assert staging.data_dir != production.data_dir
+    assert staging.github.workspace_dir != production.github.workspace_dir
+    staging_projects = {scope.tracker.id for scope in load_manifest(staging.manifest).scopes}
+    production_projects = {scope.tracker.id for scope in load_manifest(production.manifest).scopes}
+    assert staging_projects.isdisjoint(production_projects)
+
+
+def test_standupless_staging_prototype_ignores_the_production_token(tmp_path: Path) -> None:
+    """The production Standupless token, in the keychain or the environment, is never used."""
+    environ = {**_prototype_environ(tmp_path), "STANDUPLESS_API_TOKEN": "production"}
+    config = load_config(PROTOTYPE / "standupless-staging.toml", environ)
+    keychain = _keychain(("claude-oauth-token", "standupless-api-token"))
+    problems = check(config, environ, resolve_credentials(config, environ, keychain))
+    assert any(repr("standupless-staging-agent-token") in problem for problem in problems)
 
 
 def test_linear_prototype_config_mints_app_tokens() -> None:
