@@ -1,8 +1,9 @@
 """The shared `Tracker` contract, run against the live Standupless and Linear e2e workspaces.
 
-Each test files tagged issues into a tagged project the test creates, so the run's cleaners
-remove everything afterwards. The links an adapter attaches are read back through the
-tenant's own API, not through the adapter.
+Each test files tagged issues into a tagged project the test creates, and tags the labels,
+documents and initiatives it makes, so the run's cleaners remove everything afterwards. What
+an adapter wrote, such as links, attachments and priorities, is read back through the
+tenant's own API, and the documents and initiatives it lists are created that way too.
 """
 
 from __future__ import annotations
@@ -17,12 +18,22 @@ from omnissiah.adapters.standupless.tracker import StanduplessConfig, Standuples
 from omnissiah.core import AuthMode
 from tests.e2e.live import linear_tenant
 from tests.e2e.tenant_api import (
+    linear_attachment_titles,
+    linear_document,
+    linear_initiative,
     linear_links,
+    linear_priority,
     linear_project,
     linear_team_key,
+    linear_triage_enabled,
+    standupless_attachment_titles,
+    standupless_document,
+    standupless_initiative,
     standupless_links,
+    standupless_priority,
     standupless_project,
     standupless_team_key,
+    standupless_triage_enabled,
 )
 from tests.fakes import StaticCredentialProvider
 from tests.tracker_contract import TrackerBackend, TrackerContract
@@ -30,7 +41,7 @@ from tests.tracker_contract import TrackerBackend, TrackerContract
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
-    from omnissiah.core import IssueKey
+    from omnissiah.core import IssueKey, IssuePriority
     from omnissiah.core.models import Secret
     from tests.e2e.conftest import E2eRun
     from tests.e2e.live import StanduplessTenant
@@ -67,6 +78,7 @@ class TestStanduplessTrackerContract(TrackerContract):
         async with standupless.client() as http:
             project_id = await standupless_project(http, standupless, namespace.name("contract"))
             team_key = await standupless_team_key(http, standupless)
+            triage_enabled = await standupless_triage_enabled(http, standupless)
 
             async def links(key: IssueKey) -> Sequence[str]:
                 """Read an issue's links through the workspace API.
@@ -79,12 +91,65 @@ class TestStanduplessTrackerContract(TrackerContract):
                 """
                 return await standupless_links(http, standupless, key)
 
+            async def priority(key: IssueKey) -> IssuePriority:
+                """Read an issue's priority through the workspace API.
+
+                Args:
+                    key: The issue.
+
+                Returns:
+                    The issue's priority.
+                """
+                return await standupless_priority(http, standupless, key)
+
+            async def attachments(key: IssueKey) -> Sequence[str]:
+                """Read an issue's attachment titles through the workspace API.
+
+                Args:
+                    key: The issue.
+
+                Returns:
+                    The attachments' titles.
+                """
+                return await standupless_attachment_titles(http, standupless, key)
+
+            async def add_document(project: str, title: str, content: str) -> str:
+                """Create a tagged document through the workspace API.
+
+                Args:
+                    project: The project to put it in.
+                    title: Its tagged title.
+                    content: Its Markdown.
+
+                Returns:
+                    The document's id.
+                """
+                return await standupless_document(http, standupless, project, title, content)
+
+            async def add_initiative(name: str, project: str) -> str:
+                """Create a tagged initiative holding a project through the workspace API.
+
+                Args:
+                    name: Its tagged name.
+                    project: The project it holds.
+
+                Returns:
+                    The initiative's id.
+                """
+                return await standupless_initiative(http, standupless, name, project)
+
             yield TrackerBackend(
                 tracker=StanduplessTracker(config, credentials),
                 team_key=team_key,
                 project_id=project_id,
                 tag=namespace.title,
+                name=namespace.name,
+                triage_enabled=triage_enabled,
                 links=links,
+                priority=priority,
+                attachments=attachments,
+                add_document=add_document,
+                add_initiative=add_initiative,
             )
 
     @pytest.mark.xfail(raises=StanduplessAPIError, reason=LINK_QUARANTINE, strict=True)
@@ -118,6 +183,7 @@ class TestLinearTrackerContract(TrackerContract):
         try:
             project_id = await linear_project(client, tenant.team_id, namespace.name("contract"))
             team_key = await linear_team_key(client, tenant.team_id)
+            triage_enabled = await linear_triage_enabled(client, tenant.team_id)
 
             async def links(key: IssueKey) -> Sequence[str]:
                 """Read an issue's attachments through the Linear API.
@@ -130,12 +196,65 @@ class TestLinearTrackerContract(TrackerContract):
                 """
                 return await linear_links(client, key)
 
+            async def priority(key: IssueKey) -> IssuePriority:
+                """Read an issue's priority through the Linear API.
+
+                Args:
+                    key: The issue.
+
+                Returns:
+                    The issue's priority.
+                """
+                return await linear_priority(client, key)
+
+            async def attachments(key: IssueKey) -> Sequence[str]:
+                """Read an issue's attachment titles through the Linear API.
+
+                Args:
+                    key: The issue.
+
+                Returns:
+                    The attachments' titles.
+                """
+                return await linear_attachment_titles(client, key)
+
+            async def add_document(project: str, title: str, content: str) -> str:
+                """Create a tagged document through the Linear API.
+
+                Args:
+                    project: The project to put it in.
+                    title: Its tagged title.
+                    content: Its Markdown.
+
+                Returns:
+                    The document's id.
+                """
+                return await linear_document(client, project, title, content)
+
+            async def add_initiative(name: str, project: str) -> str:
+                """Create a tagged initiative holding a project through the Linear API.
+
+                Args:
+                    name: Its tagged name.
+                    project: The project it holds.
+
+                Returns:
+                    The initiative's id.
+                """
+                return await linear_initiative(client, name, project)
+
             yield TrackerBackend(
                 tracker=LinearTracker(client),
                 team_key=team_key,
                 project_id=project_id,
                 tag=namespace.title,
+                name=namespace.name,
+                triage_enabled=triage_enabled,
                 links=links,
+                priority=priority,
+                attachments=attachments,
+                add_document=add_document,
+                add_initiative=add_initiative,
             )
         finally:
             await client.aclose()

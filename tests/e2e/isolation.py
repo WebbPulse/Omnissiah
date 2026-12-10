@@ -178,15 +178,17 @@ def only(namespace: RunNamespace) -> RunFilter:
 class LeftoverKind(IntEnum):
     """What a leftover object is, in the order a sweep removes them.
 
-    Pull requests close before their branches are deleted, and issues go before the
-    projects and labels they hang off.
+    Pull requests close before their branches are deleted, and issues, documents and
+    initiatives go before the projects and labels they hang off.
     """
 
     PULL_REQUEST = 1
     BRANCH = 2
     ISSUE = 3
-    PROJECT = 4
-    LABEL = 5
+    DOCUMENT = 4
+    INITIATIVE = 5
+    PROJECT = 6
+    LABEL = 7
 
 
 @dataclass(frozen=True, slots=True)

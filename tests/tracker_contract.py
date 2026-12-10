@@ -1,21 +1,30 @@
 """The behavioural contract every Omnissiah `Tracker` must meet, as a reusable test base.
 
 A tracker's test module subclasses `TrackerContract` and provides a `backend` fixture that
-returns a `TrackerBackend`: the tracker under test, a team and project to file into, a
-function that tags titles for the run, and a reader for the links on an issue that does not
-go through the tracker. The same tests run against `InMemoryTracker` on every PR and
+returns a `TrackerBackend`: the tracker under test, a team and project to file into, the
+functions that tag titles and names for the run, readers for what the tracker stored that do
+not go through the tracker, and setup calls that create tagged documents and initiatives
+outside it. The same tests run against `InMemoryTracker` on every PR and
 against the live Standupless and Linear e2e workspaces on every staging merge, so a fake
 that drifts from the real trackers fails here first.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
 import pytest
 
-from omnissiah.core import IssueDraft, IssueKey, Scope, StatusCategory
+from omnissiah.core import (
+    FileUpload,
+    IssueDraft,
+    IssueKey,
+    IssuePriority,
+    Scope,
+    StatusCategory,
+)
+from omnissiah.core.registry import TrackerScopeState
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -32,6 +41,12 @@ WALK: Final = (
 )
 LINK_URL: Final = "https://example.com/omnissiah/contract"
 UNKNOWN_NUMBER: Final = 987_654_321
+UPLOAD: Final = FileUpload(
+    filename="contract-upload.txt",
+    content_type="text/plain",
+    data=b"Uploaded by the Omnissiah tracker contract.\n",
+)
+DOCUMENT_CONTENT: Final = "Written by the Omnissiah tracker contract."
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,14 +58,48 @@ class TrackerBackend:
         team_key: The team key to file issues under, such as "OMNI".
         project_id: A project in that team that the run owns.
         tag: Tags a title so the run's cleanup finds what the test made.
+        name: Tags a label, project or initiative name the same way.
+        triage_enabled: Whether the team has a triage queue to file into.
         links: Reads the URLs linked on an issue, without going through `tracker`.
+        priority: Reads an issue's priority, without going through `tracker`.
+        attachments: Reads the titles of the attachments on an issue, without going
+            through `tracker`.
+        add_document: Creates a document in a project, given the project, a tagged
+            title and its content, without going through `tracker`, and returns its id.
+        add_initiative: Creates an initiative holding a project, given a tagged name and
+            the project, without going through `tracker`, and returns its id.
     """
 
     tracker: Tracker
     team_key: str
     project_id: str
     tag: Callable[[str], str]
+    name: Callable[[str], str]
+    triage_enabled: bool
     links: Callable[[IssueKey], Awaitable[Sequence[str]]]
+    priority: Callable[[IssueKey], Awaitable[IssuePriority]]
+    attachments: Callable[[IssueKey], Awaitable[Sequence[str]]]
+    add_document: Callable[[str, str, str], Awaitable[str]]
+    add_initiative: Callable[[str, str], Awaitable[str]]
+
+
+def _draft(backend: TrackerBackend, title: str, body: str = "") -> IssueDraft:
+    """Draft a tagged issue in the backend's project.
+
+    Args:
+        backend: The tracker under contract.
+        title: The untagged title.
+        body: The issue body.
+
+    Returns:
+        The draft, with no labels, no priority and no triage.
+    """
+    return IssueDraft(
+        team_key=backend.team_key,
+        title=backend.tag(title),
+        body=body,
+        project_id=backend.project_id,
+    )
 
 
 async def _file(backend: TrackerBackend, title: str, body: str = "") -> Issue:
@@ -64,13 +113,7 @@ async def _file(backend: TrackerBackend, title: str, body: str = "") -> Issue:
     Returns:
         The created issue.
     """
-    draft = IssueDraft(
-        team_key=backend.team_key,
-        title=backend.tag(title),
-        body=body,
-        project_id=backend.project_id,
-    )
-    return await backend.tracker.create_issue(draft)
+    return await backend.tracker.create_issue(_draft(backend, title, body))
 
 
 class TrackerContract:
@@ -153,3 +196,76 @@ class TrackerContract:
         """The project the run owns is among the tracker's projects."""
         projects = await backend.tracker.list_projects()
         assert backend.project_id in {project.project_id for project in projects}
+
+    async def test_labels_on_create_are_created_once_and_reused(
+        self, backend: TrackerBackend
+    ) -> None:
+        """Missing labels are created on create, repeats collapse, and later issues reuse them."""
+        first_label = backend.name("contract-first")
+        second_label = backend.name("contract-second")
+        created = await backend.tracker.create_issue(
+            replace(_draft(backend, "Labels"), labels=(first_label, second_label, first_label))
+        )
+        assert sorted(created.labels) == sorted((first_label, second_label))
+        read = await backend.tracker.get_issue(created.key)
+        assert sorted(read.labels) == sorted((first_label, second_label))
+        reused = await backend.tracker.create_issue(
+            replace(_draft(backend, "Reused label"), labels=(first_label,))
+        )
+        assert (await backend.tracker.get_issue(reused.key)).labels == (first_label,)
+
+    @pytest.mark.parametrize("priority", list(IssuePriority))
+    async def test_priority_on_create_is_kept(
+        self, backend: TrackerBackend, priority: IssuePriority
+    ) -> None:
+        """An issue is created with the draft's priority, as the tracker itself reports it."""
+        created = await backend.tracker.create_issue(
+            replace(_draft(backend, f"Priority {priority.value}"), priority=priority)
+        )
+        assert await backend.priority(created.key) is priority
+
+    async def test_triage_draft_follows_the_team_triage_setting(
+        self, backend: TrackerBackend
+    ) -> None:
+        """A triage draft waits in triage where the team has it, and opens normally where not."""
+        created = await backend.tracker.create_issue(
+            replace(_draft(backend, "Triage"), triage=True)
+        )
+        read = await backend.tracker.get_issue(created.key)
+        if backend.triage_enabled:
+            assert created.status.category is StatusCategory.TRIAGE
+            assert read.status.category is StatusCategory.TRIAGE
+        else:
+            assert created.status.category in OPEN_ON_CREATE
+            assert read.status.category in OPEN_ON_CREATE
+
+    async def test_uploaded_file_is_attached_to_its_issue(self, backend: TrackerBackend) -> None:
+        """An uploaded file returns a URL and is attached to its issue under its filename."""
+        created = await _file(backend, "Upload")
+        url = await backend.tracker.upload_attachment(created.key, UPLOAD)
+        assert url.startswith("https://")
+        assert UPLOAD.filename in await backend.attachments(created.key)
+
+    async def test_project_documents_are_listed_with_content(self, backend: TrackerBackend) -> None:
+        """A document in a project is listed for that project with its title and content."""
+        title = backend.tag("Contract document")
+        document_id = await backend.add_document(backend.project_id, title, DOCUMENT_CONTENT)
+        documents = {
+            document.document_id: document
+            for document in await backend.tracker.list_documents(backend.project_id)
+        }
+        assert documents[document_id].title == title
+        assert documents[document_id].content.strip() == DOCUMENT_CONTENT
+
+    async def test_initiative_is_listed_with_its_project(self, backend: TrackerBackend) -> None:
+        """An open initiative is listed by name with the project it holds."""
+        name = backend.name("contract-initiative")
+        initiative_id = await backend.add_initiative(name, backend.project_id)
+        initiatives = {
+            initiative.initiative_id: initiative
+            for initiative in await backend.tracker.list_initiatives()
+        }
+        listed = initiatives[initiative_id]
+        assert listed.name == name
+        assert listed.state is TrackerScopeState.OPEN
+        assert backend.project_id in listed.project_ids

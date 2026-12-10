@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         Event,
         FileUpload,
         IssueDraft,
+        IssuePriority,
         MergeMethod,
         PlanStep,
         PullRequestDraft,
@@ -189,6 +190,7 @@ class InMemoryTracker:
         self.teams: set[str] | None = None
         self.drafts: list[IssueDraft] = []
         self.uploads: dict[IssueKey, list[FileUpload]] = {}
+        self.priorities: dict[IssueKey, IssuePriority] = {}
         self._ids = itertools.count(1)
 
     def add_project(self, project: TrackerProject) -> None:
@@ -370,6 +372,7 @@ class InMemoryTracker:
             project_id=draft.project_id,
         )
         self.add_issue(created)
+        self.priorities[created.key] = draft.priority
         return created
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
