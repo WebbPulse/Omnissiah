@@ -17,9 +17,28 @@
       "minItems": 1,
       "items": { "$ref": "#/$defs/scope" }
     },
-    "verification": { "$ref": "#/$defs/verification" }
+    "verification": { "$ref": "#/$defs/verification" },
+    "adhoc": { "$ref": "#/$defs/adhoc" }
   },
   "$defs": {
+    "adhoc": {
+      "title": "ad-hoc SME",
+      "description": "The one ad-hoc SME a summons wakes when the issue it was delegated, assigned or mentioned on sits outside every enabled scope. It owns no paths, the manifest cannot pause it, and it counts against the global daily ceiling.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autonomy": {
+          "$ref": "#/$defs/autonomy",
+          "description": "How far the ad-hoc SME may act alone. Defaults to propose, so a summons can open a draft pull request.",
+          "default": "propose"
+        },
+        "model": {
+          "$ref": "#/$defs/model",
+          "description": "The Claude model the ad-hoc SME runs on. Defaults to claude-opus-5-5."
+        },
+        "turn_limits": { "$ref": "#/$defs/turnLimits" }
+      }
+    },
     "scope": {
       "title": "scope",
       "type": "object",

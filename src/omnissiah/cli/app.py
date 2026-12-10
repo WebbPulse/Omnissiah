@@ -176,8 +176,8 @@ def _plan_lines(plan: UpPlan) -> list[str]:
         plan: The plan.
 
     Returns:
-        One line per manifest scope, one per repository, then the count of unlisted
-        tracker scopes.
+        One line per manifest scope, one per repository, the count of unlisted tracker
+        scopes, then the ad-hoc SME with its autonomy.
     """
     lines: list[str] = []
     for scope in plan.scopes:
@@ -192,6 +192,11 @@ def _plan_lines(plan: UpPlan) -> list[str]:
         state = repo.problem or "GitHub App installed"
         lines.append(f"repo {repo.repo}: {state}")
     lines.append(f"{plan.unlisted} other tracker scopes start paused (unlisted)")
+    adhoc = plan.adhoc
+    lines.append(
+        f"ad-hoc SME {adhoc.agent_id}: summoned outside every scope ({adhoc.autonomy}, "
+        f"{adhoc.model})"
+    )
     return lines
 
 

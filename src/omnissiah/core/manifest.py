@@ -46,6 +46,10 @@ definition for its own repository. A required check with no definition anywhere 
 verified on the forge only.
 
 `qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
+
+`adhoc` configures the one ad-hoc SME that a summons wakes when its issue sits outside
+every enabled scope: its autonomy (`propose` unless set), model and turn limits. The block
+is optional, and the ad-hoc SME exists whether or not the manifest names it.
 """
 
 from __future__ import annotations
@@ -116,6 +120,7 @@ class Autonomy(StrEnum):
 
 
 DEFAULT_AUTONOMY = Autonomy.OBSERVE
+DEFAULT_ADHOC_AUTONOMY = Autonomy.PROPOSE
 
 
 class Model(StrEnum):
@@ -126,10 +131,16 @@ class Model(StrEnum):
 
 
 class TrackerScopeKind(StrEnum):
-    """The kinds of tracker scope a manifest scope can report to."""
+    """The kinds of tracker scope an SME stands for.
+
+    A manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc
+    SME that summonses outside every enabled scope wake; the manifest schema does not
+    accept it on a scope.
+    """
 
     PROJECT = "project"
     INITIATIVE = "initiative"
+    ADHOC = "adhoc"
 
 
 class ManifestError(Exception):
@@ -227,6 +238,21 @@ class Scope:
 
 
 @dataclass(frozen=True, slots=True)
+class AdhocSettings:
+    """How the ad-hoc SME runs: the SME a summons outside every enabled scope wakes.
+
+    Attributes:
+        autonomy: How far the ad-hoc SME may act alone.
+        model: The model the ad-hoc SME runs on.
+        turn_limits: The hard ceilings on each of its turns.
+    """
+
+    autonomy: Autonomy = DEFAULT_ADHOC_AUTONOMY
+    model: Model = Model.OPUS
+    turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
+
+
+@dataclass(frozen=True, slots=True)
 class Manifest:
     """A validated scope manifest.
 
@@ -234,11 +260,13 @@ class Manifest:
         version: The format version.
         scopes: The scopes, in manifest order.
         verification: The manifest-wide check definitions, in name order.
+        adhoc: How the ad-hoc SME runs. The defaults when the manifest leaves it out.
     """
 
     version: int
     scopes: tuple[Scope, ...]
     verification: tuple[VerificationCheck, ...] = ()
+    adhoc: AdhocSettings = AdhocSettings()
 
     def verification_checks(self, scope: Scope, repo: str) -> tuple[VerificationCheck, ...]:
         """Resolve how to run a scope's required checks locally in one repository.
@@ -826,6 +854,22 @@ def _scope(scope: dict[str, Any]) -> Scope:
     )
 
 
+def _adhoc(settings: dict[str, Any]) -> AdhocSettings:
+    """Build the ad-hoc SME's settings from its validated `adhoc` mapping.
+
+    Args:
+        settings: The mapping, empty if the manifest left it out.
+
+    Returns:
+        The settings, with the defaults for every setting left out.
+    """
+    return AdhocSettings(
+        autonomy=Autonomy(settings.get("autonomy", DEFAULT_ADHOC_AUTONOMY)),
+        model=Model(settings.get("model", Model.OPUS)),
+        turn_limits=_turn_limits(settings.get("turn_limits", {})),
+    )
+
+
 def _build(document: dict[str, Any]) -> Manifest:
     """Build a manifest from a document that has passed `validate`.
 
@@ -839,6 +883,7 @@ def _build(document: dict[str, Any]) -> Manifest:
         version=document["version"],
         scopes=tuple(_scope(scope) for scope in document["scopes"]),
         verification=_verification(document.get("verification")),
+        adhoc=_adhoc(document.get("adhoc", {})),
     )
 
 

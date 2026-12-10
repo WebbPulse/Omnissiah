@@ -15,6 +15,7 @@ The key recipe for each reason, as the parts passed to `event_key`:
 | `issue_entered_scope` | issue key, scope ID, the issue's `updated_at` at the transition |
 | `comment`, `mention` | comment ID |
 | `delegation` | agent session ID |
+| `delegation`, from an assignment summons | `assigned`, issue key, the assignment's upstream ID |
 | `pr_review` | repository, review ID |
 | `ci_failed`, `ci_passed` | repository, check run ID |
 | `merge_conflict` | repository, pull request number, head SHA, base SHA |

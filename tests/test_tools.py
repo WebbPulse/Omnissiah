@@ -35,6 +35,7 @@ from omnissiah.core import (
     event_key,
 )
 from omnissiah.core.manifest import Autonomy, Manifest, parse_manifest
+from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.verification import CheckStatus as VerificationStatus
 from omnissiah.observability import REDACTED, Redactor, TrackerAuditMirror
 from omnissiah.tools import (
@@ -144,6 +145,7 @@ class World:
         agent_id: The SME.
         tracker_scope: The SME's explicit tracker scope, or None to derive it.
         code_tools: Whether the SME gets the code tools, or None for its kind's default.
+        summoned: The issues the SME was summoned to.
         redactor: The secret values the process holds.
         clock: The clock shared by the tracker and the toolset.
         tracker: The tracker.
@@ -160,6 +162,7 @@ class World:
     agent_id: AgentId = SME
     tracker_scope: Scope | None = None
     code_tools: bool | None = None
+    summoned: frozenset[IssueKey] = frozenset()
     redactor: Redactor = field(default_factory=Redactor)
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
@@ -197,6 +200,7 @@ class World:
             tracker_scope=self.tracker_scope,
             redactor=self.redactor,
             code_tools=self.code_tools,
+            summoned=self.summoned,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -1873,3 +1877,53 @@ async def test_a_failure_naming_a_known_secret_is_redacted() -> None:
     assert TRACKER_TOKEN not in text
     assert REDACTED in text
     assert TRACKER_TOKEN not in world.audit.events[0].detail
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("comment_on_issue", {"body": "on it"}),
+        ("set_issue_status", {"category": "started"}),
+        ("attach_link", {"url": "https://github.com/WebbPulse/web/pull/4", "title": "PR"}),
+    ],
+)
+async def test_adhoc_sme_acts_on_the_issue_it_was_summoned_to(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    """The ad-hoc SME, with no scope, may comment on, move and link a summoned issue."""
+    world = World(Autonomy.PROPOSE, agent_id=ADHOC_AGENT_ID, summoned=frozenset({OUTSIDE}))
+    _outside(world)
+    text, error = await world.call(tool, issue=OUTSIDE, **arguments)
+    assert not error, text
+    assert world.outcomes == [(tool, AuditOutcome.DONE)]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("comment_on_issue", {"body": "hi"}),
+        ("set_issue_status", {"category": "started"}),
+        ("attach_link", {"url": "https://x.invalid", "title": "x"}),
+    ],
+)
+async def test_adhoc_sme_is_refused_an_issue_it_was_not_summoned_to(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    """The ad-hoc SME is still confined: an issue nobody summoned it to is refused."""
+    world = World(Autonomy.PROPOSE, agent_id=ADHOC_AGENT_ID, summoned=frozenset({ISSUE}))
+    _outside(world)
+    text, error = await world.call(tool, issue=OUTSIDE, **arguments)
+    assert error
+    assert text == "denied: issue WEB-9 is outside this SME's tracker scope"
+    assert world.outcomes == [(tool, AuditOutcome.DENIED)]
+    assert world.tracker.comments.get(OUTSIDE, []) == []
+    assert world.tracker.links.get(OUTSIDE, {}) == {}
+
+
+async def test_scope_sme_may_also_act_on_an_issue_it_was_summoned_to() -> None:
+    """A scope SME summoned to an issue outside its scope may comment on it."""
+    world = World(Autonomy.PROPOSE, summoned=frozenset({OUTSIDE}))
+    _outside(world)
+    text, error = await world.call("comment_on_issue", issue=OUTSIDE, body="seen")
+    assert not error, text
+    assert [comment.body for comment in world.tracker.comments[OUTSIDE]] == ["seen"]

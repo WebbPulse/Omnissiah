@@ -43,17 +43,20 @@ class PromptRole(StrEnum):
     Attributes:
         PROJECT_SME: The orchestrator of a scope that reports to a tracker project.
         INITIATIVE_SME: The orchestrator of a scope that reports to a tracker initiative.
+        ADHOC_SME: The ad-hoc SME, summoned to issues outside every enabled scope.
         SUBAGENT: A worker an SME dispatched for one piece of work in its scope.
     """
 
     PROJECT_SME = "project_sme"
     INITIATIVE_SME = "initiative_sme"
+    ADHOC_SME = "adhoc_sme"
     SUBAGENT = "subagent"
 
 
 SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
+    TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
 AUTONOMY_TEMPLATES: dict[Autonomy, str] = {

@@ -1573,6 +1573,40 @@ class InMemoryTrafficStore:
         self.states[agent_id] = state
 
 
+class InMemorySummonsLedger:
+    """A summons ledger held in a dictionary.
+
+    Attributes:
+        entries: When each SME was first summoned to each issue.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty ledger."""
+        self.entries: dict[tuple[AgentId, IssueKey], datetime] = {}
+
+    async def record(self, agent_id: AgentId, issue: IssueKey, at: datetime) -> None:
+        """Remember a summons, keeping the earliest time.
+
+        Args:
+            agent_id: The SME.
+            issue: The issue.
+            at: When the summons happened.
+        """
+        key = (agent_id, issue)
+        self.entries[key] = min(at, self.entries.get(key, at))
+
+    async def summoned(self, agent_id: AgentId) -> frozenset[IssueKey]:
+        """Read every issue an SME was summoned to.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The issues' keys.
+        """
+        return frozenset(issue for sme, issue in self.entries if sme == agent_id)
+
+
 type ScriptedReply = SubagentReply | Exception
 
 

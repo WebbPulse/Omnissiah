@@ -13,12 +13,13 @@ from omnissiah.adapters.github import AppNotInstalledError, GitHubApiError, Repo
 from omnissiah.adapters.linear.client import LinearError
 from omnissiah.adapters.standupless import StanduplessAPIError
 from omnissiah.cli import app
-from omnissiah.core.manifest import Autonomy, TrackerScope, TrackerScopeKind, parse_manifest
+from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind, parse_manifest
 from omnissiah.core.models import Actor, ActorKind, AgentId, Secret
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 from omnissiah.local.app import UpError
 from omnissiah.local.config import load_config
 from omnissiah.local.plan import (
+    AdhocPlan,
     RepoPlan,
     ScopePlan,
     UpPlan,
@@ -229,6 +230,16 @@ async def test_resolve_scopes_attaches_open_scopes_and_flags_the_rest() -> None:
     ]
 
 
+async def test_resolve_scopes_lists_the_adhoc_sme_with_its_autonomy() -> None:
+    """The plan names the ad-hoc SME, propose by default and as the `adhoc` block sets it."""
+    plan = await resolve_scopes(parse_manifest(MANIFEST), _tracker())
+    assert plan.adhoc == AdhocPlan(AgentId("adhoc-summons"), Autonomy.PROPOSE, Model.OPUS)
+    configured = parse_manifest(MANIFEST + "adhoc: {autonomy: observe, model: claude-fable-5-2}\n")
+    plan = await resolve_scopes(configured, _tracker())
+    assert plan.adhoc == AdhocPlan(AgentId("adhoc-summons"), Autonomy.OBSERVE, Model.FABLE)
+    assert plan.unlisted == 2
+
+
 async def test_resolve_scopes_writes_nothing_to_the_tracker() -> None:
     """A rehearsal reads projects and initiatives and changes no tracker state."""
     tracker = _tracker()
@@ -316,6 +327,7 @@ def test_plan_command_prints_each_scope_and_fails_on_problems(
         ),
         unlisted=3,
         repos=(RepoPlan("WebbPulse/Omnissiah"),),
+        adhoc=AdhocPlan(autonomy=Autonomy.ACT),
     )
 
     async def fake_run_plan(*_args: object, **_kwargs: object) -> UpPlan:
@@ -338,6 +350,10 @@ def test_plan_command_prints_each_scope_and_fails_on_problems(
     assert "scope missing: project P-TYPO NOT OPEN on the tracker" in result.output
     assert "repo WebbPulse/Omnissiah: GitHub App installed" in result.output
     assert "3 other tracker scopes start paused (unlisted)" in result.output
+    assert (
+        "ad-hoc SME adhoc-summons: summoned outside every scope (act, claude-opus-5-5)"
+        in result.output
+    )
     assert "error: scope missing" in result.output
 
 

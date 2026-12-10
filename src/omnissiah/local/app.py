@@ -4,12 +4,18 @@
 registry with the tracker, and runs a `Supervisor` with the Agent SDK runtime, the
 SME toolset, the configured pollers and a periodic registry sync until it is signalled.
 
+Only a summons wakes an SME for an issue: an issue entering a scope wakes nothing, so the
+pollers' `issue_entered_scope` events are dropped before they reach the queue. A summons
+goes to the scope SME that owns its issue, or to the ad-hoc SME when no enabled scope
+does, through `summons_router`.
+
 Everything lives in the data directory:
 
 - `registry.sqlite3`, `lock_queue.sqlite3` and `sessions/`: the registry, the queue of
   pending wakes and the mirrored session transcripts.
 - `traffic.sqlite3`: each SME's traffic-shaping state, so debounce and the hourly wake
   cap hold across restarts.
+- `summons.sqlite3`: the issues each SME was summoned to, so its tools may act on them.
 - `cursors/`: each poller's cursor.
 - `work/<agent_id>/`: each SME's working directory, which names its session scope.
 - `logs/omnissiah.jsonl`: the structured log, tool audit events included.
@@ -105,6 +111,7 @@ from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy, 
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
+from omnissiah.core.summons import route_summons, without_scope_entries
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -129,6 +136,7 @@ from omnissiah.local.config import (
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, Supervisor
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
@@ -180,6 +188,7 @@ if TYPE_CHECKING:
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
+    from omnissiah.core.summons import Summons, SummonsLedger, SummonsRouter
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
@@ -810,6 +819,7 @@ class SmeTools:
         verifier: Verifier | None = None,
         redactor: Redactor | None = None,
         repos: RepoResolver | None = None,
+        ledger: SummonsLedger | None = None,
     ) -> None:
         """Create the factory.
 
@@ -824,7 +834,10 @@ class SmeTools:
             redactor: The process's live secret values, masked from every write, or None
                 to mask only the distinctive token shapes.
             repos: Gives each SME its repositories for a turn, or None for none.
+            ledger: The issues each SME was summoned to, which its tracker tools may also
+                touch, or None to confine every SME to its tracker scope.
         """
+        self._ledger = ledger
         self._repos = repos
         self._redactor = redactor if redactor is not None else Redactor()
         self._verifier = verifier
@@ -855,6 +868,7 @@ class SmeTools:
             repos={} if self._repos is None else await self._repos(agent_id),
             tracker_scope=scopes.get(agent_id),
             redactor=self._redactor,
+            summoned=frozenset() if self._ledger is None else await self._ledger.summoned(agent_id),
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -1118,6 +1132,80 @@ def registry_scopes(registry: RegistryStore) -> Callable[[], Awaitable[Mapping[A
     return scopes
 
 
+def summons_owners(smes: Sequence[Sme]) -> list[tuple[AgentId, Scope]]:
+    """Order the enabled scope SMEs a summons may wake, most specific first.
+
+    A project's SME comes before the initiative SMEs whose scopes also hold its issues,
+    so a summons on a project's issue wakes the project's SME. Ties go by agent ID.
+
+    Args:
+        smes: The registry's SMEs.
+
+    Returns:
+        Each SME `tracker_scopes` routes by, with its scope: project SMEs first.
+    """
+    kinds = {sme.agent_id: sme.tracker.kind for sme in smes}
+    scopes = tracker_scopes(smes)
+    return sorted(
+        scopes.items(),
+        key=lambda item: (kinds[item[0]] is not TrackerScopeKind.PROJECT, item[0]),
+    )
+
+
+def summons_router(registry: RegistryStore, ledger: SummonsLedger) -> SummonsRouter:
+    """Route each summons to its scope SME, or to the ad-hoc SME, and remember it.
+
+    The registry is read afresh for every summons, so a scope opted in or out applies to
+    the next one. The issue is recorded against the SME it wakes, so that SME's tools may
+    act on it and its follow-ups keep reaching it after the issue leaves every scope.
+
+    Args:
+        registry: The SME registry.
+        ledger: Where each summoned issue is recorded.
+
+    Returns:
+        The router a tracker poller hands each summons to.
+    """
+
+    async def route(summons: Summons) -> Event:
+        """Route one summons.
+
+        Args:
+            summons: The summons.
+
+        Returns:
+            The event that wakes the SME it was routed to.
+        """
+        event = route_summons(summons, summons_owners(await registry.list_smes()))
+        await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
+        return event
+
+    return route
+
+
+def summons_only_sink(sink: EventSink) -> EventSink:
+    """Drop the events that say an issue entered a scope, since entering wakes nothing.
+
+    Args:
+        sink: Where the other events are delivered.
+
+    Returns:
+        The filtering sink. A page left empty is not delivered.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Deliver the page without its scope-entry events.
+
+        Args:
+            events: One polled page of events.
+        """
+        kept = without_scope_entries(events)
+        if kept:
+            await sink(kept)
+
+    return deliver
+
+
 def holds_open_work(issue: Issue, actor: Actor) -> bool:
     """Report whether an issue is started work assigned or delegated to an actor.
 
@@ -1229,6 +1317,8 @@ class PollerInputs:
         stop: Told of every polled event before it is enqueued, so a human's stop
             cancels the running turn it is for, or None to stop only between turns.
         github_events: Also sees every GitHub event before it is delivered, or None.
+        ledger: Where the tracker poller's summons router records each summoned issue,
+            and where it reads the out-of-scope issues it keeps watching, or None.
     """
 
     config: LocalConfig
@@ -1243,6 +1333,7 @@ class PollerInputs:
     github_app: GitHubAppAuth | None = None
     stop: StopBoard | None = None
     github_events: EventSink | None = None
+    ledger: SummonsLedger | None = None
 
 
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
@@ -1276,11 +1367,13 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         stack: Closes each poller's connections when `up` exits.
 
     Returns:
-        The pollers, each delivering its events to the queue through the shaper.
+        The pollers, each delivering its events to the queue through the shaper, less
+        any event that only says an issue entered a scope.
     """
     config = inputs.config
     cursors = config.data_dir / "cursors"
     sink = lock_queue_sink(inputs.queue) if inputs.shaper is None else shaped_sink(inputs.shaper)
+    sink = summons_only_sink(sink)
     if inputs.stop is not None:
         sink = noticing_sink(sink, inputs.stop)
     scopes = registry_scopes(inputs.registry)
@@ -1678,6 +1771,8 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     queue = TracedLockQueue(stored_queue)
     traffic = SqliteTrafficStore(config.data_dir)
     stack.callback(traffic.close)
+    ledger = SqliteSummonsLedger(config.data_dir)
+    stack.callback(ledger.close)
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
     tracker, linear = await inputs.tracker_opener(
@@ -1713,7 +1808,9 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     live = LiveSessions()
     mirror = TrackerAuditMirror(audit, tracker, live=live)
     stop = StopBoard()
-    tools = SmeTools(store, tracker, manifest, mirror, overrides, verifier, inputs.redactor, repos)
+    tools = SmeTools(
+        store, tracker, manifest, mirror, overrides, verifier, inputs.redactor, repos, ledger
+    )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
@@ -1738,6 +1835,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         app,
         stop=stop,
         github_events=subagents.release_merged,
+        ledger=ledger,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),

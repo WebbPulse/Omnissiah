@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import Tracker, Verifier
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import Actor, AgentId, PullRequest, Review
+    from omnissiah.core.models import Actor, AgentId, IssueKey, PullRequest, Review
     from omnissiah.core.subagents import SubagentPool
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
@@ -218,6 +218,8 @@ class ToolContext:
             request's state: branches, pushes, subagents, opening, readying, review
             requests and merges. With None, a project SME gets them and an initiative SME,
             which coordinates rather than writes code, does not.
+        summoned: The issues the SME was summoned to by delegation, assignment or
+            @mention. Its tracker tools may touch them as well as its tracker scope.
     """
 
     agent_id: AgentId
@@ -229,6 +231,7 @@ class ToolContext:
     tracker_scope: Scope | None = None
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
+    summoned: frozenset[IssueKey] = frozenset()
 
     @property
     def coordinates(self) -> bool:

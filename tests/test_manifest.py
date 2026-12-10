@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from omnissiah.cli import app
 from omnissiah.core.manifest import (
+    AdhocSettings,
     Autonomy,
     Manifest,
     ManifestError,
@@ -288,8 +289,9 @@ def test_schema_is_valid_and_matches_enums() -> None:
     assert definitions["model"]["enum"] == [model.value for model in Model]
     assert definitions["autonomy"]["enum"] == [level.value for level in Autonomy]
     assert definitions["tracker"]["properties"]["kind"]["enum"] == [
-        kind.value for kind in TrackerScopeKind
+        kind.value for kind in TrackerScopeKind if kind is not TrackerScopeKind.ADHOC
     ]
+    assert definitions["adhoc"]["properties"]["autonomy"]["default"] == Autonomy.PROPOSE
     assert schema["properties"]["version"]["const"] == 1
 
 
@@ -460,3 +462,35 @@ def test_traffic_rejects_a_debounce_past_the_max_delay() -> None:
     assert _problems(text) == (
         "m.yaml: scopes[0].traffic: debounce_seconds 600 exceeds max_delay_seconds 300",
     )
+
+
+def test_adhoc_block_defaults_to_propose_when_left_out() -> None:
+    """A manifest without `adhoc` gives the ad-hoc SME propose autonomy and default limits."""
+    assert parse_manifest(EXAMPLE).adhoc == AdhocSettings(
+        Autonomy.PROPOSE, Model.OPUS, TurnLimits()
+    )
+
+
+def test_adhoc_block_sets_autonomy_model_and_turn_limits() -> None:
+    """The `adhoc` block configures the ad-hoc SME."""
+    text = EXAMPLE + (
+        "adhoc:\n  autonomy: act\n  model: claude-fable-5-2\n  turn_limits: {max_budget_usd: 0.5}\n"
+    )
+    assert parse_manifest(text).adhoc == AdhocSettings(
+        Autonomy.ACT, Model.FABLE, TurnLimits(max_budget_usd=0.5)
+    )
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["adhoc: {autonomy: everything}\n", "adhoc: {scopes: [web]}\n", "adhoc: {model: gpt}\n"],
+)
+def test_invalid_adhoc_block_is_a_problem(block: str) -> None:
+    """An unknown autonomy, model or key in `adhoc` is reported, not parsed."""
+    assert _problems(EXAMPLE + block)
+
+
+def test_a_scope_cannot_report_to_the_adhoc_kind() -> None:
+    """No manifest scope can own the ad-hoc SME by naming its tracker kind."""
+    text = EXAMPLE.replace("{kind: project, id: DOCS}", "{kind: adhoc, id: summons}")
+    assert _problems(text)
