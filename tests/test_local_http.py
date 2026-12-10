@@ -553,7 +553,9 @@ def test_the_ui_command_prints_a_tokenised_url_and_serves_the_api(
 
     monkeypatch.setattr(cli_ui, "serve", record)
     monkeypatch.setattr(cli_ui.webbrowser, "open", opened.append)
-    result = CliRunner().invoke(cli, ["ui", "--no-open", "--port", "0", "--config", str(config)])
+    result = CliRunner().invoke(
+        cli, ["ui", "--no-open", "--no-build", "--port", "0", "--config", str(config)]
+    )
     assert result.exit_code == 0, result.output
     url = next(word for word in result.output.split() if word.startswith("http://127.0.0.1:"))
     assert "/session?token=" in url
@@ -575,7 +577,7 @@ def test_the_ui_command_opens_the_browser_by_default(
 
     monkeypatch.setattr(cli_ui, "serve", ignore)
     monkeypatch.setattr(cli_ui.webbrowser, "open", opened.append)
-    result = CliRunner().invoke(cli, ["ui", "--config", str(_install(tmp_path))])
+    result = CliRunner().invoke(cli, ["ui", "--no-build", "--config", str(_install(tmp_path))])
     assert result.exit_code == 0, result.output
     assert len(opened) == 1
     assert opened[0] in result.output

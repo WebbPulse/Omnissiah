@@ -27,6 +27,14 @@ A plain `uv sync` installs only `omnissiah`; run `uv sync` inside `saas/` to wor
 
 ## Running locally
 
+From a source checkout, start the local config UI with one command:
+
+```
+uv run omnissiah ui
+```
+
+The first run builds the UI from `frontend/`, using pnpm at the version `frontend/package.json` pins through corepack or npx. It needs Node.js 22 or later and only the public npm registry. Later runs rebuild only when a frontend source changes; `--no-build` skips that check. An installed wheel ships the built UI and never builds.
+
 Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`. With a `[github]` App configured, each SME's clones and worktrees go under `~/.cache/omnissiah/repos`. Set `github.workspace_dir` to move them anywhere outside the data directory.
 
 With Linear:
