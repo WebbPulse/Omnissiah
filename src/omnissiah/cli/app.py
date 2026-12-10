@@ -34,6 +34,7 @@ from omnissiah.local.config import (
     resolve_credentials,
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.plan import UpPlan, run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import CloudRuntimeError
@@ -51,7 +52,15 @@ ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG
 SmeArgument = Annotated[str, typer.Argument(help="The SME's agent ID, as `status` lists it.")]
 TargetArgument = Annotated[str, typer.Argument(help="The SME's agent ID, or `all` for every SME.")]
 
-UP_HELP = "Run the supervisor, pollers and SME turns in the foreground until Ctrl-C."
+UP_HELP = (
+    "Run the supervisor, pollers and SME turns in the foreground until Ctrl-C. "
+    "Run `plan` first to see which SMEs it will run."
+)
+PLAN_HELP = (
+    "Rehearse `up` without running anything: check the config, read the tracker's projects "
+    "and initiatives, show the SME each manifest scope attaches to, and check that the "
+    "GitHub App can reach every manifest repository. Writes nothing and starts no turn."
+)
 STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and last wake."
 WAKE_HELP = "Queue a manual wake for an SME."
 ATTACH_HELP = "Print how to resume an SME's latest session in an interactive Claude Code."
@@ -156,6 +165,64 @@ def up(config: ConfigOption = None) -> None:
         asyncio.run(run_up(loaded, os.environ, keychain))
     except (UpError, CloudRuntimeError) as error:
         _fail(str(error))
+
+
+def _plan_lines(plan: UpPlan) -> list[str]:
+    """Render a plan for the terminal.
+
+    Args:
+        plan: The plan.
+
+    Returns:
+        One line per manifest scope, one per repository, then the count of unlisted
+        tracker scopes.
+    """
+    lines: list[str] = []
+    for scope in plan.scopes:
+        target = f"{scope.tracker.kind} {scope.tracker.id}"
+        if scope.agent_id is None:
+            lines.append(f"scope {scope.scope_id}: {target} NOT OPEN on the tracker")
+        else:
+            lines.append(
+                f"scope {scope.scope_id}: {scope.agent_id} {scope.name!r} ({scope.autonomy})"
+            )
+    for repo in plan.repos:
+        state = repo.problem or "GitHub App installed"
+        lines.append(f"repo {repo.repo}: {state}")
+    lines.append(f"{plan.unlisted} other tracker scopes start paused (unlisted)")
+    return lines
+
+
+@app.command(help=PLAN_HELP)
+def plan(config: ConfigOption = None) -> None:
+    """Rehearse `up` against the live tracker and GitHub, read only.
+
+    Args:
+        config: The config file, if not the default.
+
+    Raises:
+        typer.Exit: With exit code 1 if the config is not ready, the tracker cannot be
+            read, a manifest scope is not open on the tracker, or a repository is out of
+            the GitHub App's reach.
+    """
+    loaded = _load(config)
+    keychain = SystemKeychain()
+    problems = check(loaded, os.environ, resolve_credentials(loaded, os.environ, keychain))
+    for problem in problems:
+        typer.echo(f"error: {problem}", err=True)
+    if problems:
+        raise typer.Exit(code=1)
+    try:
+        result = asyncio.run(run_plan(loaded, os.environ, keychain))
+    except UpError as error:
+        _fail(str(error))
+        return
+    for line in _plan_lines(result):
+        typer.echo(line)
+    for problem in result.problems:
+        typer.echo(f"error: {problem}", err=True)
+    if result.problems:
+        raise typer.Exit(code=1)
 
 
 @app.command(help=STATUS_HELP)

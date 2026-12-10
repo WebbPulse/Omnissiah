@@ -85,6 +85,7 @@ curl -u <client id> https://api.linear.app/oauth/token \
 |---|---|
 | Check the config and credentials | `omnissiah config check` |
 | Validate a manifest in a repository's CI | `git ls-files \| omnissiah validate manifest.yaml --repo <owner/name> --files - --project <ID>` |
+| Rehearse `up`: each scope's SME and the App's reach, changing nothing | `omnissiah plan` |
 | Start, in the foreground | `omnissiah up` |
 | Stop | Ctrl-C, or `SIGTERM`. Turns in flight finish first. |
 | See every SME, its queue and lease | `omnissiah status` |
@@ -96,6 +97,19 @@ curl -u <client id> https://api.linear.app/oauth/token \
 | Read the log, including every tool call | `omnissiah logs --sme <agent id> -f` |
 
 The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every tool an SME calls is written there with `"audit": true`, its outcome and its target.
+
+### Dogfooding on the OMNI team
+
+`dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: one scope per OMNI project, each owning its slice of this repository, all starting at `observe`. To run it:
+
+1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above.
+2. Save the Omnissiah Agent GitHub App's private key from 1Password to `~/.config/omnissiah/github-app.pem`, readable only by you.
+3. `omnissiah config check -c dogfood/omni/config.toml` confirms the config and credentials.
+4. `omnissiah plan -c dogfood/omni/config.toml` reads the OMNI projects and shows the SME each scope attaches to, and confirms the App can reach the repository. It writes nothing and starts no turn.
+5. `omnissiah up -c dogfood/omni/config.toml` starts the SMEs.
+6. Promote a scope once its `observe` turns read well: `omnissiah autonomy <scope id> propose`.
+
+The same steps run a Linear team: point a config's `[tracker]` at Linear and name Linear project IDs in its manifest.
 
 ## Branches
 
