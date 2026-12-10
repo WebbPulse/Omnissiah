@@ -199,6 +199,42 @@ data "aws_iam_policy_document" "router" {
     ]
     resources = [local.agent_queue_arn]
   }
+
+  statement {
+    sid       = "LaunchTurns"
+    actions   = ["ecs:RunTask"]
+    resources = [local.turn_task_family_arn]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "ecs:cluster"
+      values   = [aws_ecs_cluster.turns.arn]
+    }
+  }
+
+  statement {
+    sid       = "TagTurns"
+    actions   = ["ecs:TagResource"]
+    resources = ["arn:${local.partition}:ecs:${var.aws_region}:${local.account_id}:task/${aws_ecs_cluster.turns.name}/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ecs:CreateAction"
+      values   = ["RunTask"]
+    }
+  }
+
+  statement {
+    sid       = "PassTurnRoles"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.turn_execution.arn, aws_iam_role.turn_unscoped.arn, "${local.turn_role_arn_prefix}*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ecs-tasks.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "router" {
@@ -227,6 +263,12 @@ resource "aws_lambda_function" "router" {
       PARKED_QUEUE_URL      = aws_sqs_queue.parked.url
       WAKE_QUEUE_URL        = aws_sqs_queue.wakes.url
       WAKE_QUEUE_ARN        = aws_sqs_queue.wakes.arn
+      TURN_CLUSTER          = aws_ecs_cluster.turns.arn
+      TURN_TASK_FAMILY      = local.turn_name
+      TURN_CONTAINER        = local.turn_container
+      TURN_ROLE_PREFIX      = local.turn_role_arn_prefix
+      TURN_SUBNETS          = join(",", data.aws_subnets.default.ids)
+      TURN_SECURITY_GROUP   = aws_security_group.turns.id
 
       GITHUB_APP_ID                 = var.github_app_id
       GITHUB_APP_PRIVATE_KEY_SECRET = aws_secretsmanager_secret.github_app_private_key.name

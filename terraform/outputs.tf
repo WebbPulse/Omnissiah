@@ -67,3 +67,28 @@ output "alarm_topic_arn" {
   description = "ARN of the SNS topic the dead-letter and router alarms notify; subscribe to it to be told."
   value       = aws_sns_topic.alarms.arn
 }
+
+output "turn_cluster_arn" {
+  description = "ECS cluster the router launches one Fargate task per SME turn on."
+  value       = aws_ecs_cluster.turns.arn
+}
+
+output "turn_task_family" {
+  description = "Task definition family of the SME turn task; the router runs its latest active revision."
+  value       = local.turn_name
+}
+
+output "sessions_bucket" {
+  description = "Bucket that holds each org's SME sessions under orgs/<org_id>/sessions/."
+  value       = aws_s3_bucket.sessions.id
+}
+
+output "lease_table" {
+  description = "DynamoDB table of per-agent turn leases, keyed <org_id>#lease#<agent_id>."
+  value       = aws_dynamodb_table.leases.name
+}
+
+output "tenant_key_arn" {
+  description = "ARN of the pooled tenant KMS key that encrypts the sessions bucket."
+  value       = aws_kms_key.tenant.arn
+}
