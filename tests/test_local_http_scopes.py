@@ -1,5 +1,6 @@
 """Tests for the scopes section's routes: the details and ad-hoc SME the Scopes screen shows."""
 
+import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -336,3 +337,21 @@ def test_a_tracker_failure_never_shows_the_tracker_token(
     assert body["error"].startswith("401 for bearer ")
     assert SECRET not in body["error"]
     assert body["source"] == "manifest"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_manifest_the_server_cannot_write_is_a_422_naming_the_file(tmp_path: Path) -> None:
+    """A filesystem that refuses the write is a refusal with a reason, not a bare 500."""
+    client = _client(tmp_path)
+    tmp_path.chmod(0o555)
+    try:
+        response = client.put("/api/scopes/launch/enabled", json={"enabled": False})
+    finally:
+        tmp_path.chmod(0o755)
+    assert response.status_code == 422
+    body = response.json()
+    assert body["detail"] == "the write was refused"
+    assert body["problems"] == [
+        f"cannot write {tmp_path / 'manifest.yaml'}: Permission denied; check its permissions"
+    ]
+    assert (tmp_path / "manifest.yaml").read_text() == MANIFEST

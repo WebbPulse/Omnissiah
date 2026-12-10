@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -750,3 +751,21 @@ def test_cli_budgets_lists_the_ceiling_and_each_scope(tmp_path: Path) -> None:
     assert lines[0].startswith("global: $0.00 of $1.00 on ")
     assert lines[1:3] == ["  omnissiah: $0.00, no budget (opted out)", "  site: $0.00 of $2.00"]
     assert lines[3].startswith("warning: scope daily budgets add up to $2.00")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_set_scope_enabled_refuses_a_manifest_it_cannot_write(tmp_path: Path) -> None:
+    """A read-only manifest directory is a refusal naming the file, which stays as it was."""
+    service = _manifest_service(tmp_path)
+    path = tmp_path / "manifest.yaml"
+    tmp_path.chmod(0o555)
+    try:
+        with pytest.raises(ConfigWriteError) as raised:
+            service.set_scope_enabled("omnissiah", enabled=False)
+    finally:
+        tmp_path.chmod(0o755)
+    assert raised.value.problems == (
+        f"cannot write {path}: Permission denied; check its permissions",
+    )
+    assert path.read_text() == COMMENTED_MANIFEST
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["config.toml", "manifest.yaml"]
