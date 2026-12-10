@@ -3,7 +3,9 @@
 A client-credentials token acts as the app actor, lasts 30 days and has no refresh
 token, so each caller mints a fresh one instead of storing and rotating a refresh token.
 Linear replaces an app's existing app-actor credentials when a grant asks for a
-different scope set, so callers should keep to `APP_ACTOR_SCOPES`. A long-running caller
+different scope set, so callers should keep to `APP_ACTOR_SCOPES`, and a consumer that
+needs a different set, such as the e2e suite, mints from its own OAuth app. Mints with the
+same scope set coexist. A long-running caller
 authenticates through `AppActorAuth`, which mints again before the token expires and
 once whenever Linear rejects it.
 """
