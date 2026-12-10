@@ -676,5 +676,12 @@ async def test_open_cleaners_builds_one_github_cleaner_when_both_are_set() -> No
 
 def test_the_sweeper_succeeds_with_nothing_configured(capsys: pytest.CaptureFixture[str]) -> None:
     """With no tenant configured the sweep removes nothing and exits cleanly."""
-    assert main(["--max-age-hours", "1"], {}) == 0
+    assert main(["--max-age-hours", "2"], {}) == 0
     assert capsys.readouterr().out == "removed 0, kept 0, failed 0\n"
+
+
+def test_the_sweeper_refuses_an_age_a_run_in_flight_could_have() -> None:
+    """An age under two hours is refused before anything is listed."""
+    with pytest.raises(SystemExit) as refused:
+        main(["--max-age-hours", "1.5"], {})
+    assert refused.value.code == 2

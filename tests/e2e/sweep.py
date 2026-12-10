@@ -15,7 +15,7 @@ import os
 import sys
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from tests.e2e.isolation import SWEEP_AGE, older_than, sweep_until_settled
 from tests.e2e.live import open_cleaners
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from tests.e2e.isolation import SweepReport
+
+MIN_AGE: Final = timedelta(hours=2)
 
 
 async def run_sweep(environ: Mapping[str, str], age: timedelta, now: datetime) -> SweepReport:
@@ -51,6 +53,10 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
 
     Returns:
         The exit status: 0 if nothing failed, 1 otherwise.
+
+    Raises:
+        SystemExit: If the age is under two hours, which an e2e run still in flight
+            could be.
     """
     parser = argparse.ArgumentParser(description="Remove objects left by old e2e runs.")
     parser.add_argument(
@@ -61,6 +67,8 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     )
     arguments = parser.parse_args(argv)
     age = timedelta(hours=float(arguments.max_age_hours))
+    if age < MIN_AGE:
+        parser.error(f"--max-age-hours must be at least {MIN_AGE.total_seconds() / 3600:g}")
     report = asyncio.run(
         run_sweep(environ if environ is not None else os.environ, age, datetime.now(UTC))
     )
