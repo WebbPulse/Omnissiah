@@ -642,6 +642,32 @@ def test_build_wires_the_handler_from_the_environment() -> None:
     assert handler.parked_queue_arn == ""
 
 
+def test_build_starts_turns_only_when_model_invocation_is_enabled() -> None:
+    """A wired starter is used only where the environment lets turns call a model."""
+    sqs, s3, starter = FakeQueues(), FakeS3(), RecordingStarter()
+    environ = {
+        "ROUTING_BUCKET": BUCKET,
+        "AGENT_QUEUE_PREFIX": "omnissiah",
+        "AGENT_DEAD_LETTER_ARN": DLQ_ARN,
+        "PARKED_QUEUE_URL": PARKED_URL,
+        "WAKE_QUEUE_URL": WAKE_URL,
+        "WAKE_QUEUE_ARN": WAKE_ARN,
+    }
+
+    gated = build(environ, s3=s3, sqs=sqs, parked_sqs=sqs, wake_sqs=sqs, starter=starter)
+    enabled = build(
+        {**environ, "OMNISSIAH_MODEL_INVOCATION_ENABLED": "true"},
+        s3=s3,
+        sqs=sqs,
+        parked_sqs=sqs,
+        wake_sqs=sqs,
+        starter=starter,
+    )
+
+    assert isinstance(gated.starter, UndeployedRuntime)
+    assert enabled.starter is starter
+
+
 def test_build_requires_every_variable() -> None:
     """The entry point refuses an environment missing a variable."""
     with pytest.raises(KeyError):

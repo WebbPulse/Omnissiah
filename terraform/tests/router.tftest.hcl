@@ -127,8 +127,24 @@ run "the_router_role_grants_only_what_the_handler_calls" {
       "ecs:RunTask",
       "ecs:TagResource",
       "iam:PassRole",
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
     ])
-    error_message = "The router role may only log, read routing tables, consume its queues, manage agent queues and launch turn tasks."
+    error_message = "The router role may only log, read routing tables, consume its queues, manage agent queues, gate and launch turn tasks."
+  }
+
+  assert {
+    condition     = toset(one([for statement in data.aws_iam_policy_document.router.statement : statement.actions if statement.sid == "KillSwitch"])) == toset(["dynamodb:GetItem"])
+    error_message = "The router only reads the kill switch; it never writes the registry."
+  }
+}
+
+run "the_router_knows_no_turn_orgs_until_a_task_exists" {
+  command = plan
+
+  assert {
+    condition     = aws_lambda_function.router.environment[0].variables["TURN_ORG_IDS"] == ""
+    error_message = "With no turn task definition the router answers every turn as not deployed."
   }
 
   assert {

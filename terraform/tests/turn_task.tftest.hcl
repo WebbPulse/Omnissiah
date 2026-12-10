@@ -92,6 +92,23 @@ override_resource {
 }
 
 override_resource {
+  target          = aws_s3_bucket.config
+  override_during = plan
+  values = {
+    id  = "omnissiah-config-123456789012"
+    arn = "arn:aws:s3:::omnissiah-config-123456789012"
+  }
+}
+
+override_resource {
+  target          = aws_dynamodb_table.durable["registry"]
+  override_during = plan
+  values = {
+    arn = "arn:aws:dynamodb:us-west-2:123456789012:table/omnissiah-registry"
+  }
+}
+
+override_resource {
   target          = aws_cloudwatch_log_group.turns
   override_during = plan
   values = {
@@ -143,9 +160,73 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   assert {
     condition = toset([for env in jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment : env.name]) == toset([
       "SESSIONS_BUCKET", "LEASE_TABLE", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
-      "OMNISSIAH_MODEL_INVOCATION_ENABLED",
+      "CONFIG_BUCKET", "REGISTRY_TABLE", "OMNISSIAH_MODEL_INVOCATION_ENABLED",
     ])
     error_message = "The entrypoint reads exactly these settings from its environment."
+  }
+
+  assert {
+    condition     = aws_lambda_function.router.environment[0].variables["TURN_ORG_IDS"] == "org-a,org-b,webbpulse"
+    error_message = "Once the task exists the router launches turns for every turn org."
+  }
+}
+
+run "staging_seeds_the_task_from_the_newest_published_image" {
+  command = plan
+
+  override_data {
+    target = data.aws_ecr_images.turn_runtime[0]
+    values = {
+      image_ids = [{ image_digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111", image_tag = "abc" }]
+    }
+  }
+
+  override_data {
+    target = data.aws_ecr_image.turn_runtime[0]
+    values = {
+      image_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  }
+
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].image == "123456789012.dkr.ecr.us-west-2.amazonaws.com/omnissiah-turn-runtime@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    error_message = "With no pinned digest, staging runs the most recently pushed image."
+  }
+
+  assert {
+    condition     = data.aws_ecr_image.turn_runtime[0].most_recent && data.aws_ecr_image.turn_runtime[0].repository_name == "omnissiah-turn-runtime"
+    error_message = "The seed image is the newest one in the turn-runtime repository."
+  }
+}
+
+run "a_pinned_digest_skips_the_registry_lookup" {
+  command = plan
+
+  variables {
+    turn_image_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+
+  assert {
+    condition     = length(data.aws_ecr_images.turn_runtime) == 0 && length(data.aws_ecr_image.turn_runtime) == 0
+    error_message = "A pinned digest is used as is, without reading the repository."
+  }
+}
+
+run "production_waits_for_a_pinned_digest" {
+  command = plan
+
+  variables {
+    environment = "production"
+  }
+
+  assert {
+    condition     = length(data.aws_ecr_images.turn_runtime) == 0 && length(aws_ecs_task_definition.turn) == 0
+    error_message = "Production does not read a repository its first apply creates, so it registers no task until a digest is pinned."
+  }
+
+  assert {
+    condition     = !contains(keys(aws_iam_role.turn_org), "webbpulse")
+    error_message = "The staging dogfood org gets no production role."
   }
 }
 
@@ -192,8 +273,23 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   command = plan
 
   assert {
-    condition     = length(aws_iam_role.turn_org) == 2 && aws_iam_role.turn_org["org-a"].tags["omnissiah:org_id"] == "org-a"
+    condition     = length(aws_iam_role.turn_org) == 3 && aws_iam_role.turn_org["org-a"].tags["omnissiah:org_id"] == "org-a"
     error_message = "Every org gets its own task role carrying its org_id tag."
+  }
+
+  assert {
+    condition     = contains(keys(aws_iam_role.turn_org), "webbpulse")
+    error_message = "Staging always runs turns for its dogfood org."
+  }
+
+  assert {
+    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "OrgManifest"]) == toset(["arn:aws:s3:::omnissiah-config-123456789012/orgs/$${aws:PrincipalTag/omnissiah:org_id}/manifest.yaml"])
+    error_message = "A turn reads only its own org's manifest from the config bucket."
+  }
+
+  assert {
+    condition     = toset(one([for statement in data.aws_iam_policy_document.turn_org.statement : one(statement.condition).values if statement.sid == "OrgRegistry"])) == toset(["registry#$${aws:PrincipalTag/omnissiah:org_id}"])
+    error_message = "A turn reaches only its own org's partition of the registry table."
   }
 
   assert {

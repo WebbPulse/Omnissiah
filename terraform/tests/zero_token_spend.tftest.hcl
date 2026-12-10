@@ -92,6 +92,23 @@ override_resource {
 }
 
 override_resource {
+  target          = aws_s3_bucket.config
+  override_during = plan
+  values = {
+    id  = "omnissiah-config-123456789012"
+    arn = "arn:aws:s3:::omnissiah-config-123456789012"
+  }
+}
+
+override_resource {
+  target          = aws_dynamodb_table.durable["registry"]
+  override_during = plan
+  values = {
+    arn = "arn:aws:dynamodb:us-west-2:123456789012:table/omnissiah-registry"
+  }
+}
+
+override_resource {
   target          = aws_cloudwatch_log_group.turns
   override_during = plan
   values = {

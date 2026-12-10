@@ -9,22 +9,33 @@ The task reads its wiring from the environment:
 - `BEDROCK_OPUS_MODEL` and `BEDROCK_FABLE_MODEL`: the Bedrock inference profiles each
   registry model runs on.
 - `AWS_REGION`: the region, which Fargate sets.
+- `CONFIG_BUCKET`: the config bucket holding the org's scope manifest at
+  `orgs/<org_id>/manifest.yaml`.
+- `REGISTRY_TABLE`: the registry table holding the org's SME registry.
 - `OMNISSIAH_MODEL_INVOCATION_ENABLED`, optional: `true` lets turns call Bedrock. Unset or
   anything else, every turn ends without opening a model client.
 
-The SME registry and scope manifest have no cloud store yet (OMNI-50), so `build` takes
-them from its caller.
+`main` builds the boto3 clients, reads the org's manifest and registry, and runs the task
+with the host's check sandbox, exiting nonzero when the task fails.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import sys
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Protocol
 
+import boto3
+
+from omnissiah.cloud.ingress.aws import StoreError
 from omnissiah.cloud.model_invocation import model_invocation_enabled
+from omnissiah.cloud.registry_store import DynamoRegistry
+from omnissiah.cloud.router.aws import Body
 from omnissiah.cloud.session_store import S3SessionStore
 from omnissiah.cloud.telemetry import start_telemetry
 from omnissiah.cloud.turn_task.inbox import AgentInbox
@@ -32,14 +43,16 @@ from omnissiah.cloud.turn_task.invocation import gate_client_factory
 from omnissiah.cloud.turn_task.leases import DynamoLeases
 from omnissiah.cloud.turn_task.task import TaskOutcome, TurnTask
 from omnissiah.core.fencing import LeaseFencedSessionStore, TurnFence
-from omnissiah.core.manifest import Model
+from omnissiah.core.manifest import Model, parse_manifest
 from omnissiah.core.models import AgentId, AuthMode, RuntimeConfig
 from omnissiah.core.turn import registry_profiles, run_sme_turn
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime, default_client
+from omnissiah.verification import SandboxPolicy, default_sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from omnissiah.cloud.router.aws import S3Client as ConfigClient
     from omnissiah.cloud.session_store import S3Client, SessionTableClient
     from omnissiah.cloud.turn_task.inbox import InboxClient
     from omnissiah.core.interfaces import RegistryStore
@@ -91,6 +104,8 @@ class TurnTaskSettings:
         queue_prefix: The name prefix of the agents' queues.
         region: The AWS region Bedrock is called in.
         models: The Bedrock inference profile each registry model runs on.
+        config_bucket: The config bucket holding the org's manifest.
+        registry_table: The registry table.
         model_invocation: Whether turns may call a model; off unless the environment
             turns it on.
     """
@@ -102,6 +117,8 @@ class TurnTaskSettings:
     queue_prefix: str
     region: str
     models: Mapping[Model, str]
+    config_bucket: str
+    registry_table: str
     model_invocation: bool = False
 
     @classmethod
@@ -128,6 +145,8 @@ class TurnTaskSettings:
                 Model.OPUS: environ["BEDROCK_OPUS_MODEL"],
                 Model.FABLE: environ["BEDROCK_FABLE_MODEL"],
             },
+            config_bucket=environ["CONFIG_BUCKET"],
+            registry_table=environ["REGISTRY_TABLE"],
             model_invocation=model_invocation_enabled(environ),
         )
 
@@ -174,6 +193,52 @@ def bedrock_profiles(profiles: ProfileResolver, models: Mapping[Model, str]) -> 
         return replace(profile, model=models[Model(profile.model)])
 
     return resolve
+
+
+def manifest_key(org_id: str) -> str:
+    """Name the S3 object that holds an org's scope manifest.
+
+    Args:
+        org_id: The org.
+
+    Returns:
+        `orgs/<org_id>/manifest.yaml`.
+    """
+    return f"orgs/{org_id}/manifest.yaml"
+
+
+def org_manifest(client: ConfigClient, bucket: str, org_id: str) -> Manifest:
+    """Read an org's scope manifest from the config bucket.
+
+    Args:
+        client: An S3 client.
+        bucket: The config bucket.
+        org_id: The org.
+
+    Returns:
+        The manifest.
+
+    Raises:
+        StoreError: If the object cannot be read.
+        ManifestError: If it is not a valid manifest.
+    """
+    key = manifest_key(org_id)
+    try:
+        body = client.get_object(Bucket=bucket, Key=key).get("Body")
+        data = body.read() if isinstance(body, Body) else b""
+    except Exception as error:  # noqa: BLE001
+        msg = f"reading {key} failed with {type(error).__name__}"
+        raise StoreError(msg) from None
+    return parse_manifest(data.decode(), source=key)
+
+
+def model_client_factory() -> ClientFactory:
+    """Choose what creates the turn's Agent SDK clients, the one place a model is reached.
+
+    Returns:
+        The factory that creates each turn's model client.
+    """
+    return default_client
 
 
 def build(  # noqa: PLR0913
@@ -292,3 +357,42 @@ async def run(task: TurnTask, sandbox: SandboxProbe, environ: Mapping[str, str])
         return outcome
     finally:
         telemetry.flush()
+
+
+def exit_code(outcome: TaskOutcome) -> int:
+    """Map how the task ended to the process's exit status.
+
+    Args:
+        outcome: How it ended.
+
+    Returns:
+        1 for a failed task, so ECS records it as failed, and 0 otherwise.
+    """
+    return 1 if outcome is TaskOutcome.FAILED else 0
+
+
+def main() -> int:
+    """Run one turn task with AWS clients from the default credential chain.
+
+    Returns:
+        The process's exit status.
+    """
+    environ = os.environ
+    settings = TurnTaskSettings.from_environ(environ)
+    s3 = boto3.client("s3")
+    dynamodb = boto3.client("dynamodb")
+    task = build(
+        settings,
+        s3=s3,
+        sqs=boto3.client("sqs"),
+        dynamodb=dynamodb,
+        registry=DynamoRegistry(dynamodb, settings.registry_table, org_id=settings.org_id),
+        manifest=org_manifest(s3, settings.config_bucket, settings.org_id),
+        client_factory=model_client_factory(),
+    )
+    sandbox = default_sandbox(SandboxPolicy.from_environment(environ))
+    return exit_code(asyncio.run(run(task, sandbox, environ)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

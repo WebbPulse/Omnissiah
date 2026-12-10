@@ -6,19 +6,31 @@ from dataclasses import dataclass
 
 import pytest
 
+from omnissiah.cloud.ingress.aws import StoreError
 from omnissiah.cloud.router.aws import queue_name
 from omnissiah.cloud.turn_task.entrypoint import (
     BedrockCredentials,
     TurnTaskSettings,
     bedrock_profiles,
     build,
+    exit_code,
+    manifest_key,
+    model_client_factory,
+    org_manifest,
     run,
 )
 from omnissiah.cloud.turn_task.task import TaskOutcome, TurnTask
-from omnissiah.core.manifest import Model, TrackerScope, TrackerScopeKind, parse_manifest
+from omnissiah.core.manifest import (
+    ManifestError,
+    Model,
+    TrackerScope,
+    TrackerScopeKind,
+    parse_manifest,
+)
 from omnissiah.core.models import AgentId, AuthMode
 from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
 from omnissiah.core.turn import TurnProfile
+from omnissiah.runtime.agent_sdk import default_client
 from tests.dynamodb_fakes import FakeDynamoDB
 from tests.fakes import InMemoryRegistryStore, ManualClock
 from tests.s3_fakes import FakeS3
@@ -37,6 +49,8 @@ ENVIRON = {
     "AWS_REGION": "us-west-2",
     "BEDROCK_OPUS_MODEL": OPUS,
     "BEDROCK_FABLE_MODEL": FABLE,
+    "CONFIG_BUCKET": "omnissiah-config",
+    "REGISTRY_TABLE": "omnissiah-registry",
 }
 MANIFEST = """\
 version: 1
@@ -196,3 +210,56 @@ async def test_run_is_quiet_when_the_sandbox_works(capsys: pytest.CaptureFixture
     await run(task, ProbedSandbox(None), {})
 
     assert "sandbox" not in capsys.readouterr().err
+
+
+def test_settings_name_the_manifest_bucket_and_registry_table() -> None:
+    """The task reads its org's manifest and registry from where Terraform says."""
+    assert (settings().config_bucket, settings().registry_table) == (
+        "omnissiah-config",
+        "omnissiah-registry",
+    )
+
+
+def test_the_org_manifest_is_read_from_the_config_bucket() -> None:
+    """The manifest lives beside the org's routing table, under its own prefix."""
+    s3 = FakeS3()
+    s3.objects[manifest_key(ORG)] = (MANIFEST.encode(), NOW)
+
+    manifest = org_manifest(s3, "omnissiah-config", ORG)
+
+    assert manifest_key(ORG) == f"orgs/{ORG}/manifest.yaml"
+    assert manifest == parse_manifest(MANIFEST, source=manifest_key(ORG))
+
+
+def test_a_missing_org_manifest_is_a_store_error() -> None:
+    """A task for an org with no manifest fails rather than guessing its scopes."""
+    with pytest.raises(StoreError, match=manifest_key(ORG)):
+        org_manifest(FakeS3(), "omnissiah-config", ORG)
+
+
+def test_an_invalid_org_manifest_is_refused() -> None:
+    """A manifest that does not parse fails the task."""
+    s3 = FakeS3()
+    s3.objects[manifest_key(ORG)] = (b"version: 99", NOW)
+
+    with pytest.raises(ManifestError):
+        org_manifest(s3, "omnissiah-config", ORG)
+
+
+def test_the_model_client_factory_is_the_agent_sdks() -> None:
+    """Every turn's model client comes from the one factory `main` passes to `build`."""
+    assert model_client_factory() is default_client
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code"),
+    [
+        (TaskOutcome.ANSWERED, 0),
+        (TaskOutcome.BUSY, 0),
+        (TaskOutcome.IDLE, 0),
+        (TaskOutcome.FAILED, 1),
+    ],
+)
+def test_only_a_failed_task_exits_nonzero(outcome: TaskOutcome, code: int) -> None:
+    """ECS marks a task failed only when its turn failed."""
+    assert exit_code(outcome) == code
