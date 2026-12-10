@@ -7,9 +7,25 @@ from datetime import timedelta
 import pytest
 
 from omnissiah.cloud.router.turns import TurnGate, UndeployedRuntime, WakeOutcome, WakeResult
+from omnissiah.core.registry import SmeStatus
 from omnissiah.core.traffic import TrafficPolicy, TrafficState
-from tests.fakes import InMemoryBudget, InMemoryKillSwitch, InMemoryTrafficStore, ManualClock
-from tests.router.support import BUILDER, NOW, ORG, FakeLauncher, FakeLeases, FakeScheduler
+from tests.fakes import (
+    InMemoryBudget,
+    InMemoryKillSwitch,
+    InMemoryRegistryStore,
+    InMemoryTrafficStore,
+    ManualClock,
+)
+from tests.router.support import (
+    BUILDER,
+    NOW,
+    ORG,
+    REVIEWER,
+    FakeLauncher,
+    FakeLeases,
+    FakeScheduler,
+    registered,
+)
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -22,6 +38,7 @@ class Rig:
     Attributes:
         clock: The clock.
         kill_switch: The kill switch.
+        smes: The SME registry, holding the builder.
         leases: The leases.
         budget: The budget.
         traffic: The shaping state.
@@ -39,6 +56,8 @@ class Rig:
         """
         self.clock = ManualClock(NOW)
         self.kill_switch = InMemoryKillSwitch()
+        self.smes = InMemoryRegistryStore()
+        self.smes.smes[BUILDER] = registered(BUILDER)
         self.leases = FakeLeases()
         self.budget = InMemoryBudget(budget)
         self.traffic = InMemoryTrafficStore()
@@ -46,6 +65,7 @@ class Rig:
         self.scheduler = FakeScheduler()
         self.gate = TurnGate(
             kill_switch=self.kill_switch,
+            smes=self.smes,
             leases=self.leases,
             budget=self.budget,
             traffic=self.traffic,
@@ -101,6 +121,7 @@ async def test_with_no_debounce_an_event_starts_the_turn_at_once() -> None:
     rig = Rig()
     gate = TurnGate(
         kill_switch=rig.kill_switch,
+        smes=rig.smes,
         leases=rig.leases,
         budget=rig.budget,
         traffic=rig.traffic,
@@ -136,6 +157,40 @@ async def test_an_engaged_kill_switch_starts_nothing() -> None:
     assert (await rig.gate.wake(ORG, BUILDER)).outcome is WakeOutcome.KILLED
     assert (await rig.gate.due(ORG, BUILDER)).outcome is WakeOutcome.KILLED
     assert rig.scheduler.scheduled == []
+
+
+@pytest.mark.parametrize("status", [SmeStatus.PAUSED, SmeStatus.RETIRED])
+async def test_a_paused_or_retired_sme_takes_no_turn(status: SmeStatus) -> None:
+    """A paused or retired SME's events stay queued and nothing is held or launched."""
+    rig = Rig()
+    rig.smes.smes[BUILDER] = registered(BUILDER, status)
+
+    assert (await rig.gate.wake(ORG, BUILDER)).outcome is WakeOutcome.UNAVAILABLE
+    assert (await rig.gate.due(ORG, BUILDER)).outcome is WakeOutcome.UNAVAILABLE
+    assert rig.scheduler.scheduled == []
+    assert rig.launcher.launched == []
+
+
+async def test_an_unregistered_sme_takes_no_turn() -> None:
+    """An agent the registry does not hold launches nothing."""
+    rig = Rig()
+
+    assert (await rig.gate.wake(ORG, REVIEWER)).outcome is WakeOutcome.UNAVAILABLE
+    assert rig.launcher.launched == []
+
+
+async def test_a_resumed_sme_takes_turns_again() -> None:
+    """Once its SME is resumed, a held agent's due wake starts its turn."""
+    rig = Rig()
+    await rig.gate.wake(ORG, BUILDER)
+    await rig.smes.set_status(BUILDER, SmeStatus.PAUSED)
+    rig.clock.advance(DEBOUNCE)
+    assert (await rig.gate.due(ORG, BUILDER)).outcome is WakeOutcome.UNAVAILABLE
+
+    await rig.smes.set_status(BUILDER, SmeStatus.DORMANT)
+
+    assert (await rig.gate.due(ORG, BUILDER)).outcome is WakeOutcome.STARTED
+    assert rig.launcher.launched == [(ORG, BUILDER)]
 
 
 async def test_a_running_turn_is_left_to_drain_its_queue() -> None:

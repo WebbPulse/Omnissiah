@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from opentelemetry.trace import SpanKind
 
+from omnissiah.cloud.router.turns import unavailable
 from omnissiah.core.models import TurnOutcome
 from omnissiah.core.scheduling import LeaseLostError, coalesce
 from omnissiah.observability import SpanName, extract_context, traced, wake_fields
@@ -18,8 +19,10 @@ from omnissiah.observability import SpanName, extract_context, traced, wake_fiel
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Sequence
 
+    from omnissiah.cloud.router.turns import SmeLookup
     from omnissiah.cloud.turn_task.inbox import Delivery
     from omnissiah.cloud.turn_task.leases import TurnLease
+    from omnissiah.core.interfaces import KillSwitch
     from omnissiah.core.models import AgentId, Lease, TurnResult, Wake
 
 logger = logging.getLogger(__name__)
@@ -33,7 +36,12 @@ class TaskOutcome(StrEnum):
     ANSWERED = "answered"
     BUSY = "busy"
     IDLE = "idle"
+    KILLED = "killed"
+    UNAVAILABLE = "unavailable"
     FAILED = "failed"
+
+
+HALTS = frozenset({TaskOutcome.FAILED, TaskOutcome.KILLED, TaskOutcome.UNAVAILABLE})
 
 
 class Leases(Protocol):
@@ -115,6 +123,10 @@ class TurnTask:
     arrived while it held the lease found the agent busy and started no task of its
     own, so this task answers it rather than leaving it until the next one.
 
+    Before each turn the task reads the kill switch and the SME from the registry. An
+    engaged kill switch, or an SME that is paused, retired or unregistered, ends the task
+    with the agent's events left queued, so no turn starts after either was set.
+
     Each turn runs under the lease's fencing token, so once the lease is lost the turn's
     session writes are refused and the turn is abandoned with its events left queued.
 
@@ -124,6 +136,8 @@ class TurnTask:
         leases: The agent's turn lease.
         inbox: The agent's own queue.
         turn: Runs one SME turn for a wake under the current lease.
+        kill_switch: The global kill switch.
+        smes: The SME registry.
         renew_every: How often the lease is renewed while a turn runs, in seconds.
     """
 
@@ -132,6 +146,8 @@ class TurnTask:
     leases: Leases
     inbox: Inbox
     turn: TurnRunner
+    kill_switch: KillSwitch
+    smes: SmeLookup
     renew_every: float = 120.0
     _lease: TurnLease | None = field(default=None, init=False, repr=False)
 
@@ -139,9 +155,10 @@ class TurnTask:
         """Answer the agent's queue.
 
         Returns:
-            `BUSY` if another turn holds the lease, `IDLE` if nothing was waiting,
-            `FAILED` if a turn did not complete or lost the lease, and `ANSWERED`
-            otherwise.
+            `BUSY` if another turn holds the lease, `KILLED` if the kill switch is
+            engaged, `UNAVAILABLE` if the SME may not take turns, `IDLE` if nothing was
+            waiting, `FAILED` if a turn did not complete or lost the lease, and
+            `ANSWERED` otherwise.
         """
         outcome = TaskOutcome.IDLE
         while True:
@@ -154,11 +171,11 @@ class TurnTask:
             finally:
                 await self.leases.release(self._lease)
                 self._lease = None
-            if outcome is TaskOutcome.FAILED or not await self.inbox.waiting():
+            if outcome in HALTS or not await self.inbox.waiting():
                 return outcome
 
     async def _answer(self, outcome: TaskOutcome) -> TaskOutcome:
-        """Run turns while events are waiting, renewing the lease under each.
+        """Run turns while events are waiting and allowed, renewing the lease under each.
 
         Args:
             outcome: How the task has done so far.
@@ -166,7 +183,13 @@ class TurnTask:
         Returns:
             How it has done now.
         """
-        while deliveries := await self.inbox.drain():
+        while True:
+            halted = await self._halted()
+            if halted is not None:
+                return halted
+            deliveries = await self.inbox.drain()
+            if not deliveries:
+                return outcome
             wakes = coalesce(delivery.event for delivery in deliveries)
             wake = next((w for w in wakes if w.agent_id == self.agent_id), None)
             if wake is None:
@@ -185,7 +208,21 @@ class TurnTask:
                 return TaskOutcome.FAILED
             await self.inbox.ack([*deliveries, *self.inbox.taken()])
             outcome = TaskOutcome.ANSWERED
-        return outcome
+
+    async def _halted(self) -> TaskOutcome | None:
+        """Check whether the kill switch or the SME's status forbids another turn.
+
+        Returns:
+            `KILLED` or `UNAVAILABLE` if a turn may not start, or None if it may.
+        """
+        if await self.kill_switch.kill_switch() is not None:
+            logger.warning("kill switch engaged; the agent's events stay queued")
+            return TaskOutcome.KILLED
+        reason = await unavailable(self.smes, self.agent_id)
+        if reason is not None:
+            logger.info("SME unavailable; its events stay queued", extra={"status": reason})
+            return TaskOutcome.UNAVAILABLE
+        return None
 
     async def _traced_turn(self, wake: Wake, first: Delivery) -> TurnResult:
         """Run one turn inside the trace of the event that started it.

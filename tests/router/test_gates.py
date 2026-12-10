@@ -21,9 +21,10 @@ from omnissiah.cloud.router.gates import (
     traffic_key,
 )
 from omnissiah.cloud.router.turns import UndeployedRuntime, WakeOutcome, WakeResult
+from omnissiah.core.registry import ChangeKind, SmeChange, SmeStatus
 from omnissiah.core.traffic import TrafficState
 from tests.dynamodb_fakes import FakeDynamoDB
-from tests.router.support import FakeScheduler
+from tests.router.support import FakeScheduler, registered
 from tests.turn_task.support import BUILDER, NOW, ORG, FakeEcs
 
 if TYPE_CHECKING:
@@ -49,6 +50,23 @@ STATE = TrafficState(
     recent_wakes=(NOW - timedelta(minutes=5), NOW),
     last_capped_at=NOW - timedelta(hours=1),
 )
+
+
+async def seeded(*org_ids: str) -> FakeDynamoDB:
+    """Register the builder SME in each org's registry partition, as a sync does.
+
+    Args:
+        org_ids: The orgs.
+
+    Returns:
+        The DynamoDB holding the registry table.
+    """
+    dynamodb = FakeDynamoDB()
+    for org_id in org_ids:
+        await DynamoRegistry(dynamodb, REGISTRY, org_id=org_id).apply(
+            [SmeChange(kind=ChangeKind.CREATED, after=registered(BUILDER))]
+        )
+    return dynamodb
 
 
 class Recorder:
@@ -181,7 +199,7 @@ async def test_a_wake_is_held_then_launches_a_fargate_task_when_due() -> None:
     """A burst's first event is debounced, and its due wake runs one turn task."""
     ecs = FakeEcs()
     scheduler = FakeScheduler()
-    starter = turn_starter(ENVIRON, ecs=ecs, dynamodb=FakeDynamoDB(), scheduler=scheduler)
+    starter = turn_starter(ENVIRON, ecs=ecs, dynamodb=await seeded(ORG), scheduler=scheduler)
 
     held = await starter.wake(ORG, BUILDER)
     started = await starter.due(ORG, BUILDER)
@@ -194,13 +212,48 @@ async def test_a_wake_is_held_then_launches_a_fargate_task_when_due() -> None:
 
 async def test_an_engaged_kill_switch_stops_the_orgs_turns() -> None:
     """The router reads each org's kill switch from the registry table."""
-    dynamodb = FakeDynamoDB()
+    dynamodb = await seeded(ORG, "other")
     await DynamoRegistry(dynamodb, REGISTRY, org_id=ORG).engage_kill_switch("stop", NOW)
     ecs = FakeEcs()
     starter = turn_starter(ENVIRON, ecs=ecs, dynamodb=dynamodb, scheduler=FakeScheduler())
 
     assert (await starter.wake(ORG, BUILDER)).outcome is WakeOutcome.KILLED
     assert (await starter.wake("other", BUILDER)).outcome is WakeOutcome.HELD
+    assert ecs.calls == []
+
+
+async def test_a_released_kill_switch_lets_turns_start_again() -> None:
+    """Releasing the switch in the registry table lets the next wake through."""
+    dynamodb = await seeded(ORG)
+    registry = DynamoRegistry(dynamodb, REGISTRY, org_id=ORG)
+    await registry.engage_kill_switch("stop", NOW)
+    starter = turn_starter(ENVIRON, ecs=FakeEcs(), dynamodb=dynamodb, scheduler=FakeScheduler())
+    assert (await starter.wake(ORG, BUILDER)).outcome is WakeOutcome.KILLED
+
+    await registry.release_kill_switch()
+
+    assert (await starter.wake(ORG, BUILDER)).outcome is WakeOutcome.HELD
+
+
+async def test_a_paused_sme_takes_no_turns() -> None:
+    """The router reads each SME's status from the registry table and skips a paused one."""
+    dynamodb = await seeded(ORG, "other")
+    await DynamoRegistry(dynamodb, REGISTRY, org_id=ORG).set_status(BUILDER, SmeStatus.PAUSED)
+    ecs = FakeEcs()
+    starter = turn_starter(ENVIRON, ecs=ecs, dynamodb=dynamodb, scheduler=FakeScheduler())
+
+    assert (await starter.wake(ORG, BUILDER)).outcome is WakeOutcome.UNAVAILABLE
+    assert (await starter.due(ORG, BUILDER)).outcome is WakeOutcome.UNAVAILABLE
+    assert (await starter.wake("other", BUILDER)).outcome is WakeOutcome.HELD
+    assert ecs.calls == []
+
+
+async def test_an_sme_missing_from_the_registry_takes_no_turns() -> None:
+    """Until a sync registers an SME, its wakes launch nothing."""
+    ecs = FakeEcs()
+    starter = turn_starter(ENVIRON, ecs=ecs, dynamodb=FakeDynamoDB(), scheduler=FakeScheduler())
+
+    assert (await starter.wake(ORG, BUILDER)).outcome is WakeOutcome.UNAVAILABLE
     assert ecs.calls == []
 
 

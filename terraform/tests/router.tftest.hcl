@@ -134,8 +134,8 @@ run "the_router_role_grants_only_what_the_handler_calls" {
   }
 
   assert {
-    condition     = toset(one([for statement in data.aws_iam_policy_document.router.statement : statement.actions if statement.sid == "KillSwitch"])) == toset(["dynamodb:GetItem"])
-    error_message = "The router only reads the kill switch; it never writes the registry."
+    condition     = toset(one([for statement in data.aws_iam_policy_document.router.statement : statement.actions if statement.sid == "RegistryGates"])) == toset(["dynamodb:GetItem"])
+    error_message = "The router only reads the kill switch and SMEs; it never writes the registry."
   }
 }
 
