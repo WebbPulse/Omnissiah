@@ -260,6 +260,80 @@
         "title": "AutonomyUpdate",
         "type": "object"
       },
+      "BudgetsView": {
+        "additionalProperties": false,
+        "description": "Every daily budget and today's use of it, as the Budgets screen shows them.\n\nAttributes:\n    day: The budget day, a UTC date.\n    resets_at: When every budget resets, the next midnight UTC.\n    ceiling: The global daily ceiling and where it is set.\n    spent_usd: What every turn has settled today, in US dollars.\n    committed_usd: What every turn has settled or still holds today, in US dollars.\n    remaining_usd: The ceiling less what is committed, never below zero, or None\n        when there is no ceiling.\n    at_cap: Whether what is committed has reached the ceiling.\n    strict_scope_budgets: Whether scope budgets over the ceiling fail start-up\n        rather than warn.\n    scopes: One entry per manifest scope, in manifest order.\n    warnings: Problems with the budgets that do not stop local mode, such as scope\n        budgets that add up to more than the ceiling.",
+        "properties": {
+          "at_cap": {
+            "title": "At Cap",
+            "type": "boolean"
+          },
+          "ceiling": {
+            "$ref": "#/components/schemas/GlobalCap"
+          },
+          "committed_usd": {
+            "title": "Committed Usd",
+            "type": "number"
+          },
+          "day": {
+            "format": "date",
+            "title": "Day",
+            "type": "string"
+          },
+          "remaining_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Usd"
+          },
+          "resets_at": {
+            "format": "date-time",
+            "title": "Resets At",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeBudget"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          },
+          "strict_scope_budgets": {
+            "title": "Strict Scope Budgets",
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "day",
+          "resets_at",
+          "ceiling",
+          "spent_usd",
+          "committed_usd",
+          "remaining_usd",
+          "at_cap",
+          "strict_scope_budgets",
+          "scopes",
+          "warnings"
+        ],
+        "title": "BudgetsView",
+        "type": "object"
+      },
       "CapSource": {
         "enum": [
           "file",
@@ -423,6 +497,116 @@
           "detail"
         ],
         "title": "Problem",
+        "type": "object"
+      },
+      "ScopeBudget": {
+        "additionalProperties": false,
+        "description": "One manifest scope's daily budget and what it has used today.\n\nAttributes:\n    scope_id: The manifest scope.\n    enabled: Whether the scope is opted in. An opted-out scope's budget is not\n        enforced.\n    daily_budget_usd: Its daily budget in US dollars, or None for none of its own.\n    spent_usd: What its turns have settled today, in US dollars.\n    committed_usd: What its turns have settled or still hold today, in US dollars.\n    remaining_usd: Its budget less what is committed, never below zero, or None\n        when it has no budget of its own.\n    at_cap: Whether what is committed has reached its budget.",
+        "properties": {
+          "at_cap": {
+            "title": "At Cap",
+            "type": "boolean"
+          },
+          "committed_usd": {
+            "title": "Committed Usd",
+            "type": "number"
+          },
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "remaining_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Usd"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "scope_id",
+          "enabled",
+          "daily_budget_usd",
+          "spent_usd",
+          "committed_usd",
+          "remaining_usd",
+          "at_cap"
+        ],
+        "title": "ScopeBudget",
+        "type": "object"
+      },
+      "ScopeBudgetSetting": {
+        "additionalProperties": false,
+        "description": "A scope's daily budget after it is set or removed.\n\nAttributes:\n    scope_id: The manifest scope.\n    daily_budget_usd: Its daily budget in US dollars, or None for none of its own.\n    changed: Whether the manifest file was rewritten; False when it already had\n        that budget.",
+        "properties": {
+          "changed": {
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "daily_budget_usd",
+          "changed"
+        ],
+        "title": "ScopeBudgetSetting",
+        "type": "object"
+      },
+      "ScopeBudgetUpdate": {
+        "additionalProperties": false,
+        "description": "A requested scope daily budget.\n\nAttributes:\n    daily_budget_usd: The budget in US dollars, or None to remove it.",
+        "properties": {
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "daily_budget_usd"
+        ],
+        "title": "ScopeBudgetUpdate",
         "type": "object"
       },
       "ScopeDetail": {
@@ -909,6 +1093,85 @@
           }
         },
         "summary": "Wake Agent"
+      }
+    },
+    "/api/budgets": {
+      "get": {
+        "description": "Read the global ceiling, every scope's budget, today's use of each and warnings.",
+        "operationId": "getBudgets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetsView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Budgets"
+      }
+    },
+    "/api/budgets/scopes/{scope_id}": {
+      "put": {
+        "description": "Set a scope's daily budget in the manifest, or remove it with null.",
+        "operationId": "setScopeBudget",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScopeBudgetUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeBudgetSetting"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Scope Budget"
       }
     },
     "/api/global-cap": {

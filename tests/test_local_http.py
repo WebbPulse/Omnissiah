@@ -488,6 +488,8 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/scopes/{scope_id}/enabled",
         "/api/scopes/{scope_id}/pause",
         "/api/scopes/{scope_id}/resume",
+        "/api/budgets",
+        "/api/budgets/scopes/{scope_id}",
         "/api/global-cap",
         "/api/agents",
         "/api/agents/{agent_id}/wake",
