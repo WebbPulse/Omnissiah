@@ -1,8 +1,9 @@
 """Cleaners that find and remove what e2e runs left on each live service.
 
 Each cleaner lists only objects whose title, name or branch carries a well-formed run
-tag, inside the e2e tenant it was built for: the Standupless `omnissiah-e2e` team, the
-Linear e2e team, or the sandbox GitHub repository. An untagged object is never listed,
+tag, inside the e2e tenant it was built for: the Standupless `omnissiah-e2e` team and the
+documents and initiatives of its workspace, the Linear e2e team and workspace, or the
+sandbox GitHub repository. An untagged object is never listed,
 so nothing else in those tenants can be removed.
 """
 
@@ -58,8 +59,26 @@ query E2eLabels($tag: String!, $after: String) {
   }
 }
 """
+LINEAR_DOCUMENTS: Final = """
+query E2eDocuments($tag: String!, $after: String) {
+  documents(first: 100, after: $after, filter: {title: {contains: $tag}}) {
+    nodes { id title }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+LINEAR_INITIATIVES: Final = """
+query E2eInitiatives($tag: String!, $after: String) {
+  initiatives(first: 100, after: $after, filter: {name: {contains: $tag}}) {
+    nodes { id name }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
 LINEAR_DELETES: Final = {
     LeftoverKind.ISSUE: ("E2eIssueDelete", "issueDelete"),
+    LeftoverKind.DOCUMENT: ("E2eDocumentDelete", "documentDelete"),
+    LeftoverKind.INITIATIVE: ("E2eInitiativeDelete", "initiativeDelete"),
     LeftoverKind.PROJECT: ("E2eProjectDelete", "projectDelete"),
     LeftoverKind.LABEL: ("E2eLabelDelete", "issueLabelDelete"),
 }
@@ -96,7 +115,7 @@ def _json(response: httpx.Response) -> object:
 
 
 class StanduplessCleaner:
-    """Archives tagged issues and projects, and deletes tagged labels, in the Standupless team."""
+    """Archives tagged issues and projects, and deletes tagged labels, documents and initiatives."""
 
     def __init__(self, http: httpx.AsyncClient, workspace_id: str, team_id: str) -> None:
         """Create a cleaner.
@@ -139,7 +158,7 @@ class StanduplessCleaner:
                 return items
 
     async def leftovers(self) -> list[Leftover]:
-        """List the team's tagged issues, the tagged projects and the team's tagged labels.
+        """List the tagged issues, projects, labels, documents and initiatives.
 
         Returns:
             The tagged objects.
@@ -149,6 +168,10 @@ class StanduplessCleaner:
             "/issues", "issues", {"team_id": self._team_id, "content": TAG_PREFIX, "limit": limit}
         )
         projects = await self._pages("/projects", "projects", {"limit": limit})
+        documents = await self._pages("/documents", "documents", {})
+        initiatives = await self._pages(
+            "/initiatives", "initiatives", {"team_id": self._team_id, "limit": limit}
+        )
         labels = as_object(
             _json(
                 await self._http.get(f"{self._base}/teams/{quote(self._team_id, safe='')}/labels")
@@ -179,11 +202,29 @@ class StanduplessCleaner:
                     as_object(item, "label") for item in as_list(labels.get("labels"), "labels")
                 )
             ),
+            *(
+                _tagged(
+                    STANDUPLESS,
+                    LeftoverKind.DOCUMENT,
+                    field_str(row, "document_id"),
+                    field_str(row, "title"),
+                )
+                for row in documents
+            ),
+            *(
+                _tagged(
+                    STANDUPLESS,
+                    LeftoverKind.INITIATIVE,
+                    field_str(row, "initiative_id"),
+                    field_str(row, "name"),
+                )
+                for row in initiatives
+            ),
         ]
         return [leftover for leftover in found if leftover is not None]
 
     async def remove(self, leftover: Leftover) -> None:
-        """Archive a tagged issue or project, or delete a tagged label.
+        """Archive a tagged issue or project, or delete a tagged label, document or initiative.
 
         Archiving hides an object from every listing, and needs only write access to
         the team, where deleting an issue or project needs a team administrator.
@@ -195,6 +236,10 @@ class StanduplessCleaner:
         if leftover.kind is LeftoverKind.LABEL:
             path = f"{self._base}/teams/{quote(self._team_id, safe='')}/labels/{ident}"
             response = await self._http.delete(path)
+        elif leftover.kind is LeftoverKind.DOCUMENT:
+            response = await self._http.delete(f"{self._base}/documents/{ident}")
+        elif leftover.kind is LeftoverKind.INITIATIVE:
+            response = await self._http.delete(f"{self._base}/initiatives/{ident}")
         else:
             collection = "issues" if leftover.kind is LeftoverKind.ISSUE else "projects"
             response = await self._http.post(f"{self._base}/{collection}/{ident}/archive")
@@ -203,7 +248,7 @@ class StanduplessCleaner:
 
 
 class LinearCleaner:
-    """Removes tagged issues, projects and labels from the Linear e2e workspace."""
+    """Removes tagged issues, documents, initiatives, projects and labels from Linear e2e."""
 
     def __init__(self, client: LinearClient, team_id: str) -> None:
         """Create a cleaner.
@@ -244,7 +289,7 @@ class LinearCleaner:
                 return nodes
 
     async def leftovers(self) -> list[Leftover]:
-        """List the team's tagged issues and the workspace's tagged projects and labels.
+        """List the team's tagged issues and the workspace's other tagged objects.
 
         Returns:
             The tagged objects.
@@ -256,6 +301,12 @@ class LinearCleaner:
             "E2eProjects", LINEAR_PROJECTS, "projects", {"tag": TAG_PREFIX}
         )
         labels = await self._nodes("E2eLabels", LINEAR_LABELS, "issueLabels", {"tag": TAG_PREFIX})
+        documents = await self._nodes(
+            "E2eDocuments", LINEAR_DOCUMENTS, "documents", {"tag": TAG_PREFIX}
+        )
+        initiatives = await self._nodes(
+            "E2eInitiatives", LINEAR_INITIATIVES, "initiatives", {"tag": TAG_PREFIX}
+        )
         found = [
             *(
                 _tagged(LINEAR, LeftoverKind.ISSUE, field_str(node, "id"), field_str(node, "title"))
@@ -270,6 +321,18 @@ class LinearCleaner:
             *(
                 _tagged(LINEAR, LeftoverKind.LABEL, field_str(node, "id"), field_str(node, "name"))
                 for node in labels
+            ),
+            *(
+                _tagged(
+                    LINEAR, LeftoverKind.DOCUMENT, field_str(node, "id"), field_str(node, "title")
+                )
+                for node in documents
+            ),
+            *(
+                _tagged(
+                    LINEAR, LeftoverKind.INITIATIVE, field_str(node, "id"), field_str(node, "name")
+                )
+                for node in initiatives
             ),
         ]
         return [leftover for leftover in found if leftover is not None]

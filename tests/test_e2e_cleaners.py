@@ -58,6 +58,8 @@ class StanduplessServer:
         foreign: Issue id to title, in another team.
         projects: Project id to name.
         labels: Label id to name, in the e2e team.
+        documents: Document id to title, in the workspace.
+        initiatives: Initiative id to name, led by the e2e team.
         seen: Every request's method and path.
     """
 
@@ -65,6 +67,8 @@ class StanduplessServer:
     foreign: dict[str, str] = field(default_factory=dict[str, str])
     projects: dict[str, str] = field(default_factory=dict[str, str])
     labels: dict[str, str] = field(default_factory=dict[str, str])
+    documents: dict[str, str] = field(default_factory=dict[str, str])
+    initiatives: dict[str, str] = field(default_factory=dict[str, str])
     seen: list[str] = field(default_factory=list[str])
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -85,9 +89,17 @@ class StanduplessServer:
             return self._archive(path)
         if path == "/issues":
             return self._issues(request.url.params)
-        if path == "/projects":
-            items = [{"project_id": key, "name": name} for key, name in self.projects.items()]
-            return httpx.Response(200, json={"projects": items, "next_cursor": None})
+        listings = {
+            "/projects": ("projects", "project_id", "name", self.projects),
+            "/documents": ("documents", "document_id", "title", self.documents),
+            "/initiatives": ("initiatives", "initiative_id", "name", self.initiatives),
+        }
+        if path in listings:
+            root, ident, text, store = listings[path]
+            if path == "/initiatives":
+                assert request.url.params["team_id"] == TEAM
+            items = [{ident: key, text: value} for key, value in store.items()]
+            return httpx.Response(200, json={root: items, "next_cursor": None})
         rows = [{"id": key, "name": name} for key, name in self.labels.items()]
         return httpx.Response(200, json={"labels": rows})
 
@@ -127,18 +139,23 @@ class StanduplessServer:
         return httpx.Response(200, json={})
 
     def _delete(self, path: str) -> httpx.Response:
-        """Delete a label; deleting an issue or project needs an administrator.
+        """Delete a label, document or initiative; an issue or project needs an administrator.
 
         Args:
             path: The object's path.
 
         Returns:
-            204, 403 for an issue or project, or 404 if the label is already gone.
+            204, 403 for an issue or project, or 404 if the object is already gone.
         """
         kind, _, ident = path.rpartition("/")
-        if kind != f"/teams/{TEAM}/labels":
+        stores = {
+            f"/teams/{TEAM}/labels": self.labels,
+            "/documents": self.documents,
+            "/initiatives": self.initiatives,
+        }
+        if kind not in stores:
             return httpx.Response(403, json={"detail": "team administrators only"})
-        if self.labels.pop(ident, None) is None:
+        if stores[kind].pop(ident, None) is None:
             return httpx.Response(404, json={"detail": "not found"})
         return httpx.Response(204)
 
@@ -171,6 +188,8 @@ async def test_standupless_cleaner_lists_only_tagged_objects_across_pages() -> N
         },
         projects={"p1": OLD.name("project"), "p2": "Roadmap"},
         labels={"l1": FRESH.name("label"), "l2": "bug"},
+        documents={"d1": OLD.title("document"), "d2": "Design notes"},
+        initiatives={"n1": FRESH.name("initiative"), "n2": "Q1 goals"},
     )
     async with _standupless(server) as http:
         found = await StanduplessCleaner(http, WORKSPACE, TEAM).leftovers()
@@ -181,6 +200,8 @@ async def test_standupless_cleaner_lists_only_tagged_objects_across_pages() -> N
         (LeftoverKind.ISSUE, "i3"),
         (LeftoverKind.PROJECT, "p1"),
         (LeftoverKind.LABEL, "l1"),
+        (LeftoverKind.DOCUMENT, "d1"),
+        (LeftoverKind.INITIATIVE, "n1"),
     }
     assert server.seen.count("GET /issues") == 2
 
@@ -191,6 +212,8 @@ async def test_sweeping_standupless_by_age_spares_fresh_runs_and_untagged_object
         issues={"i1": OLD.title("a"), "i2": FRESH.title("b"), "i5": "a real ticket"},
         projects={"p1": OLD.name("project"), "p2": "Roadmap"},
         labels={"l1": OLD.name("label")},
+        documents={"d1": OLD.title("document"), "d2": "Design notes"},
+        initiatives={"n1": OLD.name("initiative"), "n2": FRESH.name("initiative")},
     )
     async with _standupless(server) as http:
         report = await sweep([StanduplessCleaner(http, WORKSPACE, TEAM)], older_than(NOW))
@@ -199,9 +222,12 @@ async def test_sweeping_standupless_by_age_spares_fresh_runs_and_untagged_object
     assert server.issues == {"i2": FRESH.title("b"), "i5": "a real ticket"}
     assert server.projects == {"p2": "Roadmap"}
     assert server.labels == {}
-    assert server.seen.index("POST /issues/i1/archive") < server.seen.index(
-        "POST /projects/p1/archive"
-    )
+    assert server.documents == {"d2": "Design notes"}
+    assert server.initiatives == {"n2": FRESH.name("initiative")}
+    project_archive = server.seen.index("POST /projects/p1/archive")
+    assert server.seen.index("POST /issues/i1/archive") < project_archive
+    assert server.seen.index("DELETE /documents/d1") < project_archive
+    assert server.seen.index("DELETE /initiatives/n1") < project_archive
 
 
 async def test_standupless_removal_of_an_already_gone_object_succeeds() -> None:
@@ -231,7 +257,13 @@ async def test_standupless_server_errors_are_reported_not_raised() -> None:
             return httpx.Response(403, json={"detail": "forbidden"})
         return httpx.Response(
             200,
-            json={"issues": [{"id": "i1", "title": OLD.title("a")}], "projects": [], "labels": []},
+            json={
+                "issues": [{"id": "i1", "title": OLD.title("a")}],
+                "projects": [],
+                "labels": [],
+                "documents": [],
+                "initiatives": [],
+            },
         )
 
     async with httpx.AsyncClient(
@@ -251,12 +283,16 @@ class LinearServer:
         issues: Issue id to title.
         projects: Project id to name.
         labels: Label id to name.
+        documents: Document id to title.
+        initiatives: Initiative id to name.
         operations: Every operation's name and variables.
     """
 
     issues: dict[str, str] = field(default_factory=dict[str, str])
     projects: dict[str, str] = field(default_factory=dict[str, str])
     labels: dict[str, str] = field(default_factory=dict[str, str])
+    documents: dict[str, str] = field(default_factory=dict[str, str])
+    initiatives: dict[str, str] = field(default_factory=dict[str, str])
     operations: list[tuple[str, Mapping[str, object]]] = field(
         default_factory=list[tuple[str, Mapping[str, object]]]
     )
@@ -278,6 +314,8 @@ class LinearServer:
             "E2eIssues": ("issues", self.issues, "title"),
             "E2eProjects": ("projects", self.projects, "name"),
             "E2eLabels": ("issueLabels", self.labels, "name"),
+            "E2eDocuments": ("documents", self.documents, "title"),
+            "E2eInitiatives": ("initiatives", self.initiatives, "name"),
         }
         if operation in listings:
             root, store, key = listings[operation]
@@ -292,6 +330,8 @@ class LinearServer:
             "E2eIssueDelete": ("issueDelete", self.issues),
             "E2eProjectDelete": ("projectDelete", self.projects),
             "E2eLabelDelete": ("issueLabelDelete", self.labels),
+            "E2eDocumentDelete": ("documentDelete", self.documents),
+            "E2eInitiativeDelete": ("initiativeDelete", self.initiatives),
         }
         mutation, store = deletes[operation]
         removed = store.pop(str(typed["id"]), None) is not None
@@ -304,6 +344,8 @@ async def test_linear_cleaner_sweeps_only_the_selected_run() -> None:
         issues={"a": OLD.title("x"), "b": FRESH.title("y"), "c": OLD.title("z")},
         projects={"p": OLD.name("project"), "q": "Real project"},
         labels={"l": OLD.name("label")},
+        documents={"d": OLD.title("document"), "e": FRESH.title("document"), "f": "Spec"},
+        initiatives={"n": OLD.name("initiative"), "m": "Real initiative"},
     )
     http = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
     client = LinearClient(Secret("lin-token"), http=http)
@@ -316,6 +358,11 @@ async def test_linear_cleaner_sweeps_only_the_selected_run() -> None:
     assert server.issues == {"b": FRESH.title("y")}
     assert server.projects == {"q": "Real project"}
     assert server.labels == {}
+    assert server.documents == {"e": FRESH.title("document"), "f": "Spec"}
+    assert server.initiatives == {"m": "Real initiative"}
+    deletions = [name for name, _ in server.operations if name.endswith("Delete")]
+    assert deletions.index("E2eDocumentDelete") < deletions.index("E2eProjectDelete")
+    assert deletions.index("E2eInitiativeDelete") < deletions.index("E2eProjectDelete")
     issue_queries = [variables for name, variables in server.operations if name == "E2eIssues"]
     assert len(issue_queries) == 3
     assert all(variables["team"] == TEAM for variables in issue_queries)
