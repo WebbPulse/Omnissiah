@@ -43,6 +43,7 @@ from omnissiah.adapters.standupless.poller import (
 from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, decode_change, encode_change
 from omnissiah.cloud.ingress.normalize import PayloadError, normalize
 from omnissiah.cloud.ingress.signatures import Provider, VerifiedDelivery
+from omnissiah.core.events import event_key
 from omnissiah.core.models import Actor, ActorKind, AgentId, IssueKey, WakeReason
 from tests.adapters.test_normalizer_fuzz import (
     FUZZ,
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
 
     from omnissiah.adapters.github.normalize import GitHubChange
     from omnissiah.core.models import Comment
+    from tests.adapters.test_normalizer_fuzz import Json
 
 AGENT: Final = AgentId("owner")
 ME: Final = Actor("app-1", "Omnissiah", ActorKind.APP)
@@ -334,23 +336,93 @@ def test_a_standupless_comment_key_matches_the_poller() -> None:
     assert change.issue == "OMNI-1"
 
 
-@pytest.mark.parametrize(
-    ("provider", "payload", "key", "source"),
-    [
-        (Provider.LINEAR, linear_payload("issue"), "ENG-1", "linear"),
-        (Provider.STANDUPLESS, standupless_payload("issue"), "OMNI-1", "standupless:OMNI"),
-    ],
-)
-def test_an_issue_change_leaves_the_key_to_the_router(
-    provider: Provider, payload: Mapping[str, object], key: str, source: str
-) -> None:
-    """An issue update has no key yet: whether it entered a scope depends on the agent."""
-    change = only(changes_of(provider, payload))
+STAMP: Final = "2026-01-01T00:00:00+00:00"
+
+
+def handover(data: Mapping[str, Json], **body: Json) -> dict[str, Json]:
+    """Build a Standupless issue webhook with some fields of its `data` replaced.
+
+    Args:
+        data: The fields to replace.
+        **body: Top-level fields to replace, such as `action` and `updatedFrom`.
+
+    Returns:
+        The body.
+    """
+    payload = standupless_payload("issue")
+    current = payload["data"]
+    assert isinstance(current, dict)
+    return {**payload, "data": {**current, **data}, **body}
+
+
+def test_a_linear_issue_change_is_dropped_for_its_agent_session() -> None:
+    """Linear opens an agent session when it delegates an issue, so the issue change is dropped."""
+    assert changes_of(Provider.LINEAR, linear_payload("issue")) == []
+
+
+def test_an_issue_created_delegated_summons_its_delegate() -> None:
+    """A Standupless issue created delegated is a summons keyed as the poller keys it."""
+    change = only(changes_of(Provider.STANDUPLESS, standupless_payload("issue")))
+
     assert change.kind is ChangeKind.ISSUE
-    assert change.event_id is None
-    assert change.reason is WakeReason.ISSUE_ENTERED_SCOPE
-    assert change.issue == key
-    assert change.source == source
+    assert change.reason is WakeReason.DELEGATION
+    assert (change.issue, change.source) == ("OMNI-1", "standupless:OMNI")
+    assert change.app_user_id == "app-user-1"
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", f"OMNI-1@{STAMP}"
+    )
+
+
+def test_an_issue_newly_assigned_summons_its_assignee() -> None:
+    """An update that assigns the issue is a summons keyed as an assignment."""
+    payload = handover(
+        {"delegateId": None, "assigneeId": "app-user-1"},
+        action="update",
+        updatedFrom={"assigneeId": None},
+    )
+
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+
+    assert change.app_user_id == "app-user-1"
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", "assigned", "OMNI-1", STAMP
+    )
+
+
+def test_a_delegation_outranks_an_assignment_in_one_change() -> None:
+    """An issue both delegated and assigned at once is summoned as delegated."""
+    payload = handover(
+        {"assigneeId": "person"},
+        action="update",
+        updatedFrom={
+            "delegateId": None,
+            "assigneeId": None,
+        },
+    )
+
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+
+    assert change.app_user_id == "app-user-1"
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", f"OMNI-1@{STAMP}"
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        handover({}, action="update", updatedFrom={"title": "Old"}),
+        handover({}, action="update"),
+        handover({"delegateId": None}, action="update", updatedFrom={"delegateId": "app-user-1"}),
+        handover({"delegateId": None}),
+    ],
+    ids=["unrelated-update", "no-updated-from", "undelegated", "created-unassigned"],
+)
+def test_an_issue_change_that_hands_the_issue_to_no_one_is_dropped(
+    payload: dict[str, Json],
+) -> None:
+    """Nothing wakes because an issue changed or entered a scope, only a new handover."""
+    assert changes_of(Provider.STANDUPLESS, payload) == []
 
 
 @pytest.mark.parametrize("provider", [Provider.LINEAR, Provider.STANDUPLESS])
@@ -392,10 +464,7 @@ SEEDS: Final = (
         (Provider.GITHUB, event.removesuffix("_closed"), github_payload(event))
         for event in (*GITHUB_EQUIVALENTS, "check_run")
     ]
-    + [
-        (Provider.LINEAR, "", linear_payload(kind))
-        for kind in ("session", "prompt", "comment", "issue")
-    ]
+    + [(Provider.LINEAR, "", linear_payload(kind)) for kind in ("session", "prompt", "comment")]
     + [(Provider.STANDUPLESS, "", standupless_payload(kind)) for kind in ("comment", "issue")]
 )
 
@@ -414,7 +483,7 @@ def test_hostile_payloads_normalize_or_raise_payload_error(
         return
     for change in found:
         assert change.occurred_at.tzinfo is not None
-        assert change.event_id is not None or change.kind is ChangeKind.ISSUE
+        assert change.event_id is not None
         assert decode_change(encode_change(change)) == change
 
 

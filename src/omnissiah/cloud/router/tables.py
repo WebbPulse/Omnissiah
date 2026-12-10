@@ -11,8 +11,9 @@ by agent ID, so a session's change goes to the most specific scope that holds it
   the GitHub App's handles, by which a comment mentions it.
 
 The ad-hoc SME, when the registry holds it and it is not retired, gets a route last, with
-the tracker apps' user IDs and no repository or scope, so an agent session on an issue
-outside every scope goes to it. Retired SMEs and SMEs the manifest paused get no route.
+the tracker apps' user IDs and handles and no repository or scope, so a summons on an
+issue outside every scope goes to it. It has no GitHub handle, so a GitHub mention, which
+no scope picks, does not reach it. Retired SMEs and SMEs the manifest paused get no route.
 The table then
 goes through `without_opted_out`, so an opted-out scope's SME gets no route either, even
 when a stale registry still lists it. The tracker apps' user IDs are also the table's own
@@ -143,7 +144,9 @@ def build_table(manifest: Manifest, smes: Sequence[Sme], identity: OrgIdentity) 
     adhoc = any(
         sme.agent_id == ADHOC_AGENT_ID and sme.status is not SmeStatus.RETIRED for sme in smes
     )
-    agents = (*scoped, AgentRoute(ADHOC_AGENT_ID, app_user_ids=app_users)) if adhoc else scoped
+    tracker_handles = frozenset(h for h in handles if h[0] is not Provider.GITHUB)
+    fallback = AgentRoute(ADHOC_AGENT_ID, app_user_ids=app_users, handles=tracker_handles)
+    agents = (*scoped, fallback) if adhoc else scoped
     table = RoutingTable(
         agents=agents,
         own_actor_ids=app_users,

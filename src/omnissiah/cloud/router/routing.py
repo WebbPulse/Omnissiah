@@ -42,18 +42,19 @@ touches no path any agent's globs own.
 
 `scope` is optional, and is the agent's tracker scope, as `omnissiah.core.models.Scope`:
 each of its lists is optional, and at least one must name something. An agent without
-one is reached by no issue change.
+one is reached by no tracker comment, and summoned only by its app user or handle.
 
 `standupless_workspace_id` is optional, and names the Standupless workspace the org's
-issues are read from. Without it, Standupless issue changes stay parked.
+issues are read from. Without it, Standupless changes that need the issue stay parked.
 
 `without_opted_out` drops the agents of a manifest's opted-out scopes, so a table built
 through it routes no change to them.
 
 `route` decides from the change and the table alone:
 
-- A session, a prompt, or a comment inside an agent session goes to one of the agents
-  that own the session's app users. With one such agent, it goes there. With several,
+- A session, a prompt, a comment inside an agent session, or a summons by an issue's
+  delegation or assignment to an app user goes to one of the agents that own the app
+  users. With one such agent, it goes there. With several,
   which agent owns it depends on the session's issue, as for a summons in the local
   mode (`omnissiah.core.summons.summons_owner`): the first of them, in table order,
   whose scope holds the issue, or the ad-hoc SME when none does and it is one of them.
@@ -68,16 +69,20 @@ through it routes no change to them.
 - A comment on a pull request goes to the agents with a manifest rule on its repository.
 - A comment by one of Omnissiah's own actors is dropped.
 - A comment that mentions an agent's handle on its provider wakes that agent with a
-  `mention`, in scope or not. An agent the comment already reaches gets the `mention`
-  in place of the `comment`, under the same key. Mentions inside code are not mentions.
+  `mention`, in scope or not. A tracker comment's handle may name several agents, since
+  they share an app; it is a summons, and wakes one of them as a session does, picked by
+  the issue, so without the issue read it wakes none of them yet. An agent the comment
+  already reaches gets the `mention` in place of the `comment`, under the same key.
+  Mentions inside code are not mentions.
   Ingress carries a GitHub pull request comment, review comment or review as a pull
   request change with the comment's body, so its mentions are read the same way while
   its other agents are still found by the files it touches.
-- An issue change, or a comment on a tracker issue, needs the issue's team, project and
-  labels to test against each agent's scope. Those come from a tracker read, which the
-  caller passes as `issue`. With it, the change goes to the agents whose scope holds
-  the open issue; an issue change is keyed per agent, as the pollers key an issue
-  entering a scope. Without it, the change is parked.
+- A comment on a tracker issue needs the issue's team, project and labels to test
+  against each agent's scope. Those come from a tracker read, which the caller passes as
+  `issue`. With it, the comment goes to the agents whose scope holds the open issue.
+  Without it, the change is parked.
+- Nothing wakes because an issue entered a scope (Tyler, 2026-12-09): an issue change
+  that is not a summons, such as one an older ingress queued, wakes no one.
 """
 
 from __future__ import annotations
@@ -85,12 +90,10 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, replace
-from datetime import UTC
 from typing import TYPE_CHECKING, Final, cast
 
 from omnissiah.cloud.ingress.changes import ChangeKind
 from omnissiah.cloud.ingress.signatures import Provider
-from omnissiah.core.events import event_key
 from omnissiah.core.manifest import matches, normalize_path, specificity
 from omnissiah.core.models import AgentId, Event, IssueKey, Scope, StatusCategory, WakeReason
 from omnissiah.core.registry import sme_id
@@ -113,6 +116,7 @@ _SCOPE_FIELDS: Final = frozenset({"team_keys", "project_ids", "labels"})
 _CLOSED: Final = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
 _WHOLE_REPO: Final = "**"
 _MENTIONABLE: Final = frozenset({ChangeKind.COMMENT, ChangeKind.PULL_REQUEST})
+_OWN_APP_USER: Final = frozenset({ChangeKind.SESSION, ChangeKind.PROMPT, ChangeKind.ISSUE})
 _BOT_SUFFIX: Final = "[bot]"
 _CODE: Final = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`", re.DOTALL)
 _AT_HANDLE: Final = re.compile(r"(?<![\w@/])@([A-Za-z0-9][A-Za-z0-9_-]*)(?:\[bot\])?")
@@ -308,18 +312,16 @@ def needs_tracker(change: IngressChange, table: RoutingTable) -> bool:
         table: The org's routing table.
 
     Returns:
-        True for an issue change; for a comment on a tracker issue, which is on no
-        repository; and for a session, a prompt or a session comment whose app users
-        more than one agent owns, since its issue picks the agent.
+        True for a comment on a tracker issue, which is on no repository; and for a
+        session, a prompt, a session comment or a summons whose app users, or a tracker
+        comment whose handles, more than one agent owns, since its issue picks the agent.
     """
     match change.kind:
-        case ChangeKind.ISSUE:
-            return True
-        case ChangeKind.SESSION | ChangeKind.PROMPT:
+        case ChangeKind.SESSION | ChangeKind.PROMPT | ChangeKind.ISSUE:
             return len(table.by_app_users(_session_apps(change))) > 1
         case ChangeKind.COMMENT if change.repo is None:
             apps = _session_apps(change)
-            return not apps or len(table.by_app_users(apps)) > 1
+            return not apps or len(table.by_app_users(apps)) > 1 or len(_handled(change, table)) > 1
         case _:
             return False
 
@@ -331,10 +333,10 @@ def _session_apps(change: IngressChange) -> tuple[str, ...]:
         change: The change.
 
     Returns:
-        A session's or prompt's app user, or the app users a comment's session belongs
-        to; none for any other change.
+        A session's or prompt's app user, a summons' new delegate or assignee, or the app
+        users a comment's session belongs to; none for any other change.
     """
-    if change.kind in {ChangeKind.SESSION, ChangeKind.PROMPT}:
+    if change.kind in _OWN_APP_USER:
         return () if change.app_user_id is None else (change.app_user_id,)
     return change.session_apps
 
@@ -362,35 +364,13 @@ def route(
     if change.actor is not None and change.actor.actor_id in table.own_actor_ids:
         return Routed()
     targets = _targets(change, table, files, issue)
-    reached = mentioned(change, table)
+    reached = mentioned(change, table, issue)
     events: list[Event] = []
-    for agent in sorted((targets or frozenset[AgentId]()) | reached):
-        event_id = _event_id(change, agent, issue)
-        if event_id is not None:
-            reason = WakeReason.MENTION if agent in reached else None
-            events.append(_event(change, event_id, agent, reason, issue))
-    return Routed(events=tuple(events), parked=targets is None)
-
-
-def _event_id(change: IngressChange, agent_id: AgentId, issue: Issue | None) -> str | None:
-    """Find the idempotency key of one agent's event.
-
-    Args:
-        change: The change.
-        agent_id: The agent.
-        issue: The issue the change is on, as the tracker reads it, if it was read.
-
-    Returns:
-        The change's own key; for an issue change, the key of the issue entering the
-        agent's scope at the change's time, as the pollers derive it; or None for an
-        issue change whose issue was not read.
-    """
     if change.event_id is not None:
-        return change.event_id
-    if change.kind is not ChangeKind.ISSUE or issue is None:
-        return None
-    at = change.occurred_at.astimezone(UTC).isoformat()
-    return event_key(change.reason, change.source, issue.key, agent_id, at)
+        for agent in sorted((targets or frozenset[AgentId]()) | reached):
+            reason = WakeReason.MENTION if agent in reached else None
+            events.append(_event(change, change.event_id, agent, reason, issue))
+    return Routed(events=tuple(events), parked=targets is None)
 
 
 def _targets(
@@ -420,9 +400,9 @@ def _targets(
             return _pull_request_targets(change.repo, table, files)
         case ChangeKind.COMMENT if change.repo is not None:
             return table.by_repo(change.repo)
-        case ChangeKind.COMMENT | ChangeKind.ISSUE:
+        case ChangeKind.COMMENT:
             return frozenset() if issue is None else table.by_scope(issue)
-        case ChangeKind.SESSION | ChangeKind.PROMPT:
+        case ChangeKind.SESSION | ChangeKind.PROMPT | ChangeKind.ISSUE:
             return frozenset()
 
 
@@ -477,11 +457,32 @@ def _pull_request_targets(
     return owners or table.owners_of_repo(repo) or on_repo
 
 
-def mentioned(change: IngressChange, table: RoutingTable) -> frozenset[AgentId]:
+def mentioned(
+    change: IngressChange, table: RoutingTable, issue: Issue | None = None
+) -> frozenset[AgentId]:
     """Find the agents a comment mentions.
 
     A tracker comment arrives as a comment change, and a GitHub pull request comment as
     a pull request change carrying the comment's body.
+
+    Args:
+        change: The change.
+        table: The org's routing table.
+        issue: The issue a tracker comment is on, as the tracker reads it, or None when
+            it was not read.
+
+    Returns:
+        The agents, empty for a change that carries no comment. A tracker comment whose
+        handles several agents share summons one of them, as `session_owner` picks it.
+    """
+    handled = _handled(change, table)
+    if change.kind is ChangeKind.COMMENT and change.repo is None:
+        return session_owner(table, handled, issue)
+    return handled
+
+
+def _handled(change: IngressChange, table: RoutingTable) -> frozenset[AgentId]:
+    """Find every agent whose handle a comment mentions.
 
     Args:
         change: The change.

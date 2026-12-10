@@ -3,9 +3,9 @@
 An `IngressChange` is an `omnissiah.core.models.Event` before routing: it has no agent,
 and carries what the router needs to find the agents, such as the repository, the issue or
 the agent session's app user. Its `event_id` is the key the matching poller derives, so a
-change seen by both a poll and a webhook wakes an agent once. An issue change has no
-`event_id`, because its key names the agent whose scope the issue entered; the router
-derives that key per agent.
+change seen by both a poll and a webhook wakes an agent once. Only an issue change an
+older ingress queued, for an issue entering a scope, has no `event_id`; the router wakes
+no one for it.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class IngressChange:
             upgrades it to `mention` for the agent it mentions, which keeps the same key.
         source: The upstream stream, named as on `Event.source`.
         occurred_at: When the change happened upstream.
-        event_id: The idempotency key, or None for an issue change.
+        event_id: The idempotency key, or None for an older ingress's issue change.
         subject: What the change is about, or an empty string.
         actor: Who made the change, if the payload says.
         repo: The repository's `owner/name`, for a pull request change.

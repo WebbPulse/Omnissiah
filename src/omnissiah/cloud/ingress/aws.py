@@ -268,8 +268,8 @@ def deduplication_id(change: IngressChange) -> str:
         change: The change.
 
     Returns:
-        A SHA-256 hex digest of the org and the event ID, or for an issue change, which
-        has none, of the org, source, issue and update time.
+        A SHA-256 hex digest of the org and the event ID, or for an older ingress's
+        issue change, which has none, of the org, source, issue and update time.
     """
     if change.event_id is not None:
         material = ["event", change.origin.org_id, change.event_id]

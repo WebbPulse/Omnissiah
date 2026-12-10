@@ -160,8 +160,8 @@ def test_deduplication_follows_the_event_key() -> None:
 
 
 def test_issue_changes_dedupe_on_their_update_time() -> None:
-    """An issue change has no key, so it dedupes on the issue and when it changed."""
-    change = issue_change()
+    """An issue change an older ingress queued has no key, so it dedupes on its update time."""
+    change = replace(issue_change(), event_id=None)
     later = replace(change, occurred_at=change.occurred_at + timedelta(seconds=1))
     assert deduplication_id(change) != deduplication_id(later)
     assert deduplication_id(change) == deduplication_id(replace(change))

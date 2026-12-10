@@ -336,7 +336,7 @@ def test_a_pull_request_on_a_repo_no_agent_is_on_reads_no_files() -> None:
 def test_a_change_needing_a_tracker_read_is_parked() -> None:
     """A change that needs a tracker read is parked, whole, and wakes no one."""
     rig = Rig()
-    source = change(ChangeKind.ISSUE, event_id=None)
+    source = change(ChangeKind.COMMENT)
 
     response = rig.handler.handle(sqs_event((encode_change(source), INGRESS_ARN)))
 
@@ -475,11 +475,11 @@ def parked(source: IngressChange) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("provider", [Provider.LINEAR, Provider.STANDUPLESS])
-def test_a_parked_issue_change_reaches_its_scopes_agent_queue(provider: Provider) -> None:
-    """A parked issue change is read from its tracker and queued for the agent in scope."""
+def test_a_parked_tracker_comment_reaches_its_scopes_agent_queue(provider: Provider) -> None:
+    """A parked tracker comment is read from its tracker and queued for the agent in scope."""
     issues = FakeIssues({(provider, "ENG-1"): tracker_issue("ENG-1")})
     rig = scoped(issues)
-    source = change(ChangeKind.ISSUE, event_id=None, provider=provider)
+    source = change(ChangeKind.COMMENT, provider=provider)
 
     response = rig.handler.handle(parked(source))
 
@@ -487,7 +487,7 @@ def test_a_parked_issue_change_reaches_its_scopes_agent_queue(provider: Provider
     assert issues.reads == [(provider, "ENG-1", WORKSPACE)]
     ((body,),) = [rig.agent_bodies(BUILDER)]
     event = decode_event(body)
-    assert (event.reason, event.issue) == (WakeReason.ISSUE_ENTERED_SCOPE, IssueKey("ENG-1"))
+    assert (event.reason, event.issue) == (WakeReason.COMMENT, IssueKey("ENG-1"))
     assert rig.agent_bodies(REVIEWER) == []
     assert rig.starter.woken == [(ORG, BUILDER)]
     assert all(url != PARKED_URL for url, _, _, _ in rig.sqs.sent)
@@ -498,9 +498,7 @@ def test_a_parked_linear_change_is_read_by_its_issue_id() -> None:
     """A parked Linear change carrying only the issue's ID is read by that ID."""
     issues = FakeIssues({(Provider.LINEAR, "uuid-1"): tracker_issue("ENG-1")})
     rig = scoped(issues)
-    source = replace(
-        change(ChangeKind.ISSUE, event_id=None), issue=None, upstream_issue_id="uuid-1"
-    )
+    source = replace(change(ChangeKind.COMMENT), issue=None, upstream_issue_id="uuid-1")
 
     rig.handler.handle(parked(source))
 
@@ -511,7 +509,7 @@ def test_a_batch_reads_each_issue_once() -> None:
     """Two parked changes to one issue read it once per invocation."""
     issues = FakeIssues({(Provider.LINEAR, "ENG-1"): tracker_issue("ENG-1")})
     rig = scoped(issues)
-    first = change(ChangeKind.ISSUE, event_id=None)
+    first = change(ChangeKind.COMMENT)
     second = replace(first, occurred_at=NOW + timedelta(minutes=1))
 
     response = rig.handler.handle(
@@ -540,9 +538,9 @@ def test_a_drained_comment_skips_the_agent_it_already_woke_by_mention() -> None:
     [
         "not a change",
         encode_change(change(ChangeKind.PULL_REQUEST, repo="acme/api")),
-        encode_change(change(ChangeKind.ISSUE, event_id=None, provider=Provider.GITHUB)),
-        encode_change(replace(change(ChangeKind.ISSUE, event_id=None), issue=None)),
-        encode_change(change(ChangeKind.ISSUE, event_id=None, provider=Provider.STANDUPLESS)),
+        encode_change(change(ChangeKind.COMMENT, provider=Provider.GITHUB)),
+        encode_change(replace(change(ChangeKind.COMMENT), issue=None)),
+        encode_change(change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS)),
     ],
 )
 def test_an_unroutable_parked_record_is_acknowledged(body: str) -> None:
@@ -560,7 +558,7 @@ def test_a_parked_change_for_an_org_without_a_table_is_acknowledged() -> None:
     rig = scoped(FakeIssues())
     rig.s3.objects.clear()
 
-    response = rig.handler.handle(parked(change(ChangeKind.ISSUE, event_id=None)))
+    response = rig.handler.handle(parked(change(ChangeKind.COMMENT)))
 
     assert response == {"batchItemFailures": []}
 
@@ -572,7 +570,7 @@ def test_a_parked_change_whose_tracker_cannot_be_read_is_retried(
     """A parked change whose tracker cannot be read yet fails, so it is received again."""
     rig = Rig(table=SCOPE_TABLE, issues=issues)
 
-    response = rig.handler.handle(parked(change(ChangeKind.ISSUE, event_id=None)))
+    response = rig.handler.handle(parked(change(ChangeKind.COMMENT)))
 
     assert response == {"batchItemFailures": [{"itemIdentifier": "m0"}]}
     assert rig.sqs.sent == []
@@ -618,13 +616,43 @@ def test_a_parked_session_one_agent_now_owns_is_routed_without_a_read() -> None:
     assert issues.reads == []
 
 
-def test_a_live_issue_change_is_routed_by_scope_without_parking() -> None:
-    """A live issue change is read from its tracker and routed by scope, not parked."""
+def test_a_parked_summons_wakes_only_the_scope_holding_its_issue() -> None:
+    """A parked delegation to the shared app is read and goes to the one SME in scope."""
+    issues = FakeIssues({(Provider.STANDUPLESS, "ENG-1"): tracker_issue("ENG-1")})
+    rig = Rig(table=SESSION_TABLE, issues=issues)
+    source = change(ChangeKind.ISSUE, app_user_id="app-1", provider=Provider.STANDUPLESS)
+
+    rig.handler.handle(parked(source))
+
+    assert rig.starter.woken == [(ORG, BUILDER)]
+    assert [decode_event(b).reason for b in rig.agent_bodies(BUILDER)] == [WakeReason.DELEGATION]
+
+
+def test_a_parked_mention_of_a_shared_handle_wakes_its_owner_once() -> None:
+    """A parked comment mentioning every SME's handle wakes the issue's owner, as mentioned."""
+    handles = frozenset({(Provider.STANDUPLESS, "omni")})
+    table = replace(
+        SESSION_TABLE, agents=tuple(replace(a, handles=handles) for a in SESSION_TABLE.agents)
+    )
+    issues = FakeIssues(
+        {(Provider.STANDUPLESS, "ENG-1"): tracker_issue("OPS-1", labels=("review",))}
+    )
+    rig = Rig(table=table, issues=issues)
+    source = change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body="@omni look")
+
+    rig.handler.handle(parked(source))
+
+    assert rig.starter.woken == [(ORG, REVIEWER)]
+    assert [decode_event(b).reason for b in rig.agent_bodies(REVIEWER)] == [WakeReason.MENTION]
+
+
+def test_a_live_tracker_comment_is_routed_by_scope_without_parking() -> None:
+    """A live tracker comment is read from its tracker and routed by scope, not parked."""
     issue = tracker_issue("ENG-1", labels=("review",))
     rig = scoped(FakeIssues({(Provider.LINEAR, "ENG-1"): issue}))
 
     response = rig.handler.handle(
-        sqs_event((encode_change(change(ChangeKind.ISSUE, event_id=None)), INGRESS_ARN))
+        sqs_event((encode_change(change(ChangeKind.COMMENT)), INGRESS_ARN))
     )
 
     assert response == {"batchItemFailures": []}
@@ -637,9 +665,7 @@ def test_a_live_change_on_a_closed_issue_wakes_no_one() -> None:
     issue = tracker_issue("ENG-1", category=StatusCategory.COMPLETED)
     rig = scoped(FakeIssues({(Provider.LINEAR, "ENG-1"): issue}))
 
-    rig.handler.handle(
-        sqs_event((encode_change(change(ChangeKind.ISSUE, event_id=None)), INGRESS_ARN))
-    )
+    rig.handler.handle(sqs_event((encode_change(change(ChangeKind.COMMENT)), INGRESS_ARN)))
 
     assert rig.sqs.sent == []
 
@@ -660,7 +686,7 @@ def test_a_live_change_on_a_missing_issue_is_not_parked() -> None:
 def test_a_live_change_whose_tracker_cannot_be_read_is_parked(issues: FakeIssues) -> None:
     """A live change whose tracker cannot be read is parked, as before credentials existed."""
     rig = scoped(issues)
-    source = change(ChangeKind.ISSUE, event_id=None)
+    source = change(ChangeKind.COMMENT)
 
     response = rig.handler.handle(sqs_event((encode_change(source), INGRESS_ARN)))
 

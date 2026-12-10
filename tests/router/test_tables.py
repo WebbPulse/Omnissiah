@@ -147,12 +147,14 @@ def test_each_routable_sme_gets_its_repos_globs_scope_and_apps() -> None:
 
 
 def test_the_adhoc_sme_answers_the_apps_sessions_and_owns_no_scope_or_repo() -> None:
-    """The ad-hoc SME routes last, owns the apps' sessions, and has no scope or repository."""
-    table = build_table(parse_manifest(MANIFEST), REGISTRY, OrgIdentity(apps=(LINEAR_APP,)))
+    """The ad-hoc SME routes last, answers the apps but not GitHub, and owns nothing."""
+    identity = OrgIdentity(apps=(LINEAR_APP,), github_app_slug="omni-bot")
+    table = build_table(parse_manifest(MANIFEST), REGISTRY, identity)
 
     adhoc = table.agents[-1]
     assert adhoc.agent_id == ADHOC_AGENT_ID
     assert adhoc.app_user_ids == frozenset({"linear-app-user"})
+    assert adhoc.handles == frozenset({(Provider.LINEAR, "omnissiah")})
     assert (adhoc.scope, adhoc.repos, adhoc.paths) == (None, frozenset(), frozenset())
 
 

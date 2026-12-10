@@ -18,12 +18,12 @@ from omnissiah.cloud.router.routing import (
     RoutingTable,
     decode_table,
     encode_table,
+    mentioned,
     mentions,
     needs_tracker,
     route,
     without_opted_out,
 )
-from omnissiah.core.events import event_key
 from omnissiah.core.manifest import parse_manifest
 from omnissiah.core.models import AgentId, IssueKey, Scope, StatusCategory, WakeReason
 from omnissiah.core.registry import ADHOC_AGENT_ID
@@ -239,12 +239,9 @@ def test_a_pull_request_comment_goes_to_the_agents_on_its_repo() -> None:
     assert [e.agent_id for e in routed.events] == [REVIEWER]
 
 
-@pytest.mark.parametrize("kind", [ChangeKind.ISSUE, ChangeKind.COMMENT])
-def test_a_tracker_issue_change_is_parked_for_a_tracker_read(kind: ChangeKind) -> None:
-    """A tracker issue change is parked for a tracker read."""
-    event_id = None if kind is ChangeKind.ISSUE else "evt-1"
-
-    routed = route(change(kind, event_id=event_id), TABLE)
+def test_a_tracker_comment_is_parked_for_a_tracker_read() -> None:
+    """A comment on a tracker issue is parked for a tracker read."""
+    routed = route(change(ChangeKind.COMMENT), TABLE)
 
     assert routed.parked
     assert routed.events == ()
@@ -388,38 +385,36 @@ def test_each_event_carries_the_change() -> None:
     assert event.source == "linear"
 
 
-def test_an_issue_change_goes_to_each_agent_whose_scope_holds_the_issue() -> None:
-    """An issue change reaches the agents whose scope holds it, keyed per agent as polled."""
-    source = change(ChangeKind.ISSUE, event_id=None)
-    issue = tracker_issue("ENG-1", labels=("review",))
+def test_an_issue_entering_a_scope_wakes_no_one() -> None:
+    """An issue change that is no summons, as an older ingress queued it, wakes no one."""
+    source = replace(change(ChangeKind.ISSUE, event_id=None), reason=WakeReason.ISSUE_ENTERED_SCOPE)
 
-    routed = route(source, SCOPE_TABLE, issue=issue)
-
-    assert not routed.parked
-    assert [(e.agent_id, e.reason, e.issue) for e in routed.events] == [
-        (BUILDER, WakeReason.ISSUE_ENTERED_SCOPE, IssueKey("ENG-1")),
-        (REVIEWER, WakeReason.ISSUE_ENTERED_SCOPE, IssueKey("ENG-1")),
-    ]
-    at = NOW.isoformat()
-    assert [e.event_id for e in routed.events] == [
-        event_key(WakeReason.ISSUE_ENTERED_SCOPE, "linear", "ENG-1", BUILDER, at),
-        event_key(WakeReason.ISSUE_ENTERED_SCOPE, "linear", "ENG-1", REVIEWER, at),
-    ]
+    assert not needs_tracker(source, SCOPE_TABLE)
+    assert route(source, SCOPE_TABLE) == Routed()
+    assert route(source, SCOPE_TABLE, issue=tracker_issue("ENG-1", labels=("review",))) == Routed()
 
 
-def test_an_issue_change_names_the_issue_by_the_key_the_tracker_reads() -> None:
-    """A change carrying only the issue's ID names it by the tracker's key."""
-    source = replace(change(ChangeKind.ISSUE, event_id=None), issue=None, upstream_issue_id="u1")
+def test_a_summons_names_the_issue_by_the_key_the_tracker_reads() -> None:
+    """A summons carrying only the issue's ID names it by the tracker's key."""
+    source = replace(session_change(ChangeKind.ISSUE), issue=None, upstream_issue_id="u1")
 
-    (event,) = route(source, SCOPE_TABLE, issue=tracker_issue("ENG-9")).events
+    (event,) = route(source, ONE_APP, issue=tracker_issue("ENG-9")).events
 
-    assert event.issue == IssueKey("ENG-9")
+    assert (event.agent_id, event.issue) == (BUILDER, IssueKey("ENG-9"))
+
+
+def test_a_summons_to_a_user_no_agent_answers_wakes_no_one() -> None:
+    """An issue delegated or assigned to someone other than the apps wakes no one, unread."""
+    source = change(ChangeKind.ISSUE, app_user_id="a-person")
+
+    assert not needs_tracker(source, ONE_APP)
+    assert route(source, ONE_APP) == Routed()
 
 
 @pytest.mark.parametrize("category", [StatusCategory.COMPLETED, StatusCategory.CANCELLED])
 def test_a_closed_issue_reaches_no_scope(category: StatusCategory) -> None:
-    """A completed or cancelled issue wakes no agent, and is not parked."""
-    source = change(ChangeKind.ISSUE, event_id=None)
+    """A comment on a completed or cancelled issue wakes no agent, and is not parked."""
+    source = change(ChangeKind.COMMENT)
 
     routed = route(source, SCOPE_TABLE, issue=tracker_issue(category=category))
 
@@ -429,9 +424,7 @@ def test_a_closed_issue_reaches_no_scope(category: StatusCategory) -> None:
 
 def test_an_issue_outside_every_scope_wakes_no_one() -> None:
     """An issue in no agent's scope wakes no one, and is not parked."""
-    routed = route(
-        change(ChangeKind.ISSUE, event_id=None), SCOPE_TABLE, issue=tracker_issue("OPS-1")
-    )
+    routed = route(change(ChangeKind.COMMENT), SCOPE_TABLE, issue=tracker_issue("OPS-1"))
 
     assert routed == Routed()
 
@@ -452,7 +445,8 @@ def test_a_tracker_comment_goes_to_the_scope_and_keeps_its_mention() -> None:
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        (change(ChangeKind.ISSUE, event_id=None), True),
+        (change(ChangeKind.ISSUE, event_id=None), False),
+        (change(ChangeKind.ISSUE, app_user_id="app-b"), False),
         (change(ChangeKind.COMMENT), True),
         (change(ChangeKind.COMMENT, repo="acme/api"), False),
         (change(ChangeKind.COMMENT, session_apps=("app-b",)), False),
@@ -464,29 +458,36 @@ def test_only_issue_changes_and_tracker_comments_need_a_tracker_read(
     source: IngressChange,
     expected: bool,  # noqa: FBT001
 ) -> None:
-    """Only issue changes and comments on tracker issues need the issue read."""
+    """Only comments on tracker issues, and changes several agents could own, need a read."""
     assert needs_tracker(source, TABLE) is expected
 
 
 APP: Final = "app-1"
+APP_HANDLES: Final = frozenset({(Provider.STANDUPLESS, "omni")})
 ONE_APP: Final = RoutingTable(
     agents=(
         AgentRoute(
-            BUILDER, app_user_ids=frozenset({APP}), scope=Scope(team_keys=frozenset({"ENG"}))
+            BUILDER,
+            app_user_ids=frozenset({APP}),
+            handles=APP_HANDLES,
+            scope=Scope(team_keys=frozenset({"ENG"})),
         ),
         AgentRoute(
-            REVIEWER, app_user_ids=frozenset({APP}), scope=Scope(team_keys=frozenset({"OPS"}))
+            REVIEWER,
+            app_user_ids=frozenset({APP}),
+            handles=APP_HANDLES,
+            scope=Scope(team_keys=frozenset({"OPS"})),
         ),
-        AgentRoute(ADHOC_AGENT_ID, app_user_ids=frozenset({APP})),
+        AgentRoute(ADHOC_AGENT_ID, app_user_ids=frozenset({APP}), handles=APP_HANDLES),
     ),
 )
 
 
 def session_change(kind: ChangeKind) -> IngressChange:
-    """Build a change inside an agent session of the shared app.
+    """Build a change inside an agent session of the shared app, or a summons to it.
 
     Args:
-        kind: A session, a prompt or a comment.
+        kind: A session, a prompt, a comment, or an issue's delegation.
 
     Returns:
         The change.
@@ -496,7 +497,7 @@ def session_change(kind: ChangeKind) -> IngressChange:
     return change(kind, app_user_id=APP)
 
 
-SESSION_KINDS: Final = [ChangeKind.SESSION, ChangeKind.PROMPT, ChangeKind.COMMENT]
+SESSION_KINDS: Final = [ChangeKind.SESSION, ChangeKind.PROMPT, ChangeKind.COMMENT, ChangeKind.ISSUE]
 
 
 @pytest.mark.parametrize("kind", SESSION_KINDS)
@@ -544,6 +545,45 @@ def test_without_an_adhoc_route_an_unscoped_session_wakes_no_one() -> None:
     assert (
         route(session_change(ChangeKind.SESSION), table, issue=tracker_issue("SALES-1")) == Routed()
     )
+
+
+def mention(body: str = "@omni look") -> IngressChange:
+    """Build a Standupless comment mentioning the shared app.
+
+    Args:
+        body: The comment's text.
+
+    Returns:
+        The change.
+    """
+    return change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body=body)
+
+
+def test_a_mention_several_agents_answer_waits_for_its_issue() -> None:
+    """A tracker comment mentioning a handle every SME shares wakes none of them unread."""
+    assert route(mention(), ONE_APP) == Routed(parked=True)
+    assert mentioned(mention(), ONE_APP) == frozenset()
+
+
+def test_a_mention_summons_only_the_scope_holding_the_issue() -> None:
+    """A mention on an issue in scope A wakes only A's SME, as mentioned."""
+    routed = route(mention(), ONE_APP, issue=tracker_issue("OPS-3"))
+
+    assert [(e.agent_id, e.reason) for e in routed.events] == [(REVIEWER, WakeReason.MENTION)]
+
+
+def test_a_mention_outside_every_scope_summons_the_adhoc_sme() -> None:
+    """A mention on an issue no scope holds wakes the ad-hoc SME, as mentioned."""
+    routed = route(mention(), ONE_APP, issue=tracker_issue("SALES-1"))
+
+    assert [(e.agent_id, e.reason) for e in routed.events] == [(ADHOC_AGENT_ID, WakeReason.MENTION)]
+
+
+def test_a_tracker_comment_without_a_mention_still_skips_the_adhoc_sme() -> None:
+    """A plain comment outside every scope wakes no one."""
+    routed = route(mention("no handle here"), ONE_APP, issue=tracker_issue("SALES-1"))
+
+    assert routed == Routed()
 
 
 def test_a_session_one_agent_owns_needs_no_issue() -> None:
@@ -717,9 +757,9 @@ def test_an_opted_out_scope_gets_no_routing_entry() -> None:
 
 
 def test_a_change_in_an_opted_out_scope_wakes_no_sme() -> None:
-    """An issue change in an opted-out scope wakes nothing; an opted-in agent is still woken."""
+    """A comment in an opted-out scope wakes nothing; an opted-in agent is still woken."""
     table = without_opted_out(OPT_TABLE, parse_manifest(OPT_MANIFEST))
-    source = change(ChangeKind.ISSUE, event_id=None)
+    source = change(ChangeKind.COMMENT)
 
     assert route(source, OPT_TABLE, issue=tracker_issue("ENG-1")).events
     assert route(source, table, issue=tracker_issue("ENG-1")) == Routed()
