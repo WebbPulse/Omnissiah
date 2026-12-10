@@ -1,6 +1,7 @@
 """Clients and cleaners for the live e2e tenants, built from the e2e environment.
 
-Each tenant is configured only when all of its variables are set. The e2e workflow
+Each tenant is configured only when all of its variables are set. The sandbox
+repository is reached with a token or, failing that, as the e2e GitHub App. The e2e workflow
 sets them from the `e2e` GitHub Environment; anywhere else they are absent and the
 tenant is simply missing.
 """
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 
-from omnissiah.adapters.github.auth import GITHUB_API_URL
+from omnissiah.adapters.github.auth import GITHUB_API_URL, GitHubAppAuth, RepoRef
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.linear.app_token import mint_app_token
 from omnissiah.core.models import Secret
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from contextlib import AsyncExitStack
 
+    from omnissiah.adapters.github.auth import PermissionLevel
     from tests.e2e.isolation import Cleaner
 
 REQUIRED_FLAG: Final = "OMNISSIAH_E2E_REQUIRED"
@@ -35,6 +37,12 @@ STANDUPLESS_WORKSPACE_ID: Final = "STANDUPLESS_E2E_WORKSPACE_ID"
 STANDUPLESS_TEAM_ID: Final = "STANDUPLESS_E2E_TEAM_ID"
 GITHUB_TOKEN: Final = "OMNISSIAH_E2E_GITHUB_TOKEN"  # noqa: S105
 GITHUB_REPO: Final = "OMNISSIAH_E2E_SANDBOX_REPO"
+GITHUB_APP_ID: Final = "OMNISSIAH_E2E_GITHUB_APP_ID"
+GITHUB_APP_PRIVATE_KEY: Final = "OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY"
+SANDBOX_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
+    "contents": "write",
+    "pull_requests": "write",
+}
 TIMEOUT_SECONDS: Final = 30.0
 
 
@@ -118,6 +126,51 @@ class GitHubTenant:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GitHubAppTenant:
+    """The sandbox GitHub repository, reached as the e2e GitHub App.
+
+    Attributes:
+        repo: The repository.
+        app_id: The App's ID or client ID.
+        private_key: The App's PEM private key.
+    """
+
+    repo: RepoRef
+    app_id: str
+    private_key: Secret
+
+    async def resolve(self) -> Secret | None:
+        """Give the App's private key, so the tenant is its own `PrivateKeySource`.
+
+        Returns:
+            The PEM private key.
+        """
+        return self.private_key
+
+    async def open(self, stack: AsyncExitStack) -> tuple[GitHubAppAuth, httpx.AsyncClient]:
+        """Authenticate as the App and open a REST client on its installation.
+
+        Args:
+            stack: Closes the clients.
+
+        Returns:
+            The App, and a client whose requests carry an installation token scoped to the
+            sandbox repository's contents and pull requests.
+        """
+        minting = await stack.enter_async_context(httpx.AsyncClient(timeout=TIMEOUT_SECONDS))
+        app = GitHubAppAuth(self.app_id, self, client=minting)
+        rest = await stack.enter_async_context(
+            httpx.AsyncClient(
+                base_url=GITHUB_API_URL,
+                auth=app.httpx_auth(self.repo, permissions=SANDBOX_PERMISSIONS),
+                headers={"Accept": "application/vnd.github+json"},
+                timeout=TIMEOUT_SECONDS,
+            )
+        )
+        return app, rest
+
+
 def _all(environ: Mapping[str, str], *names: str) -> list[str] | None:
     """Read variables that only work together.
 
@@ -186,6 +239,22 @@ def github_tenant(environ: Mapping[str, str] = os.environ) -> GitHubTenant | Non
     return GitHubTenant(repo, Secret(token))
 
 
+def github_app_tenant(environ: Mapping[str, str] = os.environ) -> GitHubAppTenant | None:
+    """Read the sandbox repository's GitHub App settings.
+
+    Args:
+        environ: The environment.
+
+    Returns:
+        The tenant, or None if it is not configured.
+    """
+    values = _all(environ, GITHUB_REPO, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY)
+    if values is None:
+        return None
+    repo, app_id, private_key = values
+    return GitHubAppTenant(RepoRef.parse(repo), app_id, Secret(private_key))
+
+
 async def open_cleaners(
     stack: AsyncExitStack, environ: Mapping[str, str] = os.environ
 ) -> list[Cleaner]:
@@ -209,7 +278,11 @@ async def open_cleaners(
         stack.push_async_callback(client.aclose)
         cleaners.append(LinearCleaner(client, linear.team_id))
     github = github_tenant(environ)
+    github_app = github_app_tenant(environ)
     if github is not None:
         http = await stack.enter_async_context(github.client())
         cleaners.append(GitHubCleaner(http, github.repo))
+    elif github_app is not None:
+        _, http = await github_app.open(stack)
+        cleaners.append(GitHubCleaner(http, github_app.repo.full_name))
     return cleaners
