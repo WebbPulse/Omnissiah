@@ -8,7 +8,15 @@ from datetime import timedelta
 import pytest
 
 from omnissiah.core import LeaseFencedSessionStore, LeaseLostError, TurnFence
-from omnissiah.core.manifest import Manifest, Model, TrackerScope, TrackerScopeKind, parse_manifest
+from omnissiah.core.manifest import (
+    AdhocSettings,
+    Autonomy,
+    Manifest,
+    Model,
+    TrackerScope,
+    TrackerScopeKind,
+    parse_manifest,
+)
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -29,7 +37,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.prompt import build_sme_prompt
-from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
+from omnissiah.core.registry import ADHOC_AGENT_ID, DEFAULT_AUTONOMY, Sme, SmeStatus, adhoc_sme
 from omnissiah.core.stop import STOPPED_NOTE, StopBoard
 from omnissiah.core.turn import (
     SmeUnavailableError,
@@ -721,3 +729,16 @@ async def test_writes_outside_a_fenced_turn_are_unfenced() -> None:
     key: SessionKey = {"project_key": PROJECT_KEY, "session_id": "s1"}
     await LeaseFencedSessionStore(store, lambda: EPOCH).append(key, [{"type": "user"}])
     assert await store.load(key) == [{"type": "user"}]
+
+
+def test_adhoc_sme_profile_takes_the_adhoc_limits_and_prompt() -> None:
+    """The ad-hoc SME runs with the `adhoc` turn limits and its own summoned-anywhere role."""
+    manifest = replace(
+        parse_manifest(MANIFEST),
+        adhoc=AdhocSettings(Autonomy.PROPOSE, Model.FABLE, TurnLimits(max_budget_usd=1.5)),
+    )
+    profile = sme_profile(adhoc_sme(manifest.adhoc), manifest)
+    assert profile.model == Model.FABLE.value
+    assert profile.limits == TurnLimits(max_budget_usd=1.5)
+    assert f"You are {ADHOC_AGENT_ID}, the ad-hoc subject-matter expert" in profile.system_prompt
+    assert "$" not in profile.system_prompt.split("\n", 1)[0]

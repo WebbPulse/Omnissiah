@@ -6,6 +6,11 @@ SME of the tracker scope they report to; a tracker scope that no manifest scope 
 still gets an SME, which runs with the default autonomy and model but starts paused, so
 only the scopes the manifest names wake until an operator resumes another.
 
+Every registry also holds one ad-hoc SME, `ADHOC_AGENT_ID`, which a summons wakes when its
+issue sits outside every enabled scope. It stands for no tracker scope, so no manifest
+scope attaches to it, the manifest never pauses it and a sync never retires it; its
+autonomy and model come from the manifest's `adhoc` block. An operator may still pause it.
+
 `plan_sync` is pure: given what the tracker holds, the manifest and the current registry,
 it returns the next registry and the changes that lead to it. `sync_registry` wires it to
 a `Tracker` and a `RegistryStore`.
@@ -42,7 +47,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from omnissiah.core.interfaces import RegistryStore, Tracker
-    from omnissiah.core.manifest import Manifest, Scope
+    from omnissiah.core.manifest import AdhocSettings, Manifest, Scope
     from omnissiah.core.models import SessionRef
 
 DEFAULT_MODEL = Model.OPUS
@@ -293,6 +298,30 @@ def sme_id(tracker: TrackerScope) -> AgentId:
     return AgentId(f"{tracker.kind.value}-{tracker.id}")
 
 
+ADHOC_TRACKER = TrackerScope(TrackerScopeKind.ADHOC, "summons")
+ADHOC_AGENT_ID = sme_id(ADHOC_TRACKER)
+ADHOC_NAME = "Ad-hoc summons"
+
+
+def adhoc_sme(settings: AdhocSettings) -> Sme:
+    """Build the fresh ad-hoc SME a sync wants.
+
+    Args:
+        settings: The manifest's `adhoc` settings.
+
+    Returns:
+        The ad-hoc SME with no session, dormant, never paused by the manifest.
+    """
+    return Sme(
+        agent_id=ADHOC_AGENT_ID,
+        tracker=ADHOC_TRACKER,
+        name=ADHOC_NAME,
+        status=SmeStatus.DORMANT,
+        autonomy=settings.autonomy,
+        model=settings.model,
+    )
+
+
 def sme_tracker(agent_id: AgentId) -> TrackerScope | None:
     """Recover the tracker scope an SME's agent ID was derived from, inverting `sme_id`.
 
@@ -471,13 +500,15 @@ def plan_sync(
 ) -> RegistrySync:
     """Derive the next registry from the tracker, the manifest and the current registry.
 
-    Every open project and initiative has exactly one SME. A new one starts dormant if a
-    manifest scope reports to it, and paused by the manifest if none does. One that is
-    closed, archived or no longer listed is retired, keeping its session pointer so that
-    reopening it revives the same SME. A definition change leaves the SME's session and
-    last wake alone, and its status too, except that a dormant SME dropped from the
-    manifest is paused by it and a manifest-paused SME the manifest names is resumed. A
-    pause or resume an operator set is never changed.
+    Every open project and initiative has exactly one SME, and the registry always holds
+    the ad-hoc SME, which starts dormant and is never paused by the manifest or retired.
+    A new project or initiative SME starts dormant if a manifest scope reports to it, and
+    paused by the manifest if none does. One that is closed, archived or no longer listed
+    is retired, keeping its session pointer so that reopening it revives the same SME. A
+    definition change leaves the SME's session and last wake alone, and its status too,
+    except that a dormant SME dropped from the manifest is paused by it and a
+    manifest-paused SME the manifest names is resumed. A pause or resume an operator set
+    is never changed.
 
     Args:
         projects: Every project the tracker holds. Archived ones may be left out.
@@ -501,8 +532,11 @@ def plan_sync(
     next_registry = dict(existing)
     changes: list[SmeChange] = []
     live: set[AgentId] = set()
-    for tracker, name in names.items():
-        desired = _desired(tracker, name, attached.get(tracker, []), children.get(tracker, ()))
+    wanted = [
+        _desired(tracker, name, attached.get(tracker, []), children.get(tracker, ()))
+        for tracker, name in names.items()
+    ]
+    for desired in (*wanted, adhoc_sme(manifest.adhoc)):
         live.add(desired.agent_id)
         change = _reconcile(desired, existing.get(desired.agent_id))
         if change is not None:

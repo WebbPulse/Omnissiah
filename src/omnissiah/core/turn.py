@@ -18,7 +18,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from omnissiah.core.manifest import Manifest, RepoRule, Scope
+from omnissiah.core.manifest import Manifest, RepoRule, Scope, TrackerScopeKind
 from omnissiah.core.models import (
     SessionRef,
     TurnLimits,
@@ -200,15 +200,21 @@ def sme_profile(sme: Sme, manifest: Manifest, *, model_prefix: str = "") -> Turn
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
 
     Returns:
-        The SME's model, system prompt, and the strictest turn limits of its scopes.
+        The SME's model, system prompt, and the strictest turn limits of its scopes; for
+        the ad-hoc SME, the turn limits of the manifest's `adhoc` block.
 
     Raises:
         KeyError: If one of the SME's scope ids is not in the manifest.
     """
+    limits = (
+        manifest.adhoc.turn_limits
+        if sme.tracker.kind is TrackerScopeKind.ADHOC
+        else strictest_limits(manifest.scope(i).turn_limits for i in sme.scope_ids)
+    )
     return TurnProfile(
         model=f"{model_prefix}{sme.model.value}",
         system_prompt=sme_system_prompt(sme, manifest),
-        limits=strictest_limits(manifest.scope(i).turn_limits for i in sme.scope_ids),
+        limits=limits,
     )
 
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from omnissiah.core.manifest import (
+    AdhocSettings,
     Autonomy,
     Manifest,
     Model,
@@ -16,6 +17,7 @@ from omnissiah.core.manifest import (
 )
 from omnissiah.core.models import Actor, ActorKind, AgentId, SessionRef
 from omnissiah.core.registry import (
+    ADHOC_AGENT_ID,
     DEFAULT_AUTONOMY,
     DEFAULT_MODEL,
     ChangeKind,
@@ -77,6 +79,18 @@ def _scope(
         autonomy=autonomy,
         model=model,
     )
+
+
+def _scope_changes(changes: tuple[SmeChange, ...]) -> list[SmeChange]:
+    """Keep the changes to project and initiative SMEs, dropping the ad-hoc SME's.
+
+    Args:
+        changes: The changes a sync planned.
+
+    Returns:
+        The other changes, in order.
+    """
+    return [change for change in changes if change.agent_id != ADHOC_AGENT_ID]
 
 
 def _project(key: str, state: TrackerScopeState = TrackerScopeState.OPEN) -> TrackerProject:
@@ -172,7 +186,7 @@ def test_every_open_project_and_initiative_gets_one_sme_with_safe_defaults() -> 
     """Each open tracker scope yields exactly one new SME with safe defaults."""
     initiative = TrackerInitiative("PLATFORM", "Platform", project_ids=frozenset({"OMNI"}))
     result = plan_sync([_project("OMNI"), _project("WEB")], [initiative], EMPTY, [])
-    assert [sme.agent_id for sme in result.smes] == [PLATFORM, OMNI, WEB]
+    assert [sme.agent_id for sme in result.smes] == [ADHOC_AGENT_ID, PLATFORM, OMNI, WEB]
     assert all(change.kind is ChangeKind.CREATED for change in result.changes)
     omni = result.sme(OMNI)
     assert omni.name == "OMNI project"
@@ -190,7 +204,7 @@ def test_closed_and_archived_projects_get_no_sme() -> None:
         _project("GONE", TrackerScopeState.ARCHIVED),
     ]
     result = plan_sync(projects, [], EMPTY, [])
-    assert [sme.agent_id for sme in result.smes] == [OMNI]
+    assert [sme.agent_id for sme in result.smes] == [ADHOC_AGENT_ID, OMNI]
 
 
 def test_manifest_scopes_attach_to_their_tracker_scope() -> None:
@@ -225,7 +239,7 @@ def test_manifest_scope_for_unknown_tracker_scope_is_orphaned() -> None:
     missing = TrackerScope(TrackerScopeKind.PROJECT, "NOPE")
     manifest = Manifest(version=1, scopes=(_scope("nope", missing),))
     result = plan_sync([_project("OMNI")], [], manifest, [])
-    assert [sme.agent_id for sme in result.smes] == [OMNI]
+    assert [sme.agent_id for sme in result.smes] == [ADHOC_AGENT_ID, OMNI]
     assert result.orphaned_scopes == ("nope",)
 
 
@@ -273,7 +287,7 @@ def test_closed_archived_or_missing_project_retires_its_sme(
         )
     ]
     result = plan_sync(projects, [], EMPTY, current)
-    (change,) = result.changes
+    (change,) = _scope_changes(result.changes)
     assert change.kind is ChangeKind.RETIRED
     assert result.sme(OMNI).status is SmeStatus.RETIRED
     assert result.sme(OMNI).session == session
@@ -309,7 +323,7 @@ def test_definition_change_keeps_status_and_session() -> None:
     running = with_wake(with_status(first.sme(OMNI), SmeStatus.RUNNING), WOKE, _session(OMNI))
     renamed = TrackerProject("OMNI", "Omnissiah")
     result = plan_sync([renamed], [], EMPTY, [running])
-    (change,) = result.changes
+    (change,) = _scope_changes(result.changes)
     assert change.kind is ChangeKind.UPDATED
     assert change.before == running
     omni = result.sme(OMNI)
@@ -372,7 +386,7 @@ async def test_new_tracker_project_yields_dormant_sme_on_next_sync() -> None:
     result = await sync_registry(tracker, store, listing)
     assert [change.agent_id for change in result.changes] == [WEB]
     assert (await store.get(WEB)).status is SmeStatus.DORMANT
-    assert [sme.agent_id for sme in await store.list_smes()] == [OMNI, WEB]
+    assert [sme.agent_id for sme in await store.list_smes()] == [ADHOC_AGENT_ID, OMNI, WEB]
 
 
 async def test_archived_tracker_project_retires_sme_in_store() -> None:
@@ -453,11 +467,11 @@ async def test_sync_creates_only_manifest_scopes_active() -> None:
     store = InMemoryRegistryStore()
     await sync_registry(tracker, store, _listing("OMNI"))
     smes = await store.list_smes()
-    assert len(smes) == len(keys) + 1
+    assert len(smes) == len(keys) + 2
     active = [sme.agent_id for sme in smes if sme.status is not SmeStatus.PAUSED]
-    assert active == [OMNI]
+    assert active == [ADHOC_AGENT_ID, OMNI]
     assert (await store.get(OMNI)).paused_by is None
-    paused = [sme for sme in smes if sme.agent_id != OMNI]
+    paused = [sme for sme in smes if sme.agent_id not in {OMNI, ADHOC_AGENT_ID}]
     assert all(sme.paused_by is PauseOrigin.MANIFEST for sme in paused)
 
 
@@ -574,3 +588,42 @@ def test_with_status_records_operator_pause_and_clears_it() -> None:
     paused = with_status(sme, SmeStatus.PAUSED)
     assert paused.paused_by is PauseOrigin.OPERATOR
     assert with_status(paused, SmeStatus.DORMANT).paused_by is None
+
+
+def test_sync_always_holds_a_dormant_adhoc_sme_with_manifest_settings() -> None:
+    """The ad-hoc SME exists without scopes, is never manifest-paused, and takes `adhoc`."""
+    manifest = Manifest(version=1, scopes=(), adhoc=AdhocSettings(Autonomy.ACT, Model.FABLE))
+    result = plan_sync([_project("OMNI")], [], manifest, [])
+    adhoc = result.sme(ADHOC_AGENT_ID)
+    assert adhoc.tracker == TrackerScope(TrackerScopeKind.ADHOC, "summons")
+    assert adhoc.status is SmeStatus.DORMANT
+    assert adhoc.paused_by is None
+    assert adhoc.scope_ids == ()
+    assert adhoc.autonomy is Autonomy.ACT
+    assert adhoc.model is Model.FABLE
+    assert effective_autonomy(adhoc, manifest, {}) is Autonomy.ACT
+    assert result.sme(OMNI).paused_by is PauseOrigin.MANIFEST
+
+
+def test_adhoc_sme_is_never_retired_and_keeps_an_operator_pause() -> None:
+    """With no tracker scopes left the ad-hoc SME stays, and an operator pause holds."""
+    first = plan_sync([_project("OMNI")], [], EMPTY, [])
+    paused = [
+        sme if sme.agent_id != ADHOC_AGENT_ID else with_status(sme, SmeStatus.PAUSED)
+        for sme in first.smes
+    ]
+    manifest = Manifest(version=1, scopes=(), adhoc=AdhocSettings(Autonomy.ACT))
+    result = plan_sync([], [], manifest, paused)
+    adhoc = result.sme(ADHOC_AGENT_ID)
+    assert adhoc.status is SmeStatus.PAUSED
+    assert adhoc.paused_by is PauseOrigin.OPERATOR
+    assert adhoc.autonomy is Autonomy.ACT
+    assert [change.kind for change in result.changes if change.agent_id == ADHOC_AGENT_ID] == [
+        ChangeKind.UPDATED
+    ]
+    assert result.sme(OMNI).status is SmeStatus.RETIRED
+
+
+def test_adhoc_sme_kind_round_trips_through_its_agent_id() -> None:
+    """The ad-hoc agent ID names the ad-hoc tracker kind, as every other SME's does."""
+    assert sme_tracker(ADHOC_AGENT_ID) == TrackerScope(TrackerScopeKind.ADHOC, "summons")

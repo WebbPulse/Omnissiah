@@ -18,8 +18,8 @@ import httpx
 from omnissiah.adapters.github import AppNotInstalledError, GitHubApiError, RepoRef
 from omnissiah.adapters.linear.client import LinearError
 from omnissiah.adapters.standupless import StanduplessError
-from omnissiah.core.manifest import load_manifest
-from omnissiah.core.registry import PauseOrigin, plan_sync
+from omnissiah.core.manifest import DEFAULT_ADHOC_AUTONOMY, Autonomy, Model, load_manifest
+from omnissiah.core.registry import ADHOC_AGENT_ID, PauseOrigin, plan_sync
 from omnissiah.local.app import (
     UpError,
     claude_credentials,
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
     from omnissiah.adapters.github import InstallationToken, PermissionLevel
     from omnissiah.core import Tracker
-    from omnissiah.core.manifest import Autonomy, Manifest, TrackerScope
+    from omnissiah.core.manifest import Manifest, TrackerScope
     from omnissiah.core.models import AgentId
     from omnissiah.local.app import TrackerOpener
     from omnissiah.local.config import Keychain, LocalConfig
@@ -86,6 +86,21 @@ class ScopePlan:
 
 
 @dataclass(frozen=True, slots=True)
+class AdhocPlan:
+    """The ad-hoc SME, which a summons outside every enabled scope wakes.
+
+    Attributes:
+        agent_id: The ad-hoc SME's agent ID.
+        autonomy: The autonomy the manifest's `adhoc` block gives it.
+        model: The model it runs on.
+    """
+
+    agent_id: AgentId = ADHOC_AGENT_ID
+    autonomy: Autonomy = DEFAULT_ADHOC_AUTONOMY
+    model: Model = Model.OPUS
+
+
+@dataclass(frozen=True, slots=True)
 class RepoPlan:
     """Whether the GitHub App can reach one repository the manifest names.
 
@@ -108,11 +123,13 @@ class UpPlan:
             an SME for each and keeps it paused.
         repos: Every repository the manifest names, sorted, or empty when no GitHub App
             is configured.
+        adhoc: The ad-hoc SME `up` runs for summonses outside every enabled scope.
     """
 
     scopes: tuple[ScopePlan, ...]
     unlisted: int
     repos: tuple[RepoPlan, ...] = ()
+    adhoc: AdhocPlan = AdhocPlan()
 
     @property
     def problems(self) -> list[str]:
@@ -167,7 +184,12 @@ async def resolve_scopes(manifest: Manifest, tracker: Tracker) -> UpPlan:
         for scope in manifest.scopes
     )
     unlisted = sum(1 for sme in sync.smes if sme.paused_by is PauseOrigin.MANIFEST)
-    return UpPlan(scopes=scopes, unlisted=unlisted)
+    adhoc = sync.sme(ADHOC_AGENT_ID)
+    return UpPlan(
+        scopes=scopes,
+        unlisted=unlisted,
+        adhoc=AdhocPlan(agent_id=adhoc.agent_id, autonomy=adhoc.autonomy, model=adhoc.model),
+    )
 
 
 async def check_repos(repos: Sequence[str], app: InstallationTokens) -> tuple[RepoPlan, ...]:
@@ -233,4 +255,4 @@ async def run_plan(
         repos = await check_repos(
             manifest_repos(manifest), github_app(config.github, http, redactor)
         )
-    return UpPlan(scopes=plan.scopes, unlisted=plan.unlisted, repos=repos)
+    return UpPlan(scopes=plan.scopes, unlisted=plan.unlisted, repos=repos, adhoc=plan.adhoc)

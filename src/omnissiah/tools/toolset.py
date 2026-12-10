@@ -1148,9 +1148,12 @@ class SmeToolset:
             The issue.
 
         Raises:
-            ToolDeniedError: If the issue is outside the SME's tracker scope.
+            ToolDeniedError: If the issue is outside the SME's tracker scope and the SME
+                was not summoned to it.
         """
         issue = await self._context.tracker.get_issue(key)
+        if issue.key in self._context.summoned:
+            return issue
         scope = self._context.issue_scope
         if scope is None or not scope.contains(issue):
             msg = f"issue {key} is outside this SME's tracker scope"
