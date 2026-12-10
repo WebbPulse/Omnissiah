@@ -1,0 +1,602 @@
+"""The operator controls the MCP server exposes, behind one interface for every deployment.
+
+`ControlBackend` is what the server calls. `LocalBackend` implements it over a local
+install's data directory with the same functions the `omnissiah` CLI uses, so the MCP
+tools and the CLI never disagree. A cloud deployment plugs in by implementing the same
+Protocol.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict
+
+from omnissiah.core.manifest import Autonomy, ManifestError, load_manifest
+from omnissiah.core.models import AgentId
+from omnissiah.local import control
+from omnissiah.local.app import UpError, local_workdir, log_path
+from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.config import (
+    ConfigError,
+    LocalConfig,
+    SystemKeychain,
+    check,
+    load_config,
+    resolve_credentials,
+)
+from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.plan import run_plan
+from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.traffic_store import SqliteTrafficStore
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
+    from pathlib import Path
+
+    from omnissiah.core.manifest import Manifest
+    from omnissiah.local.config import Keychain
+    from omnissiah.local.plan import UpPlan
+
+    type PlanRunner = Callable[[LocalConfig, Mapping[str, str], Keychain], Awaitable[UpPlan]]
+
+AutonomyLevel = Literal["shadow", "observe", "propose", "act", "manifest"]
+MANIFEST_LEVEL = "manifest"
+
+
+class ControlError(Exception):
+    """An operation cannot be done, with a message for the operator."""
+
+
+class Report(BaseModel):
+    """The base of every result: immutable and closed to unknown fields."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class SmeSummary(Report):
+    """One SME as `omnissiah status` lists it.
+
+    Attributes:
+        agent_id: The SME's agent ID.
+        name: Its tracker scope's name.
+        status: dormant, running, paused or retired.
+        paused_by: Who paused it, manifest or operator, when paused.
+        autonomy: The autonomy it runs at, after any override.
+        overridden: Whether an operator override sets that autonomy.
+        last_wake: When it last woke.
+        pending_events: Events queued for it.
+        not_before: When its queued wake becomes claimable.
+        lease_holder: The worker holding its lease.
+        lease_expires_at: When that lease expires.
+        last_capped: When traffic shaping last capped it.
+    """
+
+    agent_id: str
+    name: str
+    status: str
+    paused_by: str | None
+    autonomy: str
+    overridden: bool
+    last_wake: datetime | None
+    pending_events: int
+    not_before: datetime | None
+    lease_holder: str | None
+    lease_expires_at: datetime | None
+    last_capped: datetime | None
+
+
+class StatusReport(Report):
+    """Every SME and the global kill switch.
+
+    Attributes:
+        kill_switch: The kill switch's state in one line.
+        smes: Every SME in the registry; empty before the first `omnissiah up`.
+    """
+
+    kill_switch: str
+    smes: list[SmeSummary]
+
+
+class WakeReport(Report):
+    """A queued manual wake.
+
+    Attributes:
+        agent_id: The SME woken.
+        note: The note it will see.
+        queued_at: When the wake was queued.
+    """
+
+    agent_id: str
+    note: str
+    queued_at: datetime
+
+
+class PauseReport(Report):
+    """The result of pausing or resuming.
+
+    Attributes:
+        paused: True for a pause, False for a resume.
+        changed: The SMEs whose state changed; empty when none needed to.
+    """
+
+    paused: bool
+    changed: list[str]
+
+
+class AutonomyReport(Report):
+    """A scope's autonomy after an override or its clearing.
+
+    Attributes:
+        scope_id: The manifest scope.
+        autonomy: The level it runs at from its SME's next turn.
+        overridden: Whether an operator override sets that level.
+    """
+
+    scope_id: str
+    autonomy: str
+    overridden: bool
+
+
+class LogsReport(Report):
+    """The structured log's last lines.
+
+    Attributes:
+        lines: The JSON log lines, oldest first.
+    """
+
+    lines: list[str]
+
+
+class AttachReport(Report):
+    """How to resume an SME's latest session in an interactive Claude Code.
+
+    Attributes:
+        agent_id: The SME.
+        session_id: Its latest session.
+        command: The shell command that resumes it.
+        transcript: The mirrored transcript file.
+    """
+
+    agent_id: str
+    session_id: str
+    command: str
+    transcript: str
+
+
+class ConfigReport(Report):
+    """The result of checking the config, the manifest and the credentials.
+
+    Attributes:
+        ok: Whether no problem was found.
+        problems: One line per problem; never a secret.
+        source: The config file, once it loads.
+        tracker: The tracker kind, once it loads.
+        auth: The Claude authentication mode, once it loads.
+        manifest: The manifest file, once it loads.
+        data_dir: The data directory, once it loads.
+    """
+
+    ok: bool
+    problems: list[str]
+    source: str | None = None
+    tracker: str | None = None
+    auth: str | None = None
+    manifest: str | None = None
+    data_dir: str | None = None
+
+
+class ScopeSummary(Report):
+    """One manifest scope in a plan.
+
+    Attributes:
+        scope_id: The manifest scope.
+        tracker: The tracker scope, as `kind id`.
+        autonomy: Its manifest autonomy.
+        agent_id: The SME it attaches to, or None when the tracker has no such open scope.
+        name: The tracker scope's name.
+    """
+
+    scope_id: str
+    tracker: str
+    autonomy: str
+    agent_id: str | None
+    name: str
+
+
+class RepoSummary(Report):
+    """One manifest repository in a plan.
+
+    Attributes:
+        repo: The repository as `owner/name`.
+        problem: Why the GitHub App cannot reach it, or empty when it can.
+    """
+
+    repo: str
+    problem: str
+
+
+class PlanReport(Report):
+    """What `omnissiah up` would run.
+
+    Attributes:
+        scopes: One entry per manifest scope.
+        repos: One entry per manifest repository, when a GitHub App is configured.
+        unlisted: Tracker scopes outside the manifest, which start paused.
+        problems: What would keep `up` from running every scope.
+    """
+
+    scopes: list[ScopeSummary]
+    repos: list[RepoSummary]
+    unlisted: int
+    problems: list[str]
+
+
+class ControlBackend(Protocol):
+    """The operator controls over one Omnissiah deployment."""
+
+    async def status(self) -> StatusReport:
+        """List every SME and the kill switch.
+
+        Returns:
+            The status.
+        """
+        ...
+
+    async def wake(self, sme: str, note: str) -> WakeReport:
+        """Queue a manual wake for an SME.
+
+        Args:
+            sme: The SME's agent ID.
+            note: Why, as the SME will see it.
+
+        Returns:
+            The wake queued.
+        """
+        ...
+
+    async def set_paused(self, target: str, *, paused: bool) -> PauseReport:
+        """Pause or resume one SME or all of them.
+
+        Args:
+            target: An agent ID, or `all`.
+            paused: True to pause, False to resume.
+
+        Returns:
+            The SMEs that changed.
+        """
+        ...
+
+    async def set_autonomy(self, scope: str, level: AutonomyLevel) -> AutonomyReport:
+        """Override a scope's autonomy, or clear the override with `manifest`.
+
+        Args:
+            scope: The manifest scope id.
+            level: The autonomy, or `manifest`.
+
+        Returns:
+            The level the scope now runs at.
+        """
+        ...
+
+    async def logs(self, sme: str | None, lines: int) -> LogsReport:
+        """Read the structured log's last lines.
+
+        Args:
+            sme: Keep only this SME's lines, if given.
+            lines: The most lines to return.
+
+        Returns:
+            The lines.
+        """
+        ...
+
+    async def attach(self, sme: str) -> AttachReport:
+        """Find how to resume an SME's latest session.
+
+        Args:
+            sme: The SME's agent ID.
+
+        Returns:
+            The resume command.
+        """
+        ...
+
+    async def config_check(self) -> ConfigReport:
+        """Check the config, the manifest and the credentials.
+
+        Returns:
+            The result, with every problem found.
+        """
+        ...
+
+    async def plan(self) -> PlanReport:
+        """Rehearse `omnissiah up` without changing anything.
+
+        Returns:
+            The plan.
+        """
+        ...
+
+
+class LocalBackend:
+    """The controls over a local install, through the CLI's own functions.
+
+    The config is loaded afresh on every call, so edits to it apply without a restart,
+    as they do for the CLI.
+    """
+
+    def __init__(
+        self,
+        config: Path | None = None,
+        environ: Mapping[str, str] | None = None,
+        keychain: Keychain | None = None,
+        planner: PlanRunner | None = None,
+    ) -> None:
+        """Bind the backend to a config file.
+
+        Args:
+            config: The config file, if not the default.
+            environ: The process environment; defaults to `os.environ`.
+            keychain: The OS keychain; defaults to the system one.
+            planner: Rehearses `up`; defaults to `run_plan`. Tests pass an offline one.
+        """
+        self._config = config
+        self._environ: Mapping[str, str] = os.environ if environ is None else environ
+        self._keychain: Keychain = SystemKeychain() if keychain is None else keychain
+        self._planner: PlanRunner = run_plan if planner is None else planner
+
+    @property
+    def config(self) -> Path | None:
+        """The config file the backend reads, or None for the default."""
+        return self._config
+
+    def _load(self) -> LocalConfig:
+        """Load the config.
+
+        Returns:
+            The config.
+
+        Raises:
+            ControlError: If the config is invalid.
+        """
+        try:
+            return load_config(self._config, self._environ)
+        except ConfigError as error:
+            raise ControlError("; ".join(error.problems)) from None
+
+    @staticmethod
+    def _manifest(config: LocalConfig) -> Manifest:
+        """Load the manifest the config names.
+
+        Args:
+            config: The config.
+
+        Returns:
+            The manifest.
+
+        Raises:
+            ControlError: If the manifest is invalid.
+        """
+        try:
+            return load_manifest(config.manifest)
+        except ManifestError as error:
+            raise ControlError(str(error)) from None
+
+    async def status(self) -> StatusReport:
+        """List every SME and the kill switch.
+
+        Returns:
+            The status.
+        """
+        config = self._load()
+        manifest = self._manifest(config)
+        levels = await FileAutonomyOverrides(overrides_path(config.data_dir)).levels()
+        store = SqliteRegistryStore(config.data_dir)
+        queue = SqliteLockQueue(config.data_dir)
+        traffic = SqliteTrafficStore(config.data_dir)
+        try:
+            rows = await control.status_rows(store, queue, manifest, levels, traffic)
+            killed = await store.kill_switch()
+        finally:
+            traffic.close()
+            queue.close()
+            store.close()
+        smes = [
+            SmeSummary(
+                agent_id=row.agent_id,
+                name=row.name,
+                status=row.status.value,
+                paused_by=None if row.paused_by is None else row.paused_by.value,
+                autonomy=row.autonomy.value,
+                overridden=row.overridden,
+                last_wake=row.last_wake,
+                pending_events=row.pending_events,
+                not_before=row.not_before,
+                lease_holder=row.lease_holder,
+                lease_expires_at=row.lease_expires_at,
+                last_capped=row.last_capped,
+            )
+            for row in rows
+        ]
+        return StatusReport(
+            kill_switch=control.kill_switch_line(killed, datetime.now(UTC)), smes=smes
+        )
+
+    async def wake(self, sme: str, note: str) -> WakeReport:
+        """Queue a manual wake for an SME.
+
+        Args:
+            sme: The SME's agent ID.
+            note: Why, as the SME will see it.
+
+        Returns:
+            The wake queued.
+
+        Raises:
+            ControlError: If the SME is unknown or retired.
+        """
+        config = self._load()
+        store = SqliteRegistryStore(config.data_dir)
+        queue = SqliteLockQueue(config.data_dir)
+        try:
+            event = await control.wake(store, queue, AgentId(sme), note=note)
+        except (control.UnknownSmeError, ValueError) as error:
+            raise ControlError(str(error)) from None
+        finally:
+            queue.close()
+            store.close()
+        return WakeReport(agent_id=sme, note=note, queued_at=event.occurred_at)
+
+    async def set_paused(self, target: str, *, paused: bool) -> PauseReport:
+        """Pause or resume one SME or all of them.
+
+        Args:
+            target: An agent ID, or `all`.
+            paused: True to pause, False to resume.
+
+        Returns:
+            The SMEs that changed.
+
+        Raises:
+            ControlError: If the target is unknown or retired.
+        """
+        config = self._load()
+        store = SqliteRegistryStore(config.data_dir)
+        try:
+            changed = await control.set_paused(store, target, paused=paused)
+        except (control.UnknownSmeError, ValueError) as error:
+            raise ControlError(str(error)) from None
+        finally:
+            store.close()
+        return PauseReport(paused=paused, changed=[sme.agent_id for sme in changed])
+
+    async def set_autonomy(self, scope: str, level: AutonomyLevel) -> AutonomyReport:
+        """Override a scope's autonomy, or clear the override with `manifest`.
+
+        Args:
+            scope: The manifest scope id.
+            level: The autonomy, or `manifest`.
+
+        Returns:
+            The level the scope now runs at.
+
+        Raises:
+            ControlError: If the manifest has no such scope.
+        """
+        config = self._load()
+        override = None if level == MANIFEST_LEVEL else Autonomy(level)
+        overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
+        try:
+            now = await control.set_autonomy(overrides, self._manifest(config), scope, override)
+        except control.UnknownScopeError as error:
+            raise ControlError(str(error)) from None
+        return AutonomyReport(scope_id=scope, autonomy=now.value, overridden=override is not None)
+
+    async def logs(self, sme: str | None, lines: int) -> LogsReport:
+        """Read the structured log's last lines.
+
+        Args:
+            sme: Keep only this SME's lines, if given.
+            lines: The most lines to return.
+
+        Returns:
+            The lines.
+        """
+        path = log_path(self._load().data_dir)
+        return LogsReport(lines=control.tail(path, lines, sme))
+
+    async def attach(self, sme: str) -> AttachReport:
+        """Find how to resume an SME's latest session.
+
+        Args:
+            sme: The SME's agent ID.
+
+        Returns:
+            The resume command.
+
+        Raises:
+            ControlError: If the SME is unknown or has never run.
+        """
+        config = self._load()
+        store = SqliteRegistryStore(config.data_dir)
+        try:
+            found = await control.attach(
+                store,
+                LocalSessionStore(config.data_dir),
+                local_workdir(config.data_dir),
+                AgentId(sme),
+            )
+        except control.UnknownSmeError as error:
+            raise ControlError(str(error)) from None
+        finally:
+            store.close()
+        if found is None:
+            msg = f"{sme} has no session yet"
+            raise ControlError(msg)
+        return AttachReport(
+            agent_id=found.agent_id,
+            session_id=found.session_id,
+            command=found.command,
+            transcript=str(found.transcript),
+        )
+
+    async def config_check(self) -> ConfigReport:
+        """Check the config, the manifest and the credentials, revealing no secret.
+
+        Returns:
+            The result, with every problem found.
+        """
+        try:
+            config = load_config(self._config, self._environ)
+        except ConfigError as error:
+            return ConfigReport(ok=False, problems=list(error.problems))
+        credentials = resolve_credentials(config, self._environ, self._keychain)
+        problems = check(config, self._environ, credentials)
+        return ConfigReport(
+            ok=not problems,
+            problems=problems,
+            source=str(config.source),
+            tracker=config.tracker.kind.value,
+            auth=config.auth.mode.value,
+            manifest=str(config.manifest),
+            data_dir=str(config.data_dir),
+        )
+
+    async def plan(self) -> PlanReport:
+        """Rehearse `omnissiah up` against the live tracker and GitHub, read only.
+
+        Returns:
+            The plan.
+
+        Raises:
+            ControlError: If the config is not ready or the tracker cannot be read.
+        """
+        config = self._load()
+        problems = check(
+            config, self._environ, resolve_credentials(config, self._environ, self._keychain)
+        )
+        if problems:
+            raise ControlError("; ".join(problems))
+        try:
+            plan = await self._planner(config, self._environ, self._keychain)
+        except UpError as error:
+            raise ControlError(str(error)) from None
+        return PlanReport(
+            scopes=[
+                ScopeSummary(
+                    scope_id=scope.scope_id,
+                    tracker=f"{scope.tracker.kind} {scope.tracker.id}",
+                    autonomy=scope.autonomy.value,
+                    agent_id=scope.agent_id,
+                    name=scope.name,
+                )
+                for scope in plan.scopes
+            ],
+            repos=[RepoSummary(repo=repo.repo, problem=repo.problem) for repo in plan.repos],
+            unlisted=plan.unlisted,
+            problems=plan.problems,
+        )

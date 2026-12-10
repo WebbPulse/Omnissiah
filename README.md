@@ -62,6 +62,16 @@ security add-generic-password -s omnissiah -a linear-client-secret -w
 security add-generic-password -s omnissiah -a standupless-api-token -w
 ```
 
+### Driving it from Claude Code
+
+`omnissiah mcp` serves the operator controls as a stdio MCP server: `status`, `wake` (with a message the SME sees), `pause`, `resume`, `autonomy`, `logs`, `attach`, `config_check` and `plan`. They call the same functions as the CLI commands and work whether or not `omnissiah up` is running. Register it once:
+
+```
+claude mcp add omnissiah -- omnissiah mcp
+```
+
+Add `--config <file>` after `omnissiah mcp` to point it at a config other than the default.
+
 ### Setting up the Linear app
 
 SMEs wake on Linear agent sessions, which Linear opens only for an OAuth app acting as itself. A personal API key (`linear_auth = "api_key"`, the default) can read and write issues but receives no agent sessions, so mentions and delegation never wake an SME.
