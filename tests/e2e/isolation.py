@@ -232,8 +232,19 @@ class Cleaner(Protocol):
 
         Args:
             leftover: The object.
+
+        Raises:
+            LeftoverKeptError: If the cleaner leaves this kind of object in place.
         """
         ...
+
+
+class LeftoverKeptError(Exception):
+    """Raised by a cleaner that leaves a selected object in place on purpose.
+
+    A sweep counts the object as kept rather than failed, for a cleaner that lacks
+    the credential to remove that kind of object.
+    """
 
 
 @dataclass(slots=True)
@@ -242,7 +253,8 @@ class SweepReport:
 
     Attributes:
         removed: The objects removed.
-        kept: The tagged objects left alone because their run was not selected.
+        kept: The tagged objects left alone because their run was not selected, or
+            because their cleaner may not remove them.
         failed: Each object or service the sweep could not handle, with the error.
     """
 
@@ -307,6 +319,8 @@ async def sweep(cleaners: Sequence[Cleaner], select: RunFilter) -> SweepReport:
                 continue
             try:
                 await cleaner.remove(leftover)
+            except LeftoverKeptError:
+                report.kept.append(leftover)
             except Exception as error:  # noqa: BLE001
                 what = f"{leftover.system} {leftover.kind.name.lower()} {leftover.label}"
                 report.failed.append((what, _describe(error)))

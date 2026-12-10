@@ -31,6 +31,9 @@ MIN_AGE: Final = timedelta(hours=2)
 async def run_sweep(environ: Mapping[str, str], age: timedelta, now: datetime) -> SweepReport:
     """Sweep every configured tenant until a pass removes nothing.
 
+    Standupless projects are deleted only with `STANDUPLESS_E2E_SWEEP_API_KEY`,
+    and kept when it is not set.
+
     Args:
         environ: The environment naming the tenants and their credentials.
         age: How old a run must be for its objects to be removed.
@@ -40,7 +43,7 @@ async def run_sweep(environ: Mapping[str, str], age: timedelta, now: datetime) -
         The report.
     """
     async with AsyncExitStack() as stack:
-        cleaners = await open_cleaners(stack, environ)
+        cleaners = await open_cleaners(stack, environ, sweep=True)
         return await sweep_until_settled(cleaners, older_than(now, age))
 
 

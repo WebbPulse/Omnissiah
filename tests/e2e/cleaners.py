@@ -21,7 +21,13 @@ from omnissiah.adapters.linear.parse import (
     field_optional_str,
     field_str,
 )
-from tests.e2e.isolation import TAG_PREFIX, Leftover, LeftoverKind, RunNamespace
+from tests.e2e.isolation import (
+    TAG_PREFIX,
+    Leftover,
+    LeftoverKeptError,
+    LeftoverKind,
+    RunNamespace,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -117,15 +123,29 @@ def _json(response: httpx.Response) -> object:
 class StanduplessCleaner:
     """Archives tagged issues, and deletes tagged projects, labels, documents and initiatives."""
 
-    def __init__(self, http: httpx.AsyncClient, workspace_id: str, team_id: str) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        workspace_id: str,
+        team_id: str,
+        project_http: httpx.AsyncClient | None = None,
+        *,
+        delete_projects: bool = True,
+    ) -> None:
         """Create a cleaner.
 
         Args:
             http: A client whose base URL is the API and that sends the e2e API key.
             workspace_id: The e2e workspace.
             team_id: The e2e team, the only one the cleaner lists issues and labels in.
+            project_http: A client that deletes projects with a key allowed to, or
+                None to delete them through `http`.
+            delete_projects: Whether to delete projects at all; when False each
+                tagged project is kept.
         """
         self._http = http
+        self._project_http = http if project_http is None else project_http
+        self._delete_projects = delete_projects
         self._team_id = team_id
         self._base = f"/api/workspaces/{quote(workspace_id, safe='')}"
 
@@ -239,6 +259,9 @@ class StanduplessCleaner:
 
         Args:
             leftover: The object.
+
+        Raises:
+            LeftoverKeptError: If it is a project and this cleaner deletes none.
         """
         ident = quote(leftover.ident, safe="")
         if leftover.kind is LeftoverKind.LABEL:
@@ -249,7 +272,10 @@ class StanduplessCleaner:
         elif leftover.kind is LeftoverKind.INITIATIVE:
             response = await self._http.delete(f"{self._base}/initiatives/{ident}")
         elif leftover.kind is LeftoverKind.PROJECT:
-            response = await self._http.delete(f"{self._base}/projects/{ident}")
+            if not self._delete_projects:
+                msg = "project deletes are skipped"
+                raise LeftoverKeptError(msg)
+            response = await self._project_http.delete(f"{self._base}/projects/{ident}")
         else:
             response = await self._http.post(f"{self._base}/issues/{ident}/archive")
         if response.status_code != 404:
