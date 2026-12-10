@@ -22,6 +22,7 @@ from omnissiah.core import (
     CredentialProvider,
     Event,
     EventSource,
+    FencedSessionStore,
     Forge,
     Issue,
     IssueKey,
@@ -117,6 +118,8 @@ def test_fakes_satisfy_protocols() -> None:
         ScriptedVerifier(),
     )
     keychain: Keychain = InMemoryKeychain()
+    fenced: FencedSessionStore = InMemorySessionStore(clock)
+    assert isinstance(fenced, InMemorySessionStore)
     assert len(core) + len(control) == 13
     assert keychain.get_password("omnissiah", "missing") is None
 

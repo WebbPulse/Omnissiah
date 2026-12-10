@@ -499,6 +499,61 @@ class SessionStore(Protocol):
         ...
 
 
+class FencedSessionStore(SessionStore, Protocol):
+    """A `SessionStore` that refuses writes from a lease holder that has been superseded.
+
+    Each project key has a fence: the largest fencing token (`lease_fence`) the store has
+    seen for it. A fenced write carries its writer's token. The store refuses it with
+    `LeaseLostError` when the fence is already larger, and raises the fence when the token
+    is larger. A holder whose lease was reclaimed therefore cannot write once its successor
+    has raised the fence, which `TurnFence` does before a turn starts. The unfenced
+    `append` and `delete` stay available for callers that hold no lease.
+    """
+
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise a project key's fence to a token.
+
+        Raising it to its current value is a no-op.
+
+        Args:
+            project_key: The project key the token guards.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the fence is already larger than the token.
+        """
+        ...
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append like `append`, but only while the token is not superseded.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the key's project fence is larger than the token. Nothing
+                was stored.
+        """
+        ...
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete like `delete`, but only while the token is not superseded.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the key's project fence is larger than the token. Nothing
+                was deleted.
+        """
+        ...
+
+
 class LockQueue(Protocol):
     """A queue of pending wakes with one exclusive lease per agent.
 

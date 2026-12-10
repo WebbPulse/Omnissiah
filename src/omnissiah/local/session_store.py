@@ -22,6 +22,11 @@ can therefore leave at most one torn line, at the end of the file and without it
 The reader ignores such a tail, and the next append truncates it before writing, so a torn
 line is never glued to a good one. Entries that carry a `uuid` are deduplicated per key, so
 the SDK's retry of a batch that partly landed is a no-op for the part that landed.
+
+Fencing: each SME's fence, the largest lease token seen for it, is one integer in
+`<data_dir>/session-fences/<sme>.fence`, replaced atomically. A fenced write checks and
+raises the fence and then writes while holding the fence file's lock, so no write with a
+smaller token can land once a larger one has been seen.
 """
 
 from __future__ import annotations
@@ -38,6 +43,8 @@ from urllib.parse import quote, unquote
 
 from claude_agent_sdk import SessionStore
 
+from omnissiah.core import LeaseLostError
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -49,6 +56,8 @@ if TYPE_CHECKING:
     )
 
 SESSIONS_DIR = "sessions"
+FENCES_DIR = "session-fences"
+FENCE_SUFFIX = ".fence"
 TRANSCRIPT_SUFFIX = ".jsonl"
 SUBKEYS_SUFFIX = ".subkeys"
 MAX_NAME_BYTES = 255
@@ -211,6 +220,51 @@ def _append_durably(path: Path, data: bytes) -> int:
         os.close(descriptor)
 
 
+def _read_fence(path: Path) -> int:
+    """Read a fence file.
+
+    Args:
+        path: The fence file.
+
+    Returns:
+        The fence, or 0 if none was ever written.
+    """
+    try:
+        return int(path.read_text(encoding="ascii"))
+    except FileNotFoundError:
+        return 0
+
+
+def _advance_fence(path: Path, token: int) -> None:
+    """Refuse a superseded token and raise the fence to a newer one.
+
+    The caller holds the fence file's lock.
+
+    Args:
+        path: The fence file.
+        token: The writer's fencing token.
+
+    Raises:
+        LeaseLostError: If the fence is larger than the token.
+    """
+    current = _read_fence(path)
+    if current > token:
+        msg = f"{path.stem}: fencing token {token} is superseded by {current}"
+        raise LeaseLostError(msg)
+    if token == current:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(path.name + ".tmp")
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(descriptor, str(token).encode("ascii"))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    staged.replace(path)
+    _fsync_dir(path.parent)
+
+
 @dataclass(slots=True)
 class _Seen:
     """What a store knows about a transcript file it has written.
@@ -247,6 +301,7 @@ class LocalSessionStore(SessionStore):
                 `sessions` directory under it is created on first write.
         """
         self.root = data_dir / SESSIONS_DIR
+        self.fences = data_dir / FENCES_DIR
         self._seen: dict[Path, _Seen] = {}
         self._locks: dict[Path, asyncio.Lock] = {}
 
@@ -263,6 +318,20 @@ class LocalSessionStore(SessionStore):
             InvalidSessionKeyError: If the name is not a safe path segment.
         """
         return self.root / _check_segment("project_key", project_key)
+
+    def fence_path(self, project_key: str) -> Path:
+        """Find the file that holds one SME's fence.
+
+        Args:
+            project_key: The SME name.
+
+        Returns:
+            The file, which may not exist.
+
+        Raises:
+            InvalidSessionKeyError: If the name is not a safe path segment.
+        """
+        return self.fences / (_check_segment("project_key", project_key) + FENCE_SUFFIX)
 
     def _subkeys_dir(self, key: SessionListSubkeysKey | SessionKey) -> Path:
         """Find the directory that holds a session's subkey transcripts.
@@ -325,6 +394,68 @@ class LocalSessionStore(SessionStore):
             return
         async with self._lock(path):
             await asyncio.to_thread(self._append_sync, path, entries)
+
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise an SME's fence to a lease token.
+
+        Args:
+            project_key: The SME name.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If the name is not a safe path segment.
+            LeaseLostError: If the fence is already larger than the token.
+        """
+        path = self.fence_path(project_key)
+        await asyncio.to_thread(self._fence_sync, path, token)
+
+    @staticmethod
+    def _fence_sync(path: Path, token: int) -> None:
+        """Raise a fence with blocking I/O, holding the fence file's process-wide lock.
+
+        Args:
+            path: The fence file.
+            token: The writer's fencing token.
+        """
+        with _file_lock(path):
+            _advance_fence(path, token)
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append like `append`, unless a larger lease token has been seen for the SME.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If any part of the key is not a safe path segment.
+            CorruptTranscriptError: If the existing file has an unparsable complete line.
+            LeaseLostError: If the SME's fence is larger than the token. Nothing was stored.
+        """
+        path = self.path_for(key)
+        fence = self.fence_path(key["project_key"])
+        if not entries:
+            return
+        async with self._lock(path):
+            await asyncio.to_thread(self._append_fenced_sync, path, fence, entries, token)
+
+    def _append_fenced_sync(
+        self, path: Path, fence: Path, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Check the fence and append with blocking I/O, holding the fence file's lock.
+
+        Args:
+            path: The transcript file.
+            fence: The SME's fence file.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+        """
+        with _file_lock(fence):
+            _advance_fence(fence, token)
+            self._append_sync(path, entries)
 
     def _append_sync(self, path: Path, entries: list[SessionStoreEntry]) -> None:
         """Append a batch with blocking I/O, holding the file's process-wide lock.
@@ -484,6 +615,39 @@ class LocalSessionStore(SessionStore):
         subkeys = None if "subpath" in key else self._subkeys_dir(key)
         async with self._lock(path):
             await asyncio.to_thread(self._delete_sync, path, subkeys)
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete like `delete`, unless a larger lease token has been seen for the SME.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If any part of the key is not a safe path segment.
+            LeaseLostError: If the SME's fence is larger than the token. Nothing was
+                deleted.
+        """
+        path = self.path_for(key)
+        subkeys = None if "subpath" in key else self._subkeys_dir(key)
+        fence = self.fence_path(key["project_key"])
+        async with self._lock(path):
+            await asyncio.to_thread(self._delete_fenced_sync, path, subkeys, fence, token)
+
+    def _delete_fenced_sync(
+        self, path: Path, subkeys: Path | None, fence: Path, token: int
+    ) -> None:
+        """Check the fence and delete with blocking I/O, holding the fence file's lock.
+
+        Args:
+            path: The transcript file.
+            subkeys: The session's subkey directory, when deleting a main transcript.
+            fence: The SME's fence file.
+            token: The writer's fencing token.
+        """
+        with _file_lock(fence):
+            _advance_fence(fence, token)
+            self._delete_sync(path, subkeys)
 
     def _delete_sync(self, path: Path, subkeys: Path | None) -> None:
         """Remove a transcript file, and optionally a subkey directory, with blocking I/O.

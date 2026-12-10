@@ -80,6 +80,7 @@ from omnissiah.adapters.standupless import (
 )
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
+from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.budget import usd_to_micro
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.events import event_key
@@ -1647,7 +1648,8 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     queue = TracedLockQueue(stored_queue)
     traffic = SqliteTrafficStore(config.data_dir)
     stack.callback(traffic.close)
-    sessions = LocalSessionStore(config.data_dir)
+    stored_sessions = LocalSessionStore(config.data_dir)
+    sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
     tracker, linear = await inputs.tracker_opener(
         config, inputs.tracker_token, stack, inputs.redactor
     )
@@ -1721,6 +1723,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         sessions=sessions,
         runtime=FollowUpRuntime(inner, tools, shaped),
         project_key=local_project_key(workdir),
+        fenced=stored_sessions,
         pollers=pollers,
         config=inputs.supervisor_config,
         open_work=local_open_work(inputs, tracker, store, app, http),

@@ -15,8 +15,9 @@ from omnissiah.core import (
     latest_session,
     unseen_entries,
 )
+from omnissiah.core.interfaces import FencedSessionStore
 from tests.fakes import InMemorySessionStore
-from tests.session_store_contract import SessionStoreContract
+from tests.session_store_contract import FencedSessionStoreContract, SessionStoreContract
 
 pytestmark = pytest.mark.anyio
 
@@ -38,6 +39,20 @@ class TestInMemorySessionStoreContract(SessionStoreContract):
             A callable that makes an empty store on each call.
         """
         return SdkSessionStore
+
+
+class TestInMemorySessionStoreFencing(FencedSessionStoreContract):
+    """The shared fencing contract, run against the in-memory fake."""
+
+    @pytest.fixture
+    def fenced_stores(self) -> Callable[[], FencedSessionStore]:
+        """Hand out one shared in-memory store, which stands in for every host.
+
+        Returns:
+            A callable that returns the same store on each call.
+        """
+        store = InMemorySessionStore()
+        return lambda: store
 
 
 def test_unseen_entries_dedupes_on_uuid_only() -> None:

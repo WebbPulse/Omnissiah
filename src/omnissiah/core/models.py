@@ -173,8 +173,9 @@ class Lease:
     Attributes:
         agent_id: The agent the lease locks.
         wake: The wake the holder must handle.
-        token: An opaque value that identifies this lease, so that a stale holder cannot
-            complete or renew a lease that has since been reclaimed.
+        token: The lease's fencing token: a decimal integer larger than the token of any
+            earlier lease on the same agent, so that a stale holder can neither complete
+            or renew a lease that has since been reclaimed nor write to its sessions.
         holder: Who holds the lease, such as a worker or task identifier.
         expires_at: When the lease lapses unless it is renewed.
         trace_context: The W3C trace headers (`traceparent`, `tracestate`) the wake was
