@@ -98,35 +98,55 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
     if event not in _GITHUB_EVENTS:
         return []
     repo = _repo(payload)
-    found: list[GitHubChange | None] = []
+    found: list[tuple[GitHubChange | None, str | None]] = []
     body = ""
+    head = _head_sha(payload.get("pull_request"))
     match event, action:
         case "pull_request_review", "submitted":
-            found.append(review_change(repo, _pull_number(payload), _obj(payload, "review")))
+            review = _obj(payload, "review")
+            found.append((review_change(repo, _pull_number(payload), review), head))
         case "pull_request_review_comment", "created":
             comment = _obj(payload, "comment")
             body = _opt_str(comment, "body") or ""
-            found.append(review_comment_change(repo, _pull_number(payload), comment))
+            found.append((review_comment_change(repo, _pull_number(payload), comment), head))
         case "issue_comment", "created":
             issue = _obj(payload, "issue")
             if issue.get("pull_request") is None:
                 return []
             comment = _obj(payload, "comment")
             body = _opt_str(comment, "body") or ""
-            found.append(issue_comment_change(repo, _int(issue, "number"), comment))
+            found.append((issue_comment_change(repo, _int(issue, "number"), comment), None))
         case "check_run", "completed":
             check_run = _obj(payload, "check_run")
             found.extend(
-                check_run_change(repo, _int(pull, "number"), check_run)
+                (check_run_change(repo, _int(pull, "number"), check_run), _head_sha(pull))
                 for pull in _objs(check_run, "pull_requests")
             )
         case "pull_request", "closed":
-            found.append(closed_change(repo, _obj(payload, "pull_request")))
+            found.append((closed_change(repo, _obj(payload, "pull_request")), head))
         case "pull_request", _:
-            found.append(conflict_change(repo, _obj(payload, "pull_request")))
+            found.append((conflict_change(repo, _obj(payload, "pull_request")), head))
         case _:
             return []
-    return [_from_github(origin, change, body) for change in found if change is not None]
+    return [_from_github(origin, change, body, sha) for change, sha in found if change is not None]
+
+
+def _head_sha(pull: object) -> str | None:
+    """Read a pull request's head commit, if a webhook's pull request object names it.
+
+    Args:
+        pull: The pull request object, or whatever the payload holds in its place.
+
+    Returns:
+        The head commit's SHA, or None when the payload does not name one.
+    """
+    if not isinstance(pull, dict):
+        return None
+    head = cast("dict[str, object]", pull).get("head")
+    if not isinstance(head, dict):
+        return None
+    sha = cast("dict[str, object]", head).get("sha")
+    return sha if isinstance(sha, str) and sha else None
 
 
 _GITHUB_EVENTS: Final = frozenset(
@@ -140,13 +160,16 @@ _GITHUB_EVENTS: Final = frozenset(
 )
 
 
-def _from_github(origin: Origin, change: GitHubChange, body: str) -> IngressChange:
+def _from_github(
+    origin: Origin, change: GitHubChange, body: str, head_sha: str | None
+) -> IngressChange:
     """Convert a GitHub change, keyed as `change_events` keys it.
 
     Args:
         origin: Where and when the delivery was received.
         change: The change.
         body: The comment text, if the change is a comment.
+        head_sha: The pull request's head commit, if the payload names it.
 
     Returns:
         The ingress change, with placeholders for the delivery's shared fields.
@@ -165,6 +188,7 @@ def _from_github(origin: Origin, change: GitHubChange, body: str) -> IngressChan
         actor=change.actor,
         repo=change.repo.full_name,
         pull_request=change.pull_request,
+        head_sha=head_sha,
         body=text,
         truncated=truncated,
     )

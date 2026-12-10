@@ -88,11 +88,40 @@ run "the_router_reads_only_tracker_credentials" {
 
   assert {
     condition     = !contains(one([for statement in data.aws_iam_policy_document.router_secrets.statement : statement.resources if statement.sid == "TrackerCredentials"]), aws_secretsmanager_secret.github_app_private_key.arn)
-    error_message = "The router never reads the GitHub App private key."
+    error_message = "The tracker credential grant does not cover the GitHub App private key."
   }
 
   assert {
     condition     = aws_iam_role_policy.router_secrets.role == "omnissiah-router"
     error_message = "The tracker credential grant is attached to the router role."
   }
+}
+
+run "the_router_reads_the_github_app_key_to_list_pull_request_files" {
+  command = plan
+
+  assert {
+    condition     = one(data.aws_iam_policy_document.router_github_app_key.statement).actions == toset(["secretsmanager:GetSecretValue"]) && one(data.aws_iam_policy_document.router_github_app_key.statement).resources == toset(["arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf"])
+    error_message = "The router may read exactly the GitHub App private key's value."
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.router_github_app_key.role == "omnissiah-router"
+    error_message = "The GitHub App key grant is attached to the router role."
+  }
+
+  assert {
+    condition     = aws_lambda_function.router.environment[0].variables["GITHUB_APP_PRIVATE_KEY_SECRET"] == "omnissiah/github-app-private-key" && aws_lambda_function.router.environment[0].variables["GITHUB_APP_ID"] == "6113810"
+    error_message = "The router is told the App's ID and its key secret's name."
+  }
+}
+
+run "the_github_app_id_must_be_an_id_or_client_id" {
+  command = plan
+
+  variables {
+    github_app_id = "not an id"
+  }
+
+  expect_failures = [var.github_app_id]
 }

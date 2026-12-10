@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import Final
 
 import pytest
 
@@ -20,6 +21,108 @@ from omnissiah.cloud.router.routing import (
 )
 from omnissiah.core.models import AgentId, IssueKey, WakeReason
 from tests.router.support import BUILDER, OMNISSIAH, REVIEWER, TABLE, change
+
+MONO: Final = "acme/mono"
+OWNER: Final = AgentId("sme-owner")
+PATHS: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            BUILDER,
+            repos=frozenset({"Acme/Mono"}),
+            paths=frozenset({("Acme/Mono", "services/api/**")}),
+        ),
+        AgentRoute(
+            REVIEWER,
+            repos=frozenset({MONO}),
+            paths=frozenset({(MONO, "web/**"), (MONO, "docs/*.md")}),
+        ),
+        AgentRoute(OWNER, repos=frozenset({"acme/other"})),
+    ),
+    repo_owners=frozenset({(MONO, OWNER)}),
+)
+
+
+def woken(table: RoutingTable, files: tuple[str, ...] | None, repo: str = MONO) -> list[AgentId]:
+    """Route a pull request change that touches some files.
+
+    Args:
+        table: The routing table.
+        files: The files, or None when they are unknown.
+        repo: The pull request's repository.
+
+    Returns:
+        The agents it wakes, in order.
+    """
+    routed = route(change(ChangeKind.PULL_REQUEST, repo=repo), table, files=files)
+    return [event.agent_id for event in routed.events]
+
+
+def test_a_pull_request_touching_one_agents_paths_wakes_only_that_agent() -> None:
+    """A pull request touching only one agent's globs wakes only that agent."""
+    assert woken(PATHS, ("services/api/main.py", "./services/api/tests/test_main.py")) == [BUILDER]
+
+
+def test_a_pull_request_touching_several_agents_paths_wakes_each() -> None:
+    """A pull request touching several agents' globs wakes each of them, once."""
+    assert woken(PATHS, ("web/app.tsx", "services/api/main.py", "docs/intro.md")) == [
+        BUILDER,
+        REVIEWER,
+    ]
+
+
+@pytest.mark.parametrize("files", [("README.md",), ("docs/deep/page.md",), ()])
+def test_a_pull_request_no_glob_owns_falls_back_to_the_repo_owner(
+    files: tuple[str, ...],
+) -> None:
+    """A pull request whose files no agent's globs own reaches the repository's owner."""
+    assert woken(PATHS, files) == [OWNER]
+
+
+def test_without_a_repo_owner_an_unowned_pull_request_wakes_every_agent_on_its_repo() -> None:
+    """With no owner set, a pull request no glob owns still reaches the repository's agents."""
+    table = replace(PATHS, repo_owners=frozenset())
+
+    assert woken(table, ("README.md",)) == [BUILDER, REVIEWER]
+
+
+def test_a_pull_request_with_unknown_files_wakes_every_agent_on_its_repo() -> None:
+    """Without its files, a pull request reaches every agent on its repository."""
+    assert woken(PATHS, None) == [BUILDER, REVIEWER]
+
+
+def test_a_pull_request_on_a_repo_with_only_an_owner_reaches_the_owner() -> None:
+    """A pull request on a repository no agent is on reaches the repository's owner."""
+    table = replace(PATHS, repo_owners=frozenset({("acme/lonely", OWNER)}))
+
+    assert woken(table, None, repo="ACME/lonely") == [OWNER]
+
+
+def test_the_most_specific_glob_owns_a_file() -> None:
+    """An agent owning a whole repo loses a file to an agent with a more specific glob."""
+    whole = AgentRoute(OWNER, repos=frozenset({MONO}))
+    table = RoutingTable(agents=(PATHS.agents[0], whole))
+
+    assert woken(table, ("services/api/main.py",)) == [BUILDER]
+    assert woken(table, ("services/web/main.py",)) == [OWNER]
+
+
+def test_agents_with_equally_specific_globs_co_own_a_file() -> None:
+    """Agents whose matching globs tie in specificity both own the file."""
+    table = RoutingTable(
+        agents=(
+            AgentRoute(BUILDER, repos=frozenset({MONO}), paths=frozenset({(MONO, "lib/*")})),
+            AgentRoute(REVIEWER, repos=frozenset({MONO}), paths=frozenset({(MONO, "lib/*")})),
+        )
+    )
+
+    assert woken(table, ("lib/x.py",)) == [BUILDER, REVIEWER]
+
+
+def test_an_agents_globs_on_a_repo_default_to_the_whole_repo() -> None:
+    """An agent on a repository with no globs for it owns all of it, and none elsewhere."""
+    assert PATHS.agents[2].globs("ACME/OTHER") == ("**",)
+    assert PATHS.agents[2].globs(MONO) == ()
+    assert PATHS.agents[1].globs(MONO) == ("docs/*.md", "web/**")
 
 
 def test_a_session_goes_to_the_agent_that_owns_its_app_user() -> None:
@@ -192,9 +295,19 @@ def test_each_event_carries_the_change() -> None:
     assert event.source == "linear"
 
 
-def test_a_table_survives_a_round_trip() -> None:
+@pytest.mark.parametrize("table", [TABLE, PATHS])
+def test_a_table_survives_a_round_trip(table: RoutingTable) -> None:
     """A table survives a round trip."""
-    assert decode_table(encode_table(TABLE)) == TABLE
+    assert decode_table(encode_table(table)) == table
+
+
+def test_paths_and_repo_owners_encode_as_sorted_lists_by_repo() -> None:
+    """Paths and repository owners encode as sorted lists keyed by repository."""
+    body = json.loads(encode_table(PATHS))
+
+    assert body["agents"][1]["paths"] == {MONO: ["docs/*.md", "web/**"]}
+    assert body["agents"][2]["paths"] == {}
+    assert body["repo_owners"] == {MONO: [OWNER]}
 
 
 def test_an_agent_without_handles_decodes() -> None:
@@ -231,6 +344,12 @@ def test_an_empty_table_decodes() -> None:
         '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"handles":[]}]}',
         '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"handles":{"slack":["x"]}}]}',
         '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":[],"handles":{"github":[""]}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":["acme/api"],"paths":{"acme/web":["**"]}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":["acme/api"],"paths":["**"]}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[{"agent_id":"a","app_user_ids":[],"repos":["acme/api"],"paths":{"acme/api":[""]}}]}',
+        '{"version":1,"own_actor_ids":[],"agents":[],"repo_owners":{"acme/api":["ghost"]}}',
+        '{"version":1,"own_actor_ids":[],"agents":[],"repo_owners":{"":[]}}',
+        '{"version":1,"own_actor_ids":[],"agents":[],"repo_owners":[]}',
     ],
 )
 def test_a_malformed_table_is_refused(data: str) -> None:

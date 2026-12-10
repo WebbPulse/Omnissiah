@@ -98,3 +98,14 @@ variable "router_log_retention_days" {
     error_message = "router_log_retention_days must be a CloudWatch Logs retention period up to 365 days."
   }
 }
+
+variable "github_app_id" {
+  description = "ID or client ID of the GitHub App the agents act as, whose private key is the github-app-private-key secret. The router reads pull requests' files as this App to route them by path. Empty routes pull requests by repository alone."
+  type        = string
+  default     = "6113810"
+
+  validation {
+    condition     = can(regex("^([0-9]+|Iv[0-9A-Za-z.]+)?$", var.github_app_id))
+    error_message = "github_app_id must be empty, a numeric App ID or an Iv-prefixed client ID."
+  }
+}

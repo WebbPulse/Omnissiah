@@ -7,11 +7,14 @@ The function reads its wiring from the environment:
 - `AGENT_DEAD_LETTER_ARN`: the dead-letter queue every agent queue redrives to.
 - `PARKED_QUEUE_URL`: the FIFO queue changes wait on until they can be routed.
 - `WAKE_QUEUE_URL` and `WAKE_QUEUE_ARN`: the standard queue that delivers due wakes.
+- `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_SECRET`, optional together: the GitHub
+  App the router reads pull requests' files as, and the Secrets Manager secret holding
+  its private key. Without them, pull requests route by repository alone.
 - `LOG_LEVEL` and `OMNISSIAH_TRACES_EXPORTER`, optional: see
   `omnissiah.cloud.telemetry.start_telemetry`.
 
-Logging and tracing start once per execution environment. The router reads no secrets,
-so it registers none for redaction.
+Logging and tracing start once per execution environment. The App's private key and
+every installation token it mints are registered with the telemetry's redactor.
 
 No turn runtime is deployed yet, so no turn starts: events wait on the agents' queues.
 """
@@ -27,6 +30,7 @@ import boto3
 
 from omnissiah.cloud.ingress.aws import ChangeQueue
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables
+from omnissiah.cloud.router.files import GitHubFilesSource, SecretsManagerPrivateKey
 from omnissiah.cloud.router.handler import RouterHandler
 from omnissiah.cloud.router.turns import UndeployedRuntime
 from omnissiah.cloud.router.wakes import SqsWakeScheduler
@@ -35,10 +39,12 @@ from omnissiah.cloud.telemetry import Telemetry, start_telemetry
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from omnissiah.adapters.aws.secrets_manager import SecretsManagerClient
     from omnissiah.cloud.ingress.aws import SqsClient as FifoClient
     from omnissiah.cloud.router.aws import S3Client, SqsClient
     from omnissiah.cloud.router.handler import BatchResponse
     from omnissiah.cloud.router.wakes import DelayQueueClient
+    from omnissiah.observability.redaction import Redactor
 
 SERVICE_NAME: Final = "omnissiah-router"
 
@@ -52,13 +58,38 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
-def build(
+def github_files(
+    environ: Mapping[str, str], *, secrets: SecretsManagerClient, redactor: Redactor
+) -> GitHubFilesSource | None:
+    """Wire the GitHub App that reads pull requests' files, if the environment names it.
+
+    Args:
+        environ: The process environment.
+        secrets: A Secrets Manager client.
+        redactor: Where the App's key and tokens are registered for masking.
+
+    Returns:
+        The source, or None when the App's ID or key secret is unset or empty.
+    """
+    app_id = environ.get("GITHUB_APP_ID", "")
+    secret_id = environ.get("GITHUB_APP_PRIVATE_KEY_SECRET", "")
+    if not app_id or not secret_id:
+        return None
+    return GitHubFilesSource(
+        app_id=app_id,
+        private_key=SecretsManagerPrivateKey(client=secrets, secret_id=secret_id),
+        redactor=redactor,
+    )
+
+
+def build(  # noqa: PLR0913
     environ: Mapping[str, str],
     *,
     s3: S3Client,
     sqs: SqsClient,
     parked_sqs: FifoClient,
     wake_sqs: DelayQueueClient,
+    files: GitHubFilesSource | None = None,
 ) -> RouterHandler:
     """Wire the handler from the environment.
 
@@ -68,6 +99,7 @@ def build(
         sqs: An SQS client for the agents' queues.
         parked_sqs: An SQS client for the parked queue.
         wake_sqs: An SQS client for the wake queue.
+        files: Where pull requests' files are read, or None to route them by repository.
 
     Returns:
         The handler.
@@ -87,6 +119,7 @@ def build(
         scheduler=SqsWakeScheduler(client=wake_sqs, queue_url=environ["WAKE_QUEUE_URL"], clock=now),
         wake_queue_arn=environ["WAKE_QUEUE_ARN"],
         clock=now,
+        files=files,
     )
 
 
@@ -108,7 +141,12 @@ def _handler() -> RouterHandler:
         The handler.
     """
     sqs = boto3.client("sqs")
-    return build(os.environ, s3=boto3.client("s3"), sqs=sqs, parked_sqs=sqs, wake_sqs=sqs)
+    files = github_files(
+        os.environ, secrets=boto3.client("secretsmanager"), redactor=_telemetry().redactor
+    )
+    return build(
+        os.environ, s3=boto3.client("s3"), sqs=sqs, parked_sqs=sqs, wake_sqs=sqs, files=files
+    )
 
 
 def handler(event: Mapping[str, object], context: object) -> BatchResponse:

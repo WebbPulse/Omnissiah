@@ -208,6 +208,39 @@ def test_a_check_run_yields_one_change_per_pull_request() -> None:
     assert {change.reason for change in found} == {WakeReason.CI_FAILED}
 
 
+@pytest.mark.parametrize(
+    ("event", "head_sha"),
+    [
+        ("pull_request", "a" * 40),
+        ("pull_request_closed", "a" * 40),
+        ("pull_request_review", "a" * 40),
+        ("pull_request_review_comment", "a" * 40),
+        ("issue_comment", None),
+    ],
+)
+def test_a_github_change_carries_the_head_commit_its_payload_names(
+    event: str, head_sha: str | None
+) -> None:
+    """A GitHub change names the pull request's head commit when its payload does."""
+    payload = github_payload(event)
+
+    change = only(changes_of(Provider.GITHUB, payload, event.removesuffix("_closed")))
+
+    assert change.head_sha == head_sha
+
+
+def test_a_check_run_names_each_pull_requests_head_commit() -> None:
+    """Each check run change carries its own pull request's head, if the payload names it."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    check_run["pull_requests"] = [{"number": 5, "head": {"sha": "c" * 40}}, {"number": 6}]
+
+    found = changes_of(Provider.GITHUB, payload, "check_run")
+
+    assert [change.head_sha for change in found] == ["c" * 40, None]
+
+
 def test_a_comment_on_a_plain_issue_is_dropped() -> None:
     """GitHub's `issue_comment` on an issue that is not a pull request carries nothing."""
     payload = github_payload("issue_comment")

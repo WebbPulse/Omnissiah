@@ -77,6 +77,8 @@ class IngressChange:
         actor: Who made the change, if the payload says.
         repo: The repository's `owner/name`, for a pull request change.
         pull_request: The pull request number, for a pull request change.
+        head_sha: The pull request's head commit, when the payload names it, which keys
+            the router's cache of its changed files.
         issue: The issue's key, when the payload names it.
         upstream_issue_id: The tracker's own ID for the issue, when the payload has one.
         agent_session_id: The tracker agent session, for a session or prompt change.
@@ -98,6 +100,7 @@ class IngressChange:
     actor: Actor | None = None
     repo: str | None = None
     pull_request: int | None = None
+    head_sha: str | None = None
     issue: str | None = None
     upstream_issue_id: str | None = None
     agent_session_id: str | None = None
@@ -152,6 +155,7 @@ def encode_change(change: IngressChange) -> str:
         },
         "repo": change.repo,
         "pull_request": change.pull_request,
+        "head_sha": change.head_sha,
         "issue": change.issue,
         "upstream_issue_id": change.upstream_issue_id,
         "agent_session_id": change.agent_session_id,
@@ -190,6 +194,7 @@ _CHANGE_FIELDS: Final = frozenset(
         "session_apps",
     }
 )
+_OPTIONAL_CHANGE_FIELDS: Final = frozenset({"head_sha"})
 
 
 def decode_change(data: str | bytes) -> IngressChange:
@@ -217,7 +222,7 @@ def decode_change(data: str | bytes) -> IngressChange:
         msg = f"the message version is not {MESSAGE_VERSION}"
         raise MessageError(msg)
     body = _object(envelope["change"], "change")
-    _fields(body, _CHANGE_FIELDS, "change")
+    _fields(body, _CHANGE_FIELDS, "change", optional=_OPTIONAL_CHANGE_FIELDS)
     pull_request = body["pull_request"]
     if pull_request is not None and (
         isinstance(pull_request, bool) or not isinstance(pull_request, int)
@@ -239,6 +244,7 @@ def decode_change(data: str | bytes) -> IngressChange:
         actor=_actor(body["actor"]),
         repo=_optional_str(body, "repo"),
         pull_request=pull_request,
+        head_sha=_optional_str(body, "head_sha") if "head_sha" in body else None,
         issue=_optional_str(body, "issue"),
         upstream_issue_id=_optional_str(body, "upstream_issue_id"),
         agent_session_id=_optional_str(body, "agent_session_id"),
@@ -270,18 +276,25 @@ def _object(value: object, where: str) -> Mapping[str, object]:
     return cast("dict[str, object]", value)
 
 
-def _fields(body: Mapping[str, object], expected: frozenset[str], where: str) -> None:
-    """Require an object to have exactly the expected fields.
+def _fields(
+    body: Mapping[str, object],
+    expected: frozenset[str],
+    where: str,
+    *,
+    optional: frozenset[str] = frozenset(),
+) -> None:
+    """Require an object to have exactly the expected fields, and perhaps optional ones.
 
     Args:
         body: The object.
-        expected: Its field names.
+        expected: Its required field names.
         where: What the object is, for the error.
+        optional: The field names it may also have.
 
     Raises:
         MessageError: If a field is missing or extra.
     """
-    if frozenset(body) != expected:
+    if not expected <= frozenset(body) <= expected | optional:
         msg = f"{where} does not have the expected fields"
         raise MessageError(msg)
 
