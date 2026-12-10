@@ -7,6 +7,7 @@ import { reactConfig } from '@webbpulse/eslint-config/react';
 import globals from 'globals';
 
 export default [
+  { ignores: ['src/api/schema.ts'] },
   ...reactConfig({
     project: ['./tsconfig.app.json', './tsconfig.node.json'],
     tsconfigRootDir: import.meta.dirname,

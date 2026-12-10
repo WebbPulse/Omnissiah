@@ -1,30 +1,47 @@
 /**
  * The local API contract the UI reads, with parsers that validate each
- * response at the boundary. A hand-written stand-in for the types OMNI-254
- * will generate from `/api/openapi.json`.
+ * response at the boundary. The types come from `schema.ts`, which is
+ * generated from the server's OpenAPI document (`pnpm run generate:api`).
  */
 
-/** The autonomy levels a scope can run at, least to most autonomous. */
-export const AUTONOMY_LEVELS = ['shadow', 'observe', 'propose', 'act'] as const;
+import type { components } from './schema';
 
-/** One of {@link AUTONOMY_LEVELS}. */
-export type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
+/** Every schema the API's OpenAPI document declares. */
+type Schemas = components['schemas'];
+
+/** One of the autonomy levels a scope can run at. */
+export type AutonomyLevel = Schemas['Autonomy'];
+
+/** Where a scope's effective autonomy comes from. */
+export type AutonomySource = Schemas['AutonomySource'];
+
+/** What a scope's SME is doing. */
+export type SmeStatus = Schemas['SmeStatus'];
 
 /** The answer to `GET /health`. */
-export interface Health {
-  /** Always `ok` when the server answers. */
-  status: 'ok';
-}
+export type Health = Schemas['Health'];
 
 /** One scope as `GET /scopes` lists it. */
-export interface ScopeSummary {
-  /** The scope's name in the manifest. */
-  name: string;
-  /** The autonomy level the scope runs at. */
-  autonomy: AutonomyLevel;
-  /** Whether the scope's agent is paused. */
-  paused: boolean;
-}
+export type ScopeSummary = Schemas['ScopeView'];
+
+/** The autonomy levels a scope can run at, least to most autonomous. */
+export const AUTONOMY_LEVELS = [
+  'shadow',
+  'observe',
+  'propose',
+  'act',
+] as const satisfies readonly AutonomyLevel[];
+
+/** The sources a scope's autonomy can come from. */
+const AUTONOMY_SOURCES = ['manifest', 'override'] as const satisfies readonly AutonomySource[];
+
+/** The statuses an SME can be in. */
+const SME_STATUSES = [
+  'dormant',
+  'running',
+  'paused',
+  'retired',
+] as const satisfies readonly SmeStatus[];
 
 /** Raised when a response does not match the contract. */
 export class ApiContractError extends Error {
@@ -50,13 +67,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Whether a value is one of the autonomy levels.
+ * Narrows a value to one of a fixed set of string literals.
  *
+ * @param choices - The literals allowed.
  * @param value - The value to check.
- * @returns True for a known autonomy level.
+ * @returns The matching literal, or undefined when none matches.
  */
-function isAutonomyLevel(value: unknown): value is AutonomyLevel {
-  return AUTONOMY_LEVELS.some((level) => level === value);
+function oneOf<T extends string>(choices: readonly T[], value: unknown): T | undefined {
+  return choices.find((choice) => choice === value);
 }
 
 /**
@@ -82,22 +100,46 @@ export function parseHealth(body: unknown): Health {
  * @throws {@link ApiContractError} When the entry does not match.
  */
 function parseScope(entry: unknown, index: number): ScopeSummary {
+  const where = `scopes[${index}]`;
   if (!isRecord(entry)) {
-    throw new ApiContractError(`scopes[${index}]: expected an object`);
+    throw new ApiContractError(`${where}: expected an object`);
   }
-  const { name, autonomy, paused } = entry;
-  if (typeof name !== 'string' || name === '') {
-    throw new ApiContractError(`scopes[${index}].name: expected a non-empty string`);
+  const { scope_id, tracker, agent_id, paused } = entry;
+  if (typeof scope_id !== 'string' || scope_id === '') {
+    throw new ApiContractError(`${where}.scope_id: expected a non-empty string`);
   }
-  if (!isAutonomyLevel(autonomy)) {
-    throw new ApiContractError(
-      `scopes[${index}].autonomy: expected one of ${AUTONOMY_LEVELS.join(', ')}`,
-    );
+  if (typeof tracker !== 'string') {
+    throw new ApiContractError(`${where}.tracker: expected a string`);
+  }
+  const autonomy = oneOf(AUTONOMY_LEVELS, entry['autonomy']);
+  const manifestAutonomy = oneOf(AUTONOMY_LEVELS, entry['manifest_autonomy']);
+  if (autonomy === undefined || manifestAutonomy === undefined) {
+    throw new ApiContractError(`${where}.autonomy: expected one of ${AUTONOMY_LEVELS.join(', ')}`);
+  }
+  const source = oneOf(AUTONOMY_SOURCES, entry['source']);
+  if (source === undefined) {
+    throw new ApiContractError(`${where}.source: expected one of ${AUTONOMY_SOURCES.join(', ')}`);
+  }
+  if (agent_id !== null && typeof agent_id !== 'string') {
+    throw new ApiContractError(`${where}.agent_id: expected a string or null`);
+  }
+  const smeStatus = entry['sme_status'] === null ? null : oneOf(SME_STATUSES, entry['sme_status']);
+  if (smeStatus === undefined) {
+    throw new ApiContractError(`${where}.sme_status: expected one of ${SME_STATUSES.join(', ')}`);
   }
   if (typeof paused !== 'boolean') {
-    throw new ApiContractError(`scopes[${index}].paused: expected a boolean`);
+    throw new ApiContractError(`${where}.paused: expected a boolean`);
   }
-  return { name, autonomy, paused };
+  return {
+    scope_id,
+    tracker,
+    manifest_autonomy: manifestAutonomy,
+    autonomy,
+    source,
+    agent_id,
+    sme_status: smeStatus,
+    paused,
+  };
 }
 
 /**

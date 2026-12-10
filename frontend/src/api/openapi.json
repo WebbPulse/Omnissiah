@@ -1,0 +1,599 @@
+{
+  "components": {
+    "schemas": {
+      "Autonomy": {
+        "description": "How far a scope's SME may act without a human, least first.\n\nThe levels are the promotion ladder a scope climbs: shadow, comment-only, PR-only and\nmerge-when-allowed.\n\nAttributes:\n    SHADOW: Read, and attempt anything up to `PROPOSE`, but every write is recorded in\n        the audit log instead of performed.\n    OBSERVE: Comment-only. Read code and the tracker, and comment. No pushes.\n    PROPOSE: PR-only. Also push branches and open pull requests, but never merge.\n    ACT: Merge-when-allowed. Also merge its own pull requests once every required check\n        passes.",
+        "enum": [
+          "shadow",
+          "observe",
+          "propose",
+          "act"
+        ],
+        "title": "Autonomy",
+        "type": "string"
+      },
+      "AutonomySetting": {
+        "additionalProperties": false,
+        "description": "A scope's autonomy after an override is set or cleared.\n\nAttributes:\n    scope_id: The manifest scope.\n    autonomy: The level it runs at from its SME's next turn.\n    source: `override` when an operator override sets that level, else `manifest`.",
+        "properties": {
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/AutonomySource"
+          }
+        },
+        "required": [
+          "scope_id",
+          "autonomy",
+          "source"
+        ],
+        "title": "AutonomySetting",
+        "type": "object"
+      },
+      "AutonomySource": {
+        "enum": [
+          "manifest",
+          "override"
+        ],
+        "type": "string"
+      },
+      "AutonomyUpdate": {
+        "additionalProperties": false,
+        "description": "A requested autonomy override.\n\nAttributes:\n    autonomy: The level the scope's SME runs at from its next turn.",
+        "properties": {
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          }
+        },
+        "required": [
+          "autonomy"
+        ],
+        "title": "AutonomyUpdate",
+        "type": "object"
+      },
+      "CapSource": {
+        "enum": [
+          "file",
+          "environment",
+          "unset"
+        ],
+        "type": "string"
+      },
+      "GlobalCap": {
+        "additionalProperties": false,
+        "description": "The global daily spending cap across every SME.\n\nAttributes:\n    daily_budget_usd: The cap in force, in US dollars, or None for no cap.\n    source: `environment` when an `OMNISSIAH_` variable sets it over the file, `file`\n        when the config file does, `unset` when neither does.",
+        "properties": {
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/CapSource"
+          }
+        },
+        "required": [
+          "daily_budget_usd",
+          "source"
+        ],
+        "title": "GlobalCap",
+        "type": "object"
+      },
+      "GlobalCapUpdate": {
+        "additionalProperties": false,
+        "description": "A requested global daily cap.\n\nAttributes:\n    daily_budget_usd: The cap in US dollars, or None to remove it.",
+        "properties": {
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "daily_budget_usd"
+        ],
+        "title": "GlobalCapUpdate",
+        "type": "object"
+      },
+      "Health": {
+        "additionalProperties": false,
+        "description": "The answer to a health check.\n\nAttributes:\n    status: Always `ok` when the server answers.",
+        "properties": {
+          "status": {
+            "const": "ok",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "Health",
+        "type": "object"
+      },
+      "PauseChange": {
+        "additionalProperties": false,
+        "description": "The result of pausing or resuming.\n\nAttributes:\n    paused: True for a pause, False for a resume.\n    changed: The SMEs whose state changed; empty when none needed to.",
+        "properties": {
+          "changed": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed",
+            "type": "array"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused",
+          "changed"
+        ],
+        "title": "PauseChange",
+        "type": "object"
+      },
+      "PositiveUsd": {
+        "exclusiveMinimum": 0.0,
+        "type": "number"
+      },
+      "Problem": {
+        "additionalProperties": false,
+        "description": "Why a request failed.\n\nAttributes:\n    detail: One line on what went wrong.\n    problems: Every specific problem found, one line each; may be empty.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "problems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Problems",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "Problem",
+        "type": "object"
+      },
+      "ScopeList": {
+        "additionalProperties": false,
+        "description": "Every manifest scope, in manifest order.\n\nAttributes:\n    scopes: One entry per scope.",
+        "properties": {
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeView"
+            },
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes"
+        ],
+        "title": "ScopeList",
+        "type": "object"
+      },
+      "ScopeView": {
+        "additionalProperties": false,
+        "description": "One manifest scope as the operator controls it.\n\nAttributes:\n    scope_id: The manifest scope.\n    tracker: The tracker scope it stands for, as `kind id`.\n    manifest_autonomy: The autonomy the manifest gives it.\n    autonomy: The autonomy its SME's next turn runs at.\n    source: `override` when an operator override sets that autonomy, else `manifest`.\n    agent_id: The SME it attaches to, or None before `omnissiah up` creates it.\n    sme_status: That SME's status, or None when there is no SME yet.\n    paused: Whether that SME is paused.",
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "manifest_autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "sme_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SmeStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/AutonomySource"
+          },
+          "tracker": {
+            "title": "Tracker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "tracker",
+          "manifest_autonomy",
+          "autonomy",
+          "source",
+          "agent_id",
+          "sme_status",
+          "paused"
+        ],
+        "title": "ScopeView",
+        "type": "object"
+      },
+      "SmeStatus": {
+        "description": "What an SME is doing.\n\nAttributes:\n    DORMANT: Waiting for a wake.\n    RUNNING: Holding a lease and running a turn.\n    PAUSED: Held by a human. Wakes queue up but do not run.\n    RETIRED: Its project or initiative is closed, archived or gone. A sync revives it\n        if the tracker scope reopens, with its session pointer intact.",
+        "enum": [
+          "dormant",
+          "running",
+          "paused",
+          "retired"
+        ],
+        "title": "SmeStatus",
+        "type": "string"
+      }
+    }
+  },
+  "info": {
+    "title": "Omnissiah local config API",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/global-cap": {
+      "get": {
+        "description": "Read the global daily cap in force and where it comes from.",
+        "operationId": "getGlobalCap",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalCap"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Global Cap"
+      },
+      "put": {
+        "description": "Set or remove the global daily cap in the config file.",
+        "operationId": "setGlobalCap",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlobalCapUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalCap"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Global Cap"
+      }
+    },
+    "/api/health": {
+      "get": {
+        "description": "Report that the server is up.",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Health"
+      }
+    },
+    "/api/scopes": {
+      "get": {
+        "description": "List every manifest scope with its effective autonomy and pause state.",
+        "operationId": "listScopes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Scopes"
+      }
+    },
+    "/api/scopes/{scope_id}/autonomy": {
+      "delete": {
+        "description": "Clear a scope's autonomy override, going back to the manifest's level.",
+        "operationId": "clearScopeAutonomy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutonomySetting"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Clear Scope Autonomy"
+      },
+      "put": {
+        "description": "Override a scope's autonomy from its SME's next turn on.",
+        "operationId": "setScopeAutonomy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutonomyUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutonomySetting"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Scope Autonomy"
+      }
+    },
+    "/api/scopes/{scope_id}/pause": {
+      "post": {
+        "description": "Pause the SME a scope attaches to, which pauses every scope that SME carries.",
+        "operationId": "pauseScope",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseChange"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Pause Scope"
+      }
+    },
+    "/api/scopes/{scope_id}/resume": {
+      "post": {
+        "description": "Resume the SME a scope attaches to.",
+        "operationId": "resumeScope",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseChange"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Resume Scope"
+      }
+    }
+  }
+}
