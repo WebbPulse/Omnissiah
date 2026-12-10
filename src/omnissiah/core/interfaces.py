@@ -158,6 +158,22 @@ class Tracker(Protocol):
         """
         ...
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite the body of a comment Omnissiah posted, in place.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text, as Markdown.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If the tracker has no such issue or comment.
+        """
+        ...
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's default status in a category.
 

@@ -304,6 +304,28 @@ class InMemoryTracker:
         self.comments[key].append(posted)
         return posted
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite a comment's body in place, keeping its position and author.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If there is no such issue or comment.
+        """
+        self._issue(key)
+        comments = self.comments[key]
+        for index, existing in enumerate(comments):
+            if existing.comment_id == comment_id:
+                comments[index] = replace(existing, body=body)
+                return comments[index]
+        raise KeyError(comment_id)
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to a category, using the category's name as the status name.
 

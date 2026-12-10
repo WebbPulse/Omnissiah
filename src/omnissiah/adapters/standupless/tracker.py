@@ -310,6 +310,28 @@ class StanduplessTracker:
         posted = await self._http.request("POST", path, json=payload, missing=key)
         return self.comment_from_wire(key, posted)
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite the body of a comment the API key's actor posted, in place.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text, as Markdown.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If the workspace has no such issue or comment.
+            StanduplessAPIError: If the API refuses the request, such as for a comment
+                another actor wrote.
+        """
+        issue_id = string(await self._read_issue(key), "id")
+        path = f"{self._workspace_path}/comments/{quote(comment_id, safe='')}"
+        payload: JsonObject = {"issue_id": issue_id, "body": body}
+        edited = await self._http.request("PATCH", path, json=payload, missing=comment_id)
+        return self.comment_from_wire(key, edited)
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first visible status in a category.
 

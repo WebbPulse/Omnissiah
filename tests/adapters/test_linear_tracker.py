@@ -240,6 +240,16 @@ class FakeLinear:
         self.comments[key].append(comment)
         return {"data": {"commentCreate": {"success": True, "comment": comment}}}
 
+    def _op_CommentUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `commentUpdate`, rewriting the body of a stored comment."""
+        wanted = variables.get("id")
+        for comments in self.comments.values():
+            for comment in comments:
+                if comment["id"] == wanted:
+                    comment["body"] = field_object(variables, "input")["body"]
+                    return {"data": {"commentUpdate": {"success": True, "comment": comment}}}
+        return _not_found("Comment")
+
     def _op_TeamStates(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `issue { team { states } }`."""
         issue = self._issue_for(variables)
@@ -616,6 +626,30 @@ async def test_comment_posts_a_reply_to_the_issue(
     assert posted.parent_id == "c1"
     assert posted.author.kind is ActorKind.APP
     assert field_object(linear.variables[-1], "input")["issueId"] == "uuid-ENG-1"
+
+
+async def test_update_comment_rewrites_the_body_in_place(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An edit sends `commentUpdate` for the comment and returns it with its new body."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "First")
+    edited = await tracker.update_comment(IssueKey("ENG-1"), posted.comment_id, "Second")
+    assert edited.comment_id == posted.comment_id
+    assert edited.body == "Second"
+    assert linear.operations[-1] == "CommentUpdate"
+    assert linear.variables[-1] == {"id": posted.comment_id, "input": {"body": "Second"}}
+    (listed,) = await tracker.list_comments(IssueKey("ENG-1"))
+    assert listed.body == "Second"
+
+
+async def test_update_comment_raises_key_error_for_a_missing_comment(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Editing a comment Linear does not have is a KeyError."""
+    linear.add_issue("ENG-1")
+    with pytest.raises(KeyError):
+        await tracker.update_comment(IssueKey("ENG-1"), "comment-404", "Body")
 
 
 async def test_set_status_moves_to_the_first_state_of_the_category(

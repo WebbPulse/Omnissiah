@@ -7,9 +7,11 @@ turn and adapters import it directly.
 from omnissiah.observability.audit import (
     QUIET_TOOLS,
     TrackerAuditMirror,
+    audit_heading,
     is_mirrored,
     render_action,
     render_mirror,
+    render_turn,
 )
 from omnissiah.observability.logs import (
     LOG_CONTEXT_KEYS,
@@ -63,6 +65,7 @@ __all__ = [
     "SpanName",
     "TrackerAuditMirror",
     "api_span",
+    "audit_heading",
     "configure_logging",
     "configure_tracing",
     "current_log_context",
@@ -78,6 +81,7 @@ __all__ = [
     "redact_tokens",
     "render_action",
     "render_mirror",
+    "render_turn",
     "reset_tracing",
     "span_attributes",
     "traced",
