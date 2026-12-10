@@ -4,6 +4,86 @@
  */
 
 export interface paths {
+    "/api/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Agents
+         * @description List every SME as `omnissiah status` shows it, with its spend today.
+         */
+        get: operations["listAgents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause Agent
+         * @description Pause an SME, as `omnissiah pause` does.
+         */
+        post: operations["pauseAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume Agent
+         * @description Resume an SME, as `omnissiah resume` does.
+         */
+        post: operations["resumeAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{agent_id}/wake": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Wake Agent
+         * @description Queue a manual wake for an SME, as `omnissiah wake` does.
+         */
+        post: operations["wakeAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/global-cap": {
         parameters: {
             query?: never;
@@ -152,6 +232,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/spend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Spend
+         * @description Sum today's recorded spend, per SME and in total, against the global daily cap.
+         */
+        get: operations["getSpend"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -165,6 +265,91 @@ export interface components {
          */
         AdhocView: {
             autonomy: components["schemas"]["Autonomy"];
+        };
+        /**
+         * AgentList
+         * @description Every SME and the kill switch, as of one moment.
+         *
+         *     Attributes:
+         *         as_of: When the stores were read, for relative times.
+         *         kill_switch: The kill switch's state if it is engaged, or None.
+         *         agents: One entry per SME, retired ones included, sorted by agent ID.
+         */
+        AgentList: {
+            /** Agents */
+            agents: components["schemas"]["AgentView"][];
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            kill_switch: components["schemas"]["KillSwitchView"] | null;
+        };
+        /**
+         * AgentSpend
+         * @description One SME's spend in today's budget day.
+         *
+         *     Attributes:
+         *         agent_id: The SME.
+         *         spent_usd: Its settled spend, in US dollars.
+         *         reserved_usd: What its turns still running hold against the cap, in US dollars.
+         */
+        AgentSpend: {
+            /** Agent Id */
+            agent_id: string;
+            /** Reserved Usd */
+            reserved_usd: number;
+            /** Spent Usd */
+            spent_usd: number;
+        };
+        /**
+         * AgentView
+         * @description One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.
+         *
+         *     Attributes:
+         *         agent_id: The SME.
+         *         name: The tracker project or initiative it owns, or the ad-hoc SME's name.
+         *         kind: Whether it stands for a project, an initiative or the ad-hoc SME.
+         *         scope_ids: The manifest scopes attached to it; empty for an unlisted SME.
+         *         status: Dormant, running, paused or retired.
+         *         paused_by: Why it is paused, or None unless it is.
+         *         autonomy: The autonomy its turns run at, override included.
+         *         overridden: Whether an operator overrode its autonomy.
+         *         last_wake: When it last woke, or None if never.
+         *         pending_events: Events waiting for its next wake.
+         *         not_before: When its next wake may run, or None if nothing is pending.
+         *         lease_holder: Who is running it now, or None.
+         *         lease_expires_at: When the current lease lapses unless renewed, or None.
+         *         last_capped: When a turn of its last stopped at a per-turn limit, or None.
+         *         spent_today_usd: Its settled spend in today's budget day, in US dollars.
+         */
+        AgentView: {
+            /** Agent Id */
+            agent_id: string;
+            autonomy: components["schemas"]["Autonomy"];
+            kind: components["schemas"]["TrackerScopeKind"];
+            /** Last Capped */
+            last_capped: string | null;
+            /** Last Wake */
+            last_wake: string | null;
+            /** Lease Expires At */
+            lease_expires_at: string | null;
+            /** Lease Holder */
+            lease_holder: string | null;
+            /** Name */
+            name: string;
+            /** Not Before */
+            not_before: string | null;
+            /** Overridden */
+            overridden: boolean;
+            paused_by: components["schemas"]["PauseOrigin"] | null;
+            /** Pending Events */
+            pending_events: number;
+            /** Scope Ids */
+            scope_ids: string[];
+            /** Spent Today Usd */
+            spent_today_usd: number;
+            status: components["schemas"]["SmeStatus"];
         };
         /**
          * Autonomy
@@ -261,6 +446,23 @@ export interface components {
             status: "ok";
         };
         /**
+         * KillSwitchView
+         * @description The global kill switch while it is engaged.
+         *
+         *     Attributes:
+         *         engaged_at: When it was engaged.
+         *         reason: Why, as the operator gave it.
+         */
+        KillSwitchView: {
+            /**
+             * Engaged At
+             * Format: date-time
+             */
+            engaged_at: string;
+            /** Reason */
+            reason: string;
+        };
+        /**
          * PauseChange
          * @description The result of pausing or resuming.
          *
@@ -274,6 +476,16 @@ export interface components {
             /** Paused */
             paused: boolean;
         };
+        /**
+         * PauseOrigin
+         * @description Why a paused SME is paused.
+         *
+         *     Attributes:
+         *         MANIFEST: No manifest scope names its tracker scope. A sync lifts it once one does.
+         *         OPERATOR: An operator paused it. Only an operator resumes it.
+         * @enum {string}
+         */
+        PauseOrigin: "manifest" | "operator";
         PositiveUsd: number;
         /**
          * Problem
@@ -387,6 +599,88 @@ export interface components {
          * @enum {string}
          */
         SmeStatus: "dormant" | "running" | "paused" | "retired";
+        /**
+         * SpendSummary
+         * @description Today's spend across every SME against the global daily cap.
+         *
+         *     Attributes:
+         *         day: The budget day, a UTC calendar date.
+         *         resets_at: When the next budget day starts.
+         *         spent_usd: Settled spend today, in US dollars.
+         *         reserved_usd: What turns still running hold against the cap, in US dollars.
+         *         cap: The global daily cap in force and where it comes from.
+         *         remaining_usd: The cap less settled and held spend, never below zero, or None
+         *             when there is no cap.
+         *         agents: Each SME with any spend or hold today, sorted by agent ID.
+         */
+        SpendSummary: {
+            /** Agents */
+            agents: components["schemas"]["AgentSpend"][];
+            cap: components["schemas"]["GlobalCap"];
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Remaining Usd */
+            remaining_usd: number | null;
+            /** Reserved Usd */
+            reserved_usd: number;
+            /**
+             * Resets At
+             * Format: date-time
+             */
+            resets_at: string;
+            /** Spent Usd */
+            spent_usd: number;
+        };
+        /**
+         * TrackerScopeKind
+         * @description The kinds of tracker scope an SME stands for.
+         *
+         *     A manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc
+         *     SME that summonses outside every enabled scope wake; the manifest schema does not
+         *     accept it on a scope.
+         * @enum {string}
+         */
+        TrackerScopeKind: "project" | "initiative" | "adhoc";
+        /**
+         * WakeQueued
+         * @description The manual wake that was queued.
+         *
+         *     Attributes:
+         *         agent_id: The SME it wakes.
+         *         event_id: The queued event.
+         *         subject: What the SME sees as the wake's subject.
+         *         occurred_at: When it was asked for.
+         */
+        WakeQueued: {
+            /** Agent Id */
+            agent_id: string;
+            /** Event Id */
+            event_id: string;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            /** Subject */
+            subject: string;
+        };
+        /**
+         * WakeRequest
+         * @description A requested manual wake.
+         *
+         *     Attributes:
+         *         note: Why, which the SME sees as the wake's subject; empty for the default.
+         */
+        WakeRequest: {
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -396,6 +690,177 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    listAgents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentList"];
+                };
+            };
+        };
+    };
+    pauseAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PauseChange"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    resumeAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PauseChange"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    wakeAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WakeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WakeQueued"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getGlobalCap: {
         parameters: {
             query?: never;
@@ -711,6 +1176,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getSpend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpendSummary"];
                 };
             };
         };
