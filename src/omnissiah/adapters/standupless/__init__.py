@@ -15,11 +15,13 @@ from omnissiah.adapters.standupless.e2e_users import (
     E2eUserProvisioner,
 )
 from omnissiah.adapters.standupless.tracker import (
+    AgentSessionsUnavailableError,
     StanduplessConfig,
     StanduplessTracker,
 )
 
 __all__ = [
+    "AgentSessionsUnavailableError",
     "DigestSigner",
     "E2eUserConfig",
     "E2eUserProvisioner",

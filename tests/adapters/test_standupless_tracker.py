@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import httpx
@@ -13,6 +14,7 @@ import respx
 
 from omnissiah.adapters.polling import PollTiming
 from omnissiah.adapters.standupless import (
+    AgentSessionsUnavailableError,
     MissingCredentialError,
     StanduplessAPIError,
     StanduplessConfig,
@@ -33,12 +35,14 @@ from omnissiah.core import (
     IssueKey,
     IssuePriority,
     PlanStep,
+    PlanStepStatus,
     Scope,
     Secret,
     SessionLink,
     Status,
     StatusCategory,
     Tracker,
+    TrackerCapability,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
 
@@ -161,11 +165,11 @@ async def tracker() -> AsyncIterator[StanduplessTracker]:
 
 
 def test_satisfies_the_tracker_protocol() -> None:
-    """The adapter is a Tracker and advertises no native capabilities."""
+    """The adapter is a Tracker and advertises native agent sessions, but no delegation."""
     subject: Tracker = StanduplessTracker(
         StanduplessConfig(workspace_id=WS), FixedCredentials(Secret(TOKEN))
     )
-    assert subject.capabilities == frozenset()
+    assert subject.capabilities == {TrackerCapability.AGENT_SESSIONS}
 
 
 async def test_whoami_returns_the_person_behind_a_personal_key(
@@ -668,46 +672,303 @@ async def test_list_documents_rejects_a_listing_that_is_not_an_array(
         await tracker.list_documents("pr-1")
 
 
-async def test_agent_sessions_are_synthetic_and_post_only_final_activities(
+def session_json(session_id: str = "ses-1", **overrides: object) -> Json:
+    """Build an agent session as the Standupless API returns it.
+
+    Args:
+        session_id: The session's identifier.
+        **overrides: Fields to replace.
+
+    Returns:
+        The session body.
+    """
+    body: Json = {
+        "id": session_id,
+        "workspace_id": WS,
+        "issue_id": "id-OMNI-1",
+        "agent_id": "u-omni",
+        "creator_id": "u-omni",
+        "source_comment_id": None,
+        "state": "pending",
+        "plan": [],
+        "external_urls": [],
+        "created_at": "2026-12-10T10:00:00+00:00",
+        "updated_at": "2026-12-10T10:00:00+00:00",
+        "started_at": None,
+        "ended_at": None,
+    }
+    body.update(overrides)
+    return body
+
+
+SESSION = AgentSessionRef("ses-1", IssueKey("OMNI-1"))
+ACTIVITIES = f"{BASE}/agent-sessions/ses-1/activities"
+
+
+async def test_open_agent_session_opens_or_reuses_the_native_session(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
-    """A session is stable per issue; thoughts are dropped and responses become comments."""
+    """Opening posts to the issue's sessions by its stable id; a 200 reuses the open one."""
     api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
-    route = api.post(f"{BASE}/issues/id-OMNI-1/comments").respond(
-        201,
-        json={
-            "comment_id": "c1",
-            "author": {"user_id": "u-ada"},
-            "body": "done",
-            "created_at": "2026-12-08T10:00:00+00:00",
-        },
-    )
+    route = api.post(f"{BASE}/issues/id-OMNI-1/agent-sessions")
+    route.side_effect = [
+        httpx.Response(201, json=session_json()),
+        httpx.Response(200, json=session_json(state="active")),
+    ]
 
     session = await tracker.open_agent_session(IssueKey("OMNI-1"))
     again = await tracker.open_agent_session(IssueKey("OMNI-1"))
-    await tracker.post_activity(session, AgentActivity(ActivityKind.THOUGHT, "hmm"))
-    await tracker.post_activity(session, AgentActivity(ActivityKind.RESPONSE, "done"))
 
-    assert session == again
-    assert session.issue == "OMNI-1"
-    assert route.call_count == 1
-    assert route.calls.last.request.read() == b'{"body":"done"}'
+    assert session == again == SESSION
+    assert json.loads(route.calls.last.request.read()) == {}
+    assert tracker.capabilities == {TrackerCapability.AGENT_SESSIONS}
 
 
-async def test_update_agent_session_is_a_checked_no_op(
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, {"detail": "Not Found"}),
+        (403, {"detail": {"error_code": "FORBIDDEN", "message": "no"}}),
+    ],
+    ids=["no-session-routes", "workspace-key"],
+)
+async def test_open_agent_session_withdraws_the_capability_when_sessions_are_refused(
+    api: respx.MockRouter, tracker: StanduplessTracker, status: int, body: Json
+) -> None:
+    """A deployment without the routes, or a key that may not use them, turns sessions off."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.post(f"{BASE}/issues/id-OMNI-1/agent-sessions").respond(status, json=body)
+
+    with pytest.raises(AgentSessionsUnavailableError):
+        await tracker.open_agent_session(IssueKey("OMNI-1"))
+
+    assert tracker.capabilities == frozenset()
+
+
+async def test_open_agent_session_keeps_the_capability_on_a_per_issue_refusal(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
-    """Without native sessions an update sends nothing, but a bad one is still refused."""
-    session = AgentSessionRef("standupless-session:id-OMNI-1", IssueKey("OMNI-1"))
-    await tracker.update_agent_session(
-        session,
-        external_urls=[SessionLink("https://github.com/o/r/pull/7", "PR #7")],
-        plan=[PlanStep("Fix it")],
-        summary="Fixing OMNI-1",
+    """A suspended agent, or one that cannot see the issue, fails that open only."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.post(f"{BASE}/issues/id-OMNI-1/agent-sessions").respond(
+        422, json={"detail": {"error_code": "VALIDATION_ERROR", "message": "suspended"}}
     )
-    with pytest.raises(ValueError, match="session"):
-        await tracker.update_agent_session(session, plan=[])
+
+    with pytest.raises(StanduplessAPIError) as raised:
+        await tracker.open_agent_session(IssueKey("OMNI-1"))
+
+    assert raised.value.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert tracker.capabilities == {TrackerCapability.AGENT_SESSIONS}
+
+
+async def test_open_agent_session_raises_key_error_for_a_missing_issue(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A missing issue is a KeyError, not a sign that sessions are unavailable."""
+    api.get(f"{BASE}/issues/by-key/OMNI-9").respond(404)
+
+    with pytest.raises(KeyError):
+        await tracker.open_agent_session(IssueKey("OMNI-9"))
+
+    assert tracker.capabilities == {TrackerCapability.AGENT_SESSIONS}
+
+
+async def test_open_agent_session_rejects_a_session_without_an_id(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A session body missing its id fails at the boundary."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.post(f"{BASE}/issues/id-OMNI-1/agent-sessions").respond(201, json=session_json(id=None))
+
+    with pytest.raises(StanduplessProtocolError):
+        await tracker.open_agent_session(IssueKey("OMNI-1"))
+
+
+@pytest.mark.parametrize(
+    ("activity", "expected"),
+    [
+        (
+            AgentActivity(ActivityKind.THOUGHT, "Reading the issue", ephemeral=True),
+            {"content": {"type": "thought", "body": "Reading the issue"}, "ephemeral": True},
+        ),
+        (
+            AgentActivity(ActivityKind.RESPONSE, "Done", ephemeral=True),
+            {"content": {"type": "response", "body": "Done"}, "ephemeral": False},
+        ),
+        (
+            AgentActivity(ActivityKind.ELICITATION, "Which repo?"),
+            {"content": {"type": "elicitation", "body": "Which repo?"}, "ephemeral": False},
+        ),
+        (
+            AgentActivity(ActivityKind.ERROR, "Turn failed"),
+            {"content": {"type": "error", "body": "Turn failed"}, "ephemeral": False},
+        ),
+        (
+            AgentActivity.of_action("Commented", "OMNI-1", result="Posted"),
+            {
+                "content": {
+                    "type": "action",
+                    "action": "Commented",
+                    "parameter": "OMNI-1",
+                    "result": "Posted",
+                },
+                "ephemeral": False,
+            },
+        ),
+        (
+            AgentActivity(ActivityKind.ACTION, "Ran the tests", ephemeral=True),
+            {
+                "content": {"type": "action", "action": "Ran the tests", "parameter": ""},
+                "ephemeral": True,
+            },
+        ),
+    ],
+    ids=["thought", "response", "elicitation", "error", "action", "bare-action"],
+)
+async def test_post_activity_records_every_kind_in_the_session(
+    api: respx.MockRouter, tracker: StanduplessTracker, activity: AgentActivity, expected: Json
+) -> None:
+    """Every kind is recorded natively; only thoughts and actions stay ephemeral."""
+    route = api.post(ACTIVITIES).respond(201, json={"id": "act-1"})
+    comments = api.post(f"{BASE}/issues/id-OMNI-1/comments")
+
+    await tracker.post_activity(SESSION, activity)
+
+    assert json.loads(route.calls.last.request.read()) == expected
+    assert not comments.called
+
+
+async def test_post_activity_raises_key_error_for_a_missing_session(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A session Standupless no longer has, or the key cannot see, is a KeyError."""
+    api.post(ACTIVITIES).respond(404)
+
+    with pytest.raises(KeyError):
+        await tracker.post_activity(SESSION, AgentActivity(ActivityKind.THOUGHT, "hmm"))
+
+
+async def test_post_activity_surfaces_a_refusal_for_another_agents_session(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Only the session's own agent may write to it; a 403 is raised, not swallowed."""
+    api.post(ACTIVITIES).respond(403, json={"detail": {"error_code": "FORBIDDEN"}})
+
+    with pytest.raises(StanduplessAPIError) as raised:
+        await tracker.post_activity(SESSION, AgentActivity(ActivityKind.THOUGHT, "hmm"))
+
+    assert raised.value.status_code == HTTPStatus.FORBIDDEN
+    assert tracker.capabilities == {TrackerCapability.AGENT_SESSIONS}
+
+
+async def test_update_agent_session_replaces_the_plan(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A plan is sent whole, with snake_case statuses, and without reading the session."""
+    read = api.get(f"{BASE}/agent-sessions/ses-1")
+    route = api.patch(f"{BASE}/agent-sessions/ses-1").respond(json=session_json())
+
+    await tracker.update_agent_session(
+        SESSION,
+        plan=[
+            PlanStep("Read", PlanStepStatus.COMPLETED),
+            PlanStep("Fix", PlanStepStatus.IN_PROGRESS),
+            PlanStep("Ship"),
+            PlanStep("Gold-plate", PlanStepStatus.CANCELED),
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "plan": [
+            {"content": "Read", "status": "completed"},
+            {"content": "Fix", "status": "in_progress"},
+            {"content": "Ship", "status": "pending"},
+            {"content": "Gold-plate", "status": "canceled"},
+        ]
+    }
+    assert not read.called
+
+
+async def test_update_agent_session_adds_links_to_the_ones_shown(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Standupless replaces links whole, so shown links are kept and a repeat URL relabelled."""
+    api.get(f"{BASE}/agent-sessions/ses-1").respond(
+        json=session_json(
+            external_urls=[
+                {"label": "PR #6", "url": "https://github.com/o/r/pull/6"},
+                {"label": "PR #7 (draft)", "url": "https://github.com/o/r/pull/7"},
+            ]
+        )
+    )
+    route = api.patch(f"{BASE}/agent-sessions/ses-1").respond(json=session_json())
+
+    await tracker.update_agent_session(
+        SESSION,
+        external_urls=[
+            SessionLink("https://github.com/o/r/pull/7", "PR #7"),
+            SessionLink("https://github.com/o/r/pull/8", "PR #8"),
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "external_urls": [
+            {"label": "PR #6", "url": "https://github.com/o/r/pull/6"},
+            {"label": "PR #7", "url": "https://github.com/o/r/pull/7"},
+            {"label": "PR #8", "url": "https://github.com/o/r/pull/8"},
+        ]
+    }
+
+
+async def test_update_agent_session_keeps_only_the_newest_links_standupless_allows(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Past Standupless's limit of twenty links, the oldest are dropped."""
+    shown = [{"label": f"L{n}", "url": f"https://x.test/{n}"} for n in range(20)]
+    api.get(f"{BASE}/agent-sessions/ses-1").respond(json=session_json(external_urls=shown))
+    route = api.patch(f"{BASE}/agent-sessions/ses-1").respond(json=session_json())
+
+    await tracker.update_agent_session(
+        SESSION, external_urls=[SessionLink("https://x.test/new", "New")]
+    )
+
+    sent = json.loads(route.calls.last.request.read())["external_urls"]
+    assert len(sent) == 20
+    assert sent[0] == {"label": "L1", "url": "https://x.test/1"}
+    assert sent[-1] == {"label": "New", "url": "https://x.test/new"}
+
+
+async def test_update_agent_session_sends_nothing_for_a_summary_alone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Standupless sessions have no summary, so a lone summary sends no request."""
+    await tracker.update_agent_session(SESSION, summary="Fixing OMNI-1")
+
     assert not api.calls
+
+
+async def test_update_agent_session_refuses_a_bad_update_before_sending(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An empty plan or a multi-line summary is refused without a request."""
+    with pytest.raises(ValueError, match="session"):
+        await tracker.update_agent_session(SESSION, plan=[])
+    with pytest.raises(ValueError, match="session"):
+        await tracker.update_agent_session(SESSION, summary="two\nlines")
+
+    assert not api.calls
+
+
+async def test_update_agent_session_rejects_an_unknown_session_state(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A session state Standupless does not define fails at the boundary."""
+    api.get(f"{BASE}/agent-sessions/ses-1").respond(json=session_json(state="sleeping"))
+
+    with pytest.raises(StanduplessProtocolError, match="state"):
+        await tracker.update_agent_session(
+            SESSION, external_urls=[SessionLink("https://x.test/1", "One")]
+        )
 
 
 async def test_list_projects_classifies_states(

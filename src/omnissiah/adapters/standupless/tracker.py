@@ -1,8 +1,10 @@
 """The `Tracker` for Standupless, over its public HTTP API.
 
-Standupless has no native agent sessions or delegation, so the adapter advertises no
-capabilities: a session is synthetic, and only final activities reach the tracker, as
-comments on the session's issue.
+Standupless has native agent sessions (STUP-903): the adapter advertises
+`TrackerCapability.AGENT_SESSIONS` and records every activity in the issue's session.
+A deployment without the session routes, or a key that may not use them, such as a
+workspace key, withdraws the capability on its first refusal, so the audit mirror falls
+back to its edited comment. Standupless has no delegation.
 
 The credential is a Standupless API key, resolved from a `CredentialProvider` before
 every request so that a rotated key is picked up without a restart. It travels only in
@@ -12,6 +14,7 @@ the request's `Authorization` header and never appears in a log, error or repr.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
 
@@ -23,14 +26,19 @@ from omnissiah.adapters.standupless._http import (
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
+    StanduplessError,
     StanduplessProtocolError,
+    activity_to_wire,
     as_object,
     flag,
     identifier,
     integer,
+    links_to_wire,
     objects,
     optional_identifier,
     optional_string,
+    plan_to_wire,
+    session_from_wire,
     string,
     strings,
     timestamp,
@@ -47,6 +55,7 @@ from omnissiah.core.models import (
     IssueKey,
     Status,
     StatusCategory,
+    TrackerCapability,
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
@@ -68,7 +77,6 @@ if TYPE_CHECKING:
         PlanStep,
         Scope,
         SessionLink,
-        TrackerCapability,
     )
 
 DEFAULT_API_URL = "https://api.standupless.dev"
@@ -84,11 +92,19 @@ TRIAGE_STATUS_NAME = "Triage"
 SERVICE_SUBJECT_PREFIX = "svc#"
 APP_USER_KIND = "app"
 WORKSPACE_KEY_HAS_NO_USER = "WORKSPACE_KEY_HAS_NO_USER"
-SESSION_PREFIX = "standupless-session:"
+SESSION_REFUSED_STATUSES = frozenset({HTTPStatus.FORBIDDEN})
 CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
 CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
 NEW_LABEL_COLOR = "#8b5cf6"
+
+
+class AgentSessionsUnavailableError(StanduplessError):
+    """Standupless cannot open agent sessions for this key.
+
+    The deployment lacks the session routes, or the key may not use them, such as a
+    workspace key or one without the `agent_sessions` scopes.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +185,7 @@ class StanduplessTracker:
         self._statuses: dict[str, dict[str, _TeamStatus]] = {}
         self._labels: dict[str, dict[str, str]] = {}
         self._members: dict[str, str] | None = None
+        self._sessions_available = True
 
     async def __aenter__(self) -> Self:
         """Enter the tracker's context.
@@ -204,7 +221,12 @@ class StanduplessTracker:
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
-        """The optional features Standupless supports natively: none."""
+        """The optional features Standupless supports natively.
+
+        Agent sessions, until Standupless refuses to open one for this key.
+        """
+        if self._sessions_available:
+            return frozenset({TrackerCapability.AGENT_SESSIONS})
         return frozenset()
 
     async def whoami(self) -> Actor:
@@ -554,37 +576,63 @@ class StanduplessTracker:
         return documents
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
-        """Return the synthetic agent session for an issue.
+        """Reuse this agent's open session on an issue, or open one.
 
-        The session id is derived from the issue's stable id, so reopening a session on
-        the same issue returns the same session, even after the issue changes key.
+        Standupless answers the agent's open session on the issue when it has one, so
+        asking again before the session ends reuses it. A refusal that means the key
+        cannot use sessions at all withdraws the `AGENT_SESSIONS` capability for the
+        tracker's lifetime.
 
         Args:
             key: The issue the session is for.
 
         Returns:
-            The synthetic session.
+            The session.
 
         Raises:
             KeyError: If the workspace has no such issue.
-            StanduplessAPIError: If the API refuses the request.
+            AgentSessionsUnavailableError: If the deployment has no session routes, or
+                the key may not open sessions.
+            StanduplessAPIError: If the API refuses the request for another reason, such
+                as a suspended agent or one that cannot see the issue.
         """
-        issue_id = string(await self._read_issue(key), "id")
-        return AgentSessionRef(session_id=f"{SESSION_PREFIX}{issue_id}", issue=key)
+        issue_id = identifier(await self._read_issue(key), "id")
+        path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/agent-sessions"
+        try:
+            body = await self._http.request("POST", path, missing=key, json={})
+        except KeyError as error:
+            self._sessions_available = False
+            msg = "this Standupless deployment has no agent session routes"
+            raise AgentSessionsUnavailableError(msg) from error
+        except StanduplessAPIError as error:
+            if error.status_code not in SESSION_REFUSED_STATUSES:
+                raise
+            self._sessions_available = False
+            msg = "this Standupless key may not open agent sessions"
+            raise AgentSessionsUnavailableError(msg) from error
+        return AgentSessionRef(session_id=session_from_wire(body).session_id, issue=key)
 
     async def post_activity(self, session: AgentSessionRef, activity: AgentActivity) -> None:
-        """Post a final activity as a comment on the session's issue; drop the rest.
+        """Record an activity in a native Standupless agent session.
+
+        Every kind is recorded, not only final ones; Standupless derives the session's
+        state from them.
 
         Args:
             session: The session to report into.
             activity: The progress to report.
 
         Raises:
-            KeyError: If the session's issue no longer exists.
-            StanduplessAPIError: If the API refuses the request.
+            KeyError: If Standupless has no such session, or the key cannot see it.
+            StanduplessAPIError: If the API refuses the request, such as for a session
+                another agent owns.
         """
-        if activity.is_final:
-            await self.comment(session.issue, activity.body)
+        await self._http.request(
+            "POST",
+            f"{self._session_path(session)}/activities",
+            missing=session.session_id,
+            json=activity_to_wire(activity),
+        )
 
     async def update_agent_session(
         self,
@@ -594,21 +642,48 @@ class StanduplessTracker:
         plan: Sequence[PlanStep] | None = None,
         summary: str | None = None,
     ) -> None:
-        """Check a session update and drop it: Standupless has no native agent sessions.
+        """Show links or a plan on a native Standupless agent session.
 
-        Pull requests reach a Standupless issue through `attach_link` instead.
+        Sends one `PATCH` with only the fields given, and nothing at all when none are.
+        Standupless replaces a session's links whole, so the session is read first and
+        the links it already shows are kept. Standupless sessions have no summary, so a
+        summary is checked and dropped.
 
         Args:
             session: The session to update.
             external_urls: Links to add to the session.
-            plan: The plan to show, or None to keep it.
+            plan: The plan to show in place of the current one, or None to keep it.
             summary: The session's one-line title, or None to keep it.
 
         Raises:
+            KeyError: If Standupless has no such session, or the key cannot see it.
             ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+            StanduplessAPIError: If the API refuses the request.
         """
-        del session, external_urls
         check_session_update(plan, summary)
+        path = self._session_path(session)
+        update: JsonObject = {}
+        if plan is not None:
+            update["plan"] = plan_to_wire(plan)
+        if external_urls:
+            current = await self._http.request("GET", path, missing=session.session_id)
+            update["external_urls"] = links_to_wire(
+                session_from_wire(current).external_urls, external_urls
+            )
+        if not update:
+            return
+        await self._http.request("PATCH", path, missing=session.session_id, json=update)
+
+    def _session_path(self, session: AgentSessionRef) -> str:
+        """Build the API path of an agent session.
+
+        Args:
+            session: The session.
+
+        Returns:
+            The session's path under the API's base URL.
+        """
+        return f"{self._workspace_path}/agent-sessions/{quote(session.session_id, safe='')}"
 
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List the workspace's projects, archived ones included.
