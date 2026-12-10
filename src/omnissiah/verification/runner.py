@@ -2,7 +2,8 @@
 
 Checks run one at a time, without a shell, in their own process group so that a timeout
 kills everything the command started. The code under test is the SME's own change, so it
-gets only an allowlisted environment, a throwaway HOME, and an operating-system sandbox
+gets only an allowlisted environment scrubbed of AWS credential variables, a throwaway
+HOME, and an operating-system sandbox
 that keeps it from the operator's credentials and the network. When the sandbox cannot be
 set up, no check runs and every one is recorded as an error, so the gate stays closed.
 Output is kept bounded while it streams, then redacted and truncated before it becomes
@@ -23,7 +24,12 @@ from typing import TYPE_CHECKING, Final
 
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.observability.redaction import redact_text
-from omnissiah.verification.sandbox import SandboxLayout, SandboxPolicy, default_sandbox
+from omnissiah.verification.sandbox import (
+    SandboxLayout,
+    SandboxPolicy,
+    default_sandbox,
+    scrub_environment,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -194,10 +200,15 @@ class SubprocessVerifier:
         root = await asyncio.to_thread(worktree.resolve)
         layout = await asyncio.to_thread(SandboxLayout.create)
         try:
+            try:
+                await asyncio.to_thread(self._sandbox.prepare, root, layout)
+            except OSError as error:
+                return _Outcome(CheckStatus.ERROR, None, 0.0, f"cannot prepare: {error}")
             return await self._confined(
                 (program, *check.command[1:]), check, root, directory, layout
             )
         finally:
+            await _reap(self._sandbox.reap_command())
             await asyncio.to_thread(layout.remove)
 
     async def _confined(
@@ -221,7 +232,9 @@ class SubprocessVerifier:
             How it ended.
         """
         argv = self._sandbox.wrap(command, worktree=worktree, directory=directory, layout=layout)
-        environment = {**self._env, **self._sandbox.environment(), **layout.environment()}
+        environment = scrub_environment(
+            {**self._env, **self._sandbox.environment(), **layout.environment()}
+        )
         started = time.monotonic()
         try:
             process = await asyncio.create_subprocess_exec(
@@ -335,6 +348,24 @@ async def _drain(process: asyncio.subprocess.Process, capture: _Capture) -> None
         return
     while chunk := await stream.read(READ_CHUNK_BYTES):
         capture.feed(chunk)
+
+
+async def _reap(command: Sequence[str]) -> None:
+    """Run a sandbox's reap command, if it has one, and ignore how it ends.
+
+    Args:
+        command: The command, or an empty sequence for none.
+    """
+    if not command:
+        return
+    with contextlib.suppress(OSError):
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await process.wait()
 
 
 async def _kill(process: asyncio.subprocess.Process) -> None:

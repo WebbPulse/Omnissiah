@@ -459,3 +459,80 @@ def test_seatbelt_denies_writes_to_git_state_after_allowing_the_worktree(tmp_pat
     allow = next(i for i, line in enumerate(lines) if line.startswith("(allow file-write*"))
     deny = lines.index(f'(deny file-write* (subpath "{worktree / ".git"}"))')
     assert deny > allow
+
+
+class _SharingSandbox(UnconfinedSandbox):
+    """An unconfined sandbox that records preparation and reaps by writing a marker."""
+
+    def __init__(self, marker: Path, *, fail: bool = False) -> None:
+        """Create the sandbox.
+
+        Args:
+            marker: The file the reap command creates.
+            fail: Whether preparation fails.
+        """
+        self.marker = marker
+        self.fail = fail
+        self.prepared: list[Path] = []
+
+    def prepare(self, worktree: Path, layout: SandboxLayout) -> None:
+        """Record the worktree, or fail as scripted.
+
+        Args:
+            worktree: The worktree root.
+            layout: The run's directories.
+
+        Raises:
+            PermissionError: Preparation is scripted to fail.
+        """
+        del layout
+        if self.fail:
+            raise PermissionError
+        self.prepared.append(worktree)
+
+    def reap_command(self) -> tuple[str, ...]:
+        """Create the marker file.
+
+        Returns:
+            The command.
+        """
+        return (sys.executable, "-c", f"open({str(self.marker)!r}, 'w').close()")
+
+
+async def test_scrubs_credentials_prepares_and_reaps_every_check(tmp_path: Path) -> None:
+    """Credential variables never reach a check, and the sandbox prepares and reaps each run."""
+    marker = tmp_path / "reaped"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    sandbox = _SharingSandbox(marker)
+    verifier = SubprocessVerifier(
+        sandbox=sandbox,
+        extra_env={
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN": SECRET,
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/x",
+        },
+    )
+    show = "import os; print(sorted(n for n in os.environ if n.startswith(('AWS_', 'ECS_'))))"
+
+    evidence = (await verifier.verify((_python("env", show),), worktree, SHA)).evidence[0]
+
+    assert evidence.status is CheckStatus.PASSED
+    assert evidence.output.strip() == "[]"
+    assert sandbox.prepared == [worktree.resolve()]
+    assert marker.exists()
+
+
+async def test_a_check_whose_paths_cannot_be_prepared_errors(tmp_path: Path) -> None:
+    """A failed preparation records an error and runs nothing."""
+    ran = tmp_path / "ran"
+    sandbox = _SharingSandbox(tmp_path / "reaped", fail=True)
+
+    evidence = (
+        await SubprocessVerifier(sandbox=sandbox).verify(
+            (_python("x", f"open({str(ran)!r}, 'w').close()"),), tmp_path, SHA
+        )
+    ).evidence[0]
+
+    assert evidence.status is CheckStatus.ERROR
+    assert "cannot prepare" in evidence.output
+    assert not ran.exists()

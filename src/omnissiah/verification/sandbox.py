@@ -10,10 +10,15 @@ the operating system enforces the rest:
 - `BubblewrapSandbox` (Linux, `bwrap`) runs the check in fresh namespaces with no network
   interface, a read-only root, an empty HOME with the toolchain mounted back read-only,
   and writes only to the worktree and the throwaway directory.
+- `UserSwitchSandbox` (Linux, `sudo`) is the fallback where `bwrap` cannot confine, as on
+  Fargate, which grants no user namespaces: the check runs as a dedicated unprivileged
+  user that cannot read the operator's HOME, the session files under it, or another
+  user's process environment, which is where the task's credentials endpoint lives.
 
 Both keep the worktree's `.git`, and the git directories it points at, read-only, so a
 check cannot rewrite the git state Omnissiah later acts on. Credential paths are denied
-last, so no allowed path can expose them. When no sandbox works on a host,
+last, so no allowed path can expose them. Every check's environment is scrubbed of the
+AWS and ECS credential variables, whichever sandbox runs it. When no sandbox works on a host,
 `UnavailableSandbox` makes the verifier refuse every check, closing the gate.
 `UnconfinedSandbox` is the explicit degraded mode: scrubbed environment and throwaway
 HOME, but no operating-system confinement.
@@ -22,9 +27,11 @@ HOME, but no operating-system confinement.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import platform
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -33,6 +40,8 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
 
 CREDENTIAL_PATHS: Final = (
     ".aws",
@@ -66,6 +75,32 @@ PROBE_TIMEOUT_SECONDS: Final = 30
 PROBE_OUTPUT_CHARS: Final = 500
 LAYOUT_PREFIX: Final = "omnissiah-check-"
 SYSTEM_TMP: Final = "/tmp"  # noqa: S108 # nosec B108
+CHECK_USER: Final = "omnissiah-check"
+SCRUBBED_ENV_PREFIXES: Final = ("AWS_", "ECS_")
+SCRUBBED_ENV_NAMES: Final = frozenset(
+    {
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "ECS_CONTAINER_METADATA_URI",
+        "ECS_CONTAINER_METADATA_URI_V4",
+    }
+)
+SHARED_DIR_BITS: Final = 0o2070
+SHARED_FILE_BITS: Final = 0o060
+READ_ONLY_DIR_BITS: Final = 0o050
+READ_ONLY_FILE_BITS: Final = 0o040
+GROUP_WRITE: Final = 0o020
+OWNER_EXECUTE: Final = 0o100
+GROUP_EXECUTE: Final = 0o010
+REAP_PROGRAM: Final = (
+    "import os, signal\n"
+    "try:\n"
+    "    os.kill(-1, signal.SIGKILL)\n"
+    "except ProcessLookupError:\n"
+    "    pass\n"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,8 +266,50 @@ class Sandbox(Protocol):
         """
         ...
 
+    def prepare(self, worktree: Path, layout: SandboxLayout) -> None:
+        """Make the worktree and the run's directories usable from inside the sandbox.
 
-class _Probed:
+        Args:
+            worktree: The worktree root.
+            layout: The run's throwaway directories.
+
+        Raises:
+            OSError: The paths cannot be prepared.
+        """
+        ...
+
+    def reap_command(self) -> tuple[str, ...]:
+        """Build the command that kills whatever a check left running.
+
+        Returns:
+            The program and arguments, or an empty tuple where the verifier's own kill of
+            the process group reaches everything the check started.
+        """
+        ...
+
+
+class _Unshared:
+    """For sandboxes whose checks run as the operator and need no preparation or reaping."""
+
+    def prepare(self, worktree: Path, layout: SandboxLayout) -> None:
+        """Leave the paths as they are.
+
+        Args:
+            worktree: Unused.
+            layout: Unused.
+        """
+        del worktree, layout
+
+    def reap_command(self) -> tuple[str, ...]:
+        """Report that the verifier's own kill is enough.
+
+        Returns:
+            An empty tuple.
+        """
+        return ()
+
+
+class _Probed(_Unshared):
     """Runs a wrapped no-op once and remembers whether the sandbox worked."""
 
     def __init__(self) -> None:
@@ -440,7 +517,127 @@ class BubblewrapSandbox(_Probed):
         return (*args, "--chdir", str(directory), "--", *command)
 
 
-class UnconfinedSandbox:
+class UserSwitchSandbox(_Probed):
+    """Runs checks through `sudo` as a dedicated unprivileged user, where `bwrap` cannot.
+
+    The turn image creates the user, puts it in the operator's group, and lets the
+    operator run any command as it, and nothing else, without a password. The operator's
+    HOME is mode 0700, so the check user cannot read it or the session files under it, and
+    Linux shows a process's environment only to its own user, so the check cannot read the
+    task's credentials endpoint token from the operator's processes. Its own environment is
+    scrubbed of those variables by the verifier. The worktree and the run's directories are
+    shared with it through the operator's group, and the worktree's git state only for
+    reading. Unlike `bwrap` this gives no network isolation or read-only root, and since
+    the verifier cannot signal another user's processes, it reaps them through `sudo`
+    after every check, so only one check may run at a time per host.
+
+    Attributes:
+        policy: What the check may and may not read.
+        user: The user checks run as.
+        executable: The `sudo` program.
+    """
+
+    def __init__(
+        self, policy: SandboxPolicy, user: str = CHECK_USER, executable: str = "sudo"
+    ) -> None:
+        """Create the sandbox.
+
+        Args:
+            policy: What the check may and may not read.
+            user: The user checks run as.
+            executable: The `sudo` program, by name or path.
+        """
+        super().__init__()
+        self.policy = policy
+        self.user = user
+        self.executable = executable
+
+    @property
+    def name(self) -> str:
+        """The mechanism's name."""
+        return "user-switch"
+
+    async def unavailable(self) -> str | None:
+        """Probe `sudo` once; it fails where the user or the sudoers rule is missing.
+
+        Returns:
+            None if it runs a no-op as the check user, otherwise why not.
+        """
+        if shutil.which(self.executable) is None:
+            return f"{self.executable} not found"
+        return await self.probe(self)
+
+    def environment(self) -> Mapping[str, str]:
+        """Point tools at the toolchain, and let git read a worktree another user owns.
+
+        Returns:
+            The variables.
+        """
+        return {
+            **self.policy.toolchain_env,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "*",
+        }
+
+    def prepare(self, worktree: Path, layout: SandboxLayout) -> None:
+        """Share the run's directories and the worktree with the check user's group.
+
+        Args:
+            worktree: The worktree root.
+            layout: The run's throwaway directories.
+
+        Raises:
+            OSError: A path cannot be shared.
+        """
+        share_with_group(layout.root, ())
+        share_with_group(worktree, _git_state(worktree))
+
+    def wrap(
+        self, command: Sequence[str], *, worktree: Path, directory: Path, layout: SandboxLayout
+    ) -> tuple[str, ...]:
+        """Run the command as the check user, keeping the environment the verifier built.
+
+        Args:
+            command: The check's command.
+            worktree: Unused: `prepare` shared it.
+            directory: Unused: `sudo` keeps the working directory it is given.
+            layout: Unused: `prepare` shared it.
+
+        Returns:
+            The `sudo` command line.
+        """
+        del worktree, directory, layout
+        return (
+            self.executable,
+            "--non-interactive",
+            "--preserve-env",
+            "--user",
+            self.user,
+            "--",
+            *command,
+        )
+
+    def reap_command(self) -> tuple[str, ...]:
+        """Kill every process the check user has left, from a process running as it.
+
+        Returns:
+            The `sudo` command line.
+        """
+        return (
+            self.executable,
+            "--non-interactive",
+            "--user",
+            self.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-c",
+            REAP_PROGRAM,
+        )
+
+
+class UnconfinedSandbox(_Unshared):
     """The degraded mode: a scrubbed environment and throwaway HOME, but no confinement.
 
     A check run this way can still read any file the operator can, and reach the network.
@@ -487,7 +684,7 @@ class UnconfinedSandbox:
 
 
 @dataclass(frozen=True, slots=True)
-class UnavailableSandbox:
+class UnavailableSandbox(_Unshared):
     """Stands in where no sandbox works, so every check is refused.
 
     Attributes:
@@ -554,6 +751,104 @@ def default_sandbox(policy: SandboxPolicy, system: str | None = None) -> Sandbox
     return UnavailableSandbox(f"no check sandbox for {name}")
 
 
+def linux_sandboxes(policy: SandboxPolicy) -> tuple[Sandbox, ...]:
+    """List the sandboxes a Linux host can confine checks with, strongest first.
+
+    Args:
+        policy: What checks may and may not read.
+
+    Returns:
+        Bubblewrap, then the user-switch fallback.
+    """
+    return (BubblewrapSandbox(policy), UserSwitchSandbox(policy))
+
+
+async def select_sandbox(candidates: Sequence[Sandbox]) -> Sandbox:
+    """Pick the first candidate that works on this host.
+
+    Args:
+        candidates: The sandboxes to try, strongest first.
+
+    Returns:
+        The first candidate whose probe passes, otherwise a sandbox that refuses every
+        check and names why each candidate failed.
+    """
+    reasons: list[str] = []
+    for candidate in candidates:
+        reason = await candidate.unavailable()
+        if reason is None:
+            return candidate
+        logger.info(
+            "check sandbox candidate unavailable",
+            extra={"sandbox": candidate.name, "reason": reason},
+        )
+        reasons.append(f"{candidate.name}: {reason}")
+    return UnavailableSandbox("; ".join(reasons) or "no check sandbox candidates")
+
+
+def scrub_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Drop the variables that lead a check to the task's AWS credentials.
+
+    Args:
+        environment: The variables a check would get.
+
+    Returns:
+        The variables without any AWS or ECS ones, including the container credentials
+        endpoint URIs and its authorization token.
+    """
+    return {
+        name: value
+        for name, value in environment.items()
+        if name not in SCRUBBED_ENV_NAMES and not name.startswith(SCRUBBED_ENV_PREFIXES)
+    }
+
+
+def share_with_group(root: Path, read_only: Iterable[Path]) -> None:
+    """Give the owner's group access to a tree, so a check user in that group can use it.
+
+    Directories gain group read, write and search and the setgid bit, so what the check
+    creates stays in the group; files gain group read and write, and group execute where
+    the owner has it. Paths under `read_only` gain only read and search, and lose group
+    write. Symbolic links and entries another user owns are left alone.
+
+    Args:
+        root: The tree to share.
+        read_only: Paths inside the tree the group may read but never write.
+
+    Raises:
+        OSError: A path cannot be changed.
+    """
+    frozen = tuple(read_only)
+    uid = os.getuid()
+    _share_entry(root, uid, frozen)
+    for directory, names, files in os.walk(root):
+        parent = Path(directory)
+        for name in (*names, *files):
+            _share_entry(parent / name, uid, frozen)
+
+
+def _share_entry(path: Path, uid: int, read_only: tuple[Path, ...]) -> None:
+    """Give the owner's group access to one path.
+
+    Args:
+        path: The path.
+        uid: The operator's user ID; paths owned by anyone else are skipped.
+        read_only: Paths the group may read but never write.
+    """
+    status = path.lstat()
+    if stat.S_ISLNK(status.st_mode) or status.st_uid != uid:
+        return
+    mode = stat.S_IMODE(status.st_mode)
+    directory = stat.S_ISDIR(status.st_mode)
+    if any(path.is_relative_to(base) for base in read_only):
+        mode = (mode | (READ_ONLY_DIR_BITS if directory else READ_ONLY_FILE_BITS)) & ~GROUP_WRITE
+    else:
+        mode |= SHARED_DIR_BITS if directory else SHARED_FILE_BITS
+    if not directory and mode & OWNER_EXECUTE:
+        mode |= GROUP_EXECUTE
+    path.chmod(mode)
+
+
 async def _try(sandbox: Sandbox) -> str | None:
     """Run `true` inside a sandbox.
 
@@ -568,10 +863,13 @@ async def _try(sandbox: Sandbox) -> str | None:
         return "cannot probe the sandbox: `true` not found"
     layout = await asyncio.to_thread(SandboxLayout.create)
     try:
+        await asyncio.to_thread(sandbox.prepare, layout.root, layout)
         command = sandbox.wrap(
             (program,), worktree=layout.root, directory=layout.root, layout=layout
         )
-        environment = {"PATH": os.defpath, **sandbox.environment(), **layout.environment()}
+        environment = scrub_environment(
+            {"PATH": os.defpath, **sandbox.environment(), **layout.environment()}
+        )
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=layout.root,
