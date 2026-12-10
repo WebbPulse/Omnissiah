@@ -1,5 +1,6 @@
 """Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
 
+import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ from pathlib import PurePosixPath
 import pytest
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     CLIConnectionError,
@@ -22,6 +24,7 @@ from claude_agent_sdk import (
     SessionKey,
     SystemMessage,
     ToolPermissionContext,
+    Transport,
     project_key_for_directory,
 )
 
@@ -68,6 +71,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 OMNI = AgentId("omni")
 WORKDIR = PurePosixPath("/work/omni")
 TOKEN = "oauth-token"  # noqa: S105
+REFUSED = "refused before any CLI starts"
 PROFILE = TurnProfile(model="claude-opus-5-5", system_prompt="You are the OMNI SME.")
 CONFIG = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
 WAKE = Wake(
@@ -683,6 +687,103 @@ async def test_a_grep_is_allowed_with_git_excluded() -> None:
     read = await check("Read", {"file_path": str(WORKDIR / "a.txt")}, ToolPermissionContext())
     assert isinstance(read, PermissionResultAllow)
     assert read.updated_input is None
+
+
+class RefusingTransport(Transport):
+    """A transport that refuses to connect, so the SDK client stops before any CLI starts."""
+
+    async def connect(self) -> None:
+        """Refuse the connection.
+
+        Raises:
+            CLIConnectionError: Always.
+        """
+        raise CLIConnectionError(REFUSED)
+
+    async def write(self, data: str) -> None:
+        """Accept nothing.
+
+        Args:
+            data: The data, ignored.
+        """
+
+    def read_messages(self) -> AsyncIterator[dict[str, object]]:
+        """Read nothing.
+
+        Returns:
+            An empty stream.
+        """
+        return _no_messages()
+
+    async def close(self) -> None:
+        """Close nothing."""
+
+    def is_ready(self) -> bool:
+        """Report the transport as not ready.
+
+        Returns:
+            False.
+        """
+        return False
+
+    async def end_input(self) -> None:
+        """End nothing."""
+
+
+async def _no_messages() -> AsyncIterator[dict[str, object]]:
+    """Yield no messages.
+
+    Yields:
+        Nothing.
+    """
+    for message in ():
+        yield message
+
+
+async def _shadowing_warnings(options: ClaudeAgentOptions) -> list[str]:
+    """Connect a real SDK client with the options, collecting its shadowing warnings.
+
+    Args:
+        options: The options a turn built.
+
+    Returns:
+        The message of each `CanUseToolShadowedWarning` the SDK emitted.
+    """
+    client = ClaudeSDKClient(options, transport=RefusingTransport())
+    with warnings.catch_warnings(record=True) as caught, pytest.raises(CLIConnectionError):
+        await client.connect()
+    return [str(w.message) for w in caught if issubclass(w.category, CanUseToolShadowedWarning)]
+
+
+async def test_own_tools_are_pre_approved_and_the_guard_would_allow_them() -> None:
+    """Pre-approval bypasses no check: the guard allows every toolset tool anyway."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    check = options.can_use_tool
+    assert check is not None
+    assert options.allowed_tools
+    for name in options.allowed_tools:
+        assert name.startswith(f"mcp__{SERVER_NAME}__")
+        decision = await check(name, {"issue": "OMNI-1"}, ToolPermissionContext())
+        assert isinstance(decision, PermissionResultAllow)
+
+
+async def test_a_turn_does_not_warn_that_can_use_tool_is_shadowed() -> None:
+    """Connecting a turn's options raises no shadowing warning for the toolset's tools."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    assert await _shadowing_warnings(harness.clients[0].options) == []
+
+
+async def test_a_pre_approved_built_in_still_warns() -> None:
+    """A built-in in `allowed_tools` would skip the guard, so the SDK still warns."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    shadowed = replace(options, allowed_tools=[*options.allowed_tools, "Read"])
+    [message] = await _shadowing_warnings(shadowed)
+    assert ", Read." in message
 
 
 async def test_runtime_max_turns_is_configurable() -> None:
