@@ -83,6 +83,7 @@ from typing import TYPE_CHECKING, Any, cast
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.events import event_key
+from omnissiah.core.linking import link_issue, open_linked_pull_request
 from omnissiah.core.manifest import Autonomy, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import (
     MERGEABLE_STATES,
@@ -1009,7 +1010,8 @@ class SmeToolset:
                 "open_pull_request",
                 "Run the checks the branch's scopes require in its worktree, then open a "
                 "pull request from the pushed branch only if they all pass. The evidence "
-                "is appended to the body and posted on the issue, and every other scope "
+                "is appended to the body and posted on the issue, the body links the "
+                "issue and the issue links the pull request back, and every other scope "
                 "that owns a changed path is asked to sign off.",
                 _schema(
                     {
@@ -1550,14 +1552,17 @@ class SmeToolset:
         )
 
     async def _open_pull_request(self, arguments: Arguments) -> str:
-        """Verify a branch's worktree, then open a pull request carrying the evidence.
+        """Verify a branch's worktree, then open a pull request linked to its issue.
+
+        The body carries the evidence and names the issue, and the issue gets a link back
+        to the pull request.
 
         Args:
             arguments: `repo`, `issue`, `title`, `body`, `head`, `base` and optionally
                 `draft`.
 
         Returns:
-            The opened pull request.
+            The opened pull request, and why the back-link failed if it did.
 
         Raises:
             ToolDeniedError: If the body with the evidence appended is too long for the
@@ -1565,7 +1570,8 @@ class SmeToolset:
         """
         access = self._repo(arguments)
         repo = text(arguments, "repo")
-        issue = await self._issue_key(arguments)
+        linked_issue = await self._issue(IssueKey(text(arguments, "issue")))
+        issue = linked_issue.key
         head = text(arguments, "head")
         base = text(arguments, "base")
         title = _forge_text(arguments, "title")
@@ -1589,21 +1595,26 @@ class SmeToolset:
         evidence = verified.evidence
         if evidence is not None:
             body = f"{body.rstrip()}\n\n{evidence}"
+        body = link_issue(body, linked_issue)
         if len(body) > PR_BODY_LIMIT:
             msg = (
                 f"the body with its evidence is {len(body)} characters, "
                 f"over the forge's limit of {PR_BODY_LIMIT}"
             )
             raise ToolDeniedError(msg)
-        opened = await access.forge.open_pull_request(
+        linked = await open_linked_pull_request(
+            access.forge,
+            self._context.tracker,
+            linked_issue,
             PullRequestDraft(
                 title=title,
                 body=body,
                 head_ref=head,
                 base_ref=base,
                 draft=flag(arguments, "draft", default=True),
-            )
+            ),
         )
+        opened = linked.pull_request
         if evidence is not None:
             await self._context.tracker.comment(issue, evidence)
         requested = await self._ask_signers(
@@ -1612,6 +1623,7 @@ class SmeToolset:
         return render(
             {
                 "pull_request": opened,
+                "back_link_error": linked.back_link_error,
                 "signoffs_needed": sorted(split.others),
                 "signoffs_requested": requested,
             }

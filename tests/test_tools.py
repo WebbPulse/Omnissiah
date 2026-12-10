@@ -613,6 +613,8 @@ async def test_propose_branches_pushes_and_opens_a_pull_request() -> None:
     assert '"draft": true' in opened
     (pull_request,) = world.forge.pull_requests.values()
     assert pull_request.head_sha == sha
+    assert world.tracker.links[ISSUE] == {pull_request.url: pull_request.title}
+    assert '"back_link_error": null' in opened
     await world.call("request_review", repo=REPO, number=pull_request.number, reviewers=["a"])
     assert world.forge.requested[pull_request.number] == ["a"]
     assert {outcome for _, outcome in world.outcomes} == {AuditOutcome.DONE}
