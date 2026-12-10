@@ -22,10 +22,12 @@ from omnissiah.core import (
     Event,
     Issue,
     IssueKey,
+    IssuePriority,
     MergeMethod,
     MergeState,
     PullRequest,
     PullRequestState,
+    RelationKind,
     ReviewState,
     Scope,
     Status,
@@ -71,6 +73,7 @@ from tests.fakes import (
     EPOCH,
     InMemoryAuditSink,
     InMemoryForge,
+    InMemorySummonsLedger,
     InMemoryTracker,
     InMemoryWorkspace,
     ManualClock,
@@ -152,6 +155,7 @@ class World:
         forge: The forge.
         workspace: The git workspace.
         audit: The audit sink.
+        ledger: The summons ledger the toolset records created issues in.
         context: The SME's tool context.
         verifier: The verifier, or None to build the toolset without one.
         toolset: The toolset under test.
@@ -170,6 +174,7 @@ class World:
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
     audit: InMemoryAuditSink = field(init=False)
+    ledger: InMemorySummonsLedger = field(init=False)
     context: ToolContext = field(init=False)
     toolset: SmeToolset = field(init=False)
 
@@ -183,6 +188,7 @@ class World:
         self.forge = InMemoryForge(BOT, repo_id=7)
         self.workspace = InMemoryWorkspace(self.forge)
         self.audit = InMemoryAuditSink()
+        self.ledger = InMemorySummonsLedger()
         access = RepoAccess(
             forge=self.forge,
             identity=BOT,
@@ -201,6 +207,7 @@ class World:
             redactor=self.redactor,
             code_tools=self.code_tools,
             summoned=self.summoned,
+            ledger=self.ledger,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -423,6 +430,144 @@ async def test_route_issue_needs_propose(autonomy: Autonomy, outcome: AuditOutco
     assert world.tracker.issues[ISSUE].project_id == "OMNI"
     assert world.tracker.comments[ISSUE] == []
     assert world.outcomes == [("route_issue", outcome)]
+
+
+def _elsewhere(world: World) -> IssueKey:
+    """Store an issue in the WEB project, outside the OMNI SME's tracker scope.
+
+    Args:
+        world: The world.
+
+    Returns:
+        The issue's key.
+    """
+    key = IssueKey("WEB-1")
+    world.tracker.add_issue(
+        Issue(key, "Elsewhere", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    return key
+
+
+async def test_create_sub_issue_files_under_the_issue_and_adopts_it() -> None:
+    """A sub-issue lands in its parent's team and project, and the SME keeps it."""
+    world = World(Autonomy.PROPOSE)
+    result, error = await world.call(
+        "create_sub_issue", issue=ISSUE, title="Part one", body="Do it", priority="high"
+    )
+    assert not error
+    child = IssueKey("OMNI-2")
+    assert f'"key": "{child}"' in result
+    created = world.tracker.issues[child]
+    assert created.parent == ISSUE
+    assert created.project_id == "OMNI"
+    assert created.body == "Do it"
+    assert world.tracker.priorities[child] is IssuePriority.HIGH
+    assert world.audit.events[-1].detail == f"created {child}"
+    assert world.audit.events[-1].issue == ISSUE
+    assert await world.ledger.summoned(SME) == frozenset({child})
+
+
+async def test_file_follow_up_relates_it_to_the_issue() -> None:
+    """A follow-up relates to its origin, as relates_to unless the SME says otherwise."""
+    world = World(Autonomy.PROPOSE)
+    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later")
+    assert not error
+    _, error = await world.call("file_follow_up", issue=ISSUE, title="After", relation="blocked_by")
+    assert not error
+    first, second = IssueKey("OMNI-2"), IssueKey("OMNI-3")
+    assert world.tracker.issues[first].parent is None
+    assert world.tracker.relations[ISSUE] == {
+        (RelationKind.RELATES_TO, first),
+        (RelationKind.BLOCKS, second),
+    }
+    assert [event.detail for event in world.audit.events] == [
+        f"created {first}",
+        f"created {second}",
+    ]
+
+
+async def test_relate_issues_links_issues_in_reach_including_new_ones() -> None:
+    """An issue the SME created this turn may be related like one in its scope."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("create_sub_issue", issue=ISSUE, title="Part")
+    result, error = await world.call("relate_issues", issue="OMNI-2", target=ISSUE, kind="blocks")
+    assert not error
+    assert '"kind": "blocks"' in result
+    assert world.tracker.relations[ISSUE] == {(RelationKind.BLOCKED_BY, IssueKey("OMNI-2"))}
+    assert world.audit.events[-1].target == f"OMNI-2 {ISSUE}"
+
+
+async def test_relate_issues_refuses_a_target_outside_the_scope() -> None:
+    """Neither side of a relation may be an issue the SME cannot touch."""
+    world = World(Autonomy.PROPOSE)
+    elsewhere = _elsewhere(world)
+    result, error = await world.call(
+        "relate_issues", issue=ISSUE, target=elsewhere, kind="relates_to"
+    )
+    assert error
+    assert "outside this SME's tracker scope" in result
+    assert world.tracker.relations == {}
+    assert world.outcomes == [("relate_issues", AuditOutcome.DENIED)]
+
+
+@pytest.mark.parametrize("tool", ["create_sub_issue", "file_follow_up"])
+async def test_new_issues_are_refused_from_an_issue_outside_the_scope(tool: str) -> None:
+    """An SME cannot file into a team or project it cannot see by naming its issue."""
+    world = World(Autonomy.PROPOSE)
+    elsewhere = _elsewhere(world)
+    result, error = await world.call(tool, issue=elsewhere, title="Sneak")
+    assert error
+    assert "outside this SME's tracker scope" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [(tool, AuditOutcome.DENIED)]
+
+
+@pytest.mark.parametrize("tool", ["create_sub_issue", "file_follow_up"])
+async def test_new_issues_go_only_to_projects_the_sme_owns(tool: str) -> None:
+    """Another of the SME's projects is allowed, and a project it does not own is not."""
+    world = _initiative(Autonomy.PROPOSE)
+    _, error = await world.call(tool, issue=ISSUE, title="Docs", project_id="DOCS")
+    assert not error
+    assert world.tracker.issues[IssueKey("OMNI-2")].project_id == "DOCS"
+    result, error = await world.call(tool, issue=ISSUE, title="Web", project_id="WEB")
+    assert error
+    assert "project WEB is not one of this SME's projects" in result
+    assert len(world.tracker.drafts) == 1
+
+
+async def test_a_summoned_sme_keeps_the_issues_it_files() -> None:
+    """Outside its scope, a summoned SME files in the summoned issue's team and keeps them."""
+    world = World(Autonomy.PROPOSE, summoned=frozenset({IssueKey("WEB-1")}))
+    _elsewhere(world)
+    _, error = await world.call("create_sub_issue", issue="WEB-1", title="Part")
+    assert not error
+    child = IssueKey("WEB-2")
+    assert world.tracker.issues[child].project_id == "WEB"
+    _, error = await world.call("get_issue", issue=child)
+    assert not error
+    assert child in await world.ledger.summoned(SME)
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "outcome"),
+    [(Autonomy.OBSERVE, AuditOutcome.DENIED), (Autonomy.SHADOW, AuditOutcome.SHADOWED)],
+)
+async def test_issue_creation_and_relations_need_propose(
+    autonomy: Autonomy, outcome: AuditOutcome
+) -> None:
+    """Below propose, nothing is filed or related, and each call is refused or recorded."""
+    world = World(autonomy)
+    await world.call("create_sub_issue", issue=ISSUE, title="Part")
+    await world.call("file_follow_up", issue=ISSUE, title="Later")
+    await world.call("relate_issues", issue=ISSUE, target=ISSUE, kind="blocks")
+    assert world.tracker.drafts == []
+    assert world.tracker.relations == {}
+    assert world.ledger.entries == {}
+    assert world.outcomes == [
+        ("create_sub_issue", outcome),
+        ("file_follow_up", outcome),
+        ("relate_issues", outcome),
+    ]
 
 
 async def test_tracker_reads_render_domain_models() -> None:

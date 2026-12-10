@@ -373,7 +373,7 @@ class InMemoryTracker:
         self.links.setdefault(key, {}).setdefault(url, title)
 
     async def create_issue(self, draft: IssueDraft) -> Issue:
-        """Create an issue in the draft's team, numbered after every issue so far.
+        """Create an issue in the draft's team, numbered after the team's highest issue.
 
         Args:
             draft: What to create.
@@ -395,8 +395,13 @@ class InMemoryTracker:
             if draft.triage
             else Status("Backlog", StatusCategory.BACKLOG)
         )
+        taken = [
+            int(number)
+            for team, _, number in (key.rpartition("-") for key in self.issues)
+            if team == draft.team_key and number.isdigit()
+        ]
         created = Issue(
-            key=IssueKey(f"{draft.team_key}-{len(self.drafts)}"),
+            key=IssueKey(f"{draft.team_key}-{max(taken, default=0) + 1}"),
             title=draft.title,
             status=status,
             body=draft.body,

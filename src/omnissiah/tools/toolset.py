@@ -9,9 +9,9 @@ Each call is checked against the SME's autonomy first:
 - observe: read issues, comments, documents, pull requests, reviews and checks; comment on
   issues and pull requests; review and sign off pull requests; request sign-off and
   advice; and `wake_me_in`.
-- propose: also move issues, route them to child projects, attach links, create and push
-  branches, spawn, message and stop subagents, open pull requests, mark its own ready for
-  review and request reviews.
+- propose: also move issues, route them to child projects, attach links, file sub-issues
+  and follow-ups, relate issues, create and push branches, spawn, message and stop
+  subagents, open pull requests, mark its own ready for review and request reviews.
 - act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
   describes.
 
@@ -62,6 +62,11 @@ other SME only through its wake. The one exception is a sign-off verdict, which 
 be posted on an issue the pull request names in its title or head branch, since the issue
 asking for it belongs to the requesting SME.
 
+A sub-issue or follow-up goes into the team of the issue it comes from, and into that
+issue's project or another project in the SME's scope. The SME may touch the new issue for
+the rest of the turn, and `ToolContext.ledger` records it as summoned to the SME so later
+turns may too. The audit event of the call that created it names its key.
+
 Every string argument of a write loses the secret values in `ToolContext.redactor` and
 the distinctive token shapes before the call is made, so nothing the process holds is
 published to the tracker or forge; the audit trail records how many were masked, never
@@ -92,9 +97,12 @@ from omnissiah.core.models import (
     ChecksState,
     Event,
     Issue,
+    IssueDraft,
     IssueKey,
+    IssuePriority,
     PullRequestDraft,
     PullRequestState,
+    RelationKind,
     StatusCategory,
     WakeReason,
     combine_checks,
@@ -166,7 +174,7 @@ SERVER_NAME = "omnissiah"
 SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
-TARGET_KEYS = ("repo", "number", "issue", "branch", "scope", "project_id")
+TARGET_KEYS = ("repo", "number", "issue", "target", "branch", "scope", "project_id")
 SHADOW_DETAIL_LIMIT = 4000
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
@@ -583,6 +591,7 @@ class SmeToolset:
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
+        self._created: list[IssueKey] = []
         self._tools = self._define()
 
     @property
@@ -728,6 +737,7 @@ class SmeToolset:
                 f"shadow: {spec.name} was recorded, not performed. This SME runs in shadow "
                 "autonomy, so nothing reaches the tracker, forge or repository."
             )
+        created = len(self._created)
         try:
             output = await spec.run(arguments)
         except MissingRepoAccessError as missing:
@@ -741,8 +751,10 @@ class SmeToolset:
             detail = redact_text(f"{type(error).__name__}: {error}", known)
             await self._record(spec, AuditOutcome.FAILED, arguments, detail)
             return _error(f"failed: {detail}")
-        detail = f"redacted {redactions} secret(s) from the arguments" if redactions else ""
-        await self._record(spec, AuditOutcome.DONE, arguments, detail)
+        notes = [f"created {key}" for key in self._created[created:]]
+        if redactions:
+            notes.append(f"redacted {redactions} secret(s) from the arguments")
+        await self._record(spec, AuditOutcome.DONE, arguments, "; ".join(notes))
         return _result(output)
 
     def _offers(self, name: str) -> bool:
@@ -778,6 +790,8 @@ class SmeToolset:
         observe, propose, act = Autonomy.OBSERVE, Autonomy.PROPOSE, Autonomy.ACT
         pr = _schema({"repo": REPO, "number": NUMBER}, "repo", "number")
         statuses = [category.value for category in StatusCategory]
+        priorities = [priority.value for priority in IssuePriority]
+        relations = [kind.value for kind in RelationKind]
         return (
             _Tool(
                 "get_issue",
@@ -854,6 +868,65 @@ class SmeToolset:
                 ),
                 propose,
                 self._attach_link,
+            ),
+            _Tool(
+                "create_sub_issue",
+                "Split part of an issue into a sub-issue under it, in the issue's team. It "
+                "lands in the issue's project unless you name another project you own. You "
+                "may keep working the sub-issue afterwards.",
+                _schema(
+                    {
+                        "issue": _string("The parent issue's key, such as OMNI-12"),
+                        "title": _string("The sub-issue's title"),
+                        "body": BODY,
+                        "priority": _enum("The sub-issue's priority", priorities),
+                        "project_id": _string("A project you own to file it in instead"),
+                    },
+                    "issue",
+                    "title",
+                ),
+                propose,
+                self._create_sub_issue,
+            ),
+            _Tool(
+                "file_follow_up",
+                "File a follow-up issue for work found while on an issue, in the issue's "
+                "team, and relate it to the issue. It lands in the issue's project unless "
+                "you name another project you own. You may keep working it afterwards.",
+                _schema(
+                    {
+                        "issue": _string("The issue the follow-up comes from"),
+                        "title": _string("The follow-up's title"),
+                        "body": BODY,
+                        "priority": _enum("The follow-up's priority", priorities),
+                        "project_id": _string("A project you own to file it in instead"),
+                        "relation": _enum(
+                            "How the follow-up relates to the issue; relates_to if omitted",
+                            relations,
+                        ),
+                    },
+                    "issue",
+                    "title",
+                ),
+                propose,
+                self._file_follow_up,
+            ),
+            _Tool(
+                "relate_issues",
+                "Record that an issue blocks, is blocked by, or relates to another issue. "
+                "Both issues must be ones you may touch.",
+                _schema(
+                    {
+                        "issue": ISSUE,
+                        "target": _string("The other issue's key"),
+                        "kind": _enum("How the issue relates to the target", relations),
+                    },
+                    "issue",
+                    "target",
+                    "kind",
+                ),
+                propose,
+                self._relate_issues,
             ),
             _Tool(
                 "list_documents",
@@ -1160,10 +1233,10 @@ class SmeToolset:
 
         Raises:
             ToolDeniedError: If the issue is outside the SME's tracker scope and the SME
-                was not summoned to it.
+                was not summoned to it, nor created it this turn.
         """
         issue = await self._context.tracker.get_issue(key)
-        if issue.key in self._context.summoned:
+        if issue.key in self._context.summoned or issue.key in self._created:
             return issue
         scope = self._context.issue_scope
         if scope is None or not scope.contains(issue):
@@ -1302,6 +1375,96 @@ class SmeToolset:
             key, text(arguments, "url"), text(arguments, "title")
         )
         return render({"attached": key})
+
+    async def _create_sub_issue(self, arguments: Arguments) -> str:
+        """File a sub-issue under an issue.
+
+        Args:
+            arguments: `issue`, `title`, and optionally `body`, `priority` and
+                `project_id`.
+
+        Returns:
+            The created sub-issue.
+        """
+        parent = await self._issue(IssueKey(text(arguments, "issue")))
+        return render(await self._file_issue(parent, arguments, under=True))
+
+    async def _file_follow_up(self, arguments: Arguments) -> str:
+        """File a follow-up issue and relate it to the issue it came from.
+
+        Args:
+            arguments: `issue`, `title`, and optionally `body`, `priority`, `project_id`
+                and `relation`.
+
+        Returns:
+            The created follow-up and how it relates to its origin.
+        """
+        origin = await self._issue(IssueKey(text(arguments, "issue")))
+        relation = (
+            choice(arguments, "relation", RelationKind)
+            if "relation" in arguments
+            else RelationKind.RELATES_TO
+        )
+        follow_up = await self._file_issue(origin, arguments, under=False)
+        await self._context.tracker.relate_issues(follow_up.key, origin.key, relation)
+        return render({"issue": follow_up, "relation": relation, "origin": origin.key})
+
+    async def _relate_issues(self, arguments: Arguments) -> str:
+        """Relate two issues the SME may touch.
+
+        Args:
+            arguments: `issue`, `target` and `kind`.
+
+        Returns:
+            A confirmation.
+        """
+        issue = await self._issue_key(arguments)
+        target = (await self._issue(IssueKey(text(arguments, "target")))).key
+        kind = choice(arguments, "kind", RelationKind)
+        await self._context.tracker.relate_issues(issue, target, kind)
+        return render({"issue": issue, "kind": kind, "target": target})
+
+    async def _file_issue(self, origin: Issue, arguments: Arguments, *, under: bool) -> Issue:
+        """Create an issue in an origin issue's team, and adopt it as summoned.
+
+        Args:
+            origin: The issue the new one comes from, already checked to be in reach.
+            arguments: `title`, and optionally `body`, `priority` and `project_id`.
+            under: Whether to file it as the origin's sub-issue.
+
+        Returns:
+            The created issue.
+
+        Raises:
+            ToolDeniedError: If a named project is not one of the SME's own.
+        """
+        project_id = optional_text(arguments, "project_id")
+        if project_id is None:
+            project_id = origin.project_id
+        else:
+            scope = self._context.issue_scope
+            if scope is None or project_id not in scope.project_ids:
+                msg = f"project {project_id} is not one of this SME's projects"
+                raise ToolDeniedError(msg)
+        priority = (
+            choice(arguments, "priority", IssuePriority)
+            if "priority" in arguments
+            else IssuePriority.NONE
+        )
+        draft = IssueDraft(
+            team_key=origin.team_key,
+            title=text(arguments, "title"),
+            body=optional_text(arguments, "body") or "",
+            priority=priority,
+            project_id=project_id,
+            parent=origin.key if under else None,
+        )
+        created = await self._context.tracker.create_issue(draft)
+        self._created.append(created.key)
+        ledger = self._context.ledger
+        if ledger is not None:
+            await ledger.record(self._context.agent_id, created.key, self._clock())
+        return created
 
     async def _list_documents(self, arguments: Arguments) -> str:
         """Read a project's documents.
