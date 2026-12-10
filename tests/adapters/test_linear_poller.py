@@ -1173,3 +1173,38 @@ async def test_comment_webhook_and_poll_share_a_key(
     wakes = coalesce([*first, *replayed])
 
     assert [len(w.events) for w in wakes] == [1]
+
+
+async def test_issue_stamped_before_one_already_read_still_wakes_its_agent(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """A change that shows up after a later-stamped one was read is not skipped."""
+    cursor = await _settled(source, clock)
+    linear.add_issue("ENG-2", updated_at=NOW + timedelta(seconds=40))
+    first = await source.poll(cursor)
+    late = NOW + timedelta(seconds=30)
+    linear.add_issue("ENG-1", updated_at=late)
+
+    second = await source.poll(first.cursor)
+
+    assert [e.issue for e in first.events] == [IssueKey("ENG-2")]
+    assert [e.event_id for e in second.events] == [_entered_key("ENG-1", ENG, late)]
+
+
+async def test_issue_stream_rereads_only_the_settle_window(
+    linear: FakeLinear, source: LinearEventSource, clock: ManualClock
+) -> None:
+    """Each poll asks for issue changes from a minute before the previous poll, no earlier."""
+    cursor = await _settled(source, clock)
+    linear.add_issue("ENG-2", updated_at=NOW + timedelta(seconds=40))
+    first = await source.poll(cursor)
+    clock.advance(timedelta(minutes=5))
+
+    await source.poll(first.cursor)
+
+    since = [
+        datetime.fromisoformat(field_str(variables, "since"))
+        for operation, variables in zip(linear.operations, linear.variables, strict=True)
+        if operation == "UpdatedIssues"
+    ]
+    assert since == [NOW - timedelta(minutes=1), NOW]

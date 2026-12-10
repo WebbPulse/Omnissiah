@@ -16,7 +16,7 @@ import httpx
 
 from omnissiah.adapters.github.auth import GITHUB_API_URL, GitHubAppAuth, RepoRef
 from omnissiah.adapters.linear import LinearClient
-from omnissiah.adapters.linear.app_token import mint_app_token
+from omnissiah.adapters.linear.app_token import APP_ACTOR_SCOPES, mint_app_token
 from omnissiah.core.models import Secret
 from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, StanduplessCleaner
 
@@ -44,6 +44,7 @@ SANDBOX_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
     "pull_requests": "write",
 }
 TIMEOUT_SECONDS: Final = 30.0
+LINEAR_E2E_SCOPES: Final = (*APP_ACTOR_SCOPES, "initiative:write")
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +90,25 @@ class LinearTenant:
     client_secret: Secret
     team_id: str
 
+    async def token(self) -> Secret:
+        """Mint an app-actor token with the e2e scopes.
+
+        The e2e app also creates the initiatives the contract lists, so it asks for
+        `initiative:write` on top of the product's scopes. Every e2e mint asks for the
+        same set, because Linear replaces an app's tokens when the scope set changes.
+
+        Returns:
+            The access token.
+        """
+        return await mint_app_token(self.client_id, self.client_secret, scopes=LINEAR_E2E_SCOPES)
+
     async def client(self) -> LinearClient:
         """Mint an app-actor token and open a client with it.
 
         Returns:
             The client, which the caller closes.
         """
-        return LinearClient(await mint_app_token(self.client_id, self.client_secret))
+        return LinearClient(await self.token())
 
 
 @dataclass(frozen=True, slots=True)

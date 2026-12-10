@@ -31,6 +31,12 @@ holding each tracked issue. The caller keeps it as local operational state, in a
 issues were tracked is upgraded in place by reading every scope once, and one from
 before comments were read starts the comment stream at the clock.
 
+The issue stream's mark never passes `settle` before the poll that wrote it. Linear
+stamps `updatedAt` before a change is visible, so a change stamped earlier than one
+already read can still appear; moving the mark to the newest time seen would skip it for
+good. Reading the window again is harmless, because an issue only wakes an agent that
+does not already hold it.
+
 At the default 30 second interval a steady-state poll costs four requests, about 480 an
 hour, well inside the 2,500 an hour a personal API key gets and the 5,000 an OAuth app
 gets. `linear_poll_loop` backs off exponentially on errors and waits at least as long as Linear's
@@ -93,6 +99,7 @@ CURSOR_VERSION: Final = 3
 UNTRACKED_CURSOR_VERSION: Final = 1
 UNCOMMENTED_CURSOR_VERSION: Final = 2
 DEFAULT_LOOKBACK: Final = timedelta(hours=1)
+DEFAULT_SETTLE: Final = timedelta(minutes=1)
 DEFAULT_INTERVAL_SECONDS: Final = 30.0
 MIN_INTERVAL_SECONDS: Final = 10.0
 MAX_BACKOFF_SECONDS: Final = 900.0
@@ -140,6 +147,19 @@ class Mark:
         if newest == self.at:
             ids |= self.ids
         return Mark(at=newest, ids=frozenset(ids))
+
+    def held_to(self, limit: datetime) -> Mark:
+        """Keep the mark from passing a time, so what is read again from there is reread.
+
+        Args:
+            limit: The latest time the mark may stand at.
+
+        Returns:
+            This mark if it is not past `limit`, otherwise a mark at `limit` with no IDs.
+        """
+        if self.at <= limit:
+            return self
+        return Mark(at=limit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,13 +432,14 @@ class LinearEventSource:
     newly falls inside it.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         client: LinearClient,
         scopes: ScopeProvider,
         *,
         source: str = LINEAR_SOURCE,
         lookback: timedelta = DEFAULT_LOOKBACK,
+        settle: timedelta = DEFAULT_SETTLE,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Create an event source.
@@ -429,12 +450,15 @@ class LinearEventSource:
                 every poll.
             source: The upstream stream name stamped on events, shared with webhook ingress.
             lookback: How far before the clock a poll without a cursor starts.
+            settle: How long before a poll the issue stream is read again on the next
+                one, so a change Linear stamped earlier but showed late is still seen.
             clock: Returns the current time, timezone-aware.
         """
         self._client = client
         self._scopes = scopes
         self._source = source
         self._lookback = lookback
+        self._settle = settle
         self._clock = clock
         self._viewer: tuple[Actor, str | None] | None = None
 
@@ -477,12 +501,14 @@ class LinearEventSource:
             )
         held, entered = await self._rescope(position, scopes)
         events.extend(entered)
+        settled = started - self._settle
         if position.issues is None or position.held is None:
-            issues = Mark(at=started)
+            issues = Mark(at=settled)
         else:
             updates = await self._updated_issues(position.issues)
             events.extend(self._moved(updates, scopes, held))
             issues = position.issues.advance([(u.issue_id, u.updated_at) for u in updates])
+            issues = issues.held_to(max(position.issues.at, settled))
         after = LinearCursor(
             sessions=position.sessions.advance([(s.session_id, s.created_at) for s in sessions]),
             prompts=position.prompts.advance([(p.activity_id, p.created_at) for p in prompts]),

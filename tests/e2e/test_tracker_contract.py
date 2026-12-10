@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 
-from omnissiah.adapters.linear import LinearClient, LinearTracker
+from omnissiah.adapters.linear import LinearClient, LinearError, LinearTracker
 from omnissiah.adapters.standupless import StanduplessAPIError
 from omnissiah.adapters.standupless.tracker import StanduplessConfig, StanduplessTracker
 from omnissiah.core import AuthMode
@@ -51,6 +51,20 @@ pytestmark = pytest.mark.anyio
 LINK_QUARANTINE: Final = (
     "STUP-879: Standupless API keys cannot link a URL to an issue; "
     "OMNI-191 removes this quarantine once it ships"
+)
+
+
+LABEL_QUARANTINE: Final = (
+    "STUP-938: a Standupless workspace key acts as a team member, and creating a team "
+    "label needs team admin; remove this quarantine once it ships"
+)
+UPLOAD_QUARANTINE: Final = (
+    "STUP-853: production Standupless refuses attachment uploads to an API key; "
+    "remove this quarantine once its release reaches production"
+)
+LINEAR_LABEL_QUARANTINE: Final = (
+    "OMNI-199: the Omnissiah app actor is not a member of the Linear E2E team, so Linear "
+    "refuses its team label; remove this quarantine once the app joins the team"
 )
 
 
@@ -157,6 +171,18 @@ class TestStanduplessTrackerContract(TrackerContract):
         """A link attached twice is visible on the issue exactly once."""
         await super().test_attach_link_is_visible_once(backend)
 
+    @pytest.mark.xfail(raises=StanduplessAPIError, reason=LABEL_QUARANTINE, strict=True)
+    async def test_labels_on_create_are_created_once_and_reused(
+        self, backend: TrackerBackend
+    ) -> None:
+        """Missing labels are created on create, repeats collapse, and later issues reuse them."""
+        await super().test_labels_on_create_are_created_once_and_reused(backend)
+
+    @pytest.mark.xfail(raises=StanduplessAPIError, reason=UPLOAD_QUARANTINE, strict=True)
+    async def test_uploaded_file_is_attached_to_its_issue(self, backend: TrackerBackend) -> None:
+        """An uploaded file returns a URL and is attached to its issue under its filename."""
+        await super().test_uploaded_file_is_attached_to_its_issue(backend)
+
 
 class TestLinearTrackerContract(TrackerContract):
     """The shared `Tracker` contract, run against the Linear e2e workspace."""
@@ -258,3 +284,10 @@ class TestLinearTrackerContract(TrackerContract):
             )
         finally:
             await client.aclose()
+
+    @pytest.mark.xfail(raises=LinearError, reason=LINEAR_LABEL_QUARANTINE, strict=True)
+    async def test_labels_on_create_are_created_once_and_reused(
+        self, backend: TrackerBackend
+    ) -> None:
+        """Missing labels are created on create, repeats collapse, and later issues reuse them."""
+        await super().test_labels_on_create_are_created_once_and_reused(backend)
