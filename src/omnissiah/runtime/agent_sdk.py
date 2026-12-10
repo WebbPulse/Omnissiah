@@ -157,6 +157,21 @@ class SdkClient(Protocol):
         ...
 
 
+class TurnInbox(Protocol):
+    """Where events that arrive while a turn runs reach that turn."""
+
+    async def take(self, agent_id: AgentId) -> Wake | None:
+        """Take the events that arrived for an agent since the last take.
+
+        Args:
+            agent_id: The agent whose turn is running.
+
+        Returns:
+            A wake carrying them, or None if none arrived.
+        """
+        ...
+
+
 type ClientFactory = Callable[[ClaudeAgentOptions], SdkClient]
 type WorkdirResolver = Callable[[AgentId], PurePath]
 type ToolsetFactory = Callable[[AgentId], Awaitable[SmeToolset]]
@@ -350,7 +365,8 @@ class _TurnState:
     """What the runtime has learned from a turn's messages so far.
 
     Attributes:
-        result: The turn's result message, once it arrives.
+        result: The turn's latest result message, once one arrives.
+        spent_usd: What every result so far reported spending, summed.
         rate_limit: The latest usage-limit state the SDK reported.
         auth_failed: Whether the API refused the credential or the account.
         rate_limited: Whether the API refused the request for usage limits.
@@ -358,6 +374,7 @@ class _TurnState:
     """
 
     result: ResultMessage | None = None
+    spent_usd: float = 0.0
     rate_limit: RateLimit | None = None
     auth_failed: bool = False
     rate_limited: bool = False
@@ -383,6 +400,7 @@ class _TurnState:
             self.rate_limited |= message.error == "rate_limit"
         elif isinstance(message, ResultMessage):
             self.result = message
+            self.spent_usd += message.total_cost_usd or 0.0
             self.auth_failed |= message.api_error_status in AUTH_STATUSES
             self.rate_limited |= message.api_error_status == RATE_LIMIT_STATUS
             if message.is_error:
@@ -429,7 +447,7 @@ class _TurnState:
             session = SessionRef(
                 agent_id=agent_id, project_key=project_key, session_id=self.result.session_id
             )
-            cost = round((self.result.total_cost_usd or 0.0) * MICRO_USD_PER_USD)
+            cost = round(self.spent_usd * MICRO_USD_PER_USD)
         return TurnResult(
             agent_id=agent_id,
             outcome=outcome,
@@ -469,6 +487,7 @@ class AgentSdkRuntime:
         environ: Mapping[str, str] | None = None,
         tools: ToolsetFactory | None = None,
         max_turns: int | None = DEFAULT_MAX_TURNS,
+        inbox: TurnInbox | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -483,6 +502,9 @@ class AgentSdkRuntime:
             tools: Builds the toolset for each turn of an SME, or None to run turns
                 without Omnissiah's tools.
             max_turns: The most agentic turns in one SME turn, or None for no limit.
+            inbox: Where events that arrive during a turn come from. After each result
+                the runtime takes them and sends them to the same session, so the SME
+                answers them in this turn. None ends the turn at its first result.
         """
         self._config = config
         self._credentials = credentials
@@ -493,6 +515,7 @@ class AgentSdkRuntime:
         self._environ = os.environ if environ is None else environ
         self._tools = tools
         self._max_turns = max_turns
+        self._inbox = inbox
 
     def project_key(self, agent_id: AgentId) -> str:
         """Name the store scope an agent's sessions live under.
@@ -580,11 +603,28 @@ class AgentSdkRuntime:
         try:
             await client.connect()
             try:
-                await client.query(render_wake(wake))
-                async for message in client.receive_response():
-                    state.observe(message)
+                prompt: Wake | None = wake
+                while prompt is not None:
+                    await client.query(render_wake(prompt))
+                    async for message in client.receive_response():
+                        state.observe(message)
+                    prompt = await self._follow_up(agent_id, state)
             finally:
                 await client.disconnect()
         except ClaudeSDKError as error:
             state.notes.append(f"sdk error: {type(error).__name__}")
         return state.turn_result(agent_id, project_key_for_directory(workdir))
+
+    async def _follow_up(self, agent_id: AgentId, state: _TurnState) -> Wake | None:
+        """Take the events that arrived while the turn ran, if it can answer them.
+
+        Args:
+            agent_id: The agent whose turn is running.
+            state: What the turn has reported so far.
+
+        Returns:
+            The wake to send next, or None to end the turn.
+        """
+        if self._inbox is None or state.outcome() is not TurnOutcome.COMPLETED:
+            return None
+        return await self._inbox.take(agent_id)
