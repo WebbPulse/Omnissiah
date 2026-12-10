@@ -41,6 +41,7 @@ from omnissiah.local.config_service import (
 )
 from omnissiah.local.plan import UpPlan, run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.reload import reload_lines
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import CloudRuntimeError
 
@@ -86,12 +87,12 @@ SCOPES_HELP = (
 SCOPE_HELP = "Opt a manifest scope in or out by setting its `enabled` flag in the manifest."
 SCOPE_ENABLE_HELP = (
     "Opt a manifest scope in: write `enabled: true` so `up` gives it an SME. A running `up` "
-    "applies it when it reloads the manifest."
+    "applies it within seconds, once its running turns finish."
 )
 SCOPE_BUDGET_HELP = (
     "Set a manifest scope's daily budget in US dollars, or `off` to remove it. Its SME pauses "
     "when the scope reaches it and resumes at midnight UTC. Only that line of the manifest "
-    "changes, and the next `omnissiah up` enforces it."
+    "changes, and a running `omnissiah up` enforces it from the next turn."
 )
 BUDGETS_HELP = (
     "Show the global daily ceiling, each scope's daily budget and today's spend against each."
@@ -99,7 +100,7 @@ BUDGETS_HELP = (
 BUDGET_OFF = "off"
 SCOPE_DISABLE_HELP = (
     "Opt a manifest scope out without deleting it: write `enabled: false` so `up` gives it "
-    "no SME. A running `up` applies it when it reloads the manifest."
+    "no SME. A running `up` applies it within seconds, once its running turns finish."
 )
 KILL_SWITCH_HELP = (
     f"The global kill switch: stop every SME at once and cancel running turns. Runbooks: {RUNBOOK}."
@@ -294,6 +295,8 @@ def status(config: ConfigOption = None) -> None:
     now = datetime.now(UTC)
     if killed is not None:
         typer.echo(control.kill_switch_line(killed, now))
+    for line in reload_lines(view.reload):
+        typer.echo(line)
     if not rows:
         typer.echo("No SMEs yet: `omnissiah up` creates them from the manifest.")
         return
@@ -545,7 +548,7 @@ def _set_scope_enabled(scope: str, config: Path | None, *, enabled: bool) -> Non
         return
     typer.echo(
         f"Opted {scope} {state}. The next `omnissiah up` or `plan` applies it; a running "
-        "`up` applies it when it reloads the manifest."
+        "`up` applies it within seconds, once its running turns finish."
     )
 
 

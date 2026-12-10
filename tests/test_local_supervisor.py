@@ -1405,6 +1405,83 @@ async def test_a_failing_claim_is_retried() -> None:
     await h.shutdown()
 
 
+async def test_a_reload_lets_running_turns_finish_and_claims_nothing_new() -> None:
+    """A reload never cancels a turn, starts no new one, and ends the run once turns end."""
+    poller = CountingPoller(interval=MINUTE)
+    h = harness(ALPHA, BETA, runtime=GatedRuntime(gated=True), pollers=(poller,))
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.task is not None
+    h.supervisor.request_reload()
+    h.supervisor.request_reload()
+    await h.queue.enqueue(wake(BETA))
+    await h.time.advance(CONFIG.shutdown_grace * 4)
+    assert not h.task.done()
+    assert h.runtime.cancelled == []
+    assert h.supervisor.reload_requested
+    h.runtime.open(ALPHA)
+    await settle()
+    assert h.task.done()
+    await h.task
+    assert h.runtime.started == [ALPHA]
+    assert BETA in h.queue.pending
+    assert not h.queue.leases
+    assert h.supervisor.reload_requested
+
+
+async def test_a_reload_while_idle_ends_the_run_at_once() -> None:
+    """With no turn running, a reload returns from `run` without waiting."""
+    h = harness(ALPHA)
+    await h.start()
+    assert h.task is not None
+    h.supervisor.request_reload()
+    await settle()
+    assert h.task.done()
+    assert h.supervisor.reload_requested
+
+
+async def test_a_stop_during_a_reload_falls_back_to_the_shutdown_grace() -> None:
+    """A stop while a reload waits on a turn cancels it after the grace, and is no reload."""
+    h = harness(ALPHA, runtime=GatedRuntime(gated=True))
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.task is not None
+    h.supervisor.request_reload()
+    await settle()
+    h.supervisor.stop()
+    await h.time.advance(CONFIG.shutdown_grace)
+    await h.task
+    assert h.runtime.cancelled == [ALPHA]
+    assert not h.supervisor.reload_requested
+
+
+async def test_a_replaced_budget_applies_to_the_next_reservation() -> None:
+    """A new budget refuses the next wake; the running turn settles against the old one."""
+    runtime = GatedRuntime(gated=True)
+    runtime.outcomes[ALPHA] = TurnResult(ALPHA, TurnOutcome.COMPLETED, None, cost_micro_usd=40)
+    old = InMemoryBudget(TURN * 5)
+    h = harness(ALPHA, BETA, runtime=runtime, config=BUDGETED, budget=old)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.runtime.started == [ALPHA]
+    new = InMemoryBudget(TURN // 2)
+    h.supervisor.replace_budget(new)
+    await h.queue.enqueue(wake(BETA))
+    await h.time.advance(BUDGETED.idle_interval)
+    assert h.runtime.started == [ALPHA]
+    assert h.supervisor.budget_exhausted
+    h.runtime.open(ALPHA)
+    await settle()
+    assert old.ledger.committed_micro_usd == 40
+    assert new.ledger.committed_micro_usd == 0
+    h.supervisor.replace_budget(None)
+    assert not h.supervisor.budget_exhausted
+    await h.time.advance(BUDGETED.budget_retry)
+    assert h.runtime.started == [ALPHA, BETA]
+    h.runtime.open(BETA)
+    await h.shutdown()
+
+
 async def test_shutdown_lets_in_flight_turns_finish_within_the_grace() -> None:
     """A turn that finishes during the grace period completes its lease."""
     h = harness(ALPHA, BETA, runtime=GatedRuntime(gated=True))

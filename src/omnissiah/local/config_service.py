@@ -7,6 +7,10 @@ SME pause state, the global kill switch, the global daily cap in the config TOML
 scope's daily budget in the manifest with today's spend against every budget (`budgets`).
 Going through one service keeps every frontend in step.
 
+A running `omnissiah up` applies every change made here, or by hand, without a restart
+(`omnissiah.local.reload`); `reload_state` and `status` report whether it applied the last
+edit, refused it, or is waiting for running turns to finish before rebuilding.
+
 The config is loaded afresh on every call, so an edit made by any frontend, or by hand,
 applies to the next call without a restart. Writes to the config file change only the
 setting asked for, keep the rest of the file byte for byte, and replace the file
@@ -58,6 +62,7 @@ from omnissiah.local.config import (
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.reload import ReloadState, read_reload_state
 from omnissiah.local.traffic_store import SqliteTrafficStore
 
 if TYPE_CHECKING:
@@ -271,10 +276,13 @@ class StatusView:
     Attributes:
         rows: One row per SME, retired ones included, sorted by agent ID.
         kill_switch: The kill switch's state if it is engaged, or None.
+        reload: What the running `omnissiah up` last did with config edits, or None
+            when it is not running.
     """
 
     rows: tuple[control.SmeRow, ...]
     kill_switch: KillSwitchState | None
+    reload: ReloadState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,7 +395,21 @@ class LocalConfigService:
             traffic.close()
             queue.close()
             store.close()
-        return StatusView(rows=tuple(rows), kill_switch=killed)
+        return StatusView(
+            rows=tuple(rows), kill_switch=killed, reload=read_reload_state(config.data_dir)
+        )
+
+    def reload_state(self) -> ReloadState | None:
+        """Report what the running `omnissiah up` last did with config and manifest edits.
+
+        Returns:
+            When its settings were applied, the last refused edit, and whether a rebuild
+            is waiting for running turns, or None when `up` is not running.
+
+        Raises:
+            ConfigError: If the config is invalid, which `up` keeps running through.
+        """
+        return read_reload_state(self.load().data_dir)
 
     async def scopes(self) -> list[ScopeView]:
         """List every manifest scope with its effective autonomy and pause state.
@@ -455,8 +477,8 @@ class LocalConfigService:
         Only the scope's `enabled` line changes, or is added under its `id` line; every
         other byte of the manifest, comments included, is kept. The edited manifest must
         parse as the old one with only that flag changed, and must pass the schema, before
-        it atomically replaces the file. A running `up` applies it once it reloads the
-        manifest; the next `up` or `plan` applies it at once.
+        it atomically replaces the file. A running `up` applies it within one reload
+        check, once its running turns finish; the next `up` or `plan` applies it at once.
 
         Args:
             scope_id: The manifest scope.

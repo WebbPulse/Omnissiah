@@ -56,6 +56,14 @@ turn reports it cost; a turn that raised or was cancelled keeps its whole reserv
 its spend is unknown. A budget or registry that cannot be read counts as an exhausted
 ceiling, without a comment.
 
+`replace_budget` swaps the daily budgets for the next reservation, so a changed ceiling
+or scope budget applies without a restart; each running turn still settles against the
+budget it reserved from. `request_reload` ends the run for a rebuild: nothing new is
+claimed, running turns finish however long they take, since a reload never interrupts a
+turn, and then pollers stop and `run` returns with `reload_requested` set, so the caller
+can wire a new supervisor from the changed configuration. A stop during that wait falls
+back to the graceful shutdown below.
+
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
 new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
 after that is cancelled and its wake released, so it runs again on the next start. The
@@ -297,9 +305,11 @@ class _Funding:
 
     Attributes:
         reservation: The turn's reservation, or None when there is no budget.
+        budget: The budget the reservation was made against, which settles it.
     """
 
     reservation: Reservation | None
+    budget: Budget | None = None
 
 
 async def _first(*awaitables: Awaitable[object]) -> None:
@@ -397,6 +407,9 @@ class Supervisor:
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
+        self._halting = asyncio.Event()
+        self._reloading = False
+        self._stop_requested = False
         self._turns: set[asyncio.Task[None]] = set()
         self._paused_until: datetime | None = None
         self._failures: dict[AgentId, int] = {}
@@ -416,11 +429,46 @@ class Supervisor:
         """Whether the global daily ceiling had no room for a turn when last tried."""
         return self._budget_exhausted
 
+    @property
+    def reload_requested(self) -> bool:
+        """Whether the run ended, or is ending, for `request_reload` rather than a stop."""
+        return self._reloading and not self._stop_requested
+
     def stop(self) -> None:
         """Ask the supervisor to shut down gracefully. Safe to call more than once."""
         if not self._stopping.is_set():
             logger.info("supervisor stopping")
+        self._stop_requested = True
         self._stopping.set()
+        self._halting.set()
+
+    def request_reload(self) -> None:
+        """End the run for a rebuild once every running turn finishes.
+
+        Nothing new is claimed from now on. Running turns are never cancelled for a
+        reload; once they finish, pollers stop and `run` returns. Safe to call more than
+        once.
+        """
+        if not self._reloading:
+            logger.info("supervisor reloading once running turns finish")
+        self._reloading = True
+        self._halting.set()
+
+    def replace_budget(
+        self, budget: Budget | None, on_budget_paused: BudgetPausedHook | None = None
+    ) -> None:
+        """Reserve the next turns against different daily budgets.
+
+        Turns already running settle against the budget they reserved from.
+
+        Args:
+            budget: The daily budgets, or None to run without them.
+            on_budget_paused: Told each wake the new budgets refuse, or None to only log.
+        """
+        self._budget = budget
+        self._on_budget_paused = on_budget_paused
+        if budget is None:
+            self._budget_exhausted = False
 
     async def serve(self) -> None:
         """Run until SIGINT or SIGTERM, or until `stop` is called.
@@ -461,18 +509,29 @@ class Supervisor:
             pollers.append(asyncio.create_task(self._watch_kill_switch()))
         try:
             await self._dispatch()
+            if self.reload_requested:
+                await self._finish_turns()
         finally:
             self._stopping.set()
             await self._drain(pollers)
-        logger.info("supervisor stopped")
+        logger.info(
+            "supervisor paused for a reload" if self.reload_requested else "supervisor stopped"
+        )
 
-    async def _pause(self, delay: timedelta) -> None:
+    async def _finish_turns(self) -> None:
+        """Wait for every running turn to finish, or until a stop is requested."""
+        if self._turns:
+            await _first(asyncio.wait(set(self._turns)), self._stopping.wait())
+
+    async def _pause(self, delay: timedelta, until: asyncio.Event | None = None) -> None:
         """Wait for a duration, or until a stop is requested.
 
         Args:
             delay: How long to wait.
+            until: Ends the wait early when set; defaults to the stop request.
         """
-        await _first(self._sleep(delay), self._stopping.wait())
+        event = self._stopping if until is None else until
+        await _first(self._sleep(delay), event.wait())
 
     async def _poll_forever(self, poller: Poller) -> None:
         """Poll one poller on its interval until a stop is requested.
@@ -489,25 +548,25 @@ class Supervisor:
             await self._pause(poller.interval)
 
     async def _dispatch(self) -> None:
-        """Claim wakes and start turns until a stop is requested."""
-        while not self._stopping.is_set():
+        """Claim wakes and start turns until a stop or a reload is requested."""
+        while not self._halting.is_set():
             now = self._clock()
             if self._paused_until is not None:
                 if now < self._paused_until:
-                    await self._pause(self._paused_until - now)
+                    await self._pause(self._paused_until - now, self._halting)
                     continue
                 logger.info("claims resumed")
                 self._paused_until = None
             if await self._read_kill_switch() is not None:
-                await self._pause(self._config.kill_switch_interval)
+                await self._pause(self._config.kill_switch_interval, self._halting)
                 continue
             if len(self._turns) >= self._config.max_concurrent_turns:
                 running = asyncio.wait(set(self._turns), return_when=asyncio.FIRST_COMPLETED)
-                await _first(running, self._stopping.wait())
+                await _first(running, self._halting.wait())
                 continue
             lease = await self._claim()
             if lease is None:
-                await self._pause(self._config.idle_interval)
+                await self._pause(self._config.idle_interval, self._halting)
                 continue
             funding = await self._fund(lease)
             if funding is None:
@@ -564,13 +623,14 @@ class Supervisor:
             The funding to run the turn with, or None if a budget refused it and its wake
             was released.
         """
-        if self._budget is None:
+        budget = self._budget
+        if budget is None:
             return _Funding(None)
         agent_id = lease.agent_id
         amount = self._config.turn_reservation_micro_usd
         try:
             sme = await self._registry.get(agent_id)
-            outcome = await self._budget.reserve(agent_id, amount, sme.scope_ids)
+            outcome = await budget.reserve(agent_id, amount, sme.scope_ids)
         except Exception:
             logger.exception("reserving against the daily budget failed")
             outcome = BudgetRefusal(scope_id=None, resets_at=next_budget_reset(self._clock()))
@@ -583,7 +643,7 @@ class Supervisor:
         if self._budget_exhausted:
             logger.info("daily budget has room; claims resumed")
         self._budget_exhausted = False
-        return _Funding(outcome)
+        return _Funding(outcome, budget)
 
     async def _refuse(self, lease: Lease, refusal: BudgetRefusal, *, notify: bool) -> None:
         """Pause a claimed wake that a full daily budget refused.
@@ -627,12 +687,12 @@ class Supervisor:
             funding: The turn's funding.
             spent_micro_usd: What the turn cost, or None to keep the whole reservation.
         """
-        reservation = funding.reservation
-        if reservation is None or self._budget is None:
+        reservation, budget = funding.reservation, funding.budget
+        if reservation is None or budget is None:
             return
         spent = reservation.micro_usd if spent_micro_usd is None else spent_micro_usd
         try:
-            await self._budget.settle(reservation, spent)
+            await budget.settle(reservation, spent)
         except Exception:
             logger.exception("settling against the daily budget failed")
 

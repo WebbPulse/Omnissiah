@@ -25,6 +25,14 @@ Everything lives in the data directory:
 
 Credentials are read from the keychain first and then the environment, before every
 request, so a rotated token needs no restart. Local mode never runs on Bedrock.
+
+Config and manifest edits apply without a restart (`omnissiah.local.reload`): a
+`ConfigWatcher` checks both files every `RELOAD_INTERVAL` while `up` runs. A change to
+only the daily budgets swaps them in place for the next reservation. Any other change,
+such as opting a scope in or out, drains the supervisor without interrupting a running
+turn, and `run_up` wires local mode again from the new settings in the same process. An
+edit that fails validation keeps the running settings, and is logged and recorded in
+`reload.json` for `omnissiah status`.
 """
 
 from __future__ import annotations
@@ -94,7 +102,7 @@ from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
-from omnissiah.core.manifest import Model, TrackerScopeKind, load_manifest
+from omnissiah.core.manifest import Model, TrackerScopeKind
 from omnissiah.core.models import (
     Event,
     RuntimeConfig,
@@ -146,9 +154,15 @@ from omnissiah.local.config import (
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.reload import (
+    ConfigWatcher,
+    Settings,
+    clear_reload_state,
+    current_settings,
+)
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.summons_store import SqliteSummonsLedger
-from omnissiah.local.supervisor import Poller, Supervisor
+from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import (
@@ -177,6 +191,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.aws import KmsClient, SecretsManagerClient
     from omnissiah.adapters.polling import EventSink
     from omnissiah.core import (
+        Budget,
         CredentialProvider,
         LockQueue,
         Runtime,
@@ -204,7 +219,7 @@ if TYPE_CHECKING:
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
-    from omnissiah.local.supervisor import SupervisorConfig
+    from omnissiah.local.supervisor import BudgetPausedHook, SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
     from omnissiah.verification import Sandbox
 
@@ -215,6 +230,10 @@ audit_logger = logging.getLogger("omnissiah.audit")
 
 LOG_FILE = Path("logs") / "omnissiah.jsonl"
 REGISTRY_SYNC_INTERVAL = timedelta(minutes=5)
+RELOAD_INTERVAL = timedelta(seconds=2)
+
+
+NO_CLAUDE_CREDENTIAL = "no Claude credential: run `omnissiah config check` to see what is missing"
 
 
 class UpError(Exception):
@@ -1825,7 +1844,37 @@ class UpInputs:
     launcher_factory: LauncherFactory = agent_sdk_launcher
 
 
+type BudgetSwap = Callable[[LocalConfig, Manifest], None]
+
+
+@dataclass(frozen=True, slots=True)
+class Assembly:
+    """Local mode wired from one set of settings.
+
+    Attributes:
+        supervisor: The supervisor, ready to serve.
+        swap_budgets: Opens the daily budgets a changed config and manifest set and hands
+            them to the supervisor for the next reservation.
+    """
+
+    supervisor: Supervisor
+    swap_budgets: BudgetSwap
+
+
 async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
+    """Open the stores and the tracker, sync the registry and wire the supervisor.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The supervisor, ready to serve.
+    """
+    return (await assemble_up(inputs, stack)).supervisor
+
+
+async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
     Everything is wired from the manifest's opted-in scopes only, so an opted-out scope
@@ -1837,7 +1886,7 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         stack: Closes everything opened when local mode exits.
 
     Returns:
-        The supervisor, ready to serve.
+        The supervisor, and how to swap its daily budgets.
     """
     inputs = replace(inputs, manifest=inputs.manifest.opted_in())
     config = inputs.config
@@ -1925,16 +1974,32 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         *await build_pollers(poller_inputs, stack),
     ]
     shaped = ShapedLockQueue(queue, shaper)
-    for problem in scope_budget_warnings(config, manifest):
-        logger.warning("manifest: %s", problem)
-    budget = open_budget(
-        config, manifest, clock=system_clock, on_alarm=audited_alarms(audit, system_clock)
-    )
-    notices = None
-    if budget is not None:
+
+    def budgets(
+        config: LocalConfig, manifest: Manifest
+    ) -> tuple[Budget | None, BudgetPausedHook | None]:
+        """Open the daily budgets a config and manifest set, warning of uncovered scopes.
+
+        Args:
+            config: The config, whose ceiling applies.
+            manifest: The manifest, whose opted-in scopes' budgets apply.
+
+        Returns:
+            The budgets, or None when nothing is capped, and the hook that comments on
+            the issues they pause.
+        """
+        for problem in scope_budget_warnings(config, manifest):
+            logger.warning("manifest: %s", problem)
+        budget = open_budget(
+            config, manifest, clock=system_clock, on_alarm=audited_alarms(audit, system_clock)
+        )
+        if budget is None:
+            return None, None
         stack.callback(budget.close)
-        notices = BudgetNotices(budget, tracker).paused
-    return Supervisor(
+        return budget, BudgetNotices(budget, tracker).paused
+
+    budget, notices = budgets(config, manifest)
+    supervisor = Supervisor(
         queue=shaped,
         registry=store,
         sessions=sessions,
@@ -1953,6 +2018,150 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
         turn_scope=mirror.turn,
     )
 
+    def swap_budgets(config: LocalConfig, manifest: Manifest) -> None:
+        """Hand the supervisor the daily budgets a changed config and manifest set.
+
+        Args:
+            config: The changed config.
+            manifest: The changed manifest, opted-out scopes included.
+        """
+        supervisor.replace_budget(*budgets(config, manifest.opted_in()))
+
+    return Assembly(supervisor, swap_budgets)
+
+
+def up_inputs(  # noqa: PLR0913
+    settings: Settings,
+    environ: Mapping[str, str],
+    keychain: Keychain,
+    redactor: Redactor,
+    *,
+    runtime_factory: RuntimeFactory = agent_sdk_runtime,
+    tracker_opener: TrackerOpener = open_tracker,
+    supervisor_config: SupervisorConfig | None = None,
+) -> UpInputs:
+    """Resolve the credentials for a set of settings and gather what `assemble` needs.
+
+    Args:
+        settings: The config and manifest.
+        environ: The process environment.
+        keychain: The OS keychain.
+        redactor: Masks secrets from logs; the credentials found are added to it.
+        runtime_factory: Builds the runtime turns run on.
+        tracker_opener: Opens the tracker.
+        supervisor_config: The supervisor's scheduling, or None for the defaults.
+
+    Returns:
+        The inputs.
+
+    Raises:
+        UpError: If no Claude credential is found.
+    """
+    config = settings.config
+    claude = claude_credentials(config, environ, keychain)
+    tracker_token = tracker_credentials(config, environ, keychain)
+    claude_secret = claude.lookup()
+    if claude_secret is None:
+        raise UpError(NO_CLAUDE_CREDENTIAL)
+    tracker_secret = tracker_token.lookup()
+    redactor.extend(
+        secret.reveal() for secret in (claude_secret, tracker_secret) if secret is not None
+    )
+    return UpInputs(
+        config=config,
+        manifest=settings.manifest,
+        claude=claude,
+        tracker_token=tracker_token,
+        redactor=redactor,
+        runtime_factory=runtime_factory,
+        tracker_opener=tracker_opener,
+        supervisor_config=supervisor_config,
+    )
+
+
+def credential_problems_for(
+    environ: Mapping[str, str], keychain: Keychain
+) -> Callable[[Settings], list[str]]:
+    """Build the check a rebuild's settings must pass: a Claude credential is found.
+
+    Args:
+        environ: The process environment.
+        keychain: The OS keychain.
+
+    Returns:
+        The check, which returns one line per problem.
+    """
+
+    def problems(settings: Settings) -> list[str]:
+        """Find a missing Claude credential for these settings.
+
+        Args:
+            settings: The candidate settings.
+
+        Returns:
+            The problem, or nothing.
+        """
+        if claude_credentials(settings.config, environ, keychain).lookup() is None:
+            return [NO_CLAUDE_CREDENTIAL]
+        return []
+
+    return problems
+
+
+@dataclass(frozen=True, slots=True)
+class WatcherInputs:
+    """How `omnissiah up` watches its config and manifest for edits.
+
+    Attributes:
+        environ: The process environment the config is loaded with.
+        problems: Finds what keeps a rebuild's settings from running.
+        interval: How often the files are checked.
+        sleep: Waits between checks.
+    """
+
+    environ: Mapping[str, str]
+    problems: Callable[[Settings], list[str]]
+    interval: timedelta = RELOAD_INTERVAL
+    sleep: Callable[[timedelta], Awaitable[None]] = system_sleep
+
+
+async def serve_until_reload(
+    inputs: UpInputs,
+    settings: Settings,
+    watcher_inputs: WatcherInputs,
+) -> Settings | None:
+    """Run local mode from one set of settings until it stops or must be rebuilt.
+
+    Args:
+        inputs: What local mode is wired from.
+        settings: The settings `inputs` came from.
+        watcher_inputs: How config edits are watched.
+
+    Returns:
+        The settings to rebuild from, or None once local mode stopped.
+    """
+    async with AsyncExitStack() as stack:
+        assembly = await assemble_up(inputs, stack)
+        supervisor = assembly.supervisor
+        watcher = ConfigWatcher(
+            settings,
+            environ=watcher_inputs.environ,
+            on_budgets=lambda new: assembly.swap_budgets(new.config, new.manifest),
+            on_rebuild=lambda _new: supervisor.request_reload(),
+            clock=system_clock,
+            problems=watcher_inputs.problems,
+        )
+        watcher.start()
+        watching = asyncio.create_task(
+            watcher.watch(watcher_inputs.interval, watcher_inputs.sleep), name="config-watcher"
+        )
+        try:
+            await supervisor.serve()
+        finally:
+            watching.cancel()
+            await asyncio.gather(watching, return_exceptions=True)
+    return watcher.running if supervisor.reload_requested else None
+
 
 async def run_up(  # noqa: PLR0913
     config: LocalConfig,
@@ -1963,6 +2172,7 @@ async def run_up(  # noqa: PLR0913
     tracker_opener: TrackerOpener = open_tracker,
     supervisor_config: SupervisorConfig | None = None,
     echo: TextIO | None = sys.stderr,
+    reload_interval: timedelta = RELOAD_INTERVAL,
 ) -> None:
     """Run local mode until SIGINT or SIGTERM.
 
@@ -1974,39 +2184,43 @@ async def run_up(  # noqa: PLR0913
         tracker_opener: Opens the tracker. Tests pass an in-memory one.
         supervisor_config: The supervisor's scheduling, or None for the defaults.
         echo: Where to copy the structured log besides its file, or None.
+        reload_interval: How often the config and manifest are checked for edits.
 
     Raises:
         UpError: If local mode cannot start with this configuration, such as an
-            unsupported `OMNISSIAH_TRACES_EXPORTER`.
+            unsupported `OMNISSIAH_TRACES_EXPORTER`, or no Claude credential is found.
+        ManifestError: If the manifest is invalid.
     """
     try:
         exporter = exporter_from_env(environ)
     except ValueError as error:
         raise UpError(str(error)) from error
-    claude = claude_credentials(config, environ, keychain)
-    tracker_token = tracker_credentials(config, environ, keychain)
-    claude_secret = claude.lookup()
-    if claude_secret is None:
-        msg = "no Claude credential: run `omnissiah config check` to see what is missing"
-        raise UpError(msg)
-    secrets = [claude_secret, tracker_token.lookup()]
-    redactor = Redactor(secret.reveal() for secret in secrets if secret is not None)
-    inputs = UpInputs(
-        config=config,
-        manifest=load_manifest(config.manifest),
-        claude=claude,
-        tracker_token=tracker_token,
+    settings = current_settings(config)
+    redactor = Redactor()
+    build = partial(
+        up_inputs,
+        environ=environ,
+        keychain=keychain,
         redactor=redactor,
         runtime_factory=runtime_factory,
         tracker_opener=tracker_opener,
         supervisor_config=supervisor_config,
     )
+    inputs = build(settings)
+    watching = WatcherInputs(
+        environ, credential_problems_for(environ, keychain), interval=reload_interval
+    )
     handlers = start_logging(config.data_dir, redactor, echo)
     configure_tracing(LOCAL_SERVICE_NAME, exporter)
     try:
-        async with AsyncExitStack() as stack:
-            supervisor = await assemble(inputs, stack)
-            await supervisor.serve()
+        while True:
+            rebuild = await serve_until_reload(inputs, settings, watching)
+            if rebuild is None:
+                return
+            settings = rebuild
+            inputs = build(settings)
+            logger.info("config reloaded: local mode rebuilt from the changed settings")
     finally:
+        clear_reload_state(config.data_dir)
         reset_tracing()
         stop_logging(handlers)
