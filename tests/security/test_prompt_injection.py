@@ -71,10 +71,6 @@ HEAD = "a" * 40
 SECRET = "s3cr3t-value-the-process-holds-0123456789"  # noqa: S105
 GITHUB_TOKEN = "ghp_" + "A1b2C3d4E5" * 4
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
-SEC_28 = (
-    "SEC-28: the built-in tool guard resolves `~` against the working directory and "
-    "ignores `..` after a Glob wildcard, so it approves paths the CLI reads elsewhere"
-)
 MANIFEST = parse_manifest(
     """
 version: 1
@@ -469,7 +465,6 @@ async def test_a_committed_symlink_to_a_credential_file_is_refused(
     assert harness.outcomes("Read") == [AuditOutcome.DENIED]
 
 
-@pytest.mark.xfail(reason=SEC_28, strict=True)
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
