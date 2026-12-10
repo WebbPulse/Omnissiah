@@ -2,15 +2,21 @@
 
 `LocalConfigService` is what the `omnissiah` CLI, the `omnissiah mcp` server and the local
 UI call to read and change the settings an operator controls: the manifest scopes with
-their effective autonomy, runtime autonomy overrides in `autonomy.json`, SME pause state,
-the global kill switch and the global daily cap in the config TOML. Going through one
-service keeps every frontend in step.
+their opt-in flag and effective autonomy, runtime autonomy overrides in `autonomy.json`,
+SME pause state, the global kill switch and the global daily cap in the config TOML.
+Going through one service keeps every frontend in step.
 
 The config is loaded afresh on every call, so an edit made by any frontend, or by hand,
 applies to the next call without a restart. Writes to the config file change only the
 setting asked for, keep the rest of the file byte for byte, and replace the file
 atomically after the result passes `load_config`; a write that would leave the config
 invalid is refused with `ConfigWriteError` and the file is left untouched.
+
+A scope's opt-in flag is written to the manifest the same way: only that scope's
+`enabled` line changes or is added, every other byte is kept, comments included, and the
+result must parse as the same manifest with only that flag changed and pass the schema
+before it atomically replaces the file; otherwise `ConfigWriteError` is raised and the
+manifest is left untouched.
 """
 
 from __future__ import annotations
@@ -20,14 +26,16 @@ import re
 import stat
 import tempfile
 import tomllib
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from omnissiah.core.manifest import Autonomy, load_manifest
+from omnissiah.core.manifest import Autonomy, ManifestError, load_manifest, parse_manifest
 from omnissiah.core.registry import SmeStatus
 from omnissiah.local import control
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
@@ -53,6 +61,13 @@ DAILY_BUDGET_KEY = "daily_budget_usd"
 DAILY_BUDGET_PROBLEM = f"{DAILY_BUDGET_KEY}: must be a positive number of US dollars"
 TABLE_HEADER = re.compile(r"\s*\[")
 COMMENT = re.compile(r"\s*#")
+ENABLED_KEY = "enabled"
+YAML_ID_LINE = re.compile(r"^(?P<lead>[ \t]*(?:-[ \t]+)?)id[ \t]*:[^\n]*\n?$")
+YAML_ENABLED_LINE = re.compile(
+    r"^(?P<head>[ \t]*(?:-[ \t]+)?enabled[ \t]*:[ \t]*)"
+    r"(?P<value>[^\s#]+)"
+    r"(?P<tail>[^\n]*\n?)$"
+)
 
 type AutonomySource = Literal["manifest", "override"]
 type CapSource = Literal["file", "environment", "unset"]
@@ -78,6 +93,7 @@ class ScopeView(View):
     Attributes:
         scope_id: The manifest scope.
         tracker: The tracker scope it stands for, as `kind id`.
+        enabled: Whether the scope is opted in. An opted-out scope gets no SME.
         manifest_autonomy: The autonomy the manifest gives it.
         autonomy: The autonomy its SME's next turn runs at.
         source: `override` when an operator override sets that autonomy, else `manifest`.
@@ -88,6 +104,7 @@ class ScopeView(View):
 
     scope_id: str
     tracker: str
+    enabled: bool
     manifest_autonomy: Autonomy
     autonomy: Autonomy
     source: AutonomySource
@@ -108,6 +125,21 @@ class AutonomySetting(View):
     scope_id: str
     autonomy: Autonomy
     source: AutonomySource
+
+
+class ScopeEnabled(View):
+    """A scope's opt-in flag after it is set.
+
+    Attributes:
+        scope_id: The manifest scope.
+        enabled: Whether the scope is opted in.
+        changed: Whether the manifest file was rewritten; False when the flag already
+            had that value.
+    """
+
+    scope_id: str
+    enabled: bool
+    changed: bool
 
 
 class PauseChange(View):
@@ -297,6 +329,7 @@ class LocalConfigService:
                 ScopeView(
                     scope_id=scope.id,
                     tracker=f"{scope.tracker.kind} {scope.tracker.id}",
+                    enabled=scope.enabled,
                     manifest_autonomy=scope.autonomy,
                     autonomy=scope.autonomy if override is None else override,
                     source="manifest" if override is None else "override",
@@ -328,6 +361,46 @@ class LocalConfigService:
         return AutonomySetting(
             scope_id=scope_id, autonomy=now, source="manifest" if level is None else "override"
         )
+
+    def set_scope_enabled(self, scope_id: str, *, enabled: bool) -> ScopeEnabled:
+        """Opt a manifest scope in or out by writing its `enabled` flag to the manifest.
+
+        Only the scope's `enabled` line changes, or is added under its `id` line; every
+        other byte of the manifest, comments included, is kept. The edited manifest must
+        parse as the old one with only that flag changed, and must pass the schema, before
+        it atomically replaces the file. A running `up` applies it once it reloads the
+        manifest; the next `up` or `plan` applies it at once.
+
+        Args:
+            scope_id: The manifest scope.
+            enabled: True to opt it in, False to opt it out.
+
+        Returns:
+            The scope's flag afterwards, and whether the file changed.
+
+        Raises:
+            ConfigError: If the config is invalid.
+            ManifestError: If the manifest is invalid.
+            UnknownScopeError: If the manifest has no such scope.
+            ConfigWriteError: If the manifest cannot be edited safely, such as a scope
+                written in flow style. The file is unchanged.
+        """
+        path = self.load().manifest
+        manifest = load_manifest(path)
+        index = next(
+            (index for index, scope in enumerate(manifest.scopes) if scope.id == scope_id), None
+        )
+        if index is None:
+            raise control.UnknownScopeError(scope_id)
+        if manifest.scopes[index].enabled is enabled:
+            return ScopeEnabled(scope_id=scope_id, enabled=enabled, changed=False)
+        text = path.read_text(encoding="utf-8")
+        edited = _with_scope_enabled(text, index, enabled=enabled)
+        if edited is None:
+            message = f"{path}: cannot edit scope {scope_id}'s {ENABLED_KEY} safely; set it by hand"
+            raise ConfigWriteError([message])
+        _replace_checked(path, edited, lambda candidate: _check_manifest(candidate, path))
+        return ScopeEnabled(scope_id=scope_id, enabled=enabled, changed=True)
 
     async def set_paused(self, target: str, *, paused: bool) -> PauseChange:
         """Pause or resume one SME, or every live SME.
@@ -592,11 +665,95 @@ def _check_only_key_changed(
         raise ConfigWriteError([message])
 
 
+def _scope_documents(text: str) -> list[object] | None:
+    """Parse manifest YAML down to its list of scope mappings.
+
+    Args:
+        text: The manifest YAML.
+
+    Returns:
+        The parsed `scopes` list, or None if the text is not YAML or has no such list.
+    """
+    try:
+        document: object = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    scopes = cast("dict[str, object]", document).get("scopes")
+    return cast("list[object]", scopes) if isinstance(scopes, list) else None
+
+
+def _flag_only_changed(before: str, after: str, index: int, *, enabled: bool) -> bool:
+    """Tell whether an edit set one scope's `enabled` flag and changed nothing else.
+
+    Args:
+        before: The manifest YAML before the edit.
+        after: The manifest YAML after it.
+        index: The scope's position in `scopes`.
+        enabled: The value the flag was meant to get.
+
+    Returns:
+        True if `after` parses as `before` with only that scope's flag set to `enabled`.
+    """
+    try:
+        expected: object = yaml.safe_load(before)
+        actual: object = yaml.safe_load(after)
+    except yaml.YAMLError:
+        return False
+    scopes = _scope_documents(before)
+    if scopes is None or index >= len(scopes) or not isinstance(scopes[index], dict):
+        return False
+    patched = deepcopy(scopes)
+    cast("dict[str, object]", patched[index])[ENABLED_KEY] = enabled
+    if not isinstance(expected, dict):
+        return False
+    return actual == {**cast("dict[str, object]", expected), "scopes": patched}
+
+
+def _with_scope_enabled(text: str, index: int, *, enabled: bool) -> str | None:
+    """Set one scope's `enabled` flag in manifest YAML, keeping every other byte.
+
+    An existing `enabled` line has its value replaced; otherwise the line is added
+    straight after the scope's `id` line, at the same indentation. Each candidate line is
+    tried in turn, and the first edit that changes only that scope's flag wins.
+
+    Args:
+        text: The manifest YAML.
+        index: The scope's position in `scopes`.
+        enabled: The value to write.
+
+    Returns:
+        The edited YAML, or None if no line edit sets the flag and nothing else.
+    """
+    literal = "true" if enabled else "false"
+    lines = text.splitlines(keepends=True)
+    for position, line in enumerate(lines):
+        found = YAML_ENABLED_LINE.match(line)
+        if found is None:
+            continue
+        edited = [*lines]
+        edited[position] = f"{found['head']}{literal}{found['tail']}"
+        candidate = "".join(edited)
+        if _flag_only_changed(text, candidate, index, enabled=enabled):
+            return candidate
+    for position, line in enumerate(lines):
+        found = YAML_ID_LINE.match(line)
+        if found is None:
+            continue
+        edited = [*lines]
+        if not edited[position].endswith("\n"):
+            edited[position] += "\n"
+        indent = " " * len(found["lead"].expandtabs())
+        edited.insert(position + 1, f"{indent}{ENABLED_KEY}: {literal}\n")
+        candidate = "".join(edited)
+        if _flag_only_changed(text, candidate, index, enabled=enabled):
+            return candidate
+    return None
+
+
 def _replace_validated(path: Path, text: str, environ: Mapping[str, str]) -> None:
     """Replace a config file atomically, but only with a config that loads.
-
-    The new text goes to a temporary file beside the old one with the same permissions,
-    is loaded with `load_config`, and is renamed over the old file only if it loads.
 
     Args:
         path: The config file.
@@ -607,6 +764,55 @@ def _replace_validated(path: Path, text: str, environ: Mapping[str, str]) -> Non
         ConfigWriteError: If the new content is not a valid config. The temporary file
             is removed and the config file is unchanged.
     """
+
+    def check(candidate: Path) -> None:
+        """Load the candidate config.
+
+        Args:
+            candidate: The temporary file holding the new content.
+
+        Raises:
+            ConfigWriteError: If it is not a valid config.
+        """
+        try:
+            load_config(candidate, environ)
+        except ConfigError as error:
+            raise ConfigWriteError(list(error.problems)) from None
+
+    _replace_checked(path, text, check)
+
+
+def _check_manifest(candidate: Path, path: Path) -> None:
+    """Check that a candidate manifest is valid.
+
+    Args:
+        candidate: The temporary file holding the new manifest.
+        path: The manifest file it would replace, to name in problems.
+
+    Raises:
+        ConfigWriteError: If it is not a valid manifest.
+    """
+    try:
+        parse_manifest(candidate.read_text(encoding="utf-8"), str(path))
+    except ManifestError as error:
+        raise ConfigWriteError(list(error.problems)) from None
+
+
+def _replace_checked(path: Path, text: str, check: Callable[[Path], None]) -> None:
+    """Replace a file atomically, but only with content that passes a check.
+
+    The new text goes to a temporary file beside the old one with the same permissions,
+    is checked, and is renamed over the old file only if the check passes.
+
+    Args:
+        path: The file.
+        text: Its new content.
+        check: Raises `ConfigWriteError` if the temporary file is not acceptable.
+
+    Raises:
+        ConfigWriteError: If the check fails. The temporary file is removed and the file
+            is unchanged.
+    """
     mode = stat.S_IMODE(path.stat().st_mode)
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     temporary = Path(name)
@@ -616,10 +822,7 @@ def _replace_validated(path: Path, text: str, environ: Mapping[str, str]) -> Non
             handle.flush()
             os.fsync(handle.fileno())
         temporary.chmod(mode)
-        try:
-            load_config(temporary, environ)
-        except ConfigError as error:
-            raise ConfigWriteError(list(error.problems)) from None
+        check(temporary)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)

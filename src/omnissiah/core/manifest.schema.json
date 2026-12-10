@@ -50,6 +50,11 @@
           "description": "A human-readable summary of what the scope covers.",
           "type": "string"
         },
+        "enabled": {
+          "description": "Whether the scope is opted in. An opted-out scope keeps its settings but gets no SME, owns no code at runtime and wakes nothing; a summons on its issues goes to the ad-hoc SME. Defaults to true.",
+          "type": "boolean",
+          "default": true
+        },
         "tracker": { "$ref": "#/$defs/tracker" },
         "repos": {
           "description": "The repositories and paths the scope owns. Each repository may appear once per scope.",

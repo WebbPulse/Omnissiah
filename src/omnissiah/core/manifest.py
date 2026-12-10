@@ -47,6 +47,12 @@ verified on the forge only.
 
 `qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
 
+`enabled` opts a scope in or out (Decision, Tyler, 2026-12-09: an agent goes on a project
+or initiative only when that scope is opted in). It defaults to true, so a manifest that
+leaves it out runs every scope it lists. An opted-out scope keeps its definition, but
+`Manifest.opted_in` leaves it out, so at runtime it gets no SME, owns no code and wakes
+nothing, as if it were not listed.
+
 `adhoc` configures the one ad-hoc SME that a summons wakes when its issue sits outside
 every enabled scope: its autonomy (`propose` unless set), model and turn limits. The block
 is optional, and the ad-hoc SME exists whether or not the manifest names it.
@@ -57,7 +63,7 @@ from __future__ import annotations
 import glob
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 from functools import cache
@@ -223,6 +229,7 @@ class Scope:
         turn_limits: The hard ceilings on each of the scope's SME turns.
             `DEFAULT_TURN_LIMITS` when the manifest leaves them out.
         qa_charter: The scope's exploratory QA charter, or None if it has none.
+        enabled: Whether the scope is opted in. True when the manifest leaves it out.
     """
 
     id: str
@@ -235,6 +242,7 @@ class Scope:
     traffic: TrafficPolicy = DEFAULT_TRAFFIC
     turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
     qa_charter: QaCharter | None = None
+    enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +275,17 @@ class Manifest:
     scopes: tuple[Scope, ...]
     verification: tuple[VerificationCheck, ...] = ()
     adhoc: AdhocSettings = AdhocSettings()
+
+    def opted_in(self) -> Manifest:
+        """View the manifest as runtime sees it: only the scopes that are opted in.
+
+        Returns:
+            The manifest without its opted-out scopes, or the manifest itself when every
+            scope is opted in.
+        """
+        if all(scope.enabled for scope in self.scopes):
+            return self
+        return replace(self, scopes=tuple(scope for scope in self.scopes if scope.enabled))
 
     def verification_checks(self, scope: Scope, repo: str) -> tuple[VerificationCheck, ...]:
         """Resolve how to run a scope's required checks locally in one repository.
@@ -851,6 +870,7 @@ def _scope(scope: dict[str, Any]) -> Scope:
         traffic=_traffic(scope.get("traffic", {})),
         turn_limits=limits,
         qa_charter=_charter(scope.get("qa_charter"), limits),
+        enabled=scope.get("enabled", True),
     )
 
 

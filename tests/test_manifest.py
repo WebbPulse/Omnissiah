@@ -494,3 +494,28 @@ def test_a_scope_cannot_report_to_the_adhoc_kind() -> None:
     """No manifest scope can own the ad-hoc SME by naming its tracker kind."""
     text = EXAMPLE.replace("{kind: project, id: DOCS}", "{kind: adhoc, id: summons}")
     assert _problems(text)
+
+
+def test_scopes_are_opted_in_unless_the_manifest_says_otherwise() -> None:
+    """A manifest without `enabled` loads every scope opted in, exactly as before."""
+    manifest = parse_manifest(EXAMPLE)
+    assert all(scope.enabled for scope in manifest.scopes)
+    assert manifest.opted_in() is manifest
+
+
+def test_enabled_false_opts_a_scope_out_of_the_runtime_view() -> None:
+    """An opted-out scope keeps its definition but leaves the opted-in view."""
+    text = EXAMPLE.replace("  - id: web\n", "  - id: web\n    enabled: false\n", 1)
+    manifest = parse_manifest(text)
+    web = manifest.scope("web")
+    assert web.enabled is False
+    assert web.autonomy is Autonomy.ACT
+    assert [scope.id for scope in manifest.opted_in().scopes] == ["shared-ui", "docs"]
+    assert manifest.owners_of(REPO, "src/app.ts") == {web}
+    assert manifest.opted_in().owners_of(REPO, "src/app.ts") == frozenset()
+
+
+def test_enabled_must_be_a_boolean() -> None:
+    """A non-boolean `enabled` is a schema problem, not a silent opt-out."""
+    text = EXAMPLE.replace("  - id: web\n", "  - id: web\n    enabled: nope\n", 1)
+    assert any("enabled" in problem for problem in _problems(text))

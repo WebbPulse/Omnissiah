@@ -230,6 +230,26 @@ async def test_resolve_scopes_attaches_open_scopes_and_flags_the_rest() -> None:
     ]
 
 
+async def test_resolve_scopes_shows_opt_in_and_skips_opted_out_problems() -> None:
+    """An opted-out scope is shown as such, attaches to nothing and is never a problem."""
+    text = MANIFEST.replace("  - id: core\n", "  - id: core\n    enabled: false\n").replace(
+        "  - id: missing\n", "  - id: missing\n    enabled: false\n"
+    )
+    manifest = parse_manifest(text)
+    plan = await resolve_scopes(manifest, _tracker())
+    by_id = {scope.scope_id: scope for scope in plan.scopes}
+    assert {scope_id: scope.enabled for scope_id, scope in by_id.items()} == {
+        "local": True,
+        "core": False,
+        "retired": True,
+        "missing": False,
+    }
+    assert (by_id["core"].agent_id, by_id["core"].name) == (AgentId("project-P-CORE"), "Core")
+    assert plan.unlisted == 3
+    assert plan.problems == ["scope retired: project P-DONE is not an open tracker scope"]
+    assert manifest_repos(manifest.opted_in()) == ("WebbPulse/Omnissiah",)
+
+
 async def test_resolve_scopes_lists_the_adhoc_sme_with_its_autonomy() -> None:
     """The plan names the ad-hoc SME, propose by default and as the `adhoc` block sets it."""
     plan = await resolve_scopes(parse_manifest(MANIFEST), _tracker())

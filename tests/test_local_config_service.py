@@ -6,15 +6,29 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
-from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
+from omnissiah.core.manifest import (
+    Autonomy,
+    ManifestError,
+    Model,
+    TrackerScope,
+    TrackerScopeKind,
+    load_manifest,
+)
 from omnissiah.core.models import AgentId, WakeReason
 from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
 from omnissiah.local import control
 from omnissiah.local.config import ConfigError
-from omnissiah.local.config_service import ConfigWriteError, GlobalCap, LocalConfigService
+from omnissiah.local.config_service import (
+    ConfigWriteError,
+    GlobalCap,
+    LocalConfigService,
+    ScopeEnabled,
+)
 from omnissiah.local.registry_store import SqliteRegistryStore
 from tests.fakes import ManualClock
 
@@ -309,6 +323,179 @@ def test_set_global_cap_validates_without_the_environment_override(tmp_path: Pat
     cap = _service(path, {BUDGET_VAR: "7"}).set_global_cap(3)
     assert cap == GlobalCap(daily_budget_usd=7.0, source="environment")
     assert "daily_budget_usd = 3.0" in path.read_text()
+
+
+COMMENTED_MANIFEST = """\
+# Scopes Omnissiah may run, kept by hand.
+version: 1
+scopes:
+  - id: omnissiah  # the core
+    tracker: {kind: project, id: OMNI}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["**"]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+  # The site is on hold.
+  - tracker:
+      kind: project
+      id: site
+    id: site
+    repos:
+      - repo: WebbPulse/WebbPulse-Site
+        paths: ["**"]
+    checks: [pytest]
+    model: claude-opus-5-5
+"""
+
+
+def _manifest_service(tmp_path: Path, manifest: str = COMMENTED_MANIFEST) -> LocalConfigService:
+    """Write a config and a given manifest, and bind a service.
+
+    Args:
+        tmp_path: The directory to write into.
+        manifest: The manifest's text.
+
+    Returns:
+        The service.
+    """
+    path = _setup(tmp_path)
+    (tmp_path / "manifest.yaml").write_text(manifest)
+    return _service(path)
+
+
+async def test_scopes_show_each_scope_opt_in(tmp_path: Path) -> None:
+    """`scopes` reports every scope opted in until the manifest opts one out."""
+    service = await _ready(tmp_path)
+    assert [view.enabled for view in await service.scopes()] == [True, True]
+    service.set_scope_enabled("site", enabled=False)
+    assert [view.enabled for view in await service.scopes()] == [True, False]
+
+
+def test_disable_writes_enabled_false_under_the_id_and_keeps_comments(tmp_path: Path) -> None:
+    """Opting out adds one `enabled: false` line under the scope's id; nothing else moves."""
+    service = _manifest_service(tmp_path)
+    result = service.set_scope_enabled("omnissiah", enabled=False)
+    assert result == ScopeEnabled(scope_id="omnissiah", enabled=False, changed=True)
+    expected = COMMENTED_MANIFEST.replace(
+        "  - id: omnissiah  # the core\n", "  - id: omnissiah  # the core\n    enabled: false\n"
+    )
+    assert (tmp_path / "manifest.yaml").read_text() == expected
+    assert load_manifest(tmp_path / "manifest.yaml").scope("omnissiah").enabled is False
+
+
+def test_disable_finds_an_id_that_is_not_the_first_key(tmp_path: Path) -> None:
+    """A scope whose tracker id equals its own id still gets the flag in the right place."""
+    service = _manifest_service(tmp_path)
+    service.set_scope_enabled("site", enabled=False)
+    text = (tmp_path / "manifest.yaml").read_text()
+    assert "    id: site\n    enabled: false\n" in text
+    manifest = load_manifest(tmp_path / "manifest.yaml")
+    assert [scope.enabled for scope in manifest.scopes] == [True, False]
+    assert manifest.scope("site").tracker.id == "site"
+
+
+def test_enable_rewrites_the_existing_line_in_place(tmp_path: Path) -> None:
+    """Opting back in flips the existing flag and keeps its trailing comment."""
+    opted_out = COMMENTED_MANIFEST.replace(
+        "    autonomy: propose\n",
+        "    enabled: false  # paused for the demo\n    autonomy: propose\n",
+    )
+    service = _manifest_service(tmp_path, opted_out)
+    result = service.set_scope_enabled("omnissiah", enabled=True)
+    assert result.changed is True
+    assert (tmp_path / "manifest.yaml").read_text() == opted_out.replace(
+        "enabled: false  #", "enabled: true  #"
+    )
+
+
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture], max_examples=25)
+@given(
+    scope_id=st.sampled_from(["omnissiah", "site"]),
+    comment=st.text(st.characters(blacklist_categories=("Cc", "Cs", "Zl", "Zp")), max_size=40),
+)
+def test_setting_the_current_value_leaves_the_manifest_byte_identical(
+    tmp_path: Path, scope_id: str, comment: str
+) -> None:
+    """Writing a flag a scope already has changes no byte and does not touch the file."""
+    manifest = f"# {comment}\n{COMMENTED_MANIFEST}"
+    service = _manifest_service(tmp_path, manifest)
+    path = tmp_path / "manifest.yaml"
+    original = path.read_bytes()
+    inode = path.stat().st_ino
+    result = service.set_scope_enabled(scope_id, enabled=True)
+    assert result.changed is False
+    assert path.read_bytes() == original
+    assert path.stat().st_ino == inode
+
+
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture], max_examples=25)
+@given(
+    scope_id=st.sampled_from(["omnissiah", "site"]),
+    comment=st.text(st.characters(blacklist_categories=("Cc", "Cs", "Zl", "Zp")), max_size=40),
+)
+def test_disable_adds_one_line_and_keeps_every_other_byte(
+    tmp_path: Path, scope_id: str, comment: str
+) -> None:
+    """Opting a scope out adds only its `enabled: false` line to the manifest."""
+    manifest = f"# {comment}\n{COMMENTED_MANIFEST}"
+    service = _manifest_service(tmp_path, manifest)
+    service.set_scope_enabled(scope_id, enabled=False)
+    after = (tmp_path / "manifest.yaml").read_text()
+    assert after.count("enabled: false") == 1
+    assert after.replace("    enabled: false\n", "", 1) == manifest
+
+
+def test_disable_then_enable_round_trips_to_the_same_manifest(tmp_path: Path) -> None:
+    """Opting out and back in leaves a manifest that loads exactly as the original."""
+    service = _manifest_service(tmp_path)
+    path = tmp_path / "manifest.yaml"
+    before = load_manifest(path)
+    service.set_scope_enabled("site", enabled=False)
+    service.set_scope_enabled("site", enabled=True)
+    assert load_manifest(path) == before
+
+
+def test_set_scope_enabled_refuses_an_unknown_scope(tmp_path: Path) -> None:
+    """A scope the manifest lacks is refused and the manifest is unchanged."""
+    service = _manifest_service(tmp_path)
+    with pytest.raises(control.UnknownScopeError):
+        service.set_scope_enabled("nope", enabled=False)
+    assert (tmp_path / "manifest.yaml").read_text() == COMMENTED_MANIFEST
+
+
+def test_set_scope_enabled_refuses_a_flow_style_scope(tmp_path: Path) -> None:
+    """A scope written as one flow mapping is not edited blindly; the file stays as it was."""
+    flow = (
+        "version: 1\n"
+        "scopes:\n"
+        '  - {id: a, tracker: {kind: project, id: A}, repos: [{repo: o/r, paths: ["**"]}],\n'
+        "     checks: [], model: claude-opus-5-5}\n"
+    )
+    service = _manifest_service(tmp_path, flow)
+    with pytest.raises(ConfigWriteError):
+        service.set_scope_enabled("a", enabled=False)
+    assert (tmp_path / "manifest.yaml").read_text() == flow
+
+
+def test_set_scope_enabled_refuses_an_invalid_manifest(tmp_path: Path) -> None:
+    """A manifest that does not load is reported and left alone."""
+    service = _manifest_service(tmp_path, "version: 1\nscopes: nope\n")
+    with pytest.raises(ManifestError):
+        service.set_scope_enabled("a", enabled=False)
+
+
+def test_set_scope_enabled_replaces_the_manifest_atomically_with_its_mode(tmp_path: Path) -> None:
+    """The flag lands by renaming a new file over the old one, keeping its permissions."""
+    service = _manifest_service(tmp_path)
+    path = tmp_path / "manifest.yaml"
+    path.chmod(0o640)
+    inode = path.stat().st_ino
+    service.set_scope_enabled("omnissiah", enabled=False)
+    assert path.stat().st_ino != inode
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["config.toml", "manifest.yaml"]
 
 
 def _invoke(*args: str) -> tuple[int, str]:

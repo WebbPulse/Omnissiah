@@ -627,6 +627,26 @@ async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
         assert supervisor.paused_until is None
 
 
+async def test_assemble_gives_an_opted_out_scope_no_active_sme(tmp_path: Path) -> None:
+    """An opted-out scope's tracker scope SME is paused by the manifest from the first sync."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    opted_out = MANIFEST.replace("  - id: omnissiah\n", "  - id: omnissiah\n    enabled: false\n")
+    async with AsyncExitStack() as stack:
+        await _assembled(tmp_path, tracker, stack, manifest=opted_out)
+        store = SqliteRegistryStore(tmp_path / "data")
+        try:
+            smes = {sme.agent_id: sme for sme in await store.list_smes()}
+        finally:
+            store.close()
+    core = smes[CORE]
+    assert (core.status, core.paused_by, core.scope_ids) == (
+        SmeStatus.PAUSED,
+        PauseOrigin.MANIFEST,
+        (),
+    )
+
+
 ROADMAP = AgentId("initiative-INIT")
 CONFINED_MANIFEST = (
     MANIFEST
