@@ -4,6 +4,16 @@
 
 import { cli, configText, expect, screenshot, test } from './harness';
 
+test("charges a settled turn to its scope's budget", async ({ page }) => {
+  await page.goto('/budgets');
+  const row = page.getByRole('row', { name: /omnissiah/ });
+  const cells = row.getByRole('cell');
+  await expect(cells.nth(2)).toHaveText('$1.25');
+  await expect(cells.nth(3)).toHaveText('$1.75');
+  await expect(cells.nth(4)).toContainText('$3.25');
+  expect(cli('budgets')).toMatch(/^ {2}omnissiah: \$1\.75 of \$5\.00$/m);
+});
+
 test('sets a scope budget, writing the manifest', async ({ page }) => {
   await page.goto('/budgets');
   const toggle = page.getByRole('switch', { name: 'Daily budget for site' });
