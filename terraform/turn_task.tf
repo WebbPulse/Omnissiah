@@ -224,6 +224,18 @@ data "aws_iam_policy_document" "turn_org" {
   }
 
   statement {
+    sid       = "AgentLease"
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"]
+    resources = [aws_dynamodb_table.expiring["locks"].arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["queue#$${aws:PrincipalTag/${local.turn_org_tag}}"]
+    }
+  }
+
+  statement {
     sid = "AgentQueue"
     actions = [
       "sqs:ChangeMessageVisibility",
@@ -314,6 +326,7 @@ resource "aws_ecs_task_definition" "turn" {
       entryPoint = ["python", "-m", "omnissiah.cloud.turn_task.entrypoint"]
       environment = [
         { name = "SESSIONS_BUCKET", value = aws_s3_bucket.sessions.id },
+        { name = "LEASE_TABLE", value = aws_dynamodb_table.expiring["locks"].name },
         { name = "AGENT_QUEUE_PREFIX", value = local.agent_queue_prefix },
         { name = "BEDROCK_OPUS_MODEL", value = var.bedrock_models.opus },
         { name = "BEDROCK_FABLE_MODEL", value = var.bedrock_models.fable },

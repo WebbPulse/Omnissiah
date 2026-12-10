@@ -148,7 +148,7 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
 
   assert {
     condition = toset([for env in jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment : env.name]) == toset([
-      "SESSIONS_BUCKET", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
+      "SESSIONS_BUCKET", "LEASE_TABLE", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
     ])
     error_message = "The entrypoint reads exactly these settings from its environment."
   }
@@ -219,6 +219,11 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   assert {
     condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "AgentSecrets"]) == toset(["arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/github-app-private-key-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/standupless-AbCdEf", "arn:aws:secretsmanager:us-west-2:123456789012:secret:omnissiah/trackers/linear-AbCdEf"])
     error_message = "A turn reads the GitHub App key and each tracker credential, and no other secret."
+  }
+
+  assert {
+    condition     = toset(one([for statement in data.aws_iam_policy_document.turn_org.statement : one(statement.condition).values if statement.sid == "AgentLease"])) == toset(["queue#$${aws:PrincipalTag/omnissiah:org_id}"])
+    error_message = "A turn reaches only its own org's partition of the locks table."
   }
 
   assert {
