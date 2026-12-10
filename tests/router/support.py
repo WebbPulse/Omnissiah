@@ -25,9 +25,25 @@ OMNISSIAH: Final = Actor(actor_id="omni-bot", name="omnissiah")
 HUMAN: Final = Actor(actor_id="user-1", name="ada")
 TABLE: Final = RoutingTable(
     agents=(
-        AgentRoute(BUILDER, app_user_ids=frozenset({"app-b"}), repos=frozenset({"Acme/api"})),
         AgentRoute(
-            REVIEWER, app_user_ids=frozenset({"app-r"}), repos=frozenset({"acme/api", "acme/web"})
+            BUILDER,
+            app_user_ids=frozenset({"app-b"}),
+            repos=frozenset({"Acme/api"}),
+            handles=frozenset(
+                {
+                    (Provider.GITHUB, "omni-builder[bot]"),
+                    (Provider.LINEAR, "builder-app"),
+                    (Provider.STANDUPLESS, "Builder"),
+                }
+            ),
+        ),
+        AgentRoute(
+            REVIEWER,
+            app_user_ids=frozenset({"app-r"}),
+            repos=frozenset({"acme/api", "acme/web"}),
+            handles=frozenset(
+                {(Provider.GITHUB, "omni-reviewer"), (Provider.STANDUPLESS, "reviewer")}
+            ),
         ),
     ),
     own_actor_ids=frozenset({"omni-bot"}),
@@ -37,13 +53,15 @@ NO_SUCH_QUEUE: Final = "AWS.SimpleQueueService.NonExistentQueue"
 UNAVAILABLE: Final = "ServiceUnavailable"
 
 
-def change(
+def change(  # noqa: PLR0913
     kind: ChangeKind,
     *,
     event_id: str | None = "evt-1",
     repo: str | None = None,
     app_user_id: str | None = None,
     session_apps: tuple[str, ...] = (),
+    provider: Provider = Provider.LINEAR,
+    body: str = "",
 ) -> IngressChange:
     """Build an ingress change.
 
@@ -53,6 +71,8 @@ def change(
         repo: Its repository.
         app_user_id: Its session's app user.
         session_apps: The app users whose session a comment is in.
+        provider: Who sent it.
+        body: The comment or prompt text.
 
     Returns:
         The change.
@@ -65,7 +85,7 @@ def change(
         ChangeKind.ISSUE: WakeReason.ISSUE_ENTERED_SCOPE,
     }
     return IngressChange(
-        origin=Origin(org_id=ORG, provider=Provider.LINEAR, received_at=NOW, delivery_id="d1"),
+        origin=Origin(org_id=ORG, provider=provider, received_at=NOW, delivery_id="d1"),
         kind=kind,
         reason=reasons[kind],
         source="linear",
@@ -78,6 +98,7 @@ def change(
         issue="ENG-1",
         app_user_id=app_user_id,
         session_apps=session_apps,
+        body=body,
     )
 
 

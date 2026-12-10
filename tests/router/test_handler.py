@@ -10,6 +10,7 @@ import pytest
 
 from omnissiah.cloud.ingress.aws import ChangeQueue
 from omnissiah.cloud.ingress.changes import ChangeKind, decode_change, encode_change
+from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.aws import AgentQueues, S3RoutingTables, queue_name
 from omnissiah.cloud.router.entrypoint import build
 from omnissiah.cloud.router.handler import RouterHandler, records
@@ -17,6 +18,7 @@ from omnissiah.cloud.router.routing import encode_table
 from omnissiah.cloud.router.turns import UndeployedRuntime, WakeOutcome, WakeResult
 from omnissiah.cloud.router.wakes import DueWake, SqsWakeScheduler, decode_due, encode_due
 from omnissiah.core.events import decode_event
+from omnissiah.core.models import WakeReason
 from tests.fakes import ManualClock
 from tests.router.support import (
     BUILDER,
@@ -181,6 +183,20 @@ def test_a_change_needing_a_tracker_read_is_parked() -> None:
     assert url == PARKED_URL
     assert decode_change(body) == source
     assert rig.starter.woken == []
+
+
+def test_a_parked_comment_still_wakes_the_agent_it_mentions() -> None:
+    """A tracker comment is parked whole, and the agent it mentions is woken now."""
+    rig = Rig()
+    source = change(ChangeKind.COMMENT, provider=Provider.STANDUPLESS, body="@builder help")
+
+    response = rig.handler.handle(sqs_event((encode_change(source), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert [decode_change(b) for u, b, _, _ in rig.sqs.sent if u == PARKED_URL] == [source]
+    assert [decode_event(b).reason for b in rig.agent_bodies(BUILDER)] == [WakeReason.MENTION]
+    assert rig.agent_bodies(REVIEWER) == []
+    assert rig.starter.woken == [(ORG, BUILDER)]
 
 
 def test_an_org_without_a_routing_table_fails_its_record() -> None:
