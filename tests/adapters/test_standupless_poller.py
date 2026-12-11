@@ -506,6 +506,63 @@ async def test_the_first_poll_reads_every_page_and_treats_what_is_there_as_histo
     assert workspace.full_reads == 1
 
 
+def started_poller(started: int) -> StanduplessPoller:
+    """Build a poller for the mocked workspace, created at a given time and kept there.
+
+    Args:
+        started: When the process started, in minutes after `T0`.
+
+    Returns:
+        The poller.
+    """
+    return StanduplessPoller(
+        StanduplessConfig(workspace_id=WS, api_url=API),
+        StaticCredentialProvider(AuthMode.API_KEY, Secret(TOKEN)),
+        Scopes(),
+        clock=lambda: T0 + timedelta(minutes=started),
+    )
+
+
+@pytest.mark.usefixtures("api")
+async def test_the_first_poll_summons_for_a_handover_made_after_start_up(
+    workspace: FakeWorkspace,
+) -> None:
+    """A delegation or assignment made between start-up and the first poll still wakes."""
+    workspace.add(issue_json("OMNI-1", updated=6, delegate_id=ME))
+    workspace.activity["id-OMNI-1"] = [handed("a-1", created=6)]
+    workspace.add(issue_json("OMNI-2", updated=7, assignee_id=ME))
+    workspace.activity["id-OMNI-2"] = [handed("a-2", field_name="assignee_id", created=7)]
+
+    async with started_poller(5) as subject:
+        first = await subject.poll(None)
+        again = await subject.poll(None)
+
+    assert comment_keys(first.events) == [
+        event_key(WakeReason.DELEGATION, SOURCE, f"OMNI-1@{at(6)}"),
+        event_key(WakeReason.DELEGATION, SOURCE, "assigned", "OMNI-2", at(7)),
+    ]
+    assert again.events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_the_first_poll_treats_a_handover_from_before_start_up_as_history(
+    workspace: FakeWorkspace,
+) -> None:
+    """A handover made before start-up wakes nobody, even on an issue edited since."""
+    workspace.add(issue_json("OMNI-1", updated=6, delegate_id=ME))
+    workspace.activity["id-OMNI-1"] = [
+        handed("a-2", field_name="title", to="New", created=6),
+        handed("a-1", created=3),
+    ]
+    workspace.add(issue_json("OMNI-2", updated=4, assignee_id=ME))
+    workspace.activity["id-OMNI-2"] = [handed("a-3", field_name="assignee_id", created=4)]
+
+    async with started_poller(5) as subject:
+        page = await subject.poll(None)
+
+    assert page.events == ()
+
+
 @pytest.mark.usefixtures("api")
 async def test_a_poll_with_nothing_new_emits_nothing(
     workspace: FakeWorkspace, poller: StanduplessPoller
