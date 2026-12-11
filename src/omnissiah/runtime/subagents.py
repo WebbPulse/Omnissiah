@@ -31,6 +31,7 @@ from omnissiah.runtime.agent_sdk import (
     DEFAULT_MAX_TURNS,
     MICRO_USD_PER_USD,
     guarded_options,
+    log_cli_stderr,
     query_environment,
 )
 from omnissiah.tools.builtins import BuiltinGuard, subagent_policy
@@ -281,6 +282,7 @@ class AgentSdkSubagentLauncher:
             setting_sources=[],
             allowed_tools=[],
             **guarded_options(guard, self._max_turns),
+            stderr=log_cli_stderr,
         )
         client = self._client_factory(options)
         await client.connect()

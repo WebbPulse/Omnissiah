@@ -23,6 +23,7 @@ one of Omnissiah's own, so a built-in pre-approved by mistake still warns.
 
 from __future__ import annotations
 
+import logging
 import os
 import warnings
 from dataclasses import dataclass, field
@@ -127,6 +128,21 @@ SDK_MANAGED_ENV = frozenset(
         "CLAUDE_CODE_SDK_READS_SESSION_STATE",
     }
 )
+
+CLI_STDERR_LOGGER = logging.getLogger("omnissiah.runtime.cli")
+
+
+def log_cli_stderr(line: str) -> None:
+    """Log one line the Claude Code CLI wrote to stderr, through the redacting formatter.
+
+    Without this callback the SDK lets the CLI inherit the process's stderr, so its output
+    reaches the container log, and CloudWatch, without passing the redactor.
+
+    Args:
+        line: The line, without its newline.
+    """
+    CLI_STDERR_LOGGER.warning("claude code cli stderr: %s", line)
+
 
 OWN_TOOLS_SHADOWED = (
     r"can_use_tool will not be invoked for: "
@@ -577,7 +593,10 @@ class AgentSdkRuntime:
             ClaudeSDKError: If the CLI cannot start.
         """
         options = ClaudeAgentOptions(
-            model=self._config.model, env=await self._env(), setting_sources=[]
+            model=self._config.model,
+            env=await self._env(),
+            setting_sources=[],
+            stderr=log_cli_stderr,
         )
         client = self._client_factory(options)
         await client.connect()
@@ -623,6 +642,7 @@ class AgentSdkRuntime:
             allowed_tools=[] if toolset is None else toolset.allowed_tools,
             **guarded_options(guard, self._max_turns),
             max_budget_usd=profile.limits.max_budget_usd,
+            stderr=log_cli_stderr,
         )
         state = _TurnState()
         client = self._client_factory(options)
