@@ -21,6 +21,9 @@ The function reads its wiring from the environment:
   and `TURN_CLUSTER`, `TURN_TASK_FAMILY`, `TURN_CONTAINER`, `TURN_ROLE_PREFIX`,
   `TURN_SUBNETS` and `TURN_SECURITY_GROUP` for where its tasks run. Events for any other
   org wait on the agents' queues, starting no turn.
+- `REGISTRY_SYNC_ORG_IDS`, optional: the orgs, comma separated, whose SME registries the
+  scheduled `{"omnissiah": "registry-sync"}` event syncs from each org's manifest in the
+  config bucket and its tracker. Needs `REGISTRY_TABLE`.
 - `OMNISSIAH_MODEL_INVOCATION_ENABLED`, optional: `true` lets the router start turns.
   Unset or anything else, no turn starts and events wait on the agents' queues.
 - `LOG_LEVEL` and `OMNISSIAH_TRACES_EXPORTER`, optional: see
@@ -33,6 +36,7 @@ with the telemetry's redactor.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import UTC, datetime
 from functools import cache
@@ -53,6 +57,12 @@ from omnissiah.cloud.router.gates import (
 )
 from omnissiah.cloud.router.handler import RouterHandler
 from omnissiah.cloud.router.issues import TrackerIssuesSource
+from omnissiah.cloud.router.registry_sync import (
+    RegistrySyncer,
+    is_registry_sync,
+    org_manifest,
+    tracker_opener,
+)
 from omnissiah.cloud.router.turns import TurnGate, UndeployedRuntime
 from omnissiah.cloud.router.wakes import SqsWakeScheduler
 from omnissiah.cloud.telemetry import Telemetry, start_telemetry
@@ -67,6 +77,7 @@ if TYPE_CHECKING:
     from omnissiah.cloud.lock_queue import LockTableClient
     from omnissiah.cloud.router.aws import S3Client, SqsClient
     from omnissiah.cloud.router.handler import BatchResponse
+    from omnissiah.cloud.router.registry_sync import SyncReport
     from omnissiah.cloud.router.turns import TurnStarter, WakeScheduler
     from omnissiah.cloud.router.wakes import DelayQueueClient
     from omnissiah.cloud.turn_task.launcher import EcsClient
@@ -237,6 +248,39 @@ def build(  # noqa: PLR0913
     )
 
 
+def registry_syncer(
+    environ: Mapping[str, str],
+    *,
+    s3: S3Client,
+    dynamodb: LockTableClient,
+    issues: TrackerIssuesSource | None,
+) -> tuple[RegistrySyncer, frozenset[str]]:
+    """Wire the scheduled registry sync and the orgs it syncs.
+
+    Args:
+        environ: The process environment.
+        s3: An S3 client for the config bucket.
+        dynamodb: A DynamoDB client for the registry table.
+        issues: The router's tracker credentials, or None when it holds none.
+
+    Returns:
+        The syncer, and the orgs in `REGISTRY_SYNC_ORG_IDS`, none when it is unset.
+
+    Raises:
+        KeyError: If `ROUTING_BUCKET`, or `REGISTRY_TABLE` while an org is named, is unset.
+    """
+    bucket = environ["ROUTING_BUCKET"]
+    orgs = parse_org_ids(environ.get("REGISTRY_SYNC_ORG_IDS", ""))
+    registry_table = environ["REGISTRY_TABLE"] if orgs else ""
+    syncer = RegistrySyncer(
+        tables=S3RoutingTables(client=s3, bucket=bucket, clock=now),
+        manifests=lambda org_id: org_manifest(s3, bucket, org_id),
+        registries=lambda org_id: DynamoRegistry(dynamodb, registry_table, org_id=org_id),
+        trackers=tracker_opener(issues),
+    )
+    return syncer, orgs
+
+
 @cache
 def _telemetry() -> Telemetry:
     """Start logging and tracing once per Lambda environment.
@@ -275,19 +319,37 @@ def _handler() -> RouterHandler:
     )
 
 
-def handler(event: Mapping[str, object], context: object) -> BatchResponse:
-    """Handle an SQS batch.
+@cache
+def _registry_syncer() -> tuple[RegistrySyncer, frozenset[str]]:
+    """Build the registry sync once per Lambda environment.
+
+    Returns:
+        The syncer and the orgs it syncs.
+    """
+    return registry_syncer(
+        os.environ,
+        s3=boto3.client("s3"),
+        dynamodb=boto3.client("dynamodb"),
+        issues=tracker_issues(os.environ, ssm=boto3.client("ssm"), redactor=_telemetry().redactor),
+    )
+
+
+def handler(event: Mapping[str, object], context: object) -> BatchResponse | SyncReport:
+    """Handle an SQS batch, or the scheduled registry sync.
 
     Args:
-        event: The Lambda SQS event.
+        event: The Lambda SQS event, or `{"omnissiah": "registry-sync"}`.
         context: The Lambda context, unused.
 
     Returns:
-        The records SQS should deliver again.
+        The records SQS should deliver again, or how many changes each org's sync applied.
     """
     del context
     telemetry = _telemetry()
     try:
+        if is_registry_sync(event):
+            syncer, orgs = _registry_syncer()
+            return asyncio.run(syncer.sync(orgs))
         return _handler().handle(event)
     finally:
         telemetry.flush()

@@ -99,6 +99,17 @@ variable "router_log_retention_days" {
   }
 }
 
+variable "registry_sync_schedule" {
+  description = "EventBridge schedule expression on which the router syncs each turn org's SME registry with its tracker and manifest."
+  type        = string
+  default     = "rate(15 minutes)"
+
+  validation {
+    condition     = can(regex("^(rate|cron)\\(.+\\)$", var.registry_sync_schedule))
+    error_message = "registry_sync_schedule must be an EventBridge rate(...) or cron(...) expression."
+  }
+}
+
 variable "github_app_id" {
   description = "ID or client ID of the GitHub App the agents act as, whose private key is the github-app-private-key secret. The router reads pull requests' files as this App to route them by path. Empty routes pull requests by repository alone."
   type        = string

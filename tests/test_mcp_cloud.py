@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -16,10 +17,24 @@ from typer.testing import CliRunner
 from omnissiah.cli import mcp as cli_mcp
 from omnissiah.cli.app import app
 from omnissiah.cloud.registry_store import DynamoRegistry
-from omnissiah.cloud.router.aws import queue_name
-from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
-from omnissiah.core.models import AgentId
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.cloud.router.aws import S3RoutingTables, queue_name
+from omnissiah.cloud.router.registry_sync import RegistrySyncer
+from omnissiah.core.manifest import (
+    Autonomy,
+    Model,
+    TrackerScope,
+    TrackerScopeKind,
+    load_manifest,
+)
+from omnissiah.core.models import Actor, ActorKind, AgentId
+from omnissiah.core.registry import (
+    ADHOC_AGENT_ID,
+    ChangeKind,
+    Sme,
+    SmeChange,
+    SmeStatus,
+    TrackerProject,
+)
 from omnissiah.mcp import build_server
 from omnissiah.mcp.cloud import (
     ATTACH_UNAVAILABLE,
@@ -32,15 +47,18 @@ from omnissiah.mcp.cloud import (
     load_cloud_config,
 )
 from tests.dynamodb_fakes import FakeDynamoDB
+from tests.fakes import InMemoryTracker
 from tests.ingress.support import AwsError
-from tests.router.support import FakeQueues
+from tests.router.support import FakeQueues, FakeS3
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
     from pathlib import Path
 
     from mcp.types import CallToolResult
 
+    from omnissiah.cloud.router.routing import RoutingTable
+    from omnissiah.core.interfaces import Tracker
     from omnissiah.mcp import ControlBackend
 
 pytestmark = pytest.mark.component
@@ -383,6 +401,42 @@ def test_status_reports_registry_depths_and_overrides(tmp_path: Path) -> None:
     assert old["status"] == "retired"
     assert old["pending_events"] == 0
     assert world.queues.lookups == 1
+
+
+def test_status_lists_the_smes_a_registry_sync_stored(tmp_path: Path) -> None:
+    """After the router's scheduled sync, status lists every SME of the deployment."""
+    world = World()
+    backend = _deploy(tmp_path, world, ())
+    tracker = InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP))
+    tracker.add_project(TrackerProject("OMNI", "Omnissiah"))
+
+    @asynccontextmanager
+    async def open_tracker(table: RoutingTable | None) -> AsyncGenerator[Tracker]:
+        """Hand out the deployment's tracker.
+
+        Args:
+            table: The org's routing table, unused.
+
+        Yields:
+            The tracker.
+        """
+        del table
+        yield tracker
+
+    syncer = RegistrySyncer(
+        tables=S3RoutingTables(client=FakeS3(), bucket="config", clock=lambda: NOW),
+        manifests=lambda _: load_manifest(tmp_path / "manifest.yaml"),
+        registries=lambda org_id: DynamoRegistry(world.dynamodb, TABLE, org_id=org_id),
+        trackers=open_tracker,
+    )
+    assert _ok(backend, "status")["smes"] == []
+
+    asyncio.run(syncer.sync([ORG]))
+
+    smes = {sme["agent_id"]: sme for sme in _ok(backend, "status")["smes"]}
+    assert set(smes) == {CORE, ADHOC_AGENT_ID}
+    assert smes[CORE]["status"] == "dormant"
+    assert smes[CORE]["autonomy"] == "propose"
 
 
 def test_status_shows_an_engaged_kill_switch_and_a_missing_queue(tmp_path: Path) -> None:
