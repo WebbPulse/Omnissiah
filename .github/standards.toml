@@ -16,3 +16,27 @@ rule = "comment"
 path = "src/omnissiah/cli/service.py"
 ticket = "PLAT-503"
 expires = 2027-03-09
+
+[[allow]]
+rule = "comment"
+path = "saas/tests/test_import_boundary.py"
+ticket = "PLAT-503"
+expires = 2027-03-09
+
+[[allow]]
+rule = "comment"
+path = "tests/test_import_boundary.py"
+ticket = "PLAT-503"
+expires = 2027-03-09
+
+[[allow]]
+rule = "comment"
+path = "terraform/dynamodb.tf"
+ticket = "PLAT-503"
+expires = 2027-03-09
+
+[[allow]]
+rule = "comment"
+path = "terraform/ingress.tf"
+ticket = "PLAT-503"
+expires = 2027-03-09
