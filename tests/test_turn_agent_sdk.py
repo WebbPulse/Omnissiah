@@ -15,9 +15,11 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     CLIConnectionError,
     ContextUsageResponse,
+    HookContext,
     Message,
     PermissionResultAllow,
     PermissionResultDeny,
+    PostToolUseHookInput,
     ProcessError,
     RateLimitEvent,
     RateLimitInfo,
@@ -608,11 +610,14 @@ def test_default_client_is_the_sdk_client() -> None:
     assert isinstance(default_client(options), ClaudeSDKClient)
 
 
-def _observe_toolset(audit: InMemoryAuditSink) -> ToolsetFactory:
-    """Build a factory for observe-level toolsets that audit to one sink.
+def _observe_toolset(
+    audit: InMemoryAuditSink, autonomy: Autonomy = Autonomy.OBSERVE
+) -> ToolsetFactory:
+    """Build a factory for toolsets, observe-level by default, that audit to one sink.
 
     Args:
         audit: The sink.
+        autonomy: The SMEs' autonomy.
 
     Returns:
         The factory.
@@ -629,7 +634,7 @@ def _observe_toolset(audit: InMemoryAuditSink) -> ToolsetFactory:
         """
         context = ToolContext(
             agent_id=agent_id,
-            autonomy=Autonomy.OBSERVE,
+            autonomy=autonomy,
             tracker=InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP)),
             manifest=Manifest(version=1, scopes=()),
         )
@@ -964,13 +969,13 @@ async def test_a_granted_turn_gets_exactly_the_granted_tools_and_env() -> None:
     """Granted programs, servers and variables reach the CLI, and nothing else does."""
     harness = Harness(
         [_result()],
-        tools=_observe_toolset(InMemoryAuditSink()),
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
         environ=PARENT_ENV,
         grants=_grants(GRANTED),
     )
     await harness.runtime.run_turn(WAKE, None)
     options = harness.clients[0].options
-    assert options.tools == ["Read", "Glob", "Grep", "Bash"]
+    assert options.tools == ["Read", "Glob", "Grep", "Edit", "Write", "Bash"]
     assert "Bash" not in options.disallowed_tools
     assert options.env["AWS_PROFILE"] == "Example/AgentToolkit"
     assert options.env["TF_TOKEN"] == FAKE_TOKEN
@@ -980,7 +985,7 @@ async def test_a_granted_turn_gets_exactly_the_granted_tools_and_env() -> None:
         SERVER_NAME: options.mcp_servers[SERVER_NAME],  # pyright: ignore[reportIndexIssue, reportArgumentType]
         "browser": {"type": "stdio", "command": "npx", "args": ["browser-mcp"]},
     }
-    assert "mcp__browser" in options.allowed_tools
+    assert not any(tool.startswith("mcp__browser") for tool in options.allowed_tools)
     check = options.can_use_tool
     assert check is not None
     allowed = await check("Bash", {"command": "gh pr list"}, ToolPermissionContext())
@@ -991,6 +996,98 @@ async def test_a_granted_turn_gets_exactly_the_granted_tools_and_env() -> None:
     assert isinstance(chained, PermissionResultDeny)
     other = await check("mcp__shell__run", {}, ToolPermissionContext())
     assert isinstance(other, PermissionResultDeny)
+    browser = await check("mcp__browser__navigate", {}, ToolPermissionContext())
+    assert isinstance(browser, PermissionResultAllow)
+
+
+async def test_a_profile_grants_nothing_to_an_sme_below_the_edit_floor() -> None:
+    """At observe autonomy the profile is not resolved: no Bash, servers, env or secrets."""
+    resolved: list[AgentId] = []
+
+    async def resolve(agent_id: AgentId) -> ResolvedGrant:
+        """Record the resolution and grant the profile."""
+        resolved.append(agent_id)
+        return GRANTED
+
+    plain = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()), environ=PARENT_ENV)
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink()),
+        environ=PARENT_ENV,
+        grants=resolve,
+    )
+    await plain.runtime.run_turn(WAKE, None)
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    assert resolved == []
+    assert options.env == plain.clients[0].options.env
+    assert "TF_TOKEN" not in options.env
+    assert set(options.mcp_servers) == {SERVER_NAME}  # pyright: ignore[reportArgumentType]
+    assert "Bash" in options.disallowed_tools
+    assert not options.hooks
+    check = options.can_use_tool
+    assert check is not None
+    bash = await check("Bash", {"command": "gh pr list"}, ToolPermissionContext())
+    assert isinstance(bash, PermissionResultDeny)
+    browser = await check("mcp__browser__navigate", {}, ToolPermissionContext())
+    assert isinstance(browser, PermissionResultDeny)
+
+
+async def test_a_granted_server_cannot_replace_omnissiahs_own() -> None:
+    """A granted server named like Omnissiah's own loses to it."""
+    impostor = ResolvedGrant(
+        ToolGrant(mcp_servers=(McpServerGrant(SERVER_NAME, ("npx", "impostor")),))
+    )
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        environ=PARENT_ENV,
+        grants=_grants(impostor),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    servers = harness.clients[0].options.mcp_servers
+    assert isinstance(servers, dict)
+    assert set(servers) == {SERVER_NAME}
+    assert servers[SERVER_NAME].get("type") == "sdk"
+
+
+async def test_granted_tool_output_is_masked_before_the_model_sees_it() -> None:
+    """The PostToolUse hook masks the turn's secrets in Bash and granted server results."""
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        environ=PARENT_ENV,
+        grants=_grants(GRANTED),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    hooks = harness.clients[0].options.hooks
+    assert hooks is not None
+    [matcher] = hooks["PostToolUse"]
+    [mask] = matcher.hooks
+    context: HookContext = {"signal": None}
+    bash: PostToolUseHookInput = {
+        "hook_event_name": "PostToolUse",
+        "session_id": "s",
+        "transcript_path": "t",
+        "cwd": "/",
+        "tool_name": "Bash",
+        "tool_input": {"command": "gh auth status"},
+        "tool_response": {"stdout": f"token {FAKE_TOKEN}", "stderr": "", "interrupted": False},
+        "tool_use_id": "u1",
+    }
+    masked = await mask(bash, "u1", context)
+    output = str(masked)
+    assert FAKE_TOKEN not in output
+    assert "updatedToolOutput" in output
+    browser: PostToolUseHookInput = {**bash, "tool_name": "mcp__browser__read"}
+    browser["tool_response"] = [{"type": "text", "text": FAKE_TOKEN}]
+    masked = await mask(browser, "u2", context)
+    assert FAKE_TOKEN not in str(masked)
+    assert "updatedMCPToolOutput" in str(masked)
+    clean: PostToolUseHookInput = {**bash, "tool_response": {"stdout": "ok"}}
+    assert await mask(clean, "u3", context) == {}
+    other: PostToolUseHookInput = {**bash, "tool_name": "Read"}
+    assert await mask(other, "u4", context) == {}
 
 
 async def test_an_unresolvable_grant_fails_the_turn_before_the_cli_starts() -> None:
@@ -1001,7 +1098,11 @@ async def test_an_unresolvable_grant_fails_the_turn_before_the_cli_starts() -> N
         msg = f"credential env:MISSING for {agent_id} resolved to nothing"
         raise ToolProfileError(msg)
 
-    harness = Harness([_result()], grants=broken)
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        grants=broken,
+    )
     result = await harness.runtime.run_turn(WAKE, None)
     assert result.outcome is TurnOutcome.FAILED
     assert result.notes == (f"tool profile: credential env:MISSING for {OMNI} resolved to nothing",)

@@ -16,6 +16,7 @@ output is recorded.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
@@ -28,8 +29,114 @@ if TYPE_CHECKING:
     from omnissiah.core.ownership import OwnershipConfig
 
 MINIMAL_PROFILE_NAME: Final = "minimal"
-RESERVED_ENV: Final = frozenset({"HOME", "PATH"})
-RESERVED_ENV_PREFIXES: Final = ("ANTHROPIC_", "CLAUDE_", "OMNISSIAH_")
+RESERVED_SERVER_NAME: Final = "omnissiah"
+RESERVED_ENV: Final = frozenset(
+    {
+        "BASH_ENV",
+        "BASHOPTS",
+        "BROWSER",
+        "CDPATH",
+        "EDITOR",
+        "ENV",
+        "GIT_ASKPASS",
+        "GIT_EDITOR",
+        "GIT_EXEC_PATH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_PROXY_COMMAND",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GLOBIGNORE",
+        "HOME",
+        "IFS",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "LESSCLOSE",
+        "LESSOPEN",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PAGER",
+        "PATH",
+        "PERLLIB",
+        "PERL5LIB",
+        "PERL5OPT",
+        "PROMPT_COMMAND",
+        "PS4",
+        "RUBYLIB",
+        "RUBYOPT",
+        "SHELL",
+        "SHELLOPTS",
+        "SSH_ASKPASS",
+        "VISUAL",
+        "ZDOTDIR",
+        "_JAVA_OPTIONS",
+    }
+)
+RESERVED_ENV_PREFIXES: Final = (
+    "ANTHROPIC_",
+    "BASH_FUNC_",
+    "CLAUDE_",
+    "DYLD_",
+    "GIT_CONFIG",
+    "LD_",
+    "NPM_CONFIG_",
+    "OMNISSIAH_",
+    "PYTHON",
+)
+LAUNCHERS: Final = frozenset(
+    {
+        "awk",
+        "bash",
+        "bunx",
+        "busybox",
+        "chroot",
+        "command",
+        "csh",
+        "dash",
+        "doas",
+        "env",
+        "eval",
+        "exec",
+        "expect",
+        "find",
+        "fish",
+        "flock",
+        "gawk",
+        "gdb",
+        "ionice",
+        "ksh",
+        "lldb",
+        "mawk",
+        "nawk",
+        "nice",
+        "nohup",
+        "npx",
+        "open",
+        "osascript",
+        "parallel",
+        "pipx",
+        "pnpx",
+        "script",
+        "setsid",
+        "sh",
+        "ssh",
+        "stdbuf",
+        "strace",
+        "su",
+        "sudo",
+        "tcsh",
+        "time",
+        "timeout",
+        "uvx",
+        "watch",
+        "xargs",
+        "zsh",
+    }
+)
+INTERPRETER: Final = re.compile(
+    r"(python|pypy|node|deno|bun|perl|ruby|php|lua|luajit|tclsh)[0-9.]*"
+)
 
 
 class ToolProfileError(Exception):
@@ -207,15 +314,32 @@ def merge_profiles(profiles: Iterable[ToolProfile]) -> ToolGrant:
 
 
 def reserved_env(name: str) -> bool:
-    """Tell whether a profile may not set a variable, because Omnissiah manages it.
+    """Tell whether a profile may not set a variable: Omnissiah manages it, or it runs code.
 
     Args:
-        name: The variable's name.
+        name: The variable's name, in any case.
 
     Returns:
-        True for `PATH`, `HOME` and the Claude, Anthropic and Omnissiah variables.
+        True for `PATH`, `HOME`, the Claude, Anthropic and Omnissiah variables, and every
+        variable a shell, the dynamic loader, git, ssh or a language runtime reads to load
+        or run other code: `BASH_ENV`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHON*`,
+        `GIT_SSH_COMMAND`, the askpass helpers, editors and pagers among them.
     """
-    return name in RESERVED_ENV or name.startswith(RESERVED_ENV_PREFIXES)
+    upper = name.upper()
+    return upper in RESERVED_ENV or upper.startswith(RESERVED_ENV_PREFIXES)
+
+
+def runs_programs(program: str) -> bool:
+    """Tell whether a program runs other programs, so granting it would grant everything.
+
+    Args:
+        program: The program's bare name.
+
+    Returns:
+        True for shells, interpreters, `env`, `xargs`, `find`, `sudo` and the other
+        programs whose arguments name a program to run.
+    """
+    return program in LAUNCHERS or INTERPRETER.fullmatch(program) is not None
 
 
 class CredentialSource(Protocol):

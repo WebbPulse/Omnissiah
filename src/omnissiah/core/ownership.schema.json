@@ -284,10 +284,13 @@
           }
         },
         "mcp_servers": {
-          "description": "Extra MCP servers, such as a browser, by name.",
+          "description": "Extra MCP servers, such as a browser, by name. The name omnissiah is Omnissiah's own server and cannot be granted.",
           "type": "object",
           "propertyNames": {
-            "pattern": "^[a-z0-9][a-z0-9-]*$"
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "not": {
+              "const": "omnissiah"
+            }
           },
           "additionalProperties": {
             "type": "object",

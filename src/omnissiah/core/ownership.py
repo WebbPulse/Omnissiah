@@ -69,6 +69,7 @@ from omnissiah.core.tool_profiles import (
     ToolProfile,
     ToolSettings,
     reserved_env,
+    runs_programs,
 )
 from omnissiah.observability.redaction import is_sensitive_name
 
@@ -458,8 +459,9 @@ def tool_problems(tools: ToolSettings) -> list[str]:
 
     Returns:
         One line per scope naming an unknown profile, per variable Omnissiah manages,
-        and per literal variable whose name marks it as a credential, which belongs
-        under `secrets` as a reference instead.
+        per literal variable whose name marks it as a credential, which belongs under
+        `secrets` as a reference instead, and per granted program that runs other
+        programs.
     """
     problems = [
         f"tools.scopes.{scope}: profile {name!r} is not defined"
@@ -469,7 +471,8 @@ def tool_problems(tools: ToolSettings) -> list[str]:
     for name, profile in sorted(tools.profiles.items()):
         where = f"tools.profiles.{name}"
         problems.extend(
-            f"{where}: variable {variable!r} is managed by Omnissiah and cannot be granted"
+            f"{where}: variable {variable!r} is managed by Omnissiah or runs code, "
+            "so it cannot be granted"
             for variable in sorted({*profile.env, *profile.secrets})
             if reserved_env(variable)
         )
@@ -482,6 +485,12 @@ def tool_problems(tools: ToolSettings) -> list[str]:
         problems.extend(
             f"{where}: variable {variable!r} is under both env and secrets"
             for variable in sorted(profile.env.keys() & profile.secrets.keys())
+        )
+        problems.extend(
+            f"{where}.binaries: {binary!r} runs other programs, so granting it grants "
+            "everything; grant the programs it would run instead"
+            for binary in sorted(profile.binaries)
+            if runs_programs(binary)
         )
     return problems
 

@@ -32,11 +32,13 @@ import shlex
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
+from itertools import pairwise
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import AuditEvent, AuditOutcome
+from omnissiah.core.tool_profiles import runs_programs
 from omnissiah.observability.redaction import redact_text
 
 if TYPE_CHECKING:
@@ -55,6 +57,17 @@ PATH_ARGUMENTS = ("file_path", "path")
 SHELL_TOOL = "Bash"
 SHELL_CONTROL = frozenset(";&|<>`$(){}\\\n\r!")
 MCP_TOOL_PREFIX = "mcp__"
+TOKEN_PRINTING_WORDS = frozenset(
+    {
+        "--show-token",
+        "export-credentials",
+        "get-authorization-token",
+        "get-session-token",
+        "print-access-token",
+        "print-identity-token",
+    }
+)
+TOKEN_PRINTING_PAIR = ("auth", "token")
 EDIT_AUTONOMY = Autonomy.PROPOSE
 GLOB_CHARACTERS = frozenset("*?[{")
 GIT_DIRECTORY = ".git"
@@ -83,6 +96,8 @@ class BuiltinPolicy:
         commands: The programs a Bash call may run, when the agent is given Bash.
         granted_prefixes: The prefixes of the tools of the extra MCP servers the agent's
             tool profile grants.
+        widenable: Whether a tool profile may widen the policy: only for an SME at or
+            above the edit autonomy floor and not in shadow.
     """
 
     tools: tuple[str, ...]
@@ -91,6 +106,7 @@ class BuiltinPolicy:
     mcp_prefix: str = ""
     commands: frozenset[str] = frozenset()
     granted_prefixes: tuple[str, ...] = ()
+    widenable: bool = False
 
     @property
     def disallowed(self) -> tuple[str, ...]:
@@ -185,7 +201,8 @@ def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
         allowed: The programs the agent's tool profile grants, by bare name.
 
     Returns:
-        Why the command is refused, or None if it is one plain call of a granted program.
+        Why the command is refused, or None if it is one plain call of a granted program
+        that neither runs another program nor prints a credential.
     """
     if not isinstance(command, str) or not command.strip():
         return "Bash needs a command"
@@ -199,10 +216,30 @@ def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
     except ValueError:
         return "Bash could not parse the command"
     program = words[0] if words else ""
-    if program not in allowed:
-        granted = ", ".join(sorted(allowed)) or "none"
+    if program not in allowed or runs_programs(program):
+        granted = ", ".join(sorted(name for name in allowed if not runs_programs(name)))
+        granted = granted or "none"
         return f"Bash may not run {program!r}: this agent's tool profile grants {granted}"
+    if _prints_token(words):
+        return f"Bash may not run {program!r} to print a credential"
     return None
+
+
+def _prints_token(words: list[str]) -> bool:
+    """Tell whether a command asks its program to print a credential.
+
+    Args:
+        words: The command's words.
+
+    Returns:
+        True for `auth token`, `--show-token` and the cloud CLIs' token-printing
+        subcommands.
+    """
+    pairs = pairwise(words)
+    return (
+        any(word.split("=", 1)[0] in TOKEN_PRINTING_WORDS for word in words)
+        or TOKEN_PRINTING_PAIR in pairs
+    )
 
 
 def grant_policy(policy: BuiltinPolicy, grant: ToolGrant) -> BuiltinPolicy:
@@ -214,9 +251,10 @@ def grant_policy(policy: BuiltinPolicy, grant: ToolGrant) -> BuiltinPolicy:
 
     Returns:
         The policy with Bash confined to the granted programs, if any, and the granted MCP
-        servers' tools allowed. A minimal grant returns the policy unchanged.
+        servers' tools allowed. A minimal grant, or a policy below the autonomy floor,
+        returns the policy unchanged, so Bash and the granted servers stay refused.
     """
-    if grant.minimal:
+    if grant.minimal or not policy.widenable:
         return policy
     shell = (SHELL_TOOL,) if grant.binaries else ()
     return replace(
@@ -381,7 +419,8 @@ def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinP
 
     Returns:
         Read tools over its working directory and worktrees, plus Edit and Write inside
-        its worktrees when it writes code, may push branches and is not in shadow.
+        its worktrees when it writes code, may push branches and is not in shadow. Only
+        a policy at or above that autonomy, outside shadow, may be widened by a profile.
     """
     worktrees = tuple(access.worktrees for access in context.repos.values())
     edits = context.writes_code and context.allows(EDIT_AUTONOMY) and not context.shadowed
@@ -390,6 +429,7 @@ def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinP
         read_roots=(workdir, *worktrees),
         write_roots=worktrees if edits else (),
         mcp_prefix=mcp_prefix,
+        widenable=context.allows(EDIT_AUTONOMY) and not context.shadowed,
     )
 
 

@@ -20,12 +20,15 @@ gates the CLI's built-in tools, and each toolset tool checks autonomy and audits
 calls in its handler. The runtime silences the warning only when every tool it names is
 one of Omnissiah's own, so a built-in pre-approved by mistake still warns.
 
-When the runtime is given a grant resolver, each turn also gets what the SME's scopes' tool
-profile grants: Bash confined to the granted programs, the granted MCP servers, and the
-granted variables and credentials laid over the minimal environment. Without one, or for a
-scope with no profile, the turn runs in the minimal environment. Every transcript entry is
-mirrored with the turn's credential values and known token shapes masked, so a token a
-tool prints never reaches the stored transcript.
+When the runtime is given a grant resolver, each turn of an SME at or above the edit
+autonomy floor, outside shadow, also gets what its scopes' tool profile grants: Bash
+confined to the granted programs, the granted MCP servers, and the granted variables and
+credentials laid over the minimal environment. Without one, below the floor, or for a scope
+with no profile, the turn runs in the minimal environment. Granted servers are never
+pre-approved, so the guard decides each call, and Omnissiah's own server always wins its
+name. A PostToolUse hook masks the turn's credential values and known token shapes in
+every Bash and granted server result before the model sees it, and every transcript entry
+is mirrored with the same masking.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ClaudeSDKError,
+    HookMatcher,
     PermissionResultAllow,
     PermissionResultDeny,
     RateLimitEvent,
@@ -64,6 +68,7 @@ from omnissiah.core.tool_profiles import ResolvedGrant, ToolProfileError
 from omnissiah.core.turn import render_wake
 from omnissiah.observability.redaction import Redactor, redact_tokens_deep
 from omnissiah.tools import SERVER_NAME, BuiltinGuard, no_builtins
+from omnissiah.tools.builtins import SHELL_TOOL
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -72,6 +77,9 @@ if TYPE_CHECKING:
     from claude_agent_sdk import (
         CanUseTool,
         ContextUsageResponse,
+        HookContext,
+        HookInput,
+        HookJSONOutput,
         McpServerConfig,
         Message,
         PermissionResult,
@@ -81,6 +89,7 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         ToolPermissionContext,
     )
+    from claude_agent_sdk.types import HookEvent
 
     from omnissiah.core.interfaces import CredentialProvider, SessionStore
     from omnissiah.core.models import AgentId, RuntimeConfig, SdkEnv, Wake
@@ -429,6 +438,54 @@ def granted_servers(grant: ToolGrant) -> dict[str, McpServerConfig]:
     }
 
 
+def masking_hooks(guard: BuiltinGuard, known: Redactor) -> dict[HookEvent, list[HookMatcher]]:
+    """Build the PostToolUse hook that masks credentials in granted tools' results.
+
+    Args:
+        guard: The turn's guard, whose policy names Bash and the granted servers.
+        known: The turn's credential values.
+
+    Returns:
+        A PostToolUse hook over every tool, acting only on Bash and the granted servers'
+        tools, or no hooks when the policy grants neither.
+    """
+    policy = guard.policy
+    if SHELL_TOOL not in policy.tools and not policy.granted_prefixes:
+        return {}
+
+    async def mask(
+        hook_input: HookInput, _tool_use_id: str | None, _context: HookContext
+    ) -> HookJSONOutput:
+        """Replace a granted tool's result with its credentials masked.
+
+        Args:
+            hook_input: The hook's input.
+            _tool_use_id: The call's id, unused.
+            _context: The hook context, unused.
+
+        Returns:
+            The masked result, or nothing when the result holds nothing to mask.
+        """
+        if hook_input["hook_event_name"] != "PostToolUse":
+            return {}
+        tool = hook_input["tool_name"]
+        if tool != SHELL_TOOL and not tool.startswith(policy.granted_prefixes):
+            return {}
+        response = hook_input["tool_response"]
+        masked = redact_tokens_deep(response, known)
+        if masked == response:
+            return {}
+        if tool == SHELL_TOOL:
+            return {
+                "hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": masked}
+            }
+        return {
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedMCPToolOutput": masked}
+        }
+
+    return {"PostToolUse": [HookMatcher(hooks=[mask])]}
+
+
 def mirrored_store(store: SessionStore, known: Redactor | None = None) -> SdkSessionStore:
     """Present a core session store to the SDK.
 
@@ -670,18 +727,23 @@ class AgentSdkRuntime:
         profile = await self._profiles(agent_id)
         workdir = str(self._workdir(agent_id))
         state = _TurnState()
+        toolset = None if self._tools is None else await self._tools(agent_id)
+        base = (
+            BuiltinGuard(no_builtins(Path(workdir)), agent_id, None)
+            if toolset is None
+            else toolset.builtin_guard(Path(workdir))
+        )
         try:
-            granted = ResolvedGrant() if self._grants is None else await self._grants(agent_id)
+            granted = (
+                await self._grants(agent_id)
+                if self._grants is not None and base.policy.widenable
+                else ResolvedGrant()
+            )
         except ToolProfileError as error:
             state.notes.append(f"tool profile: {error}")
             return state.turn_result(agent_id, project_key_for_directory(workdir))
         known = Redactor(granted.secret_values())
-        toolset = None if self._tools is None else await self._tools(agent_id)
-        guard = (
-            BuiltinGuard(no_builtins(Path(workdir)), agent_id, None)
-            if toolset is None
-            else toolset.builtin_guard(Path(workdir))
-        ).granted(granted.grant, known)
+        guard = base.granted(granted.grant, known)
         own = {} if toolset is None else {SERVER_NAME: toolset.server()}
         options = ClaudeAgentOptions(
             model=profile.model,
@@ -692,11 +754,9 @@ class AgentSdkRuntime:
             session_store=mirrored_store(self._sessions, known),
             session_store_flush="eager",
             setting_sources=[],
-            mcp_servers=own | granted_servers(granted.grant),
-            allowed_tools=[
-                *([] if toolset is None else toolset.allowed_tools),
-                *(f"mcp__{server.name}" for server in granted.grant.mcp_servers),
-            ],
+            mcp_servers=granted_servers(granted.grant) | own,
+            allowed_tools=[] if toolset is None else list(toolset.allowed_tools),
+            hooks=masking_hooks(guard, known),
             **guarded_options(guard, self._max_turns),
             max_budget_usd=profile.limits.max_budget_usd,
             stderr=log_cli_stderr,

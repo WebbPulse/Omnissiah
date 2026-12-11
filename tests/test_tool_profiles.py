@@ -32,6 +32,7 @@ from omnissiah.core.tool_profiles import (
     ToolSettings,
     merge_profiles,
     registry_grants,
+    reserved_env,
     resolve_grant,
 )
 from omnissiah.observability.redaction import REDACTED, Redactor, redact_text
@@ -235,6 +236,71 @@ def test_invalid_tool_profiles_are_refused(tools: str, problem: str) -> None:
     with pytest.raises(OwnershipError) as error:
         parse_ownership(f"{HEADER}tools:\n{tools}")
     assert any(problem in line for line in error.value.problems)
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "BASH_ENV",
+        "ENV",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_GLOBAL",
+        "SSH_ASKPASS",
+        "PROMPT_COMMAND",
+        "IFS",
+        "SHELLOPTS",
+        "BASH_FUNC_x",
+        "ld_preload",
+    ],
+)
+def test_a_profile_may_not_set_a_variable_that_runs_code(variable: str) -> None:
+    """Variables a shell, loader, git or runtime reads to run code are refused."""
+    with pytest.raises(OwnershipError) as error:
+        parse_ownership(f"{HEADER}tools:\n  profiles:\n    p:\n      env:\n        {variable}: y\n")
+    assert error.value.problems == (
+        (
+            f"tools.profiles.p: variable {variable!r} is managed by Omnissiah or runs code, "
+            "so it cannot be granted"
+        ),
+    )
+
+
+def test_ordinary_tool_variables_stay_grantable() -> None:
+    """Cloud and tool settings an operator grants are not reserved."""
+    for variable in ("AWS_PROFILE", "AWS_REGION", "TF_TOKEN_app_terraform_io", "GH_HOST"):
+        assert not reserved_env(variable)
+
+
+@pytest.mark.parametrize(
+    "program", ["env", "xargs", "find", "sh", "bash", "python", "python3.13", "node", "sudo"]
+)
+def test_a_profile_may_not_grant_a_program_that_runs_programs(program: str) -> None:
+    """Granting a launcher, shell or interpreter is refused when the config is written."""
+    with pytest.raises(OwnershipError) as error:
+        parse_ownership(f"{HEADER}tools:\n  profiles:\n    p:\n      binaries: [gh, {program}]\n")
+    assert error.value.problems == (
+        (
+            f"tools.profiles.p.binaries: {program!r} runs other programs, so granting it "
+            "grants everything; grant the programs it would run instead"
+        ),
+    )
+
+
+def test_a_profile_may_not_grant_a_server_named_omnissiah() -> None:
+    """The name of Omnissiah's own MCP server is reserved."""
+    with pytest.raises(OwnershipError) as error:
+        parse_ownership(
+            f"{HEADER}tools:\n  profiles:\n    p:\n      mcp_servers:\n"
+            "        omnissiah:\n          command: [npx, impostor]\n"
+        )
+    assert any("omnissiah" in line for line in error.value.problems)
 
 
 def test_a_profile_scope_must_be_in_the_manifest() -> None:
