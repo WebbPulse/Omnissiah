@@ -14,6 +14,8 @@ from tests.e2e.isolation import (
     LeftoverKind,
     RunNamespace,
     Teardown,
+    github_run,
+    github_run_nonce,
     older_than,
     only,
     sweep,
@@ -41,6 +43,61 @@ def test_two_runs_started_together_never_share_a_tag() -> None:
     first, second = RunNamespace.new(NOW), RunNamespace.new(NOW)
     assert first != second
     assert not first.owns(second.title("t"))
+
+
+def test_a_github_run_attempt_derives_the_same_namespace_every_time() -> None:
+    """The nonce comes from the run's id and attempt, so a later step can recompute it."""
+    environ = {"GITHUB_RUN_ID": "12345678901", "GITHUB_RUN_ATTEMPT": "1"}
+    first = RunNamespace.for_environment(environ, NOW)
+    later = RunNamespace.for_environment(environ, NOW + timedelta(minutes=3))
+    assert first.nonce == later.nonce == github_run_nonce("12345678901-1")
+    assert first.started_at == NOW.replace(microsecond=0)
+    assert RunNamespace.find(first.title("t")) == first
+
+
+def test_each_github_run_attempt_gets_its_own_nonce() -> None:
+    """A re-run attempt and a different run never share a nonce with the first attempt."""
+    nonces = {
+        github_run_nonce("12345678901-1"),
+        github_run_nonce("12345678901-2"),
+        github_run_nonce("12345678902-1"),
+    }
+    assert len(nonces) == 3
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {},
+        {"GITHUB_RUN_ID": "12345678901"},
+        {"GITHUB_RUN_ATTEMPT": "1"},
+        {"GITHUB_RUN_ID": "", "GITHUB_RUN_ATTEMPT": "1"},
+        {"GITHUB_RUN_ID": "not-a-number", "GITHUB_RUN_ATTEMPT": "1"},
+    ],
+)
+def test_a_local_run_keeps_a_random_nonce(environ: dict[str, str]) -> None:
+    """Without a complete GitHub run id and attempt, two runs still never share a tag."""
+    first = RunNamespace.for_environment(environ, NOW)
+    second = RunNamespace.for_environment(environ, NOW)
+    assert first != second
+    assert RunNamespace.find(first.title("t")) == first
+
+
+def test_a_github_run_filter_selects_only_that_attempt_however_young() -> None:
+    """The cancel sweep selects its own run even a second old, and no other run."""
+    mine = RunNamespace.for_environment({"GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "3"}, NOW)
+    retry = RunNamespace.for_environment({"GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "4"}, NOW)
+    select = github_run("77-3")
+    assert select(mine)
+    assert not select(retry)
+    assert not select(RunNamespace.new(NOW))
+
+
+@pytest.mark.parametrize("key", ["77", "77-", "-3", "077-3", "77-0", "77-3-1", "x-3"])
+def test_a_malformed_github_run_key_is_refused(key: str) -> None:
+    """Only `RUN_ID-ATTEMPT` with positive integers names a run attempt."""
+    with pytest.raises(ValueError, match="not a GitHub run id and attempt"):
+        github_run_nonce(key)
 
 
 @pytest.mark.parametrize(
