@@ -160,6 +160,7 @@ class World:
         context: The SME's tool context.
         verifier: The verifier, or None to build the toolset without one.
         exhausted_repairs: The pull requests over the repair attempt cap.
+        escalated_repairs: The capped pull requests already escalated.
         toolset: The toolset under test.
     """
 
@@ -175,6 +176,7 @@ class World:
     exhausted_repairs: dict[tuple[str, int], int] = field(
         default_factory=dict[tuple[str, int], int]
     )
+    escalated_repairs: frozenset[tuple[str, int]] = frozenset()
     tracker: InMemoryTracker = field(init=False)
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
@@ -214,6 +216,7 @@ class World:
             summoned=self.summoned,
             ledger=self.ledger,
             exhausted_repairs=self.exhausted_repairs,
+            escalated_repairs=self.escalated_repairs,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -2417,6 +2420,7 @@ async def test_rebase_branch_loses_the_lease_when_the_head_moved() -> None:
     """A head that moved since the SME read it is not overwritten."""
     world = World(Autonomy.PROPOSE)
     _repairable(world)
+    await world.call("checkout_branch", repo=REPO, number=1)
     world.forge.heads["tw/x"] = "c" * 40
     text, error = await world.call("rebase_branch", repo=REPO, number=1)
     assert error
@@ -2481,9 +2485,95 @@ async def test_the_repair_cap_leaves_other_pushes_alone() -> None:
     """A push that names no capped pull request still goes through."""
     world = World(Autonomy.PROPOSE, exhausted_repairs={(REPO.casefold(), 2): 4})
     _repairable(world)
+    world.forge.add_pull_request(replace(_repairable(world), number=2, head_ref="tw/other"))
     world.check_out("tw/x", HEAD, "src/a.py")
     _, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m", number=1)
     assert not error
+
+
+async def test_the_repair_cap_holds_for_a_push_that_leaves_out_the_number() -> None:
+    """Pushing a capped pull request's head branch without naming it is refused too."""
+    world = World(Autonomy.PROPOSE, exhausted_repairs={(REPO.casefold(), 1): 4})
+    _repairable(world)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.check_out("tw/y", HEAD, "src/a.py")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    assert error
+    assert "reached the repair attempt cap" in text
+    assert world.forge.heads["tw/x"] == HEAD
+    _, error = await world.call("push_branch", repo=REPO, branch="tw/y", message="m")
+    assert not error
+
+
+async def test_an_escalated_pull_request_is_not_escalated_again() -> None:
+    """Once a capped pull request was escalated, later refusals say not to escalate again."""
+    key = (REPO.casefold(), 1)
+    world = World(Autonomy.PROPOSE, exhausted_repairs={key: 5}, escalated_repairs=frozenset({key}))
+    _repairable(world)
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert "already escalated" in text
+    assert "comment_on_issue" not in text
+
+
+async def test_rebase_branch_refuses_a_stale_worktree() -> None:
+    """A worktree behind a head someone else pushed to is not rebased over their commit."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    path = worktree_path(ROOT, "tw/x")
+    await world.call("checkout_branch", repo=REPO, number=1)
+    suggestion = "c" * 40
+    world.forge.add_pull_request(replace(_repairable(world), head_sha=suggestion))
+    world.forge.heads["tw/x"] = suggestion
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert f"is at {HEAD}" in text
+    assert world.workspace.rebased == []
+    assert world.workspace.force_pushes == []
+    assert world.forge.heads["tw/x"] == suggestion
+    assert world.workspace.commits[path] == HEAD
+
+
+async def test_rebase_branch_continue_keeps_a_commit_pushed_mid_rebase() -> None:
+    """A commit pushed while conflicts were resolved is not overwritten by continuing."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    path = worktree_path(ROOT, "tw/x")
+    await world.call("checkout_branch", repo=REPO, number=1)
+    world.workspace.conflicts[path] = ("src/a.py",)
+    await world.call("rebase_branch", repo=REPO, number=1)
+    suggestion = "c" * 40
+    world.forge.add_pull_request(replace(_repairable(world), head_sha=suggestion))
+    world.forge.heads["tw/x"] = suggestion
+    text, error = await world.call("rebase_branch", repo=REPO, number=1, action="continue")
+    assert error
+    assert f"head is {suggestion}" in text
+    assert world.workspace.force_pushes == []
+    assert world.forge.heads["tw/x"] == suggestion
+
+
+async def test_read_check_log_masks_secrets() -> None:
+    """Tokens in a check's log, summary, title and annotations never reach the SME."""
+    held = "hunter2-held-by-the-process"
+    world = World(Autonomy.OBSERVE, redactor=Redactor([held]))
+    _repairable(world)
+    token = "ghp_" + "A" * 36
+    world.forge.checks[HEAD] = [
+        CheckRun("pytest", CheckStatus.COMPLETED, CheckConclusion.FAILURE, check_id="9")
+    ]
+    world.forge.reports["9"] = CheckReport(
+        name="pytest",
+        conclusion=CheckConclusion.FAILURE,
+        title=f"failed with {token}",
+        summary=f"Error: auth {token} rejected",
+        annotations=(CheckAnnotation("a.py", 1, "failure", f"Error: {held}"),),
+        log=f"FAILED test_a.py: Error: token {token}\nERROR {held}",
+    )
+    text, error = await world.call("read_check_log", repo=REPO, number=1, check="pytest")
+    assert not error
+    assert token not in text
+    assert held not in text
+    assert REDACTED in text
 
 
 def test_branch_repairs_are_code_tools() -> None:

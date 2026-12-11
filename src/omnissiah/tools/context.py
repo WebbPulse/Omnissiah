@@ -217,7 +217,8 @@ class BranchWorkspace(Protocol):
     async def checkout_worktree(self, path: Path, branch: str) -> Path:
         """Check out an existing remote branch in its own worktree, at the remote's commit.
 
-        A worktree that already exists at the path is kept as it is.
+        A worktree that already exists at the path keeps any work in it, and is brought
+        up to the remote's commit only when that loses nothing.
 
         Args:
             path: Where to create the worktree.
@@ -369,6 +370,9 @@ class ToolContext:
         exhausted_repairs: The pull requests, by repository (case-folded) and number,
             whose capped repairs passed the repair attempt cap, with the attempts so far.
             Pushing to one or rebasing it is refused, so the SME escalates instead.
+        escalated_repairs: The pull requests among `exhausted_repairs` that an earlier
+            turn already passed the cap on, and so already escalated. Their refusals say
+            not to escalate again.
     """
 
     agent_id: AgentId
@@ -388,6 +392,7 @@ class ToolContext:
     exhausted_repairs: Mapping[tuple[str, int], int] = field(
         default_factory=dict[tuple[str, int], int]
     )
+    escalated_repairs: frozenset[tuple[str, int]] = frozenset()
 
     @property
     def coordinates(self) -> bool:

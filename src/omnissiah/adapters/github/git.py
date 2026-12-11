@@ -428,7 +428,8 @@ class GitWorkspace:
 
         The clone is fetched first. The local branch is reset to the remote's commit and
         tracks nothing, so a bare `git push` cannot reach anything else. A worktree that
-        already exists at the path is kept as it is, with any work in it.
+        already exists at the path keeps any work in it: it is fast-forwarded to the
+        remote's commit only when it is clean, not rebasing, and behind the remote.
 
         Args:
             path: Where to create the worktree.
@@ -444,6 +445,8 @@ class GitWorkspace:
         """
         await self._check_branch(branch)
         if await asyncio.to_thread(path.exists):
+            await self.sync()
+            await self._fast_forward(path, branch)
             return path
         await self.sync()
         if not await self._has_ref(f"refs/remotes/origin/{branch}"):
@@ -480,7 +483,8 @@ class GitWorkspace:
             msg = "the worktree has uncommitted changes; commit or discard them first"
             raise ValueError(msg)
         await self.sync()
-        return await self._rebase_step(worktree, ("rebase", f"origin/{onto}"))
+        started_from = await self.head(worktree)
+        return await self._rebase_step(worktree, ("rebase", f"origin/{onto}"), started_from)
 
     async def continue_rebase(self, worktree: Path) -> RebaseOutcome:
         """Stage every change in a worktree and continue its stopped rebase.
@@ -499,8 +503,11 @@ class GitWorkspace:
         if not self._rebasing(worktree):
             msg = "no rebase is in progress"
             raise ValueError(msg)
+        started_from = self._rebase_origin(worktree)
         await self._run_in(worktree, ("add", "--all"))
-        return await self._rebase_step(worktree, ("-c", "core.editor=true", "rebase", "--continue"))
+        return await self._rebase_step(
+            worktree, ("-c", "core.editor=true", "rebase", "--continue"), started_from
+        )
 
     async def abort_rebase(self, worktree: Path) -> str:
         """Abandon a worktree's stopped rebase, back to the commit it started from.
@@ -553,12 +560,15 @@ class GitWorkspace:
             network=True,
         )
 
-    async def _rebase_step(self, worktree: Path, args: Sequence[str]) -> RebaseOutcome:
+    async def _rebase_step(
+        self, worktree: Path, args: Sequence[str], started_from: str
+    ) -> RebaseOutcome:
         """Run one rebase command and read where it stopped.
 
         Args:
             worktree: The worktree.
             args: The rebase command.
+            started_from: The commit the branch was at before the rebase began.
 
         Returns:
             The rebased HEAD, or the conflicted paths when it stopped on them.
@@ -576,9 +586,11 @@ class GitWorkspace:
                 worktree, ("diff", "--name-only", "--diff-filter=U", "-z", "--")
             )
             return RebaseOutcome(
-                sha=None, conflicts=tuple(dict.fromkeys(p for p in listed.split("\0") if p))
+                sha=None,
+                started_from=started_from,
+                conflicts=tuple(dict.fromkeys(p for p in listed.split("\0") if p)),
             )
-        return RebaseOutcome(sha=await self.head(worktree))
+        return RebaseOutcome(sha=await self.head(worktree), started_from=started_from)
 
     def _rebasing(self, worktree: Path) -> bool:
         """Tell whether a worktree has a rebase in progress.
@@ -594,6 +606,54 @@ class GitWorkspace:
         """
         git_dir = Path(self._location(worktree)[0].removeprefix("--git-dir="))
         return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
+
+    def _rebase_origin(self, worktree: Path) -> str:
+        """Read the commit a worktree's stopped rebase started from.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The branch's commit before the rebase began, as git recorded it.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+            UntrustedWorktreeError: If the worktree's `.git` was redirected.
+        """
+        git_dir = Path(self._location(worktree)[0].removeprefix("--git-dir="))
+        for state in ("rebase-merge", "rebase-apply"):
+            recorded = git_dir / state / "orig-head"
+            if recorded.is_file():
+                return recorded.read_text().strip()
+        msg = "no rebase is in progress"
+        raise ValueError(msg)
+
+    async def _fast_forward(self, worktree: Path, branch: str) -> None:
+        """Bring a clean worktree that is behind its remote branch up to the remote.
+
+        A worktree with uncommitted changes, a rebase in progress, or commits the remote
+        lacks is left alone.
+
+        Args:
+            worktree: The worktree.
+            branch: Its remote branch.
+
+        Raises:
+            UntrustedWorktreeError: If the worktree's `.git` was redirected.
+            GitCommandError: If git fails.
+        """
+        remote = f"refs/remotes/origin/{branch}"
+        if (
+            self._rebasing(worktree)
+            or not await self._has_ref(remote)
+            or await self._run_in(worktree, ("status", "--porcelain", "--ignore-submodules=all"))
+        ):
+            return
+        try:
+            await self._run_in(worktree, ("merge-base", "--is-ancestor", "HEAD", remote))
+        except GitCommandError:
+            return
+        await self._run_in(worktree, ("merge", "--ff-only", "--quiet", remote))
 
     async def _check_branch(self, branch: str) -> None:
         """Refuse branch names git rejects, and branches agents must never write.

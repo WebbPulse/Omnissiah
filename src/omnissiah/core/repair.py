@@ -87,7 +87,7 @@ _GUIDANCE: Final[Mapping[RepairKind, str]] = {
     RepairKind.REBASE: (
         "The pull request conflicts with its base, or its base moved ahead. If you "
         "opened it, call rebase_branch: it rebases the branch onto the base and replaces "
-        "the branch with a lease on the commit you last saw. If the rebase stops on "
+        "the branch with a lease on the commit it started from. If the rebase stops on "
         "conflicts, resolve them in the worktree and call rebase_branch again with "
         f"`action` set to `continue`, or `abort` to give up. {_CAP_NOTE}"
     ),
@@ -156,6 +156,18 @@ class RepairLedger(Protocol):
             repo: The repository, as `owner/name`.
             number: The pull request number.
             kinds: The repair kinds to forget.
+        """
+        ...
+
+    async def attempts(self, agent_id: AgentId) -> Mapping[tuple[str, int], int]:
+        """Read the attempts an SME has made on each pull request.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The highest count among the repair kinds on each pull request, by repository
+            (case-folded) and number.
         """
         ...
 
@@ -244,6 +256,44 @@ def over_cap(
         The attempts on each pull request over the cap.
     """
     return {key: count for key, count in counts.items() if count > policy.max_attempts}
+
+
+@dataclass(frozen=True, slots=True)
+class RepairLimits:
+    """Which pull requests an SME's turn may no longer repair.
+
+    Attributes:
+        exhausted: The pull requests past the cap, by repository (case-folded) and
+            number, with the attempts so far.
+        escalated: The pull requests among `exhausted` that passed the cap in an
+            earlier turn, which therefore already escalated.
+    """
+
+    exhausted: Mapping[tuple[str, int], int]
+    escalated: frozenset[tuple[str, int]]
+
+
+async def repair_limits(
+    ledger: RepairLedger, agent_id: AgentId, wake: Wake | None, policy: RepairPolicy
+) -> RepairLimits:
+    """Count a turn's wake, then find every pull request the SME is past the cap on.
+
+    Every pull request in the ledger counts, not only those the wake names, so a turn
+    woken by the tracker cannot push to a pull request that is past the cap either.
+
+    Args:
+        ledger: Where attempts are counted.
+        agent_id: The SME.
+        wake: The wake the turn handles, or None when there is none to count.
+        policy: The cap.
+
+    Returns:
+        The pull requests past the cap, and which of them passed it before this turn.
+    """
+    counted = {} if wake is None else await count_attempts(ledger, wake)
+    exhausted = over_cap(await ledger.attempts(agent_id), policy)
+    crossed = {key for key, count in counted.items() if count == policy.max_attempts + 1}
+    return RepairLimits(exhausted=exhausted, escalated=frozenset(exhausted.keys() - crossed))
 
 
 def render_repairs(repairs: Iterable[Repair]) -> str:

@@ -47,11 +47,14 @@ check's annotations and a filtered, bounded excerpt of its log, never the whole 
 `list_review_threads`, `reply_to_review_thread` and `resolve_review_thread` answer inline
 review points; only a thread on the SME's own pull request may be resolved.
 `checkout_branch` gives the SME a worktree on its own pull request's head, and
-`rebase_branch` rebases that head onto its base and replaces it with a lease on the head
-the SME last saw, never on another author's branch, a fork, or a protected branch. No
-tool re-runs a check. Once a pull request's capped repairs pass the attempt cap in
-`ToolContext.exhausted_repairs`, pushing to it and rebasing it are refused, so the SME
-escalates through the tracker instead.
+`rebase_branch` rebases that head onto its base and replaces it with a lease on the
+commit the rebase started from, never on another author's branch, a fork, or a protected
+branch. A worktree that is not at the pull request's head is not rebased, so a commit
+pushed by someone else is never overwritten. A failed check's log, summary and
+annotations are masked for secrets before the SME reads them. No tool re-runs a check.
+Once a pull request's capped repairs pass the attempt cap in
+`ToolContext.exhausted_repairs`, pushing to it, by number or by its head branch, and
+rebasing it are refused, so the SME escalates through the tracker instead, once.
 
 Pushing a branch, opening a pull request and merging one also pass a verification gate.
 The tool finds the scopes that own the changed paths, runs their declared checks in the
@@ -1230,7 +1233,8 @@ class SmeToolset:
                 "rebase_branch",
                 "Rebase the head branch of an open pull request you opened onto its base, "
                 "run the checks its scopes require, and replace the branch with a lease on "
-                "the head you last saw. When the rebase stops on conflicts, resolve them in "
+                "the commit the rebase started from, which must be the pull request's "
+                "head. When the rebase stops on conflicts, resolve them in "
                 "the worktree and call again with `action` set to `continue`, or `abort`.",
                 _schema(
                     {
@@ -1910,7 +1914,8 @@ class SmeToolset:
 
         Returns:
             The check's conclusion, summary, flagged lines and log excerpt, with a note
-            when its log could not be read.
+            when its log could not be read. Secrets are masked in all of them before the
+            SME sees them, since it may quote them in pull requests and tickets.
 
         Raises:
             ToolDeniedError: If no check of that name ran on the head, or the forge gave
@@ -1927,16 +1932,23 @@ class SmeToolset:
             msg = f"no readable check named {name!r} ran on {pull_request.head_sha}"
             raise ToolDeniedError(msg)
         report = await access.forge.check_report(check_ids[-1])
+        known = self._context.redactor
         excerpt = None if report.log is None else filter_log(report.log)
+        summary = filter_log(report.summary, max_lines=40, context=40).lines
         return render(
             {
                 "sha": pull_request.head_sha,
                 "check": report.name,
                 "conclusion": report.conclusion,
-                "title": report.title,
-                "summary": filter_log(report.summary, max_lines=40, context=40).lines,
-                "annotations": report.annotations,
-                "log": None if excerpt is None else excerpt.lines,
+                "title": redact_text(report.title, known),
+                "summary": [redact_text(line, known) for line in summary],
+                "annotations": [
+                    replace(annotation, message=redact_text(annotation.message, known))
+                    for annotation in report.annotations
+                ],
+                "log": None
+                if excerpt is None
+                else [redact_text(line, known) for line in excerpt.lines],
                 "log_lines": None if excerpt is None else excerpt.total_lines,
                 "log_matched_errors": None if excerpt is None else excerpt.matched,
                 "log_truncated": None if excerpt is None else excerpt.truncated,
@@ -2152,6 +2164,7 @@ class SmeToolset:
         issue = optional_text(arguments, "issue")
         if "number" in arguments:
             self._within_repair_cap(repo, integer(arguments, "number"))
+        await self._branch_within_repair_cap(access, repo, branch)
         if issue is not None:
             await self._issue(IssueKey(issue))
         path = self._worktree(access, branch)
@@ -2358,13 +2371,42 @@ class SmeToolset:
         Raises:
             ToolDeniedError: If the pull request is over the repair attempt cap.
         """
-        attempts = self._context.exhausted_repairs.get((repo.casefold(), number))
-        if attempts is not None:
+        key = (repo.casefold(), number)
+        attempts = self._context.exhausted_repairs.get(key)
+        if attempts is None:
+            return
+        if key in self._context.escalated_repairs:
             msg = (
-                f"{repo}#{number} reached the repair attempt cap after {attempts} attempts; "
-                "stop repairing it and escalate on its tracker issue with comment_on_issue"
+                f"{repo}#{number} is past the repair attempt cap ({attempts} attempts) and "
+                "was already escalated; leave it for a person and do not escalate it again"
             )
             raise ToolDeniedError(msg)
+        msg = (
+            f"{repo}#{number} reached the repair attempt cap after {attempts} attempts; "
+            "stop repairing it and escalate on its tracker issue with comment_on_issue"
+        )
+        raise ToolDeniedError(msg)
+
+    async def _branch_within_repair_cap(self, access: RepoAccess, repo: str, branch: str) -> None:
+        """Refuse a push to the head branch of a pull request past the repair attempt cap.
+
+        The pull request is found from the branch, so leaving out `number` does not get
+        around the cap.
+
+        Args:
+            access: The repository's access.
+            repo: The repository, as `owner/name`.
+            branch: The branch to be pushed.
+
+        Raises:
+            ToolDeniedError: If the branch is the head of a pull request past the cap.
+        """
+        for capped_repo, number in self._context.exhausted_repairs:
+            if capped_repo != repo.casefold():
+                continue
+            pull_request = await access.forge.get_pull_request(number)
+            if pull_request.head_ref == branch:
+                self._within_repair_cap(repo, number)
 
     async def _head_worktree(self, access: RepoAccess, pull_request: PullRequest) -> Path:
         """Find or make the worktree on a pull request's head branch.
@@ -2378,6 +2420,29 @@ class SmeToolset:
         """
         path = self._worktree(access, pull_request.head_ref)
         return await access.workspace.checkout_worktree(path, pull_request.head_ref)
+
+    @staticmethod
+    def _at_head(pull_request: PullRequest, sha: str) -> None:
+        """Refuse to rebase a worktree that is not at the pull request's head.
+
+        A rebase of anything else would replace commits on the branch that the worktree
+        never had, such as a reviewer's suggestion, even under a lease.
+
+        Args:
+            pull_request: The pull request.
+            sha: The commit the worktree is at, or the rebase started from.
+
+        Raises:
+            ToolDeniedError: If it is not the pull request's head.
+        """
+        if sha != pull_request.head_sha:
+            msg = (
+                f"the worktree for {pull_request.head_ref} is at {sha}, but pull request "
+                f"#{pull_request.number}'s head is {pull_request.head_sha}; bring the "
+                "worktree to the head first (push_branch its own commits, or abort and "
+                "start again once it is in step), so no pushed commit is lost"
+            )
+            raise ToolDeniedError(msg)
 
     async def _checkout_branch(self, arguments: Arguments) -> str:
         """Give the SME a worktree on its own pull request's head branch.
@@ -2418,7 +2483,9 @@ class SmeToolset:
             outcome = await access.workspace.continue_rebase(path)
         else:
             path = await self._head_worktree(access, pull_request)
+            self._at_head(pull_request, await access.workspace.head(path))
             outcome = await access.workspace.rebase(path, pull_request.base_ref)
+        self._at_head(pull_request, outcome.started_from)
         if outcome.sha is None:
             return render(
                 {
@@ -2442,7 +2509,7 @@ class SmeToolset:
             paths,
         )
         await access.workspace.force_push(
-            path, pull_request.head_ref, expected_sha=pull_request.head_sha
+            path, pull_request.head_ref, expected_sha=outcome.started_from
         )
         evidence = verified.evidence
         if evidence is not None:
@@ -2450,7 +2517,7 @@ class SmeToolset:
         return render(
             {
                 "branch": pull_request.head_ref,
-                "replaced": pull_request.head_sha,
+                "replaced": outcome.started_from,
                 "sha": outcome.sha,
                 "evidence": evidence,
             }

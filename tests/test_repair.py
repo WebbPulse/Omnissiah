@@ -16,6 +16,7 @@ from omnissiah.core.repair import (
     plan_repairs,
     render_repairs,
     repair_for,
+    repair_limits,
 )
 from omnissiah.core.turn import REPAIR_HEADING, WAKE_PREAMBLE, render_wake
 from tests.fakes import InMemoryRepairLedger
@@ -189,6 +190,28 @@ async def test_merging_or_closing_clears_every_count(reason: WakeReason) -> None
     await count_attempts(ledger, _wake(_event(reason)))
 
     assert ledger.counts == {}
+
+
+async def test_repair_limits_escalate_once_and_hold_for_every_turn() -> None:
+    """The wake that passes the cap escalates; later turns, whatever woke them, stay closed."""
+    ledger = InMemoryRepairLedger()
+    policy = RepairPolicy(max_attempts=1)
+    key = (REPO.casefold(), 7)
+    first = await repair_limits(ledger, AGENT, _wake(_event(WakeReason.CI_FAILED)), policy)
+    crossing = await repair_limits(
+        ledger, AGENT, _wake(_event(WakeReason.MERGE_CONFLICT, event_id="b")), policy
+    )
+    crossing_again = await repair_limits(
+        ledger, AGENT, _wake(_event(WakeReason.MERGE_CONFLICT, event_id="c")), policy
+    )
+    tracker_turn = await repair_limits(ledger, AGENT, None, policy)
+
+    assert first.exhausted == {}
+    assert crossing.exhausted == {}
+    assert crossing_again.exhausted == {key: 2}
+    assert crossing_again.escalated == frozenset()
+    assert tracker_turn.exhausted == {key: 2}
+    assert tracker_turn.escalated == frozenset({key})
 
 
 def test_policy_refuses_a_cap_below_one() -> None:

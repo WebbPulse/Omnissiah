@@ -14,7 +14,7 @@ from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
     from omnissiah.core.models import AgentId
@@ -36,6 +36,9 @@ UPSERT = """
 INSERT INTO repair_attempts (agent_id, repo, number, kind, attempts) VALUES (?, ?, ?, ?, 1)
 ON CONFLICT (agent_id, repo, number, kind) DO UPDATE SET attempts = attempts + 1
 RETURNING attempts
+"""
+ATTEMPTS = """
+SELECT repo, number, MAX(attempts) FROM repair_attempts WHERE agent_id = ? GROUP BY repo, number
 """
 DELETE = "DELETE FROM repair_attempts WHERE agent_id = ? AND repo = ? AND number = ? AND kind = ?"
 
@@ -120,3 +123,28 @@ class SqliteRepairLedger:
             connection.executemany(DELETE, rows)
 
         await asyncio.to_thread(self._call, operation)
+
+    async def attempts(self, agent_id: AgentId) -> Mapping[tuple[str, int], int]:
+        """Read the attempts an SME has made on each pull request.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The highest count among the repair kinds on each pull request, by repository
+            (case-folded) and number.
+        """
+
+        def operation(connection: sqlite3.Connection) -> dict[tuple[str, int], int]:
+            """Read the rows.
+
+            Args:
+                connection: The connection.
+
+            Returns:
+                The counts.
+            """
+            rows = connection.execute(ATTEMPTS, (agent_id,)).fetchall()
+            return {(str(repo), int(number)): int(count) for repo, number, count in rows}
+
+        return await asyncio.to_thread(self._call, operation)

@@ -713,6 +713,62 @@ async def test_checkout_worktree_keeps_an_existing_worktree(setup: Setup) -> Non
     assert (path / "draft.txt").read_text() == "unsaved\n"
 
 
+def _push_to_branch(setup: Setup, name: str, content: str) -> str:
+    """Push a commit to `tw/repair` from outside the App's clone, as a reviewer would.
+
+    Args:
+        setup: The setup.
+        name: The file the commit writes.
+        content: What it writes there.
+
+    Returns:
+        The new head of `tw/repair`.
+    """
+    seed = setup.tmp_path / "seed"
+    _git(seed, "fetch", "--quiet", "origin", "tw/repair")
+    _git(seed, "switch", "--quiet", "--detach", "FETCH_HEAD")
+    (seed / name).write_text(content)
+    _git(seed, "add", name)
+    _git(seed, "commit", "--quiet", "-m", f"suggest {name}")
+    _git(seed, "push", "--quiet", "origin", "HEAD:refs/heads/tw/repair")
+    return _git(seed, "rev-parse", "HEAD")
+
+
+async def test_checkout_worktree_fast_forwards_a_clean_stale_worktree(setup: Setup) -> None:
+    """A clean worktree behind its remote branch is brought up to the remote's commit."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    suggestion = _push_to_branch(setup, "suggested.txt", "s\n")
+
+    await setup.workspace.checkout_worktree(path, "tw/repair")
+
+    assert _git(path, "rev-parse", "HEAD") == suggestion
+
+
+async def test_checkout_worktree_leaves_a_diverged_worktree_alone(setup: Setup) -> None:
+    """A worktree with commits the remote lacks is never moved, so they are not lost."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    _push_to_branch(setup, "suggested.txt", "s\n")
+    (path / "local.txt").write_text("mine\n")
+    local = await setup.workspace.commit(path, "OMNI-301: Local work")
+
+    await setup.workspace.checkout_worktree(path, "tw/repair")
+
+    assert _git(path, "rev-parse", "HEAD") == local
+
+
+async def test_rebase_reports_the_commit_it_started_from(setup: Setup) -> None:
+    """Both a stopped and a continued rebase name the branch's commit before it began."""
+    path, sha = await _pushed_branch(setup, "README", "branch\n")
+    _advance_staging(setup, "README", "moved\n")
+
+    stopped = await setup.workspace.rebase(path, "staging")
+    (path / "README").write_text("resolved\n")
+    finished = await setup.workspace.continue_rebase(path)
+
+    assert stopped.started_from == sha
+    assert finished.started_from == sha
+
+
 async def test_checkout_worktree_refuses_protected_or_missing_branches(setup: Setup) -> None:
     """A protected branch or one the remote lacks is never checked out to write."""
     await setup.workspace.sync()
@@ -757,12 +813,12 @@ async def test_force_push_refuses_protected_branches(setup: Setup, branch: str) 
 
 async def test_rebase_stops_on_conflicts_then_continues(setup: Setup) -> None:
     """Conflicts leave the rebase in progress; resolving them and continuing finishes it."""
-    path, _ = await _pushed_branch(setup, "README", "branch\n")
+    path, sha = await _pushed_branch(setup, "README", "branch\n")
     _advance_staging(setup, "README", "moved\n")
 
     stopped = await setup.workspace.rebase(path, "staging")
 
-    assert stopped == RebaseOutcome(sha=None, conflicts=("README",))
+    assert stopped == RebaseOutcome(sha=None, started_from=sha, conflicts=("README",))
     (path / "README").write_text("resolved\n")
     finished = await setup.workspace.continue_rebase(path)
     assert finished.conflicts == ()

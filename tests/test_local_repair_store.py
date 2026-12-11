@@ -50,3 +50,14 @@ async def test_clear_forgets_only_the_named_kinds(tmp_path: Path) -> None:
 
     assert await ledger.record(AGENT, FIX) == 1
     assert await ledger.record(AGENT, REBASE) == 2
+
+
+async def test_attempts_reads_the_highest_kind_per_pull_request(tmp_path: Path) -> None:
+    """Each pull request's attempts are its busiest repair kind's, for that SME only."""
+    ledger = SqliteRepairLedger(tmp_path)
+    await ledger.record(AGENT, FIX)
+    await ledger.record(AGENT, REBASE)
+    await ledger.record(AGENT, REBASE)
+    await ledger.record(AgentId("project-WEB"), FIX)
+
+    assert await ledger.attempts(AGENT) == {("webbpulse/omnissiah", 7): 2}

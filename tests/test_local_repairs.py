@@ -72,12 +72,43 @@ async def test_the_turn_after_the_cap_is_closed_to_repairs(tmp_path: Path) -> No
         repair_policy=RepairPolicy(max_attempts=2),
     )
     seen: list[dict[tuple[str, int], int]] = []
+    escalated: list[frozenset[tuple[str, int]]] = []
     for attempt in range(3):
         tools.expect(_red_ci(str(attempt)))
-        seen.append(_exhausted(await tools(ADHOC_AGENT_ID)))
-    seen.append(_exhausted(await tools(ADHOC_AGENT_ID)))
+        toolset = await tools(ADHOC_AGENT_ID)
+        seen.append(_exhausted(toolset))
+        escalated.append(toolset.context.escalated_repairs)
+    toolset = await tools(ADHOC_AGENT_ID)
+    seen.append(_exhausted(toolset))
+    escalated.append(toolset.context.escalated_repairs)
 
-    assert seen == [{}, {}, {(REPO.casefold(), 7): 3}, {}]
+    key = (REPO.casefold(), 7)
+    assert seen == [{}, {}, {key: 3}, {key: 3}]
+    assert escalated == [frozenset(), frozenset(), frozenset(), frozenset({key})]
+
+
+async def test_a_capped_pull_request_stays_closed_to_turns_without_its_wake(
+    tmp_path: Path,
+) -> None:
+    """A turn woken by something else still may not repair a pull request past the cap."""
+    store = InMemoryRegistryStore()
+    adhoc = plan_sync([], [], EMPTY, []).sme(ADHOC_AGENT_ID)
+    await store.apply([SmeChange(ChangeKind.CREATED, adhoc)])
+    tools = SmeTools(
+        store,
+        InMemoryTracker(BOT, clock=ManualClock(NOW)),
+        EMPTY,
+        InMemoryAuditSink(),
+        FileAutonomyOverrides(overrides_path(tmp_path)),
+        repairs=SqliteRepairLedger(tmp_path),
+        repair_policy=RepairPolicy(max_attempts=1),
+    )
+    for attempt in range(2):
+        tools.expect(_red_ci(str(attempt)))
+        await tools(ADHOC_AGENT_ID)
+    tools.expect(_red_ci("other", number=8))
+
+    assert _exhausted(await tools(ADHOC_AGENT_ID)) == {(REPO.casefold(), 7): 2}
 
 
 async def test_without_a_ledger_nothing_is_capped(tmp_path: Path) -> None:

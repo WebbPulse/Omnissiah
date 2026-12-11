@@ -864,10 +864,13 @@ class RebaseOutcome:
     Attributes:
         sha: The rebased HEAD when the rebase finished, or None while it is stopped on
             conflicts.
+        started_from: The commit the branch was at before the rebase began. A force
+            push of the result leases on it, so commits the rebase never saw are kept.
         conflicts: The paths left conflicted, empty when the rebase finished.
     """
 
     sha: str | None
+    started_from: str
     conflicts: tuple[str, ...] = ()
 
 

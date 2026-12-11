@@ -874,6 +874,7 @@ class InMemoryWorkspace:
         self.conflicts: dict[Path, tuple[str, ...]] = {}
         self.rebasing: set[Path] = set()
         self.rebased: list[tuple[Path, str]] = []
+        self.rebase_origins: dict[Path, str] = {}
         self.force_pushes: list[tuple[str, str, str]] = []
         self._shas = itertools.count(1)
 
@@ -1011,11 +1012,13 @@ class InMemoryWorkspace:
         if worktree not in self.worktrees:
             raise KeyError(worktree)
         self.rebased.append((worktree, onto))
+        started_from = self.commits.get(worktree, BASE_SHA)
         conflicts = self.conflicts.pop(worktree, ())
         if conflicts:
             self.rebasing.add(worktree)
-            return RebaseOutcome(sha=None, conflicts=conflicts)
-        return RebaseOutcome(sha=self._new_commit(worktree))
+            self.rebase_origins[worktree] = started_from
+            return RebaseOutcome(sha=None, started_from=started_from, conflicts=conflicts)
+        return RebaseOutcome(sha=self._new_commit(worktree), started_from=started_from)
 
     async def continue_rebase(self, worktree: Path) -> RebaseOutcome:
         """Finish a stopped rebase.
@@ -1034,7 +1037,8 @@ class InMemoryWorkspace:
             raise ValueError(msg)
         self.rebasing.discard(worktree)
         self.dirty.discard(worktree)
-        return RebaseOutcome(sha=self._new_commit(worktree))
+        started_from = self.rebase_origins.pop(worktree)
+        return RebaseOutcome(sha=self._new_commit(worktree), started_from=started_from)
 
     async def abort_rebase(self, worktree: Path) -> str:
         """Abandon a stopped rebase.
@@ -1052,6 +1056,7 @@ class InMemoryWorkspace:
             msg = "no rebase is in progress"
             raise ValueError(msg)
         self.rebasing.discard(worktree)
+        self.rebase_origins.pop(worktree, None)
         return self.commits.get(worktree, BASE_SHA)
 
     async def force_push(self, worktree: Path, branch: str, *, expected_sha: str) -> None:
@@ -2150,3 +2155,18 @@ class InMemoryRepairLedger:
         """
         for kind in kinds:
             self.counts.pop((agent_id, repo.casefold(), number, kind), None)
+
+    async def attempts(self, agent_id: AgentId) -> Mapping[tuple[str, int], int]:
+        """Read the attempts an SME has made on each pull request.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The highest count among the repair kinds on each pull request.
+        """
+        result: dict[tuple[str, int], int] = {}
+        for (agent, repo, number, _), count in self.counts.items():
+            if agent == agent_id:
+                result[repo, number] = max(result.get((repo, number), 0), count)
+        return result

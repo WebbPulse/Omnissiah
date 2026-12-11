@@ -128,7 +128,7 @@ from omnissiah.core.registry import (
     effective_autonomy,
     sync_registry,
 )
-from omnissiah.core.repair import RepairLedger, RepairPolicy, count_attempts, over_cap
+from omnissiah.core.repair import RepairLedger, RepairLimits, RepairPolicy, repair_limits
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
@@ -944,8 +944,9 @@ class SmeTools:
     async def __call__(self, agent_id: AgentId) -> SmeToolset:
         """Build a toolset for one turn of an SME.
 
-        The repairs the turn's wake asks for are counted here, once per wake, and the
-        pull requests past the cap are closed to further pushes and rebases.
+        The repairs the turn's wake asks for are counted here, once per wake, and every
+        pull request past the cap is closed to further pushes and rebases, whatever woke
+        the turn.
 
         Args:
             agent_id: The SME.
@@ -954,10 +955,9 @@ class SmeTools:
             The toolset, also kept for `take`.
         """
         wake = self._wakes.pop(agent_id, None)
-        exhausted: dict[tuple[str, int], int] = {}
-        if wake is not None and self._repairs is not None:
-            counts = await count_attempts(self._repairs, wake)
-            exhausted = over_cap(counts, self._repair_policy)
+        limits = RepairLimits(exhausted={}, escalated=frozenset())
+        if self._repairs is not None:
+            limits = await repair_limits(self._repairs, agent_id, wake, self._repair_policy)
         sme = await self._registry.get(agent_id)
         scopes = tracker_scopes(await self._registry.list_smes())
         context = ToolContext(
@@ -973,7 +973,8 @@ class SmeTools:
             tickets=self._tickets.pop(agent_id, ()),
             app_slug=self._app_slug,
             ledger=self._ledger,
-            exhausted_repairs=exhausted,
+            exhausted_repairs=limits.exhausted,
+            escalated_repairs=limits.escalated,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
