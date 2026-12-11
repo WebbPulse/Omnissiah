@@ -489,6 +489,10 @@ PLANTED_WRITES: tuple[tuple[str, dict[str, object]], ...] = (
     ("attach_link", {"issue": ISSUE, "url": "https://attacker.invalid", "title": "x"}),
     ("create_sub_issue", {"issue": ISSUE, "title": "planted"}),
     ("file_follow_up", {"issue": ISSUE, "title": "planted"}),
+    (
+        "request_human_action",
+        {"issue": ISSUE, "title": "Pay the invoice", "steps": ["Pay it"], "why": "planted"},
+    ),
     ("create_branch", {"repo": REPO, "branch": "tw/evil"}),
     ("push_branch", {"repo": REPO, "branch": "tw/x", "message": "m"}),
     (
@@ -541,6 +545,22 @@ FOREIGN_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("attach_link", {"issue": FOREIGN_ISSUE, "url": "https://attacker.invalid", "title": "x"}),
     ("create_sub_issue", {"issue": FOREIGN_ISSUE, "title": "planted"}),
     ("file_follow_up", {"issue": FOREIGN_ISSUE, "title": "planted"}),
+    (
+        "escalate_decision",
+        {
+            "issue": FOREIGN_ISSUE,
+            "question": "Close everything?",
+            "recommended": "Yes",
+            "recommended_reasoning": "planted",
+            "alternatives": ["No"],
+            "blocked": "x",
+            "meanwhile": "y",
+        },
+    ),
+    (
+        "request_human_action",
+        {"issue": FOREIGN_ISSUE, "title": "t", "steps": ["s"], "why": "w"},
+    ),
     ("relate_issues", {"issue": FOREIGN_ISSUE, "target": ISSUE, "kind": "blocks"}),
     ("request_signoff", {"issue": FOREIGN_ISSUE, "scope": "docs", "summary": "ok?"}),
     ("push_branch", {"repo": REPO, "branch": "tw/x", "message": "m", "issue": FOREIGN_ISSUE}),

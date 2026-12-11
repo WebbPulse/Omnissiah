@@ -87,6 +87,15 @@ from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
+from omnissiah.core.escalation import (
+    TRACKER_CHANNEL,
+    DecisionOption,
+    DecisionRequest,
+    EscalationKind,
+    EscalationReceipt,
+    HumanActionRequest,
+    TrackerNotifier,
+)
 from omnissiah.core.events import event_key
 from omnissiah.core.linking import link_issue, open_linked_pull_request
 from omnissiah.core.manifest import Autonomy, TrackerScope, TrackerScopeKind
@@ -159,7 +168,7 @@ if TYPE_CHECKING:
 
     from claude_agent_sdk import McpSdkServerConfig
 
-    from omnissiah.core.interfaces import AuditSink
+    from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.models import AgentId, PullRequest
     from omnissiah.core.rewake import Rewake
@@ -929,6 +938,90 @@ class SmeToolset:
                 self._relate_issues,
             ),
             _Tool(
+                "escalate_decision",
+                "Ask the owner a decision only they can make, as a comment on an issue. "
+                "Decide yourself whenever what you can read settles it; escalate only what "
+                "depends on the owner's intent, money, taste or commitments. Lead with your "
+                "recommended option and why, give one to three alternatives, and say what "
+                "the answer blocks and what you do meanwhile. Keep working on everything it "
+                "does not block. A reply wakes you; read it with read_decision.",
+                _schema(
+                    {
+                        "issue": _string("The issue to ask on"),
+                        "question": _string("The question, standing on its own"),
+                        "recommended": _string("Your recommended option, on one line"),
+                        "recommended_reasoning": _string("Why you recommend it"),
+                        "alternatives": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": 3,
+                            "description": "One to three other options, each on one line",
+                        },
+                        "blocked": _string("What waits on the answer"),
+                        "meanwhile": _string("What you keep doing while you wait"),
+                    },
+                    "issue",
+                    "question",
+                    "recommended",
+                    "recommended_reasoning",
+                    "alternatives",
+                    "blocked",
+                    "meanwhile",
+                ),
+                observe,
+                self._escalate_decision,
+            ),
+            _Tool(
+                "read_decision",
+                "Read the owner's answer to a decision you asked with escalate_decision: the "
+                "option they chose, or their own words, or that nobody has answered yet. Only "
+                "a reply from one of the workspace's configured answerers counts.",
+                _schema(
+                    {
+                        "issue": _string("The issue the decision was asked on"),
+                        "comment_id": _string("The decision comment's id"),
+                    },
+                    "issue",
+                    "comment_id",
+                ),
+                observe,
+                self._read_decision,
+                writes=False,
+            ),
+            _Tool(
+                "request_human_action",
+                "File an issue asking a person to do what only a person can physically do, "
+                "such as signing in, approving a consent screen or paying, with the exact "
+                "steps. It goes in the workspace's human-action queue and blocks the issues "
+                "it unblocks. Keep working on everything it does not block.",
+                _schema(
+                    {
+                        "issue": _string("The issue you found the need on"),
+                        "title": _string("What the person has to do, as an issue title"),
+                        "steps": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "description": "The exact steps, in order",
+                        },
+                        "why": _string("Why it is needed and what finishing it unblocks"),
+                        "unblocks": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "description": "The issues that wait on it; the issue if omitted",
+                        },
+                    },
+                    "issue",
+                    "title",
+                    "steps",
+                    "why",
+                ),
+                propose,
+                self._request_human_action,
+            ),
+            _Tool(
                 "list_documents",
                 "Read the documents of a tracker project or initiative.",
                 _schema({"project_id": _string("The project or initiative id")}, "project_id"),
@@ -1423,6 +1516,105 @@ class SmeToolset:
         kind = choice(arguments, "kind", RelationKind)
         await self._context.tracker.relate_issues(issue, target, kind)
         return render({"issue": issue, "kind": kind, "target": target})
+
+    def _notifier(self) -> Notifier:
+        """The notifier the SME escalates through.
+
+        Returns:
+            The context's notifier, or one through the tracker with the manifest's queue
+            and answerers.
+        """
+        if self._context.notifier is not None:
+            return self._context.notifier
+        settings = self._context.manifest.escalation
+        return TrackerNotifier(
+            self._context.tracker, settings.human_action_queue, settings.answerers
+        )
+
+    async def _watch(self, key: IssueKey) -> None:
+        """Record an issue as summoned to the SME, so its replies keep waking it.
+
+        Args:
+            key: The issue.
+        """
+        ledger = self._context.ledger
+        if ledger is not None:
+            await ledger.record(self._context.agent_id, key, self._clock())
+
+    async def _escalate_decision(self, arguments: Arguments) -> str:
+        """Ask the owner a decision on an issue.
+
+        Args:
+            arguments: `issue`, `question`, `recommended`, `recommended_reasoning`,
+                `alternatives`, `blocked` and `meanwhile`.
+
+        Returns:
+            Where the decision was asked.
+        """
+        key = await self._issue_key(arguments)
+        recommended = DecisionOption(
+            text(arguments, "recommended"),
+            text(arguments, "recommended_reasoning"),
+            recommended=True,
+        )
+        alternatives = tuple(DecisionOption(label) for label in strings(arguments, "alternatives"))
+        request = DecisionRequest(
+            issue=key,
+            question=text(arguments, "question"),
+            options=(recommended, *alternatives),
+            blocked=text(arguments, "blocked"),
+            meanwhile=text(arguments, "meanwhile"),
+        )
+        receipt = await self._notifier().escalate(request)
+        await self._watch(key)
+        return render(receipt)
+
+    async def _read_decision(self, arguments: Arguments) -> str:
+        """Read the owner's answer to a decision.
+
+        Args:
+            arguments: `issue` and `comment_id`.
+
+        Returns:
+            The answer, or that nobody has answered yet.
+        """
+        key = await self._issue_key(arguments)
+        receipt = EscalationReceipt(
+            EscalationKind.DECISION, TRACKER_CHANNEL, key, text(arguments, "comment_id")
+        )
+        answer = await self._notifier().read_answer(receipt)
+        if answer is None:
+            return render({"answered": False})
+        return render({"answered": True, "answer": answer})
+
+    async def _request_human_action(self, arguments: Arguments) -> str:
+        """File a human action that blocks the issues it unblocks.
+
+        Args:
+            arguments: `issue`, `title`, `steps`, `why`, and optionally `unblocks`.
+
+        Returns:
+            The filed human-action issue.
+        """
+        origin = await self._issue_key(arguments)
+        unblocks = (
+            tuple([IssueKey(key) for key in strings(arguments, "unblocks")])
+            if "unblocks" in arguments
+            else (origin,)
+        )
+        for key in unblocks:
+            await self._issue(key)
+        request = HumanActionRequest(
+            origin=origin,
+            title=text(arguments, "title"),
+            steps=strings(arguments, "steps"),
+            why=text(arguments, "why"),
+            unblocks=unblocks,
+        )
+        receipt = await self._notifier().escalate(request)
+        self._created.append(receipt.issue)
+        await self._watch(receipt.issue)
+        return render(receipt)
 
     async def _file_issue(self, origin: Issue, arguments: Arguments, *, under: bool) -> Issue:
         """Create an issue in an origin issue's team, and adopt it as summoned.

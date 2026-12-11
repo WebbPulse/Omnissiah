@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from pathlib import Path
 
-    from omnissiah.core.interfaces import Tracker, Verifier
+    from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Actor, AgentId, IssueKey, PullRequest, Review
     from omnissiah.core.subagents import SubagentPool
@@ -227,6 +227,9 @@ class ToolContext:
             for, or None when it is not known.
         ledger: Where an issue the SME creates is recorded as summoned to it, so it may
             keep working the issue in later turns. With None, only for this turn.
+        notifier: How the SME escalates to the owner. With None, through the tracker,
+            filing human actions in the manifest's human-action queue and taking answers
+            only from its answerers.
     """
 
     agent_id: AgentId
@@ -242,6 +245,7 @@ class ToolContext:
     tickets: tuple[IssueKey, ...] = ()
     app_slug: str | None = None
     ledger: SummonsLedger | None = None
+    notifier: Notifier | None = None
 
     @property
     def coordinates(self) -> bool:

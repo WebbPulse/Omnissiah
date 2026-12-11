@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
+from omnissiah.core.escalation import EscalationSettings, HumanActionQueue
 from omnissiah.core.manifest import (
     AdhocSettings,
     Autonomy,
@@ -31,7 +32,7 @@ from omnissiah.core.manifest import (
     specificity,
     validate,
 )
-from omnissiah.core.models import TurnLimits
+from omnissiah.core.models import IssuePriority, TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 REPO = "WebbPulse/web"
@@ -495,6 +496,42 @@ def test_a_scope_cannot_report_to_the_adhoc_kind() -> None:
     """No manifest scope can own the ad-hoc SME by naming its tracker kind."""
     text = EXAMPLE.replace("{kind: project, id: DOCS}", "{kind: adhoc, id: summons}")
     assert _problems(text)
+
+
+def test_escalation_defaults_to_no_human_action_queue() -> None:
+    """Left out, human actions are filed beside their origin with no workspace convention."""
+    assert parse_manifest(EXAMPLE).escalation == EscalationSettings(HumanActionQueue())
+    assert parse_manifest(EXAMPLE).escalation.answerers == frozenset()
+
+
+def test_escalation_block_configures_the_human_action_queue() -> None:
+    """The `escalation` block names the queue human actions are filed in."""
+    text = EXAMPLE + (
+        "escalation:\n  human_action_queue:\n    team: OWN\n    title_prefix: 'Owner: '\n"
+        "    project: p-own\n    labels: [human]\n    priority: high\n"
+        "  answerers: [u-1, u-2]\n"
+    )
+    assert parse_manifest(text).escalation == EscalationSettings(
+        HumanActionQueue("OWN", "Owner: ", "p-own", ("human",), IssuePriority.HIGH),
+        frozenset({"u-1", "u-2"}),
+    )
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "escalation: {human_action_queue: {team: ''}}\n",
+        "escalation: {human_action_queue: {priority: someday}}\n",
+        "escalation: {human_action_queue: {assignee: tyler}}\n",
+        "escalation: {slack: {channel: owners}}\n",
+        "escalation: {answerers: ['']}\n",
+        "escalation: {answerers: [u-1, u-1]}\n",
+        "escalation: {answerers: u-1}\n",
+    ],
+)
+def test_invalid_escalation_block_is_a_problem(block: str) -> None:
+    """A blank team, unknown priority or unknown key in `escalation` is reported."""
+    assert _problems(EXAMPLE + block)
 
 
 def test_scopes_are_opted_in_unless_the_manifest_says_otherwise() -> None:

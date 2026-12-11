@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from datetime import datetime, timedelta
     from pathlib import Path
 
+    from omnissiah.core.escalation import DecisionAnswer, Escalation, EscalationReceipt
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
     from omnissiah.core.models import (
         Actor,
@@ -981,5 +982,43 @@ class Verifier(Protocol):
 
         Returns:
             One piece of evidence per check, in the order given.
+        """
+        ...
+
+
+class Notifier(Protocol):
+    """A channel that escalates to the owner and reads their answers back.
+
+    The tracker implementation, `omnissiah.core.escalation.TrackerNotifier`, comments
+    decisions on their issue and files human actions in a configured queue. Other
+    channels, such as Slack, implement the same two calls.
+    """
+
+    async def escalate(self, escalation: Escalation) -> EscalationReceipt:
+        """Deliver an escalation to the owner.
+
+        Args:
+            escalation: A decision to ask or a human action to request.
+
+        Returns:
+            Where it was delivered, to read its answer back from.
+
+        Raises:
+            KeyError: If the channel cannot find the issue or queue it names.
+        """
+        ...
+
+    async def read_answer(self, receipt: EscalationReceipt) -> DecisionAnswer | None:
+        """Read the owner's answer to an escalation this notifier delivered.
+
+        Args:
+            receipt: What `escalate` returned.
+
+        Returns:
+            The answer, or None while there is none or for an escalation that is not
+            answered by a reply.
+
+        Raises:
+            KeyError: If the escalation is no longer where the receipt says.
         """
         ...

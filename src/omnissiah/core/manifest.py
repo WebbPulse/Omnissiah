@@ -57,6 +57,13 @@ nothing, as if it were not listed.
 every enabled scope: its autonomy (`propose` unless set), model and turn limits. The block
 is optional, and the ad-hoc SME exists whether or not the manifest names it.
 
+`escalation` configures how SMEs escalate to the owner (see `omnissiah.core.escalation`):
+`human_action_queue` names the team, title prefix, project, labels and priority that
+human-action issues are filed with. Left out, each is filed beside the issue it comes
+from, so no workspace's own queue is built in. `answerers` names the tracker actor ids
+whose replies answer a decision; left out, no reply does, so nobody but a named owner can
+settle what an SME escalates.
+
 `daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
 global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
 several scopes reserves against each one's budget, so the strictest binds. A scope without
@@ -70,7 +77,7 @@ from __future__ import annotations
 import glob
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import StrEnum
 from functools import cache
@@ -92,7 +99,8 @@ from omnissiah.core.charter import (
     merge_forbidden,
     web_host,
 )
-from omnissiah.core.models import TurnLimits
+from omnissiah.core.escalation import EscalationSettings, HumanActionQueue
+from omnissiah.core.models import IssuePriority, TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 if TYPE_CHECKING:
@@ -279,12 +287,15 @@ class Manifest:
         scopes: The scopes, in manifest order.
         verification: The manifest-wide check definitions, in name order.
         adhoc: How the ad-hoc SME runs. The defaults when the manifest leaves it out.
+        escalation: How SMEs escalate to the owner. The defaults when the manifest
+            leaves it out.
     """
 
     version: int
     scopes: tuple[Scope, ...]
     verification: tuple[VerificationCheck, ...] = ()
     adhoc: AdhocSettings = AdhocSettings()
+    escalation: EscalationSettings = field(default_factory=EscalationSettings)
 
     def opted_in(self) -> Manifest:
         """View the manifest as runtime sees it: only the scopes that are opted in.
@@ -903,6 +914,28 @@ def _adhoc(settings: dict[str, Any]) -> AdhocSettings:
     )
 
 
+def _escalation(settings: dict[str, Any]) -> EscalationSettings:
+    """Build the escalation settings from their validated `escalation` mapping.
+
+    Args:
+        settings: The mapping, empty if the manifest left it out.
+
+    Returns:
+        The settings, with the defaults for every setting left out.
+    """
+    queue: dict[str, Any] = settings.get("human_action_queue", {})
+    return EscalationSettings(
+        human_action_queue=HumanActionQueue(
+            team_key=queue.get("team"),
+            title_prefix=queue.get("title_prefix", ""),
+            project_id=queue.get("project"),
+            labels=tuple(queue.get("labels", ())),
+            priority=IssuePriority(queue.get("priority", IssuePriority.NONE)),
+        ),
+        answerers=frozenset(settings.get("answerers", ())),
+    )
+
+
 def _build(document: dict[str, Any]) -> Manifest:
     """Build a manifest from a document that has passed `validate`.
 
@@ -917,6 +950,7 @@ def _build(document: dict[str, Any]) -> Manifest:
         scopes=tuple(_scope(scope) for scope in document["scopes"]),
         verification=_verification(document.get("verification")),
         adhoc=_adhoc(document.get("adhoc", {})),
+        escalation=_escalation(document.get("escalation", {})),
     )
 
 
