@@ -12,7 +12,8 @@ keys:
   newly delegated to the agent's own user is a `delegation`; one newly assigned to it is
   an `assignment`; a `mentioned` notification in the agent's inbox is a `mention`. The
   issue's activity names who made a delegation or an assignment, and one made by the
-  agent itself summons nobody.
+  agent itself summons nobody. Either is keyed by the issue's key and its `updated_at`,
+  as the cloud webhook keys it, never by the activity row the webhook cannot see.
 - `mention` or `comment` for a new comment on a watched issue, as
   `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
   own comments are dropped. Sign-off and advice requests never come from comment text;
@@ -68,6 +69,7 @@ from omnissiah.adapters.standupless._summons import (
     Holding,
     MentionNotice,
     handover_from_activity,
+    handover_upstream_id,
     mention_notice,
 )
 from omnissiah.adapters.standupless._wire import (
@@ -548,11 +550,8 @@ class StanduplessPoller:
             The summons, or None when the agent made the change itself.
         """
         updated_at = _utc(timestamp(row, "updated_at"))
-        stand_in = updated_at.isoformat()
-        if kind is SummonsKind.DELEGATION:
-            stand_in = f"{issue.key}@{stand_in}"
         path = f"{self._issues_path}/{quote(issue_id, safe='')}/activity"
-        fallback = Handover(upstream_id=stand_in, occurred_at=updated_at)
+        fallback = Handover(occurred_at=updated_at)
         try:
             body = await self._http.request("GET", path, params={"limit": PAGE_LIMIT}, missing=path)
         except KeyError:
@@ -570,7 +569,7 @@ class StanduplessPoller:
         return Summons(
             kind=kind,
             issue=issue,
-            upstream_id=handover.upstream_id,
+            upstream_id=handover_upstream_id(kind, issue.key, updated_at),
             occurred_at=_utc(handover.occurred_at),
             source=_source(issue.key),
             actor=actor,
