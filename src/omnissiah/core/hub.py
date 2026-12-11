@@ -1,0 +1,250 @@
+"""The workspace hub SME: routes work across areas and decides before it escalates.
+
+A manifest scope that reports to the workspace (`TrackerScopeKind.WORKSPACE`) configures
+the hub SME, one per workspace. It stands above every initiative. Work that no area owns,
+or that spans areas, wakes it instead of an area SME; it decides which area owns the work
+and files or moves it there, keeps the cross-area constraints (`omnissiah.core.constraints`)
+and escalates to the owner only what it cannot decide from what it can read. It escalates
+through the same `Notifier` as every SME (`omnissiah.core.escalation`), so each of its
+questions is a `DecisionRequest` that leads with its recommendation and the reasoning.
+
+`route_ticket` is the deterministic part of routing. It collects the areas of the
+ownership config (`omnissiah.core.ownership`) that a ticket involves: the area owning its
+team, the area whose scope's tracker project holds it, and the areas owning any repository
+paths its work touches. No area means the ticket is unowned and one area means that area
+owns it; two or more mean it is cross-area. The hub gets both of the first and the last,
+with an explanation it can post on the ticket. Nothing here is specific to one
+organization: the areas, teams and scopes all come from configuration.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from omnissiah.core.manifest import TrackerScopeKind
+from omnissiah.core.registry import PauseOrigin, SmeStatus
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from omnissiah.core.manifest import Manifest
+    from omnissiah.core.models import AgentId, Issue
+    from omnissiah.core.ownership import OwnershipConfig
+    from omnissiah.core.registry import Sme
+
+
+class RouteKind(StrEnum):
+    """Where a ticket goes.
+
+    Attributes:
+        AREA: To the one area that owns it.
+        HUB: To the workspace hub SME.
+    """
+
+    AREA = "area"
+    HUB = "hub"
+
+
+class HubReason(StrEnum):
+    """Why a ticket goes to the hub.
+
+    Attributes:
+        UNOWNED: No area owns its team, its project or the paths it touches.
+        CROSS_AREA: More than one area owns part of it.
+    """
+
+    UNOWNED = "unowned"
+    CROSS_AREA = "cross_area"
+
+
+@dataclass(frozen=True, slots=True)
+class Routing:
+    """Where one ticket goes, and why.
+
+    Attributes:
+        kind: To one area or to the hub.
+        areas: The ids of the areas the ticket involves, sorted.
+        scope_id: The area scope that works it, for an area route; None for the hub.
+        reason: Why it goes to the hub, or None for an area route.
+        explanation: One sentence saying where it goes and why, to post on the ticket.
+    """
+
+    kind: RouteKind
+    areas: tuple[str, ...]
+    scope_id: str | None
+    reason: HubReason | None
+    explanation: str
+
+
+def project_scopes(manifest: Manifest) -> dict[str, frozenset[str]]:
+    """Map each tracker project to the manifest scopes that report to it.
+
+    Args:
+        manifest: The scope manifest.
+
+    Returns:
+        The scope ids by project id.
+    """
+    found: dict[str, set[str]] = {}
+    for scope in manifest.scopes:
+        if scope.tracker.kind is TrackerScopeKind.PROJECT:
+            found.setdefault(scope.tracker.id, set()).add(scope.id)
+    return {project: frozenset(scopes) for project, scopes in found.items()}
+
+
+def sme_project_scopes(smes: Iterable[Sme]) -> dict[str, frozenset[str]]:
+    """Map each tracker project to the manifest scopes its live SME serves.
+
+    Args:
+        smes: The registry's SMEs.
+
+    Returns:
+        The scope ids by project id, for project SMEs that are not retired.
+    """
+    return {
+        sme.tracker.id: frozenset(sme.scope_ids)
+        for sme in smes
+        if sme.tracker.kind is TrackerScopeKind.PROJECT and sme.status is not SmeStatus.RETIRED
+    }
+
+
+def _areas_of_scopes(config: OwnershipConfig, scope_ids: Iterable[str]) -> set[str]:
+    """Find the areas whose SMEs work any of the scopes.
+
+    Args:
+        config: The ownership config.
+        scope_ids: Manifest scope ids.
+
+    Returns:
+        The area ids.
+    """
+    wanted = set(scope_ids)
+    return {area.id for area in config.areas if wanted & set(area.scopes)}
+
+
+def involved_areas(
+    config: OwnershipConfig,
+    issue: Issue,
+    projects: Mapping[str, frozenset[str]],
+    touched: Iterable[tuple[str, str]] = (),
+) -> tuple[str, ...]:
+    """Collect the areas a ticket involves.
+
+    Args:
+        config: The ownership config.
+        issue: The ticket.
+        projects: The manifest scope ids by tracker project, from `project_scopes`.
+        touched: Repository and path pairs the ticket's work changes, such as the files of
+            its linked pull requests.
+
+    Returns:
+        The ids of the area owning its team, the areas whose scopes report to its project,
+        and the areas owning any touched path, sorted.
+    """
+    found: set[str] = set()
+    team_area = config.area_of_team(issue.team_key)
+    if team_area is not None:
+        found.add(team_area.id)
+    if issue.project_id is not None:
+        found |= _areas_of_scopes(config, projects.get(issue.project_id, frozenset()))
+    for repo, path in touched:
+        found |= _areas_of_scopes(config, config.owners_of(repo, path))
+    return tuple(sorted(found))
+
+
+def _area_scope(
+    config: OwnershipConfig, issue: Issue, area_id: str, projects: Mapping[str, frozenset[str]]
+) -> str:
+    """Pick the scope of one area that works a ticket.
+
+    Args:
+        config: The ownership config.
+        issue: The ticket.
+        area_id: The one area it involves.
+        projects: The manifest scope ids by tracker project.
+
+    Returns:
+        The area scope that reports to the ticket's project, otherwise the area's default.
+    """
+    area = next(area for area in config.areas if area.id == area_id)
+    if issue.project_id is not None:
+        for scope_id in area.scopes:
+            if scope_id in projects.get(issue.project_id, frozenset()):
+                return scope_id
+    return area.default_scope
+
+
+def route_ticket(
+    config: OwnershipConfig,
+    issue: Issue,
+    projects: Mapping[str, frozenset[str]],
+    touched: Iterable[tuple[str, str]] = (),
+) -> Routing:
+    """Decide whether one area owns a ticket or the hub must route it.
+
+    Args:
+        config: The ownership config.
+        issue: The ticket.
+        projects: The manifest scope ids by tracker project, from `project_scopes` or
+            `sme_project_scopes`.
+        touched: Repository and path pairs the ticket's work changes.
+
+    Returns:
+        An area route when exactly one area is involved; otherwise a hub route, unowned
+        when none is and cross-area when several are.
+    """
+    areas = involved_areas(config, issue, projects, touched)
+    if len(areas) == 1:
+        owner = areas[0]
+        scope_id = _area_scope(config, issue, owner, projects)
+        return Routing(
+            kind=RouteKind.AREA,
+            areas=areas,
+            scope_id=scope_id,
+            reason=None,
+            explanation=f"{issue.key} belongs to area {owner}, worked by scope {scope_id}.",
+        )
+    if areas:
+        names = ", ".join(areas)
+        return Routing(
+            kind=RouteKind.HUB,
+            areas=areas,
+            scope_id=None,
+            reason=HubReason.CROSS_AREA,
+            explanation=(
+                f"{issue.key} spans the areas {names}, so the workspace hub routes it and "
+                "sequences the work between them."
+            ),
+        )
+    return Routing(
+        kind=RouteKind.HUB,
+        areas=(),
+        scope_id=None,
+        reason=HubReason.UNOWNED,
+        explanation=(
+            f"{issue.key} is owned by no area: no area owns team {issue.team_key}, its "
+            "project or the paths it touches, so the workspace hub routes it."
+        ),
+    )
+
+
+def workspace_sme(smes: Sequence[Sme]) -> AgentId | None:
+    """Find the hub SME a ticket can be routed to.
+
+    Args:
+        smes: The registry's SMEs.
+
+    Returns:
+        The workspace SME that is neither retired nor paused by the manifest, first by
+        agent ID, or None when the manifest configures no workspace scope.
+    """
+    candidates = sorted(
+        sme.agent_id
+        for sme in smes
+        if sme.tracker.kind is TrackerScopeKind.WORKSPACE
+        and sme.status is not SmeStatus.RETIRED
+        and sme.paused_by is not PauseOrigin.MANIFEST
+    )
+    return candidates[0] if candidates else None

@@ -90,6 +90,10 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "tracker", "repos", "checks", "model"],
+      "if": {
+        "properties": { "tracker": { "properties": { "kind": { "const": "workspace" } } } }
+      },
+      "else": { "properties": { "repos": { "minItems": 1 } } },
       "properties": {
         "id": { "$ref": "#/$defs/scopeId" },
         "description": {
@@ -109,9 +113,8 @@
         },
         "tracker": { "$ref": "#/$defs/tracker" },
         "repos": {
-          "description": "The repositories and paths the scope owns. Each repository may appear once per scope.",
+          "description": "The repositories and paths the scope owns. Each repository may appear once per scope. Only a workspace scope may own none.",
           "type": "array",
-          "minItems": 1,
           "items": { "$ref": "#/$defs/repo" }
         },
         "checks": {
@@ -135,12 +138,12 @@
     },
     "tracker": {
       "title": "tracker scope",
-      "description": "The tracker project or initiative the scope reports to. Non-project code such as a shared package names the project or initiative that owns it.",
+      "description": "The tracker project or initiative the scope reports to, or the workspace for the one hub SME. Non-project code such as a shared package names the project or initiative that owns it.",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "id"],
       "properties": {
-        "kind": { "enum": ["project", "initiative"] },
+        "kind": { "enum": ["project", "initiative", "workspace"] },
         "id": { "type": "string", "minLength": 1 }
       }
     },
