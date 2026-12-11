@@ -40,7 +40,7 @@ jobs:
         run: .github/scripts/wait-for-check.sh publish-image github-actions 1800
 
   e2e:
-    name: e2e
+    name: ${{ github.ref == 'refs/heads/main' && 'e2e (production)' || 'e2e (staging)' }}
     needs: deploy-gate
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -59,7 +59,7 @@ jobs:
           require-checksums: true
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider
+      - run: uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider --durations=20
         env:
           OMNISSIAH_E2E_REQUIRED: "1"
           LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
