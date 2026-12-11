@@ -43,7 +43,7 @@ import asyncio
 import logging
 import os
 import sys
-from contextlib import AsyncExitStack, closing
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
 from functools import partial
@@ -130,6 +130,7 @@ from omnissiah.core.registry import (
 )
 from omnissiah.core.repair import RepairLedger, RepairLimits, RepairPolicy, repair_limits
 from omnissiah.core.rewake import any_open_work, schedule_rewake
+from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
@@ -167,6 +168,7 @@ from omnissiah.local.reload import (
     current_settings,
 )
 from omnissiah.local.repair_store import SqliteRepairLedger
+from omnissiah.local.rule_sources import LocalRuleReader
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
@@ -223,6 +225,7 @@ if TYPE_CHECKING:
     from omnissiah.core.qa_accounts import SecretRegistrar
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
+    from omnissiah.core.rules import RulesResolver
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
     from omnissiah.core.summons import Summons, SummonsLedger, SummonsRouter
     from omnissiah.core.traffic import PolicyResolver
@@ -283,6 +286,21 @@ def check_sandbox(
         denied.append(config.github.private_key_file)
     policy = SandboxPolicy.from_environment(environ, denied_paths=denied)
     return default_sandbox(policy, system)
+
+
+def rule_protected_dirs(config: LocalConfig) -> tuple[Path, ...]:
+    """List the directories a rule file may not lie in, because agents or PRs write there.
+
+    Args:
+        config: The local-mode configuration.
+
+    Returns:
+        The data directory, which holds every SME's working directory, and the workspace
+        directory, which holds every clone and worktree, when GitHub is configured.
+    """
+    if config.github is None:
+        return (config.data_dir,)
+    return (config.data_dir, config.github.workspace_dir)
 
 
 def local_workdir(data_dir: Path) -> WorkdirResolver:
@@ -1075,6 +1093,7 @@ def overridden_profiles(
     manifest: Manifest,
     overrides: FileAutonomyOverrides,
     directives: DirectiveResolver | None = None,
+    rules: RulesResolver | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile with the autonomy overrides in force at its turn.
 
@@ -1086,6 +1105,7 @@ def overridden_profiles(
         overrides: The runtime autonomy overrides, read afresh for every turn.
         directives: Reads each SME's directive from the tracker for every turn, or None
             to use the manifest descriptions.
+        rules: Reads each SME's operating rules for every turn, or None for none.
 
     Returns:
         The profile resolver.
@@ -1101,7 +1121,9 @@ def overridden_profiles(
             Its model and system prompt.
         """
         current = overridden_manifest(manifest, await overrides.levels())
-        return await registry_profiles(registry, current, directives=directives)(agent_id)
+        return await registry_profiles(registry, current, directives=directives, rules=rules)(
+            agent_id
+        )
 
     return resolve
 
@@ -2016,6 +2038,21 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     return (await assemble_up(inputs, stack)).supervisor
 
 
+def open_ownership(config: LocalConfig, stack: AsyncExitStack) -> SqliteOwnershipStore:
+    """Open the ownership config store.
+
+    Args:
+        config: The local settings, for the data dir.
+        stack: Closes the store when `up` exits.
+
+    Returns:
+        The store.
+    """
+    store = SqliteOwnershipStore(config.data_dir)
+    stack.callback(store.close)
+    return store
+
+
 def open_audit(config: LocalConfig, stack: AsyncExitStack) -> FanOutAuditSink:
     """Open the audit sink: the log, plus the SQLite store the UI and CLI read.
 
@@ -2090,6 +2127,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     app = None if config.github is None else github_app(config.github, http, inputs.redactor)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
     audit = open_audit(config, stack)
+    ownership = open_ownership(config, stack)
     subagents = LocalSubagents(
         inputs.launcher_factory,
         LauncherInputs(runtime_config, inputs.claude, manifest, audit),
@@ -2132,6 +2170,12 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                 manifest,
                 overrides,
                 tracker_directives(tracker, clock=system_clock, audit=audit),
+                operating_rules(
+                    ownership.current,
+                    LocalRuleReader(tracker, http, rule_protected_dirs(config)),
+                    clock=system_clock,
+                    audit=audit,
+                ),
             ),
             workdir=workdir,
             tools=tools,
@@ -2151,7 +2195,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         stop=stop,
         github_events=subagents.release_merged,
         ledger=ledger,
-        areas=stack.enter_context(closing(SqliteOwnershipStore(config.data_dir))).current,
+        areas=ownership.current,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
