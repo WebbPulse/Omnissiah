@@ -319,8 +319,16 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   }
 
   assert {
-    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "AgentSecrets"]) == toset(["arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key", "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless", "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear"])
-    error_message = "A turn reads the GitHub App key and each tracker credential parameter, and no other secret."
+    condition = !anytrue([
+      for statement in data.aws_iam_policy_document.turn_org.statement :
+      contains(statement.actions, "ssm:GetParameter") && contains(statement.resources, "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key")
+    ])
+    error_message = "A turn never reads the GitHub App private key parameter."
+  }
+
+  assert {
+    condition     = alltrue(flatten([for statement in data.aws_iam_policy_document.turn_org.statement : [for action in statement.actions : !startswith(action, "ssm:")]]))
+    error_message = "A turn reads no SSM parameter: the entrypoint opens only S3, DynamoDB and SQS clients."
   }
 
   assert {
