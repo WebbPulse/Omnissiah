@@ -39,6 +39,7 @@ from omnissiah.core import (
 )
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import TrackerScope, TrackerScopeKind, parse_manifest
+from omnissiah.core.merging import MergeConventions
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -258,6 +259,7 @@ class Sandbox:
             worktrees=self.root / "worktrees" / agent_id,
             required_checks=frozenset({CHECK}),
             subagents=pool,
+            merge=MergeConventions(method=MergeMethod.SQUASH),
         )
 
     def opened(self, number: int, changed: tuple[str, ...]) -> PullRequest:

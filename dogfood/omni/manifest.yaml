@@ -1,4 +1,10 @@
 version: 1
+merge:
+  WebbPulse/Omnissiah:
+    method: squash
+    delete_branch: true
+    release_heads: [staging]
+    release_method: merge
 scopes:
   - id: foundations
     description: Repo setup, packaging, CI and anything no other OMNI project claims.

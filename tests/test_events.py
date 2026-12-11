@@ -115,6 +115,7 @@ def test_wake_reasons_are_the_normalized_event_types() -> None:
         "ci_failed",
         "ci_passed",
         "merge_conflict",
+        "pr_mergeable",
         "pr_merged",
         "pr_closed",
         "signoff_requested",

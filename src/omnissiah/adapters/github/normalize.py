@@ -16,6 +16,7 @@ produce the same `event_id`:
 | failed check run | `ci_failed` | repository, check run ID |
 | passed check run | `ci_passed` | repository, check run ID |
 | merge conflict | `merge_conflict` | repository, pull request number, head SHA, base SHA |
+| turned mergeable | `pr_mergeable` | repository, pull request number, head SHA |
 | merged | `pr_merged` | repository, pull request number |
 | closed unmerged | `pr_closed` | repository, pull request number |
 
@@ -43,6 +44,7 @@ from omnissiah.adapters.github._payload import (
 from omnissiah.core.events import event_key
 from omnissiah.core.mentions import mentions
 from omnissiah.core.models import (
+    MERGEABLE_STATES,
     PASSING_CONCLUSIONS,
     Actor,
     ActorKind,
@@ -68,6 +70,7 @@ class ChangeKind(StrEnum):
     CI_FAILED = "ci_failed"
     CI_PASSED = "ci_passed"
     MERGE_CONFLICT = "merge_conflict"
+    MERGEABLE = "mergeable"
     MERGED = "merged"
     CLOSED = "closed"
 
@@ -78,6 +81,7 @@ CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
     ChangeKind.MENTION: WakeReason.MENTION,
     ChangeKind.CI_FAILED: WakeReason.CI_FAILED,
     ChangeKind.CI_PASSED: WakeReason.CI_PASSED,
+    ChangeKind.MERGEABLE: WakeReason.PR_MERGEABLE,
     ChangeKind.MERGE_CONFLICT: WakeReason.MERGE_CONFLICT,
     ChangeKind.MERGED: WakeReason.PR_MERGED,
     ChangeKind.CLOSED: WakeReason.PR_CLOSED,
@@ -292,6 +296,37 @@ def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange |
             if behind
             else f"merge conflict on {repo.full_name}#{number}"
         ),
+    )
+
+
+def mergeable_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
+    """Normalize a pull request's mergeability into a turn to mergeable, if it has turned.
+
+    The key holds the head, so a pull request wakes its owner once per head that GitHub
+    reports mergeable, not again each time its base branch moves.
+
+    Args:
+        repo: The repository.
+        pull: The full pull request object, which carries `mergeable_state`.
+
+    Returns:
+        The change when the open, ready pull request is `clean`, `has_hooks` or `unstable`,
+        so the forge's rules would let it merge, or None otherwise, including while GitHub
+        has not finished computing mergeability.
+    """
+    if get_str(pull, "state") != "open" or pull.get("draft") is True:
+        return None
+    if pull.get("mergeable_state") not in MERGEABLE_STATES:
+        return None
+    number = get_int(pull, "number")
+    head_sha = get_str(get_object(pull, "head"), "sha")
+    return GitHubChange(
+        kind=ChangeKind.MERGEABLE,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, number, head_sha),
+        occurred_at=get_datetime(pull, "updated_at"),
+        subject=f"{repo.full_name}#{number} is mergeable",
     )
 
 

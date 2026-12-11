@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
-from omnissiah.core.models import MergeMethod, Scope
+from omnissiah.core.merging import MergeConventions
+from omnissiah.core.models import Scope
 from omnissiah.core.registry import AUTONOMY_ORDER, sme_tracker
 from omnissiah.core.traffic import combined_policy
 from omnissiah.observability.redaction import Redactor
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
+    from omnissiah.core.merging import MergeLedger, RuleSuite
     from omnissiah.core.models import (
         Actor,
         AgentId,
@@ -141,6 +143,71 @@ class ReviewingForge(Forge, Protocol):
 
         Raises:
             KeyError: If the forge has no such thread.
+        """
+        ...
+
+    async def list_pull_requests(
+        self, *, base_ref: str | None = None, head_ref: str | None = None
+    ) -> Sequence[PullRequest]:
+        """List the repository's open pull requests, optionally by base or head branch.
+
+        Args:
+            base_ref: Only pull requests that merge into this branch, if given.
+            head_ref: Only pull requests from this branch of the repository, if given.
+
+        Returns:
+            The open pull requests, without their merge state.
+        """
+        ...
+
+    async def unresolved_review_threads(self, number: int) -> int:
+        """Count a pull request's review threads nobody has resolved.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            How many review threads are still open.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def retarget(self, number: int, base_ref: str) -> PullRequest:
+        """Change the branch an open pull request merges into.
+
+        Args:
+            number: The pull request number.
+            base_ref: The new base branch.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch of the repository. A branch already gone is not an error.
+
+        Args:
+            branch: The branch's name.
+        """
+        ...
+
+    async def rule_suites(self, branch: str) -> Sequence[RuleSuite]:
+        """Read how the repository's rulesets judged recent pushes to a branch.
+
+        Args:
+            branch: The branch's name.
+
+        Returns:
+            The recent evaluations, newest first.
+
+        Raises:
+            PermissionError: If the forge will not show the evaluations to Omnissiah.
         """
         ...
 
@@ -305,10 +372,8 @@ class RepoAccess:
         required_checks: Check names that must each have passed before a merge, on top of
             every reported check passing.
         subagents: The SME's subagents in this repository, or None if it has none.
-        merge_method: How the repository merges a pull request that is not a release.
-        release_heads: The branches a release pull request comes from, such as
-            `staging` into `main`. A release always merges with a merge commit, so the
-            branches it joins keep a shared history.
+        merge: How the repository merges: the method, release branches and branch
+            cleanup the manifest sets for it.
     """
 
     forge: ReviewingForge
@@ -317,21 +382,7 @@ class RepoAccess:
     worktrees: Path
     required_checks: frozenset[str] = frozenset()
     subagents: SubagentPool | None = None
-    merge_method: MergeMethod = MergeMethod.SQUASH
-    release_heads: frozenset[str] = frozenset({"staging"})
-
-    def merge_method_for(self, pull_request: PullRequest) -> MergeMethod:
-        """Choose how to merge a pull request by the repository's convention.
-
-        Args:
-            pull_request: The pull request.
-
-        Returns:
-            A merge commit for a release pull request, otherwise `merge_method`.
-        """
-        if pull_request.head_ref in self.release_heads:
-            return MergeMethod.MERGE
-        return self.merge_method
+    merge: MergeConventions = field(default_factory=MergeConventions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +424,9 @@ class ToolContext:
         escalated_repairs: The pull requests among `exhausted_repairs` that an earlier
             turn already passed the cap on, and so already escalated. Their refusals say
             not to escalate again.
+        merges: Where deferred merges wait for their blockers and where repositories whose
+            merging stopped are recorded. With None, a deferral is only reported and
+            nothing stops merging.
     """
 
     agent_id: AgentId
@@ -393,6 +447,7 @@ class ToolContext:
         default_factory=dict[tuple[str, int], int]
     )
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
+    merges: MergeLedger | None = None
 
     @property
     def coordinates(self) -> bool:

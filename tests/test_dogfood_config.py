@@ -11,7 +11,8 @@ import pytest
 
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind, load_manifest
 from omnissiah.core.manifest_checks import ownership_problems, shared_glob_problems
-from omnissiah.core.models import Actor, ActorKind
+from omnissiah.core.merging import MergeConventions
+from omnissiah.core.models import Actor, ActorKind, MergeMethod
 from omnissiah.core.registry import TrackerProject
 from omnissiah.local.config import LinearAuth, TrackerKind, check, load_config, resolve_credentials
 from omnissiah.local.plan import resolve_scopes
@@ -70,6 +71,17 @@ def test_dogfood_manifest_maps_omni_projects_at_propose() -> None:
         assert scope.autonomy.value == "propose", scope.id
         assert scope.checks == ("all-checks-passed",), scope.id
         assert {rule.repo for rule in scope.repos} == {REPO}, scope.id
+
+
+def test_dogfood_manifest_squashes_features_and_merges_releases() -> None:
+    """Omnissiah's own repo squash-merges features, merge-commits staging and deletes heads."""
+    manifest = load_manifest(DOGFOOD / "manifest.yaml")
+    assert manifest.merge_conventions(REPO) == MergeConventions(
+        method=MergeMethod.SQUASH,
+        release_heads=frozenset({"staging"}),
+        release_method=MergeMethod.MERGE,
+        delete_branch=True,
+    )
 
 
 def test_dogfood_manifest_gives_every_repo_file_exactly_one_owner() -> None:
