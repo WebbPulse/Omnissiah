@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import anyio
 import pytest
 
 from tests.e2e.isolation import (
@@ -169,6 +170,84 @@ async def test_sweep_keeps_going_past_failures_and_reports_them() -> None:
     assert report.failed[0] == ("listing fake", "ConnectionError: tenant unreachable")
     assert report.failed[1][1] == "PermissionError: forbidden"
     assert "failed fake issue" in report.summary()
+
+
+@dataclass(slots=True)
+class Rendezvous:
+    """Holds every arrival until the expected number have arrived.
+
+    Attributes:
+        expected: How many arrivals release them all.
+        arrived: How many have arrived so far.
+        released: Set once every expected arrival is in.
+    """
+
+    expected: int
+    arrived: int = 0
+    released: anyio.Event = field(default_factory=anyio.Event)
+
+    async def arrive(self) -> None:
+        """Arrive, and wait until every expected arrival is in."""
+        self.arrived += 1
+        if self.arrived == self.expected:
+            self.released.set()
+        await self.released.wait()
+
+
+@dataclass(slots=True)
+class MeetingCleaner:
+    """A tenant whose removals each wait at a shared rendezvous before completing.
+
+    Attributes:
+        objects: The objects on the tenant.
+        meeting: Where each removal waits.
+        name: The tenant's name.
+    """
+
+    objects: list[Leftover]
+    meeting: Rendezvous
+    name: str
+
+    @property
+    def system(self) -> str:
+        """The tenant's name."""
+        return self.name
+
+    async def leftovers(self) -> list[Leftover]:
+        """List the objects.
+
+        Returns:
+            The objects.
+        """
+        return list(self.objects)
+
+    async def remove(self, leftover: Leftover) -> None:
+        """Wait at the rendezvous, then remove the object.
+
+        Args:
+            leftover: The object.
+        """
+        await self.meeting.arrive()
+        self.objects.remove(leftover)
+
+
+async def test_sweep_removes_across_services_and_within_a_kind_concurrently() -> None:
+    """Every service's same-kind removals are in flight together, not one after another."""
+    run = RunNamespace.new(NOW)
+    meeting = Rendezvous(expected=4)
+    cleaners = [
+        MeetingCleaner(
+            [_object(run, LeftoverKind.ISSUE, f"{name}-{n}") for n in range(2)], meeting, name
+        )
+        for name in ("first", "second")
+    ]
+
+    with anyio.fail_after(1):
+        report = await sweep(cleaners, only(run))
+
+    assert report.ok
+    assert len(report.removed) == 4
+    assert all(not cleaner.objects for cleaner in cleaners)
 
 
 async def test_teardown_runs_every_cleanup_newest_first_even_after_a_failure() -> None:

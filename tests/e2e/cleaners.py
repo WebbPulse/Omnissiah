@@ -16,6 +16,8 @@ from enum import Enum
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
+import anyio
+
 from omnissiah.adapters.linear.parse import (
     as_list,
     as_object,
@@ -395,17 +397,32 @@ class LinearCleaner:
         Returns:
             The tagged objects.
         """
-        issues = await self._nodes(
-            "E2eIssues", LINEAR_ISSUES, "issues", {"team": self._team_id, "tag": self._tag}
-        )
-        projects = await self._nodes("E2eProjects", LINEAR_PROJECTS, "projects", {"tag": self._tag})
-        labels = await self._nodes("E2eLabels", LINEAR_LABELS, "issueLabels", {"tag": self._tag})
-        documents = await self._nodes(
-            "E2eDocuments", LINEAR_DOCUMENTS, "documents", {"tag": self._tag}
-        )
-        initiatives = await self._nodes(
-            "E2eInitiatives", LINEAR_INITIATIVES, "initiatives", {"tag": self._tag}
-        )
+        tagged = {"tag": self._tag}
+        listings: dict[str, list[Mapping[str, object]]] = {}
+
+        async def collect(
+            operation: str, query: str, root: str, variables: Mapping[str, str]
+        ) -> None:
+            """Read one connection into the listings, keyed by its root field.
+
+            Args:
+                operation: The query's operation name.
+                query: The query.
+                root: The connection's field.
+                variables: The variables for every page.
+            """
+            listings[root] = await self._nodes(operation, query, root, variables)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                collect, "E2eIssues", LINEAR_ISSUES, "issues", {"team": self._team_id} | tagged
+            )
+            group.start_soon(collect, "E2eProjects", LINEAR_PROJECTS, "projects", tagged)
+            group.start_soon(collect, "E2eLabels", LINEAR_LABELS, "issueLabels", tagged)
+            group.start_soon(collect, "E2eDocuments", LINEAR_DOCUMENTS, "documents", tagged)
+            group.start_soon(collect, "E2eInitiatives", LINEAR_INITIATIVES, "initiatives", tagged)
+        issues, projects, labels = listings["issues"], listings["projects"], listings["issueLabels"]
+        documents, initiatives = listings["documents"], listings["initiatives"]
         found = [
             *(
                 _tagged(LINEAR, LeftoverKind.ISSUE, field_str(node, "id"), field_str(node, "title"))

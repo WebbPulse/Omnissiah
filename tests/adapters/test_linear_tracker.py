@@ -119,6 +119,7 @@ class FakeLinear:
     store_status: int = 200
     file_attachments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     stale_reads: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    stale_comments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     lagging: bool = False
     ticks: int = 0
     relations: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
@@ -214,12 +215,13 @@ class FakeLinear:
         return {"data": {"issues": _page(matching, variables.get("after"))}}
 
     def _op_IssueComments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issue { comments }`."""
+        """Answer `issue { comments }`, serving a comment from before a lagging edit first."""
         issue = self._issue_for(variables)
         if issue is None:
             return {"data": {"issue": None}}
         key = field_str(issue, "identifier")
-        page = _page(self.comments[key], variables.get("after"))
+        served = [self._served_comment(comment) for comment in self.comments[key]]
+        page = _page(served, variables.get("after"))
         return {"data": {"issue": {"identifier": key, "comments": page}}}
 
     def _op_CommentCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
@@ -234,6 +236,7 @@ class FakeLinear:
             "id": f"comment-{len(self.comments[key]) + 1}",
             "body": comment_input["body"],
             "createdAt": "2026-12-08T12:00:00.000Z",
+            "updatedAt": self.stamp(),
             "parent": None if parent_id is None else {"id": parent_id},
             "user": _user(APP_ID, "Omnissiah", app=True),
             "botActor": None,
@@ -248,9 +251,24 @@ class FakeLinear:
         for comments in self.comments.values():
             for comment in comments:
                 if comment["id"] == wanted:
+                    if self.lagging:
+                        self.stale_comments.setdefault(str(wanted), []).append(dict(comment))
                     comment["body"] = field_object(variables, "input")["body"]
+                    comment["updatedAt"] = self.stamp()
                     return {"data": {"commentUpdate": {"success": True, "comment": comment}}}
         return _not_found("Comment")
+
+    def _served_comment(self, comment: Json) -> Json:
+        """Return the version of a comment a listing serves, the pre-edit one if Linear lags.
+
+        Args:
+            comment: The stored comment.
+
+        Returns:
+            The oldest unserved pre-edit version, or the comment itself.
+        """
+        stale = self.stale_comments.get(str(comment["id"]))
+        return stale.pop(0) if stale else comment
 
     def _op_TeamStates(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `issue { team { states } }`."""
@@ -683,6 +701,36 @@ async def test_update_comment_rewrites_the_body_in_place(
     assert linear.variables[-1] == {"id": posted.comment_id, "input": {"body": "Second"}}
     (listed,) = await tracker.list_comments(IssueKey("ENG-1"))
     assert listed.body == "Second"
+
+
+async def test_list_comments_reads_its_own_edit_when_linear_lags(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A listing stamped before the tracker's own edit answers the edited body in place."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "Before")
+    later = await tracker.comment(IssueKey("ENG-1"), "After")
+    linear.lagging = True
+    edited = await tracker.update_comment(IssueKey("ENG-1"), posted.comment_id, "Edited")
+    listed = await tracker.list_comments(IssueKey("ENG-1"))
+    assert [comment.comment_id for comment in listed] == [posted.comment_id, later.comment_id]
+    assert listed[0] == edited
+    assert listed[1].body == "After"
+    assert not linear.stale_comments[posted.comment_id]
+
+
+async def test_list_comments_prefers_an_edit_newer_than_the_trackers_own(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A comment edited elsewhere after the tracker's edit lists with that newer body."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "Before")
+    await tracker.update_comment(IssueKey("ENG-1"), posted.comment_id, "Ours")
+    (stored,) = linear.comments["ENG-1"]
+    stored["body"] = "Theirs"
+    stored["updatedAt"] = linear.stamp()
+    (listed,) = await tracker.list_comments(IssueKey("ENG-1"))
+    assert listed.body == "Theirs"
 
 
 async def test_update_comment_raises_key_error_for_a_missing_comment(

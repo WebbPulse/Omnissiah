@@ -34,6 +34,7 @@ from omnissiah.core.escalation import (
     parse_decision,
 )
 from omnissiah.core.registry import TrackerScopeState
+from tests.e2e.settle import await_settled
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -84,6 +85,8 @@ class TrackerBackend:
             the project, without going through `tracker`, and returns its id.
         relations: Reads the relations an issue holds, read from its own side, without
             going through `tracker`.
+        read_lag: How long, in seconds, a read that does not go through `tracker` may lag
+            a write before the contract fails it; 0 reads it back once, strictly.
     """
 
     tracker: Tracker
@@ -98,6 +101,7 @@ class TrackerBackend:
     add_document: Callable[[str, str, str], Awaitable[str]]
     add_initiative: Callable[[str, str], Awaitable[str]]
     relations: Callable[[IssueKey], Awaitable[Sequence[tuple[RelationKind, IssueKey]]]]
+    read_lag: float = 0.0
 
 
 def _draft(backend: TrackerBackend, title: str, body: str = "") -> IssueDraft:
@@ -116,6 +120,33 @@ def _draft(backend: TrackerBackend, title: str, body: str = "") -> IssueDraft:
         title=backend.tag(title),
         body=body,
         project_id=backend.project_id,
+    )
+
+
+async def _relations_holding(
+    backend: TrackerBackend, key: IssueKey, relation: tuple[RelationKind, IssueKey]
+) -> Sequence[tuple[RelationKind, IssueKey]]:
+    """Read an issue's relations, waiting up to the backend's read lag for one to show.
+
+    Args:
+        backend: The tracker under contract.
+        key: The issue whose relations to read.
+        relation: The relation the read is waiting for.
+
+    Returns:
+        The issue's relations, as first read holding `relation`, or as read once when the
+        backend has no read lag.
+
+    Raises:
+        TimeoutError: If the relation has not shown by the end of the read lag.
+    """
+    if not backend.read_lag:
+        return await backend.relations(key)
+    return await await_settled(
+        lambda: backend.relations(key),
+        lambda held: relation in held,
+        within=backend.read_lag,
+        pending=f"{key} still does not read back {relation[0].value} {relation[1]}",
     )
 
 
@@ -329,8 +360,10 @@ class TrackerContract:
         issue = await _file(backend, f"Relation {kind.value}")
         target = await _file(backend, f"Relation {kind.value} target")
         await backend.tracker.relate_issues(issue.key, target.key, kind)
-        assert (kind, target.key) in await backend.relations(issue.key)
-        assert (kind.inverse, issue.key) in await backend.relations(target.key)
+        outgoing = (kind, target.key)
+        incoming = (kind.inverse, issue.key)
+        assert outgoing in await _relations_holding(backend, issue.key, outgoing)
+        assert incoming in await _relations_holding(backend, target.key, incoming)
 
     async def test_relating_twice_keeps_one_relation(self, backend: TrackerBackend) -> None:
         """A relation made twice is held once, read from either side."""
