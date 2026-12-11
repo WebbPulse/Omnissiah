@@ -35,7 +35,7 @@ locals {
 }
 
 module "tenant_foundation" {
-  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/tenant-foundation?ref=9cc4cd063b0fdcd647986ae3aa5254828c550a3b"
+  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/tenant-foundation?ref=v2.65.0"
   count  = local.stripe_enabled ? 1 : 0
 
   product      = var.name_prefix
@@ -44,7 +44,7 @@ module "tenant_foundation" {
 }
 
 module "stripe_billing" {
-  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/stripe-billing?ref=9cc4cd063b0fdcd647986ae3aa5254828c550a3b"
+  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/stripe-billing?ref=v2.65.0"
   count  = local.stripe_enabled ? 1 : 0
 
   product           = var.name_prefix
