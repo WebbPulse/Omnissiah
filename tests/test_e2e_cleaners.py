@@ -14,7 +14,7 @@ import pytest
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.linear.parse import as_object
 from omnissiah.core.models import Secret
-from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, StanduplessCleaner
+from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, ProjectRemoval, StanduplessCleaner
 from tests.e2e.isolation import (
     LeftoverKind,
     RunNamespace,
@@ -162,22 +162,31 @@ class StanduplessServer:
         include_archived = params.get("include_archived") == "true"
         rows = list(self.projects.items())[: self.project_rows]
         items = [
-            {"project_id": key, "name": name}
+            {
+                "project_id": key,
+                "name": name,
+                "archived_at": "2026-12-09T00:00:00Z" if key in self.archived else None,
+            }
             for key, name in rows
             if include_archived or key not in self.archived
         ]
         return httpx.Response(200, json={"projects": items, "next_cursor": None})
 
     def _archive(self, path: str) -> httpx.Response:
-        """Archive an issue, hiding it from listings.
+        """Archive an issue or a project, hiding it from live listings.
 
         Args:
-            path: The issue's archive path.
+            path: The issue's or project's archive path.
 
         Returns:
             200, or 404 if it does not exist.
         """
         kind, _, ident = path.removesuffix("/archive").rpartition("/")
+        if kind == "/projects":
+            if ident not in self.projects:
+                return httpx.Response(404, json={"detail": "not found"})
+            self.archived.add(ident)
+            return httpx.Response(200, json={})
         assert kind == "/issues"
         if self.issues.pop(ident, None) is None:
             return httpx.Response(404, json={"detail": "not found"})
@@ -542,10 +551,10 @@ async def test_the_sweep_deletes_projects_with_the_sweep_key(
     assert STANDUPLESS_SWEEP_KEY_MISSING not in capsys.readouterr().out
 
 
-async def test_the_sweep_skips_project_deletes_without_the_sweep_key(
+async def test_the_sweep_archives_projects_without_the_sweep_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Without the sweep key no project is deleted, yet issues still go and nothing fails."""
+    """Without the sweep key old projects are archived with the workspace key, never deleted."""
     server = _sweep_server()
     _serve_tenants(monkeypatch, server)
 
@@ -556,24 +565,60 @@ async def test_the_sweep_skips_project_deletes_without_the_sweep_key(
     assert report.ok, report.summary()
     assert server.issues == {}
     assert set(server.projects) == {"p1", "p2", "p3", "p4"}
+    assert server.archived == {"p1"}
     assert not any(line.startswith("DELETE /projects") for line in server.seen)
-    assert [item.ident for item in report.removed] == ["i1"]
+    assert [item.ident for item in report.removed] == ["i1", "p1"]
     assert sorted(item.ident for item in report.kept) == ["p1", "p2"]
     assert capsys.readouterr().out == (
-        "skipping standupless project deletes: STANDUPLESS_E2E_SWEEP_API_KEY is not set\n"
+        "archiving standupless projects instead of deleting them: "
+        "STANDUPLESS_E2E_SWEEP_API_KEY is not set\n"
     )
 
 
-async def test_a_run_teardown_deletes_projects_with_the_workspace_key(
+async def test_an_archiving_cleaner_keeps_projects_archived_already() -> None:
+    """A project an earlier pass archived is kept, not archived again."""
+    server = StanduplessServer(
+        projects={"p1": OLD.name("archived project"), "p2": OLD.name("live project")},
+        archived={"p1"},
+    )
+    async with _standupless(server) as http:
+        cleaner = StanduplessCleaner(http, WORKSPACE, TEAM, projects=ProjectRemoval.ARCHIVE)
+        report = await sweep_until_settled([cleaner], only(OLD))
+
+    assert report.ok, report.summary()
+    assert server.archived == {"p1", "p2"}
+    assert [item.ident for item in report.removed] == ["p2"]
+    assert server.seen.count("POST /projects/p2/archive") == 1
+    assert "POST /projects/p1/archive" not in server.seen
+
+
+async def test_a_run_teardown_archives_projects_without_the_sweep_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Outside the sweep the sweep key is ignored and projects go with the workspace key."""
-    server = StanduplessServer(projects={"p1": OLD.name("project")})
+    """The workspace key may not delete projects, so a run's teardown archives its own."""
+    server = StanduplessServer(projects={"p1": OLD.name("project")}, project_key="sweep-key")
+    _serve_tenants(monkeypatch, server)
+
+    async with AsyncExitStack() as stack:
+        cleaners = await open_cleaners(stack, SWEEP_ENVIRON, run=OLD)
+        report = await sweep(cleaners, only(OLD))
+
+    assert report.ok, report.summary()
+    assert server.archived == {"p1"}
+    assert not any(line.startswith("DELETE /projects") for line in server.seen)
+    assert capsys.readouterr().out == ""
+
+
+async def test_a_run_teardown_deletes_projects_with_the_sweep_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With the sweep key set, a run's teardown deletes its projects with that key."""
+    server = StanduplessServer(projects={"p1": OLD.name("project")}, project_key="sweep-key")
     _serve_tenants(monkeypatch, server)
     environ = {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": "sweep-key"}
 
     async with AsyncExitStack() as stack:
-        report = await sweep(await open_cleaners(stack, environ), only(OLD))
+        report = await sweep(await open_cleaners(stack, environ, run=OLD), only(OLD))
 
     assert report.ok, report.summary()
     assert server.projects == {}
