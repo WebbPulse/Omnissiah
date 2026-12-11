@@ -54,7 +54,7 @@ data "archive_file" "status_page_bootstrap" {
 }
 
 module "status_page" {
-  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/status-page?ref=v2.65.0"
+  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/status-page?ref=de62738019fb49c94f54d0a4b6b87fe509e86048"
 
   name       = local.status_page_name
   title      = "Hosted Omnissiah status"
