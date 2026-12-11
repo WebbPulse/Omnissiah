@@ -42,6 +42,20 @@ reports the pull request as mergeable. The forge's branch rules still decide; no
 asks to bypass them. The merge method follows the repository's convention, a merge
 commit for a release, and the issue is told what merged.
 
+Repairing the SME's own pull request has its own tools. `read_check_log` gives a failed
+check's annotations and a filtered, bounded excerpt of its log, never the whole log.
+`list_review_threads`, `reply_to_review_thread` and `resolve_review_thread` answer inline
+review points; only a thread on the SME's own pull request may be resolved.
+`checkout_branch` gives the SME a worktree on its own pull request's head, and
+`rebase_branch` rebases that head onto its base and replaces it with a lease on the
+commit the rebase started from, never on another author's branch, a fork, or a protected
+branch. A worktree that is not at the pull request's head is not rebased, so a commit
+pushed by someone else is never overwritten. A failed check's log, summary and
+annotations are masked for secrets before the SME reads them. No tool re-runs a check.
+Once a pull request's capped repairs pass the attempt cap in
+`ToolContext.exhausted_repairs`, pushing to it, by number or by its head branch, and
+rebasing it are refused, so the SME escalates through the tracker instead, once.
+
 Pushing a branch, opening a pull request and merging one also pass a verification gate.
 The tool finds the scopes that own the changed paths, runs their declared checks in the
 branch's worktree through the context's `Verifier`, and refuses the action unless every
@@ -87,6 +101,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
+from omnissiah.core.check_logs import filter_log
 from omnissiah.core.escalation import (
     TRACKER_CHANNEL,
     DecisionOption,
@@ -170,7 +185,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
-    from omnissiah.core.models import AgentId, PullRequest
+    from omnissiah.core.models import AgentId, PullRequest, RebaseOutcome
     from omnissiah.core.rewake import Rewake
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
@@ -200,6 +215,8 @@ CODE_TOOLS = frozenset(
         "request_review",
         "mark_ready_for_review",
         "merge_pull_request",
+        "checkout_branch",
+        "rebase_branch",
     }
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
@@ -602,6 +619,11 @@ class SmeToolset:
         self._missing: set[tuple[IssueKey, str]] = set()
         self._created: list[IssueKey] = []
         self._tools = self._define()
+
+    @property
+    def context(self) -> ToolContext:
+        """The SME, its autonomy, and what its tools act on this turn."""
+        return self._context
 
     @property
     def rewakes(self) -> tuple[Rewake, ...]:
@@ -1054,6 +1076,69 @@ class SmeToolset:
                 writes=False,
             ),
             _Tool(
+                "read_check_log",
+                "Read why a check on a pull request's head failed: its summary, the lines "
+                "it flagged, and a filtered, bounded excerpt of its log around the errors. "
+                "Never the whole log.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "check": _string("The check's name, as list_checks gives it"),
+                    },
+                    "repo",
+                    "number",
+                    "check",
+                ),
+                observe,
+                self._read_check_log,
+                writes=False,
+            ),
+            _Tool(
+                "list_review_threads",
+                "Read a pull request's inline review threads: where each is, whether it is "
+                "resolved or outdated, and its comments.",
+                pr,
+                observe,
+                self._list_review_threads,
+                writes=False,
+            ),
+            _Tool(
+                "reply_to_review_thread",
+                "Reply in an inline review thread on a pull request.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "thread_id": _string("The thread's id, as list_review_threads gives it"),
+                        "body": BODY,
+                    },
+                    "repo",
+                    "number",
+                    "thread_id",
+                    "body",
+                ),
+                observe,
+                self._reply_to_review_thread,
+            ),
+            _Tool(
+                "resolve_review_thread",
+                "Resolve an inline review thread on a pull request you opened, once its "
+                "point is answered or its change pushed.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "thread_id": _string("The thread's id, as list_review_threads gives it"),
+                    },
+                    "repo",
+                    "number",
+                    "thread_id",
+                ),
+                propose,
+                self._resolve_review_thread,
+            ),
+            _Tool(
                 "comment_on_pull_request",
                 "Post a comment on a pull request.",
                 _schema({"repo": REPO, "number": NUMBER, "body": BODY}, "repo", "number", "body"),
@@ -1134,6 +1219,38 @@ class SmeToolset:
                 ),
                 propose,
                 self._push_branch,
+            ),
+            _Tool(
+                "checkout_branch",
+                "Give yourself a worktree on the head branch of an open pull request you "
+                "opened, to fix it and push_branch with `number`. Reuses the worktree you "
+                "already have for that branch.",
+                pr,
+                propose,
+                self._checkout_branch,
+            ),
+            _Tool(
+                "rebase_branch",
+                "Rebase the head branch of an open pull request you opened onto its base, "
+                "run the checks its scopes require, and replace the branch with a lease on "
+                "the commit the rebase started from, which must be the pull request's "
+                "head. When the rebase stops on conflicts, resolve them in "
+                "the worktree and call again with `action` set to `continue`, or `abort`.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "action": _enum(
+                            "start to begin, continue after resolving conflicts, or abort; "
+                            "start if omitted",
+                            ["start", "continue", "abort"],
+                        ),
+                    },
+                    "repo",
+                    "number",
+                ),
+                propose,
+                self._rebase_branch,
             ),
             _Tool(
                 "spawn_subagent",
@@ -1789,6 +1906,119 @@ class SmeToolset:
             {"sha": pull_request.head_sha, "state": combine_checks(checks), "checks": checks}
         )
 
+    async def _read_check_log(self, arguments: Arguments) -> str:
+        """Read a filtered, bounded account of why a check on a pull request's head failed.
+
+        Args:
+            arguments: `repo`, `number` and `check`.
+
+        Returns:
+            The check's conclusion, summary, flagged lines and log excerpt, with a note
+            when its log could not be read. Secrets are masked in all of them before the
+            SME sees them, since it may quote them in pull requests and tickets.
+
+        Raises:
+            ToolDeniedError: If no check of that name ran on the head, or the forge gave
+                no identifier to read it by.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        name = text(arguments, "check")
+        check_ids = [
+            run.check_id
+            for run in await access.forge.list_checks(pull_request.head_sha)
+            if run.name == name and run.check_id is not None
+        ]
+        if not check_ids:
+            msg = f"no readable check named {name!r} ran on {pull_request.head_sha}"
+            raise ToolDeniedError(msg)
+        report = await access.forge.check_report(check_ids[-1])
+        known = self._context.redactor
+        excerpt = None if report.log is None else filter_log(report.log)
+        summary = filter_log(report.summary, max_lines=40, context=40).lines
+        return render(
+            {
+                "sha": pull_request.head_sha,
+                "check": report.name,
+                "conclusion": report.conclusion,
+                "title": redact_text(report.title, known),
+                "summary": [redact_text(line, known) for line in summary],
+                "annotations": [
+                    replace(annotation, message=redact_text(annotation.message, known))
+                    for annotation in report.annotations
+                ],
+                "log": None
+                if excerpt is None
+                else [redact_text(line, known) for line in excerpt.lines],
+                "log_lines": None if excerpt is None else excerpt.total_lines,
+                "log_matched_errors": None if excerpt is None else excerpt.matched,
+                "log_truncated": None if excerpt is None else excerpt.truncated,
+                "note": (
+                    "the log could not be read; work from the summary and annotations"
+                    if excerpt is None
+                    else None
+                ),
+            }
+        )
+
+    async def _list_review_threads(self, arguments: Arguments) -> str:
+        """Read a pull request's inline review threads.
+
+        Args:
+            arguments: `repo` and `number`.
+
+        Returns:
+            The threads.
+        """
+        access = self._repo(arguments)
+        return render(await access.forge.list_review_threads(integer(arguments, "number")))
+
+    async def _thread(self, arguments: Arguments) -> tuple[RepoAccess, PullRequest, str]:
+        """Find a review thread a call names, and check it is on the named pull request.
+
+        Args:
+            arguments: `repo`, `number` and `thread_id`.
+
+        Returns:
+            The repository's access, the pull request and the thread's id.
+
+        Raises:
+            ToolDeniedError: If the pull request has no such thread.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        thread_id = text(arguments, "thread_id")
+        threads = await access.forge.list_review_threads(pull_request.number)
+        if all(thread.thread_id != thread_id for thread in threads):
+            msg = f"pull request #{pull_request.number} has no review thread {thread_id}"
+            raise ToolDeniedError(msg)
+        return access, pull_request, thread_id
+
+    async def _reply_to_review_thread(self, arguments: Arguments) -> str:
+        """Reply in a review thread.
+
+        Args:
+            arguments: `repo`, `number`, `thread_id` and `body`.
+
+        Returns:
+            The thread replied in.
+        """
+        access, _, thread_id = await self._thread(arguments)
+        await access.forge.reply_to_review_thread(thread_id, _forge_text(arguments, "body"))
+        return render({"replied": thread_id})
+
+    async def _resolve_review_thread(self, arguments: Arguments) -> str:
+        """Resolve a review thread on the SME's own pull request.
+
+        Args:
+            arguments: `repo`, `number` and `thread_id`.
+
+        Returns:
+            The thread resolved.
+        """
+        access, pull_request, thread_id = await self._thread(arguments)
+        self._own_open(access, pull_request, "resolve its review threads")
+        await access.forge.resolve_review_thread(thread_id)
+        return render({"resolved": thread_id})
+
     async def _comment_on_pull_request(self, arguments: Arguments) -> str:
         """Post a comment on a pull request.
 
@@ -1932,6 +2162,9 @@ class SmeToolset:
         repo = text(arguments, "repo")
         branch = text(arguments, "branch")
         issue = optional_text(arguments, "issue")
+        if "number" in arguments:
+            self._within_repair_cap(repo, integer(arguments, "number"))
+        await self._branch_within_repair_cap(access, repo, branch)
         if issue is not None:
             await self._issue(IssueKey(issue))
         path = self._worktree(access, branch)
@@ -2108,6 +2341,187 @@ class SmeToolset:
         if was_draft:
             await access.forge.mark_ready_for_review(pull_request.number)
         return render({"ready": pull_request.number, "was_draft": was_draft})
+
+    def _own_open(self, access: RepoAccess, pull_request: PullRequest, action: str) -> None:
+        """Refuse to repair a pull request that is not the SME's own and open.
+
+        Args:
+            access: The repository's access.
+            pull_request: The pull request.
+            action: What the SME tried, for the refusal.
+
+        Raises:
+            ToolDeniedError: If another author opened it, it comes from a fork, or it is
+                not open.
+        """
+        if pull_request.author.actor_id != access.identity.actor_id or pull_request.is_fork:
+            msg = f"only pull requests opened by {access.identity.name} may {action}"
+            raise ToolDeniedError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request #{pull_request.number} is {pull_request.state}, not open"
+            raise ToolDeniedError(msg)
+
+    def _within_repair_cap(self, repo: str, number: int) -> None:
+        """Refuse another repair on a pull request whose capped repairs passed the cap.
+
+        Args:
+            repo: The repository, as `owner/name`.
+            number: The pull request number.
+
+        Raises:
+            ToolDeniedError: If the pull request is over the repair attempt cap.
+        """
+        key = (repo.casefold(), number)
+        attempts = self._context.exhausted_repairs.get(key)
+        if attempts is None:
+            return
+        if key in self._context.escalated_repairs:
+            msg = (
+                f"{repo}#{number} is past the repair attempt cap ({attempts} attempts) and "
+                "was already escalated; leave it for a person and do not escalate it again"
+            )
+            raise ToolDeniedError(msg)
+        msg = (
+            f"{repo}#{number} reached the repair attempt cap after {attempts} attempts; "
+            "stop repairing it and escalate on its tracker issue with comment_on_issue"
+        )
+        raise ToolDeniedError(msg)
+
+    async def _branch_within_repair_cap(self, access: RepoAccess, repo: str, branch: str) -> None:
+        """Refuse a push to the head branch of a pull request past the repair attempt cap.
+
+        The pull request is found from the branch, so leaving out `number` does not get
+        around the cap.
+
+        Args:
+            access: The repository's access.
+            repo: The repository, as `owner/name`.
+            branch: The branch to be pushed.
+
+        Raises:
+            ToolDeniedError: If the branch is the head of a pull request past the cap.
+        """
+        for capped_repo, number in self._context.exhausted_repairs:
+            if capped_repo != repo.casefold():
+                continue
+            pull_request = await access.forge.get_pull_request(number)
+            if pull_request.head_ref == branch:
+                self._within_repair_cap(repo, number)
+
+    async def _head_worktree(self, access: RepoAccess, pull_request: PullRequest) -> Path:
+        """Find or make the worktree on a pull request's head branch.
+
+        Args:
+            access: The repository's access.
+            pull_request: The pull request.
+
+        Returns:
+            The worktree's directory.
+        """
+        path = self._worktree(access, pull_request.head_ref)
+        return await access.workspace.checkout_worktree(path, pull_request.head_ref)
+
+    @staticmethod
+    def _at_head(pull_request: PullRequest, sha: str) -> None:
+        """Refuse to rebase a worktree that is not at the pull request's head.
+
+        A rebase of anything else would replace commits on the branch that the worktree
+        never had, such as a reviewer's suggestion, even under a lease.
+
+        Args:
+            pull_request: The pull request.
+            sha: The commit the worktree is at, or the rebase started from.
+
+        Raises:
+            ToolDeniedError: If it is not the pull request's head.
+        """
+        if sha != pull_request.head_sha:
+            msg = (
+                f"the worktree for {pull_request.head_ref} is at {sha}, but pull request "
+                f"#{pull_request.number}'s head is {pull_request.head_sha}; bring the "
+                "worktree to the head first (push_branch its own commits, or abort and "
+                "start again once it is in step), so no pushed commit is lost"
+            )
+            raise ToolDeniedError(msg)
+
+    async def _checkout_branch(self, arguments: Arguments) -> str:
+        """Give the SME a worktree on its own pull request's head branch.
+
+        Args:
+            arguments: `repo` and `number`.
+
+        Returns:
+            The branch and its worktree's path.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        self._own_open(access, pull_request, "be checked out")
+        path = await self._head_worktree(access, pull_request)
+        return render({"branch": pull_request.head_ref, "worktree": str(path)})
+
+    async def _rebase_branch(self, arguments: Arguments) -> str:
+        """Rebase the SME's own pull request onto its base, verify it and replace its head.
+
+        Args:
+            arguments: `repo`, `number` and optionally `action`: `start`, `continue` or
+                `abort`.
+
+        Returns:
+            The conflicts to resolve, the restored commit after an abort, or the new head
+            and its evidence once the branch is replaced.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        repo = text(arguments, "repo")
+        self._own_open(access, pull_request, "be rebased")
+        action = optional_text(arguments, "action") or "start"
+        if action == "abort":
+            path = self._worktree(access, pull_request.head_ref)
+            return render({"aborted": await access.workspace.abort_rebase(path)})
+        self._within_repair_cap(repo, pull_request.number)
+        outcome: RebaseOutcome
+        if action == "continue":
+            path = self._worktree(access, pull_request.head_ref)
+            outcome = await access.workspace.continue_rebase(path)
+        else:
+            path = await self._head_worktree(access, pull_request)
+            self._at_head(pull_request, await access.workspace.head(path))
+            outcome = await access.workspace.rebase(path, pull_request.base_ref)
+        self._at_head(pull_request, outcome.started_from)
+        if outcome.sha is None:
+            return render(
+                {
+                    "conflicts": outcome.conflicts,
+                    "worktree": str(path),
+                    "next": "resolve the conflicts in the worktree, then rebase_branch "
+                    "with action continue, or abort",
+                }
+            )
+        paths = await access.workspace.changed_paths(path, pull_request.base_ref)
+        verified = await self._verify(
+            "rebase_branch",
+            _Change(
+                repo=repo,
+                access=access,
+                worktree=path,
+                base=None,
+                worktree_sha=outcome.sha,
+                head_sha=outcome.sha,
+            ),
+            paths,
+        )
+        await access.workspace.force_push(
+            path, pull_request.head_ref, expected_sha=outcome.started_from
+        )
+        evidence = verified.evidence
+        if evidence is not None:
+            await access.forge.comment_on_pull_request(pull_request.number, evidence)
+        return render(
+            {
+                "branch": pull_request.head_ref,
+                "replaced": outcome.started_from,
+                "sha": outcome.sha,
+                "evidence": evidence,
+            }
+        )
 
     async def _merge_pull_request(self, arguments: Arguments) -> str:
         """Merge the SME's own pull request once Omnissiah's gates and the forge allow it.

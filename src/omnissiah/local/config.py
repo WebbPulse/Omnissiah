@@ -49,6 +49,9 @@ until midnight UTC. Without it there is no ceiling. Each manifest scope may also
 `daily_budget_usd` beneath it. Scope budgets that add up to more than the ceiling are a
 warning, or a start-up error when `strict_scope_budgets = true`. `audit_retention_days`, 30
 unless set, is how many days the local audit trail keeps each agent action.
+`repair_max_attempts`, 3 unless set, is how many wakes may ask an SME to fix the failed
+checks of, or rebase, one of its pull requests before its pushes and rebases there are
+refused and it must escalate through the tracker instead.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
@@ -75,6 +78,7 @@ from keyring.errors import KeyringError
 from keyring.util import platform_ as keyring_platform
 
 from omnissiah.core.manifest import ManifestError, load_manifest, scope_budget_problems
+from omnissiah.core.repair import DEFAULT_MAX_ATTEMPTS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -121,6 +125,7 @@ KNOWN_KEYS = frozenset(
         "daily_budget_usd",
         "strict_scope_budgets",
         "audit_retention_days",
+        "repair_max_attempts",
         "tracker.kind",
         "tracker.credential_env",
         "tracker.workspace_id",
@@ -137,7 +142,7 @@ KNOWN_KEYS = frozenset(
         "github.workspace_dir",
     }
 )
-NUMERIC_KEYS = frozenset({"daily_budget_usd", "audit_retention_days"})
+NUMERIC_KEYS = frozenset({"daily_budget_usd", "audit_retention_days", "repair_max_attempts"})
 DEFAULT_AUDIT_RETENTION_DAYS = 30
 BOOLEAN_KEYS = frozenset({"strict_scope_budgets"})
 BOOLEAN_TEXT = {"true": True, "false": False}
@@ -499,6 +504,8 @@ class LocalConfig:
         strict_scope_budgets: Whether scope budgets that add up to more than the global
             ceiling fail start-up, rather than only warn.
         audit_retention_days: How many days the local audit trail keeps each action.
+        repair_max_attempts: How many wakes may ask an SME to fix the checks of, or
+            rebase, one pull request before it must escalate instead.
     """
 
     source: Path
@@ -510,6 +517,7 @@ class LocalConfig:
     daily_budget_usd: float | None = None
     strict_scope_budgets: bool = False
     audit_retention_days: int = DEFAULT_AUDIT_RETENTION_DAYS
+    repair_max_attempts: int = DEFAULT_MAX_ATTEMPTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,6 +787,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
     daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
     strict_scope_budgets = _flag("strict_scope_budgets", value_of("strict_scope_budgets"), problems)
     audit_retention_days = _retention_days(value_of("audit_retention_days"), problems)
+    repair_max_attempts = _repair_max_attempts(value_of("repair_max_attempts"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
@@ -808,7 +817,30 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         daily_budget_usd=daily_budget_usd,
         strict_scope_budgets=strict_scope_budgets,
         audit_retention_days=audit_retention_days,
+        repair_max_attempts=repair_max_attempts,
     )
+
+
+def _repair_max_attempts(raw: str | None, problems: list[str]) -> int:
+    """Parse the repair attempt cap.
+
+    Args:
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is not a positive whole number.
+
+    Returns:
+        The cap, or the default if it is not set or invalid.
+    """
+    if raw is None:
+        return DEFAULT_MAX_ATTEMPTS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        problems.append("repair_max_attempts: must be a positive whole number")
+        return DEFAULT_MAX_ATTEMPTS
+    return value
 
 
 def _retention_days(raw: str | None, problems: list[str]) -> int:

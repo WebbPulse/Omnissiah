@@ -261,17 +261,22 @@ def check_run_change(
 def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
     """Normalize a pull request's mergeability into a conflict, if it has one.
 
+    A head that is behind its base, which a branch rule may require to be up to date,
+    counts as a conflict too: either way the fix is to rebase.
+
     Args:
         repo: The repository.
         pull: The full pull request object, which carries `mergeable`.
 
     Returns:
-        The change when GitHub reports the open pull request cannot merge cleanly, or None
-        when it can, is closed, or GitHub has not finished computing mergeability.
+        The change when GitHub reports the open pull request cannot merge cleanly or is
+        behind its base, or None when it can merge, is closed, or GitHub has not finished
+        computing mergeability.
     """
     if get_str(pull, "state") != "open":
         return None
-    if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty":
+    behind = pull.get("mergeable_state") == "behind"
+    if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty" and not behind:
         return None
     number = get_int(pull, "number")
     head_sha = get_str(get_object(pull, "head"), "sha")
@@ -282,7 +287,11 @@ def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange |
         pull_request=number,
         key_parts=(repo.full_name, number, head_sha, base_sha),
         occurred_at=get_datetime(pull, "updated_at"),
-        subject=f"merge conflict on {repo.full_name}#{number}",
+        subject=(
+            f"{repo.full_name}#{number} is behind its base"
+            if behind
+            else f"merge conflict on {repo.full_name}#{number}"
+        ),
     )
 
 

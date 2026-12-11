@@ -37,6 +37,7 @@ from omnissiah.core import (
     event_key,
 )
 from omnissiah.core.manifest import Autonomy, Manifest, parse_manifest
+from omnissiah.core.models import CheckAnnotation, CheckReport, ReviewThread, ThreadComment
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.verification import CheckStatus as VerificationStatus
 from omnissiah.observability import REDACTED, Redactor, TrackerAuditMirror
@@ -158,6 +159,8 @@ class World:
         ledger: The summons ledger the toolset records created issues in.
         context: The SME's tool context.
         verifier: The verifier, or None to build the toolset without one.
+        exhausted_repairs: The pull requests over the repair attempt cap.
+        escalated_repairs: The capped pull requests already escalated.
         toolset: The toolset under test.
     """
 
@@ -170,6 +173,10 @@ class World:
     redactor: Redactor = field(default_factory=Redactor)
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
+    exhausted_repairs: dict[tuple[str, int], int] = field(
+        default_factory=dict[tuple[str, int], int]
+    )
+    escalated_repairs: frozenset[tuple[str, int]] = frozenset()
     tracker: InMemoryTracker = field(init=False)
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
@@ -208,6 +215,8 @@ class World:
             code_tools=self.code_tools,
             summoned=self.summoned,
             ledger=self.ledger,
+            exhausted_repairs=self.exhausted_repairs,
+            escalated_repairs=self.escalated_repairs,
         )
         self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
 
@@ -2206,3 +2215,367 @@ async def test_scope_sme_may_also_act_on_an_issue_it_was_summoned_to() -> None:
     text, error = await world.call("comment_on_issue", issue=OUTSIDE, body="seen")
     assert not error, text
     assert [comment.body for comment in world.tracker.comments[OUTSIDE]] == ["seen"]
+
+
+def _repairable(world: World, *, author: Actor = BOT) -> PullRequest:
+    """Store an open pull request on `tw/x` whose head the forge knows.
+
+    Args:
+        world: The world.
+        author: Who opened it.
+
+    Returns:
+        The pull request.
+    """
+    pull_request = world.add_pull_request(author=author)
+    world.forge.heads["tw/x"] = HEAD
+    return pull_request
+
+
+async def test_read_check_log_gives_a_bounded_filtered_excerpt() -> None:
+    """A failed check's log comes back cut to its errors, with its annotations."""
+    world = World(Autonomy.OBSERVE)
+    _repairable(world)
+    failed = CheckRun("pytest", CheckStatus.COMPLETED, CheckConclusion.FAILURE, check_id="9")
+    world.forge.checks[HEAD] = [failed]
+    log = "\n".join([*(f"collecting {n}" for n in range(5000)), "FAILED test_a.py::test_b"])
+    world.forge.reports["9"] = CheckReport(
+        name="pytest",
+        conclusion=CheckConclusion.FAILURE,
+        title="1 failed",
+        summary="1 failed, 3 passed",
+        annotations=(CheckAnnotation("test_a.py", 3, "failure", "assert 1 == 2"),),
+        log=log,
+    )
+    text, error = await world.call("read_check_log", repo=REPO, number=1, check="pytest")
+    assert not error
+    result = json.loads(text)
+    assert result["log"][-1] == "FAILED test_a.py::test_b"
+    assert len(result["log"]) <= 5
+    assert result["log_lines"] == 5001
+    assert result["log_matched_errors"]
+    assert result["annotations"][0]["message"] == "assert 1 == 2"
+    assert result["note"] is None
+    assert len(text) < 4000
+
+
+async def test_read_check_log_without_a_log_says_so() -> None:
+    """When the forge gives no log, the summary and annotations still come back."""
+    world = World(Autonomy.OBSERVE)
+    _repairable(world)
+    world.forge.checks[HEAD] = [
+        CheckRun("lint", CheckStatus.COMPLETED, CheckConclusion.FAILURE, check_id="4")
+    ]
+    world.forge.reports["4"] = CheckReport(
+        "lint", CheckConclusion.FAILURE, "lint", "E501 line too long", (), None
+    )
+    text, error = await world.call("read_check_log", repo=REPO, number=1, check="lint")
+    assert not error
+    result = json.loads(text)
+    assert result["log"] is None
+    assert result["summary"] == ["E501 line too long"]
+    assert "could not be read" in result["note"]
+
+
+async def test_read_check_log_refuses_an_unknown_check() -> None:
+    """Naming a check that did not run on the head is refused."""
+    world = World(Autonomy.OBSERVE)
+    _repairable(world)
+    text, error = await world.call("read_check_log", repo=REPO, number=1, check="nope")
+    assert error
+    assert "no readable check named 'nope'" in text
+
+
+def test_no_tool_reruns_a_check() -> None:
+    """A red check is fixed or filed, never re-run until it passes."""
+    names = {tool.name for tool in World(Autonomy.ACT).toolset.tools}
+    assert not {name for name in names if "rerun" in name or "retry" in name}
+
+
+def _thread(thread_id: str = "t-1") -> ReviewThread:
+    """Build an open review thread.
+
+    Args:
+        thread_id: Its id.
+
+    Returns:
+        The thread.
+    """
+    return ReviewThread(
+        thread_id=thread_id,
+        path="src/a.py",
+        line=3,
+        resolved=False,
+        outdated=False,
+        comments=(ThreadComment("tyler", "why?"),),
+    )
+
+
+async def test_review_threads_are_listed_answered_and_resolved() -> None:
+    """An SME reads its pull request's threads, replies in one and resolves it."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    world.forge.threads[1] = [_thread()]
+    listed, error = await world.call("list_review_threads", repo=REPO, number=1)
+    assert not error
+    assert json.loads(listed)[0]["comments"][0]["body"] == "why?"
+    _, error = await world.call(
+        "reply_to_review_thread", repo=REPO, number=1, thread_id="t-1", body="Fixed in abc."
+    )
+    assert not error
+    _, error = await world.call("resolve_review_thread", repo=REPO, number=1, thread_id="t-1")
+    assert not error
+    assert world.forge.replies == [("t-1", "Fixed in abc.")]
+    assert world.forge.resolved == ["t-1"]
+
+
+async def test_a_thread_must_belong_to_the_named_pull_request() -> None:
+    """A thread id from elsewhere is refused before anything is posted."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    world.forge.threads[1] = [_thread()]
+    text, error = await world.call(
+        "reply_to_review_thread", repo=REPO, number=1, thread_id="t-9", body="hi"
+    )
+    assert error
+    assert "has no review thread t-9" in text
+    assert world.forge.replies == []
+
+
+async def test_threads_on_another_authors_pull_request_are_not_resolved() -> None:
+    """An SME may answer a human's thread but never resolve it on their pull request."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world, author=HUMAN)
+    world.forge.threads[1] = [_thread()]
+    _, error = await world.call(
+        "reply_to_review_thread", repo=REPO, number=1, thread_id="t-1", body="See below."
+    )
+    assert not error
+    text, error = await world.call("resolve_review_thread", repo=REPO, number=1, thread_id="t-1")
+    assert error
+    assert "only pull requests opened by omnissiah" in text
+    assert world.forge.resolved == []
+
+
+async def test_checkout_branch_gives_a_worktree_on_its_own_head() -> None:
+    """The SME's own pull request's head is checked out, and checked out again as is."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    text, error = await world.call("checkout_branch", repo=REPO, number=1)
+    assert not error
+    path = worktree_path(ROOT, "tw/x")
+    assert json.loads(text) == {"branch": "tw/x", "worktree": str(path)}
+    assert world.workspace.commits[path] == HEAD
+    world.workspace.commits[path] = "b" * 40
+    await world.call("checkout_branch", repo=REPO, number=1)
+    assert world.workspace.commits[path] == "b" * 40
+
+
+async def test_rebase_branch_verifies_and_force_pushes_with_the_lease() -> None:
+    """A clean rebase is verified, then replaces the head only if it is still the one seen."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert not error
+    result = json.loads(text)
+    path = worktree_path(ROOT, "tw/x")
+    assert world.workspace.rebased == [(path, "staging")]
+    assert world.workspace.force_pushes == [("tw/x", HEAD, result["sha"])]
+    assert result["replaced"] == HEAD
+    assert world.forge.heads["tw/x"] == result["sha"]
+    assert [gate["action"] for gate in world.gates] == ["rebase_branch"]
+
+
+async def test_rebase_branch_stops_on_conflicts_then_continues() -> None:
+    """Conflicts are handed back to resolve; continuing finishes and pushes."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    path = worktree_path(ROOT, "tw/x")
+    await world.call("checkout_branch", repo=REPO, number=1)
+    world.workspace.conflicts[path] = ("src/a.py",)
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert not error
+    assert json.loads(text)["conflicts"] == ["src/a.py"]
+    assert world.workspace.force_pushes == []
+    text, error = await world.call("rebase_branch", repo=REPO, number=1, action="continue")
+    assert not error
+    assert world.workspace.force_pushes == [("tw/x", HEAD, json.loads(text)["sha"])]
+
+
+async def test_rebase_branch_abort_restores_the_branch() -> None:
+    """Aborting gives back the commit the branch was at and pushes nothing."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    path = worktree_path(ROOT, "tw/x")
+    await world.call("checkout_branch", repo=REPO, number=1)
+    world.workspace.conflicts[path] = ("src/a.py",)
+    await world.call("rebase_branch", repo=REPO, number=1)
+    text, error = await world.call("rebase_branch", repo=REPO, number=1, action="abort")
+    assert not error
+    assert json.loads(text) == {"aborted": HEAD}
+    assert world.workspace.force_pushes == []
+
+
+async def test_rebase_branch_loses_the_lease_when_the_head_moved() -> None:
+    """A head that moved since the SME read it is not overwritten."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    await world.call("checkout_branch", repo=REPO, number=1)
+    world.forge.heads["tw/x"] = "c" * 40
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert "refusing to force-push" in text
+    assert world.forge.heads["tw/x"] == "c" * 40
+
+
+@pytest.mark.parametrize("tool", ["checkout_branch", "rebase_branch"])
+async def test_branch_repairs_refuse_another_authors_or_a_forks_pull_request(tool: str) -> None:
+    """Only the SME's own branch is checked out to write or force-pushed."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world, author=HUMAN)
+    text, error = await world.call(tool, repo=REPO, number=1)
+    assert error
+    assert "only pull requests opened by omnissiah" in text
+    world.forge.add_pull_request(replace(_repairable(world), number=2, head_repo_id=99))
+    text, error = await world.call(tool, repo=REPO, number=2)
+    assert error
+    assert "only pull requests opened by omnissiah" in text
+    assert world.workspace.force_pushes == []
+    assert world.workspace.worktrees == {}
+
+
+async def test_rebase_branch_refuses_a_protected_head() -> None:
+    """A pull request whose head is a protected branch is never rebased or force-pushed."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(replace(_repairable(world), head_ref="staging", base_ref="main"))
+    world.forge.heads["staging"] = HEAD
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert "cannot check out branch 'staging'" in text
+    assert world.workspace.force_pushes == []
+
+
+async def test_rebase_branch_refuses_a_closed_pull_request() -> None:
+    """A closed pull request is not rebased."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(replace(_repairable(world), state=PullRequestState.CLOSED))
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert "not open" in text
+
+
+@pytest.mark.parametrize("key", [(REPO.casefold(), 1), ("webbpulse/omnissiah", 1)])
+async def test_the_repair_cap_refuses_pushes_and_rebases(key: tuple[str, int]) -> None:
+    """Past the cap, pushing to the pull request and rebasing it point to escalation."""
+    world = World(Autonomy.PROPOSE, exhausted_repairs={key: 4})
+    _repairable(world)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m", number=1)
+    assert error
+    assert "reached the repair attempt cap after 4 attempts" in text
+    assert "comment_on_issue" in text
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert "repair attempt cap" in text
+    assert world.workspace.force_pushes == []
+    assert world.forge.heads["tw/x"] == HEAD
+
+
+async def test_the_repair_cap_leaves_other_pushes_alone() -> None:
+    """A push that names no capped pull request still goes through."""
+    world = World(Autonomy.PROPOSE, exhausted_repairs={(REPO.casefold(), 2): 4})
+    _repairable(world)
+    world.forge.add_pull_request(replace(_repairable(world), number=2, head_ref="tw/other"))
+    world.check_out("tw/x", HEAD, "src/a.py")
+    _, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m", number=1)
+    assert not error
+
+
+async def test_the_repair_cap_holds_for_a_push_that_leaves_out_the_number() -> None:
+    """Pushing a capped pull request's head branch without naming it is refused too."""
+    world = World(Autonomy.PROPOSE, exhausted_repairs={(REPO.casefold(), 1): 4})
+    _repairable(world)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.check_out("tw/y", HEAD, "src/a.py")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    assert error
+    assert "reached the repair attempt cap" in text
+    assert world.forge.heads["tw/x"] == HEAD
+    _, error = await world.call("push_branch", repo=REPO, branch="tw/y", message="m")
+    assert not error
+
+
+async def test_an_escalated_pull_request_is_not_escalated_again() -> None:
+    """Once a capped pull request was escalated, later refusals say not to escalate again."""
+    key = (REPO.casefold(), 1)
+    world = World(Autonomy.PROPOSE, exhausted_repairs={key: 5}, escalated_repairs=frozenset({key}))
+    _repairable(world)
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert "already escalated" in text
+    assert "comment_on_issue" not in text
+
+
+async def test_rebase_branch_refuses_a_stale_worktree() -> None:
+    """A worktree behind a head someone else pushed to is not rebased over their commit."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    path = worktree_path(ROOT, "tw/x")
+    await world.call("checkout_branch", repo=REPO, number=1)
+    suggestion = "c" * 40
+    world.forge.add_pull_request(replace(_repairable(world), head_sha=suggestion))
+    world.forge.heads["tw/x"] = suggestion
+    text, error = await world.call("rebase_branch", repo=REPO, number=1)
+    assert error
+    assert f"is at {HEAD}" in text
+    assert world.workspace.rebased == []
+    assert world.workspace.force_pushes == []
+    assert world.forge.heads["tw/x"] == suggestion
+    assert world.workspace.commits[path] == HEAD
+
+
+async def test_rebase_branch_continue_keeps_a_commit_pushed_mid_rebase() -> None:
+    """A commit pushed while conflicts were resolved is not overwritten by continuing."""
+    world = World(Autonomy.PROPOSE)
+    _repairable(world)
+    path = worktree_path(ROOT, "tw/x")
+    await world.call("checkout_branch", repo=REPO, number=1)
+    world.workspace.conflicts[path] = ("src/a.py",)
+    await world.call("rebase_branch", repo=REPO, number=1)
+    suggestion = "c" * 40
+    world.forge.add_pull_request(replace(_repairable(world), head_sha=suggestion))
+    world.forge.heads["tw/x"] = suggestion
+    text, error = await world.call("rebase_branch", repo=REPO, number=1, action="continue")
+    assert error
+    assert f"head is {suggestion}" in text
+    assert world.workspace.force_pushes == []
+    assert world.forge.heads["tw/x"] == suggestion
+
+
+async def test_read_check_log_masks_secrets() -> None:
+    """Tokens in a check's log, summary, title and annotations never reach the SME."""
+    held = "hunter2-held-by-the-process"
+    world = World(Autonomy.OBSERVE, redactor=Redactor([held]))
+    _repairable(world)
+    token = "ghp_" + "A" * 36
+    world.forge.checks[HEAD] = [
+        CheckRun("pytest", CheckStatus.COMPLETED, CheckConclusion.FAILURE, check_id="9")
+    ]
+    world.forge.reports["9"] = CheckReport(
+        name="pytest",
+        conclusion=CheckConclusion.FAILURE,
+        title=f"failed with {token}",
+        summary=f"Error: auth {token} rejected",
+        annotations=(CheckAnnotation("a.py", 1, "failure", f"Error: {held}"),),
+        log=f"FAILED test_a.py: Error: token {token}\nERROR {held}",
+    )
+    text, error = await world.call("read_check_log", repo=REPO, number=1, check="pytest")
+    assert not error
+    assert token not in text
+    assert held not in text
+    assert REDACTED in text
+
+
+def test_branch_repairs_are_code_tools() -> None:
+    """An SME that writes no code gets neither checkout nor rebase."""
+    assert {"checkout_branch", "rebase_branch"} <= CODE_TOOLS

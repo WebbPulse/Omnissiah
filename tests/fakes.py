@@ -40,13 +40,14 @@ from omnissiah.core import (
 )
 from omnissiah.core.directive import directive_from_description
 from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
+from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from omnissiah.core import (
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.escalation import DecisionAnswer, Escalation
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
+    from omnissiah.core.models import CheckReport, ReviewThread
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -87,6 +89,7 @@ if TYPE_CHECKING:
         TrackerInitiative,
         TrackerProject,
     )
+    from omnissiah.core.repair import Repair, RepairKind
     from omnissiah.core.subagents import SubagentSpec
     from omnissiah.core.worktrees import Worktree
     from omnissiah.tools import ReviewVerdict
@@ -599,6 +602,10 @@ class InMemoryForge:
         self.merges: list[tuple[int, MergeMethod]] = []
         self.files: dict[int, tuple[str, ...]] = {}
         self.readied: list[int] = []
+        self.reports: dict[str, CheckReport] = {}
+        self.threads: dict[int, list[ReviewThread]] = {}
+        self.replies: list[tuple[str, str]] = []
+        self.resolved: list[str] = []
         self._numbers = itertools.count(1)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
@@ -693,6 +700,49 @@ class InMemoryForge:
         """
         self._pull_request(number)
         return self.files.get(number, ())
+
+    async def check_report(self, check_id: str) -> CheckReport:
+        """Read a check run's report, as set on `reports`.
+
+        Args:
+            check_id: The run's identifier.
+
+        Returns:
+            The report.
+
+        Raises:
+            KeyError: If `reports` has no entry for it.
+        """
+        return self.reports[check_id]
+
+    async def list_review_threads(self, number: int) -> Sequence[ReviewThread]:
+        """List a pull request's review threads, as set on `threads`.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The threads, or none if `threads` has no entry for it.
+        """
+        self._pull_request(number)
+        return tuple(self.threads.get(number, ()))
+
+    async def reply_to_review_thread(self, thread_id: str, body: str) -> None:
+        """Record a reply on `replies`.
+
+        Args:
+            thread_id: The thread.
+            body: The reply.
+        """
+        self.replies.append((thread_id, body))
+
+    async def resolve_review_thread(self, thread_id: str) -> None:
+        """Record a resolved thread on `resolved`.
+
+        Args:
+            thread_id: The thread.
+        """
+        self.resolved.append(thread_id)
 
     async def list_checks(self, sha: str) -> Sequence[CheckRun]:
         """List the check runs on a commit.
@@ -821,6 +871,11 @@ class InMemoryWorkspace:
         self.commits: dict[Path, str] = {}
         self.changed: dict[Path, set[str]] = {}
         self.bases: list[str | None] = []
+        self.conflicts: dict[Path, tuple[str, ...]] = {}
+        self.rebasing: set[Path] = set()
+        self.rebased: list[tuple[Path, str]] = []
+        self.rebase_origins: dict[Path, str] = {}
+        self.force_pushes: list[tuple[str, str, str]] = []
         self._shas = itertools.count(1)
 
     def edit(self, worktree: Path, *paths: str) -> None:
@@ -916,6 +971,123 @@ class InMemoryWorkspace:
             raise KeyError(worktree)
         self.bases.append(base)
         return tuple(sorted(self.changed.get(worktree, set())))
+
+    async def checkout_worktree(self, path: Path, branch: str) -> Path:
+        """Record an existing branch's worktree, at the forge's head for the branch.
+
+        A worktree already recorded at the path is kept as it is.
+
+        Args:
+            path: Where the worktree would live.
+            branch: The branch, which must have a head on the forge.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch is protected or the forge has no head for it.
+        """
+        if branch in {"main", "staging"} or branch not in self.forge.heads:
+            msg = f"cannot check out branch {branch!r}"
+            raise ValueError(msg)
+        if path in self.worktrees:
+            return path
+        self.worktrees[path] = branch
+        self.commits[path] = self.forge.heads[branch]
+        return path
+
+    async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
+        """Rebase a worktree, stopping on the paths set on `conflicts` for it.
+
+        Args:
+            worktree: The worktree.
+            onto: The branch rebased onto, recorded on `rebased`.
+
+        Returns:
+            A new commit, or the conflicted paths.
+
+        Raises:
+            KeyError: If the worktree is unknown.
+        """
+        if worktree not in self.worktrees:
+            raise KeyError(worktree)
+        self.rebased.append((worktree, onto))
+        started_from = self.commits.get(worktree, BASE_SHA)
+        conflicts = self.conflicts.pop(worktree, ())
+        if conflicts:
+            self.rebasing.add(worktree)
+            self.rebase_origins[worktree] = started_from
+            return RebaseOutcome(sha=None, started_from=started_from, conflicts=conflicts)
+        return RebaseOutcome(sha=self._new_commit(worktree), started_from=started_from)
+
+    async def continue_rebase(self, worktree: Path) -> RebaseOutcome:
+        """Finish a stopped rebase.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            A new commit.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+        """
+        if worktree not in self.rebasing:
+            msg = "no rebase is in progress"
+            raise ValueError(msg)
+        self.rebasing.discard(worktree)
+        self.dirty.discard(worktree)
+        started_from = self.rebase_origins.pop(worktree)
+        return RebaseOutcome(sha=self._new_commit(worktree), started_from=started_from)
+
+    async def abort_rebase(self, worktree: Path) -> str:
+        """Abandon a stopped rebase.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The worktree's commit, unchanged.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+        """
+        if worktree not in self.rebasing:
+            msg = "no rebase is in progress"
+            raise ValueError(msg)
+        self.rebasing.discard(worktree)
+        self.rebase_origins.pop(worktree, None)
+        return self.commits.get(worktree, BASE_SHA)
+
+    async def force_push(self, worktree: Path, branch: str, *, expected_sha: str) -> None:
+        """Replace the forge's branch head if it is still at `expected_sha`.
+
+        Args:
+            worktree: The worktree.
+            branch: The branch to replace.
+            expected_sha: The commit the branch must still be at.
+
+        Raises:
+            ValueError: If the branch is protected or moved since `expected_sha`.
+        """
+        if branch in {"main", "staging"} or self.forge.heads.get(branch) != expected_sha:
+            msg = f"refusing to force-push {branch!r}"
+            raise ValueError(msg)
+        self.force_pushes.append((branch, expected_sha, self.commits[worktree]))
+        self.forge.heads[branch] = self.commits[worktree]
+
+    def _new_commit(self, worktree: Path) -> str:
+        """Give a worktree a new commit.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The new commit's SHA.
+        """
+        sha = f"{next(self._shas):040x}"
+        self.commits[worktree] = sha
+        return sha
 
 
 class InMemoryAuditSink:
@@ -1947,3 +2119,54 @@ class StaticSnapshots:
         """
         self.messages.append((worktree, message))
         return self.shas.get(worktree, BASE_SHA)
+
+
+class InMemoryRepairLedger:
+    """Repair attempts counted in a dictionary."""
+
+    def __init__(self) -> None:
+        """Create an empty ledger."""
+        self.counts: dict[tuple[AgentId, str, int, RepairKind], int] = {}
+
+    async def record(self, agent_id: AgentId, repair: Repair) -> int:
+        """Count one more attempt at a repair.
+
+        Args:
+            agent_id: The SME.
+            repair: The repair.
+
+        Returns:
+            The attempts at this kind of repair on the pull request, this one included.
+        """
+        key = (agent_id, repair.repo.casefold(), repair.number, repair.kind)
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    async def clear(
+        self, agent_id: AgentId, repo: str, number: int, kinds: Iterable[RepairKind]
+    ) -> None:
+        """Forget the attempts at some kinds of repair on a pull request.
+
+        Args:
+            agent_id: The SME.
+            repo: The repository, as `owner/name`.
+            number: The pull request number.
+            kinds: The repair kinds to forget.
+        """
+        for kind in kinds:
+            self.counts.pop((agent_id, repo.casefold(), number, kind), None)
+
+    async def attempts(self, agent_id: AgentId) -> Mapping[tuple[str, int], int]:
+        """Read the attempts an SME has made on each pull request.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The highest count among the repair kinds on each pull request.
+        """
+        result: dict[tuple[str, int], int] = {}
+        for (agent, repo, number, _), count in self.counts.items():
+            if agent == agent_id:
+                result[repo, number] = max(result.get((repo, number), 0), count)
+        return result

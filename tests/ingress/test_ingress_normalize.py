@@ -501,3 +501,37 @@ def test_times_are_utc() -> None:
     payload["data"] = {**data, "createdAt": "2026-01-01T02:00:00+02:00"}
     change = only(changes_of(Provider.STANDUPLESS, payload))
     assert change.occurred_at == datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _open_pull(*, mergeable: bool | None, state: str) -> dict[str, object]:
+    """Build an open pull request payload with a mergeability.
+
+    Args:
+        mergeable: GitHub's `mergeable`, or None while it computes it.
+        state: GitHub's `mergeable_state`.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "state": "open",
+        "number": 5,
+        "mergeable": mergeable,
+        "mergeable_state": state,
+        "updated_at": "2026-12-10T00:00:00Z",
+        "head": {"sha": "a" * 40},
+        "base": {"sha": "b" * 40},
+    }
+
+
+def test_a_pull_request_behind_its_base_asks_for_a_rebase() -> None:
+    """A head behind its base is reported like a conflict, under its own subject."""
+    behind = conflict_change(REPO, _open_pull(mergeable=True, state="behind"))
+    dirty = conflict_change(REPO, _open_pull(mergeable=False, state="dirty"))
+
+    assert behind is not None
+    assert dirty is not None
+    assert behind.kind is dirty.kind
+    assert behind.subject == "WebbPulse/omnissiah#5 is behind its base"
+    assert dirty.subject == "merge conflict on WebbPulse/omnissiah#5"
+    assert conflict_change(REPO, _open_pull(mergeable=True, state="clean")) is None

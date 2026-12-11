@@ -795,11 +795,104 @@ class CheckRun:
         name: The check's name.
         status: Whether the check has finished.
         conclusion: How the check ended, or None until it has finished.
+        check_id: The forge's identifier for the run, to read its report and log by, or
+            None when the forge did not give one.
     """
 
     name: str
     status: CheckStatus
     conclusion: CheckConclusion | None = None
+    check_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckAnnotation:
+    """A line a check run flagged, such as a failing assertion or a lint error.
+
+    Attributes:
+        path: The file the annotation is on.
+        line: The first line it covers, or None when it covers no line.
+        level: The forge's severity, such as `failure` or `warning`.
+        message: What the check said.
+    """
+
+    path: str
+    line: int | None
+    level: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class CheckReport:
+    """What a finished check run reported, read to repair a failure.
+
+    Attributes:
+        name: The check's name.
+        conclusion: How the check ended, or None until it has finished.
+        title: The run's output title, or an empty string.
+        summary: The run's output summary, or an empty string.
+        annotations: The lines the run flagged, at most a forge page of them.
+        log: The raw log of the job behind the run, or None when the forge cannot read
+            it, such as when the App may not read workflow logs.
+    """
+
+    name: str
+    conclusion: CheckConclusion | None
+    title: str
+    summary: str
+    annotations: tuple[CheckAnnotation, ...]
+    log: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadComment:
+    """One comment in a pull request review thread.
+
+    Attributes:
+        author: The commenter's login, or an empty string for a deleted account.
+        body: The comment's text.
+    """
+
+    author: str
+    body: str
+
+
+@dataclass(frozen=True, slots=True)
+class RebaseOutcome:
+    """Where a rebase of a branch onto its base stopped.
+
+    Attributes:
+        sha: The rebased HEAD when the rebase finished, or None while it is stopped on
+            conflicts.
+        started_from: The commit the branch was at before the rebase began. A force
+            push of the result leases on it, so commits the rebase never saw are kept.
+        conflicts: The paths left conflicted, empty when the rebase finished.
+    """
+
+    sha: str | None
+    started_from: str
+    conflicts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewThread:
+    """A review thread on a pull request: inline comments on one place in the diff.
+
+    Attributes:
+        thread_id: The forge's identifier for the thread.
+        path: The file the thread is on.
+        line: The line it is anchored to, or None when the line is gone.
+        resolved: Whether the thread has been resolved.
+        outdated: Whether the diff moved on since the thread was started.
+        comments: Its comments, oldest first.
+    """
+
+    thread_id: str
+    path: str
+    line: int | None
+    resolved: bool
+    outdated: bool
+    comments: tuple[ThreadComment, ...]
 
 
 def combine_checks(checks: Iterable[CheckRun]) -> ChecksState:
