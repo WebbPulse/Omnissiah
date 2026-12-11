@@ -1,0 +1,37 @@
+version: 1
+owner: tyler
+writers: [hub-operator]
+areas:
+  - id: platform
+    description: Shared wiring. One tracker team owning eight repositories.
+    teams: [PLAT]
+    scopes: [platform-infra, platform-libraries]
+    default_scope: platform-infra
+    repos:
+      - repo: WebbPulse/WebbPulse-Platform
+        paths: ["**"]
+      - repo: WebbPulse/WebbPulse-Organization
+        paths: ["**"]
+      - repo: WebbPulse/WebbPulse-Artifacts
+        paths: ["**"]
+      - repo: WebbPulse/WebbPulse-Mail
+        paths: ["**"]
+      - repo: WebbPulse/terraform-aws-platform-modules
+        paths: ["**"]
+        scope: platform-libraries
+      - repo: WebbPulse/webbpulse-python
+        paths: ["**"]
+        scope: platform-libraries
+      - repo: WebbPulse/webbpulse-typescript
+        paths: ["**"]
+        scope: platform-libraries
+      - repo: WebbPulse/.github
+        paths: ["**"]
+  - id: omnissiah
+    description: The Omnissiah product team.
+    teams: [OMNI]
+    scopes: [omnissiah]
+    default_scope: omnissiah
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["**"]

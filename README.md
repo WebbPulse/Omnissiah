@@ -147,6 +147,16 @@ The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every too
 
 The same steps run a Linear team: point a config's `[tracker]` at Linear and name Linear project IDs in its manifest.
 
+### Areas: one team, several repositories
+
+An area maps a tracker team to the SME scopes that own its repositories, so a team that spans several repositories needs no repository of its own. The ownership config lives in Omnissiah's own config store under the data directory, never in a product repository. Only its owner or a designated writer changes it, an SME never does, and every write keeps who made it, when, and the config before and after.
+
+1. `omnissiah ownership schema` prints the format. `examples/ownership/webbpulse-areas.example.yaml` is an example of a platform area spanning several repositories; it is not a default.
+2. `omnissiah ownership set areas.yaml -c config.toml` validates the file against the manifest and stores it as the next version. Two areas claiming overlapping paths in one repository are refused unless both rules say `shared: true`.
+3. `omnissiah ownership history` lists the versions, and `omnissiah ownership revert <version>` restores one.
+
+A ticket in an area's project goes to that project's SME. A ticket on the area's team in no project goes to the SME of the area's `default_scope` rather than the ad-hoc SME.
+
 ### Prototype: one SME on the sandbox repository
 
 `dogfood/prototype/` holds narrow configs for a first live run. Each runs one scope with one SME at `propose` against `WebbPulse/omnissiah-e2e-sandbox`, as the Omnissiah Agent GitHub App. Each keeps its state in its own `omnissiah-prototype` data and clone directories, apart from the OMNI dogfood.

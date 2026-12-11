@@ -29,6 +29,7 @@ from omnissiah.core.models import (
     StatusCategory,
     WakeReason,
 )
+from omnissiah.core.ownership import OwnershipConfig, parse_ownership
 from omnissiah.core.registry import (
     ADHOC_AGENT_ID,
     ChangeKind,
@@ -170,6 +171,40 @@ async def test_router_reads_the_registry_afresh_for_each_summons() -> None:
     assert (await route(_summons("OMNI-1", "OMNI"))).agent_id == ADHOC_AGENT_ID
     await store.apply([SmeChange(ChangeKind.CREATED, _sme(OMNI))])
     assert (await route(_summons("OMNI-2", "OMNI"))).agent_id == OMNI
+
+
+AREAS = parse_ownership(
+    "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
+    "    scopes: [scope]\n    default_scope: scope\n"
+)
+
+
+async def _areas() -> OwnershipConfig:
+    """Read the area config in force."""
+    return AREAS
+
+
+async def test_router_sends_a_loose_area_team_ticket_to_the_area_default_sme() -> None:
+    """A summons on an area team's issue in no scope wakes the area's default-scope SME."""
+    store = await _registry(_sme(OMNI))
+    ledger = InMemorySummonsLedger()
+    event = await summons_router(store, ledger, _areas)(_summons("PLAT-3", None))
+    assert event.agent_id == OMNI
+    assert await ledger.summoned(OMNI) == {"PLAT-3"}
+
+
+async def test_router_keeps_the_adhoc_sme_for_teams_no_area_owns() -> None:
+    """A summons on a team outside every area still wakes the ad-hoc SME."""
+    store = await _registry(_sme(OMNI))
+    event = await summons_router(store, InMemorySummonsLedger(), _areas)(_summons("CAR-4", None))
+    assert event.agent_id == ADHOC_AGENT_ID
+
+
+async def test_router_keeps_the_adhoc_sme_when_the_area_default_sme_is_not_enabled() -> None:
+    """An area whose default scope has no enabled SME leaves the summons to the ad-hoc SME."""
+    store = await _registry(_sme(OMNI, paused_by=PauseOrigin.MANIFEST))
+    event = await summons_router(store, InMemorySummonsLedger(), _areas)(_summons("PLAT-3", None))
+    assert event.agent_id == ADHOC_AGENT_ID
 
 
 def _event(reason: WakeReason, upstream_id: str, agent_id: AgentId = OMNI) -> Event:

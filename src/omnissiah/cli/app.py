@@ -20,6 +20,7 @@ import typer
 from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.manifest import manifest_app
 from omnissiah.cli.mcp import MCP_HELP, mcp_command
+from omnissiah.cli.ownership import OWNERSHIP_HELP, ownership_app
 from omnissiah.cli.routing import ROUTING_TABLE_HELP, routing_table_command
 from omnissiah.cli.ui import UI_HELP, ui_command
 from omnissiah.cli.validate import VALIDATE_HELP, validate_command
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
+app.add_typer(ownership_app, help=OWNERSHIP_HELP)
 app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)
 app.command(name="ui", help=UI_HELP)(ui_command)
