@@ -2059,6 +2059,27 @@ async def test_tracker_tools_refuse_issues_outside_the_smes_scope(
     assert world.tracker.issues[OUTSIDE].status.category is StatusCategory.UNSTARTED
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("get_issue", {}),
+        ("list_comments", {}),
+        ("comment_on_issue", {"body": "hi"}),
+        ("set_issue_status", {"category": "started"}),
+    ],
+)
+async def test_tracker_tools_report_an_unknown_issue_key_as_not_found(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    """A key the tracker does not hold gets a not-found result naming it."""
+    world = World(Autonomy.PROPOSE)
+    text, error = await world.call(tool, issue="E2E-589", **arguments)
+    assert error
+    assert text == "not found: issue E2E-589 does not exist in the tracker"
+    assert world.outcomes == [(tool, AuditOutcome.FAILED)]
+    assert world.tracker.comments.get(IssueKey("E2E-589"), []) == []
+
+
 async def test_list_documents_outside_the_smes_scope_is_denied() -> None:
     """Another project's documents cannot be read."""
     world = World(Autonomy.OBSERVE)
