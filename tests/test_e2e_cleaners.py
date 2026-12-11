@@ -75,6 +75,7 @@ class StanduplessServer:
         documents: Document id to title, in the workspace.
         initiatives: Initiative id to name, led by the e2e team.
         seen: Every request's method and path.
+        queries: Every listing request's path and query string.
         project_key: The key project deletes must send.
     """
 
@@ -87,6 +88,9 @@ class StanduplessServer:
     documents: dict[str, str] = field(default_factory=dict[str, str])
     initiatives: dict[str, str] = field(default_factory=dict[str, str])
     seen: list[str] = field(default_factory=list[str])
+    queries: list[tuple[str, httpx.QueryParams]] = field(
+        default_factory=list[tuple[str, httpx.QueryParams]]
+    )
     project_key: str = "sl-key"
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -100,6 +104,8 @@ class StanduplessServer:
         """
         path = request.url.path.removeprefix(BASE)
         self.seen.append(f"{request.method} {path}")
+        if request.method == "GET":
+            self.queries.append((path, request.url.params))
         deleting_project = request.method == "DELETE" and path.startswith("/projects/")
         key = self.project_key if deleting_project else "sl-key"
         assert request.headers["Authorization"] == f"Bearer {key}"
@@ -246,6 +252,46 @@ async def test_standupless_cleaner_lists_only_tagged_objects_across_pages() -> N
         (LeftoverKind.INITIATIVE, "n1"),
     }
     assert server.seen.count("GET /issues") == 2
+
+
+async def test_a_run_scoped_standupless_cleaner_lists_only_its_runs_live_objects() -> None:
+    """The run's tag is the issue filter, and archived projects are not read at all."""
+    server = StanduplessServer(
+        issues={"i1": OLD.title("a"), "i2": FRESH.title("b"), "i3": OLD.title("c")},
+        projects={
+            "p1": OLD.name("project"),
+            "p2": FRESH.name("project"),
+            "p3": FRESH.name("archived project"),
+        },
+        archived={"p3"},
+    )
+    async with _standupless(server) as http:
+        found = await StanduplessCleaner(http, WORKSPACE, TEAM, run=OLD).leftovers()
+
+    assert {(item.kind, item.ident) for item in found} == {
+        (LeftoverKind.ISSUE, "i1"),
+        (LeftoverKind.ISSUE, "i3"),
+        (LeftoverKind.PROJECT, "p1"),
+        (LeftoverKind.PROJECT, "p2"),
+    }
+    issue_filters = {params["content"] for path, params in server.queries if path == "/issues"}
+    assert issue_filters == {OLD.tag}
+    project_queries = [params for path, params in server.queries if path == "/projects"]
+    assert project_queries
+    assert all("include_archived" not in params for params in project_queries)
+
+
+async def test_an_unscoped_standupless_cleaner_reads_every_run_and_archived_projects() -> None:
+    """The sweep's cleaner filters by the tag prefix and asks for archived projects."""
+    server = StanduplessServer(issues={"i1": OLD.title("a")})
+    async with _standupless(server) as http:
+        await StanduplessCleaner(http, WORKSPACE, TEAM).leftovers()
+
+    issue_filters = {params["content"] for path, params in server.queries if path == "/issues"}
+    assert issue_filters == {"omx-e2e"}
+    project_queries = [params for path, params in server.queries if path == "/projects"]
+    assert project_queries
+    assert all(params["include_archived"] == "true" for params in project_queries)
 
 
 async def test_sweeping_standupless_by_age_spares_fresh_runs_and_untagged_objects() -> None:
@@ -534,6 +580,21 @@ async def test_a_run_teardown_deletes_projects_with_the_workspace_key(
     assert capsys.readouterr().out == ""
 
 
+async def test_a_run_teardown_lists_only_its_own_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cleaners opened for a run remove its objects while reading only its tag."""
+    server = StanduplessServer(issues={"i1": OLD.title("a"), "i2": FRESH.title("b")})
+    _serve_tenants(monkeypatch, server)
+
+    async with AsyncExitStack() as stack:
+        report = await sweep(await open_cleaners(stack, SWEEP_ENVIRON, run=OLD), only(OLD))
+
+    assert report.ok, report.summary()
+    assert server.issues == {"i2": FRESH.title("b")}
+    assert report.kept == []
+    issue_filters = {params["content"] for path, params in server.queries if path == "/issues"}
+    assert issue_filters == {OLD.tag}
+
+
 @dataclass(slots=True)
 class LinearServer:
     """An in-memory Linear GraphQL API for the e2e team.
@@ -627,6 +688,24 @@ async def test_linear_cleaner_sweeps_only_the_selected_run() -> None:
     assert all(variables["team"] == TEAM for variables in issue_queries)
 
 
+async def test_a_run_scoped_linear_cleaner_filters_every_listing_by_its_tag() -> None:
+    """Every listing query carries the run's tag, so other runs' objects are never read."""
+    server = LinearServer(
+        issues={"a": OLD.title("x"), "b": FRESH.title("y")},
+        projects={"p": OLD.name("project"), "q": FRESH.name("project")},
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
+    client = LinearClient(Secret("lin-token"), http=http)
+    try:
+        found = await LinearCleaner(client, TEAM, run=OLD).leftovers()
+    finally:
+        await client.aclose()
+
+    assert {item.ident for item in found} == {"a", "p"}
+    tags = {variables["tag"] for _, variables in server.operations if "tag" in variables}
+    assert tags == {OLD.tag}
+
+
 async def test_linear_unsuccessful_deletion_is_a_failure() -> None:
     """A deletion Linear reports as unsuccessful is not counted as removed."""
     server = LinearServer(issues={"a": OLD.title("x")})
@@ -707,6 +786,19 @@ async def test_github_cleaner_closes_pull_requests_before_deleting_their_branche
     assert server.seen.index("PATCH /pulls/1") < server.seen.index(
         f"DELETE /git/refs/heads/{old_branch}"
     )
+
+
+async def test_a_run_scoped_github_cleaner_reads_only_its_runs_branches() -> None:
+    """The matching-refs prefix is the run's branch directory, not every run's."""
+    old_branch, fresh_branch = OLD.branch("fix"), FRESH.branch("fix")
+    server = GitHubServer(branches={old_branch, fresh_branch, "main"})
+    async with httpx.AsyncClient(
+        base_url="https://gh.test", transport=httpx.MockTransport(server.handle)
+    ) as http:
+        found = await GitHubCleaner(http, "o/sandbox", run=OLD).leftovers()
+
+    assert [item.ident for item in found] == [old_branch]
+    assert f"GET /git/matching-refs/heads/{OLD.tag}/" in server.seen
 
 
 def test_tenants_are_configured_only_when_every_setting_is_present() -> None:

@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NoReturn
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, NoReturn
 
 import pytest
 
@@ -26,6 +27,23 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from omnissiah.core.models import Secret
+
+E2E_DIR: Final = Path(__file__).parent
+TEST_TIMEOUT_SECONDS: Final = 240
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Bound every e2e test by a timeout unless it declares its own.
+
+    A hung live call then fails its one test, and the rest of the suite still runs
+    and reports, instead of the whole job being cancelled at its timeout.
+
+    Args:
+        items: The collected tests.
+    """
+    for item in items:
+        if item.path.is_relative_to(E2E_DIR) and item.get_closest_marker("timeout") is None:
+            item.add_marker(pytest.mark.timeout(TEST_TIMEOUT_SECONDS))
 
 
 def _missing(reason: str) -> NoReturn:
@@ -134,7 +152,7 @@ async def e2e_run(run_namespace: RunNamespace) -> AsyncIterator[E2eRun]:
         AssertionError: If any of the run's objects could not be removed.
     """
     async with AsyncExitStack() as stack:
-        cleaners = tuple(await open_cleaners(stack))
+        cleaners = tuple(await open_cleaners(stack, run=run_namespace))
         run = E2eRun(run_namespace, Teardown(), cleaners)
         try:
             yield run

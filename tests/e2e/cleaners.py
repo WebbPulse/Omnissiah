@@ -5,6 +5,9 @@ tag, inside the e2e tenant it was built for: the Standupless `omnissiah-e2e` tea
 documents and initiatives of its workspace, the Linear e2e team and workspace, or the
 sandbox GitHub repository. An untagged object is never listed,
 so nothing else in those tenants can be removed.
+
+A cleaner built for one run passes that run's tag to every server-side filter, so a
+test's teardown reads only its own run's objects however many other runs left behind.
 """
 
 from __future__ import annotations
@@ -90,6 +93,18 @@ LINEAR_DELETES: Final = {
 }
 
 
+def _listing_tag(run: RunNamespace | None) -> str:
+    """The text a cleaner's server-side filters must contain.
+
+    Args:
+        run: The one run the cleaner lists, or None for every run.
+
+    Returns:
+        The run's tag, or the prefix every run's tag starts with.
+    """
+    return TAG_PREFIX if run is None else run.tag
+
+
 def _tagged(system: str, kind: LeftoverKind, ident: str, label: str) -> Leftover | None:
     """Build a leftover from an object, if its label carries a run tag.
 
@@ -123,7 +138,7 @@ def _json(response: httpx.Response) -> object:
 class StanduplessCleaner:
     """Archives tagged issues, and deletes tagged projects, labels, documents and initiatives."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         http: httpx.AsyncClient,
         workspace_id: str,
@@ -131,6 +146,7 @@ class StanduplessCleaner:
         project_http: httpx.AsyncClient | None = None,
         *,
         delete_projects: bool = True,
+        run: RunNamespace | None = None,
     ) -> None:
         """Create a cleaner.
 
@@ -142,8 +158,12 @@ class StanduplessCleaner:
                 None to delete them through `http`.
             delete_projects: Whether to delete projects at all; when False each
                 tagged project is kept.
+            run: The one run to list, or None for every run. A run's own projects
+                are deleted, never archived, so its listing leaves archived ones out.
         """
         self._http = http
+        self._tag = _listing_tag(run)
+        self._include_archived = run is None
         self._project_http = http if project_http is None else project_http
         self._delete_projects = delete_projects
         self._team_id = team_id
@@ -180,19 +200,20 @@ class StanduplessCleaner:
     async def leftovers(self) -> list[Leftover]:
         """List the tagged issues, projects, labels, documents and initiatives.
 
-        Projects are listed archived ones included, so the projects earlier runs
-        archived are found and deleted too.
+        For every run, projects are listed archived ones included, so the projects
+        earlier runs archived are found and deleted too.
 
         Returns:
             The tagged objects.
         """
         limit = str(PAGE_LIMIT)
         issues = await self._pages(
-            "/issues", "issues", {"team_id": self._team_id, "content": TAG_PREFIX, "limit": limit}
+            "/issues", "issues", {"team_id": self._team_id, "content": self._tag, "limit": limit}
         )
-        projects = await self._pages(
-            "/projects", "projects", {"limit": limit, "include_archived": "true"}
+        project_query = {"limit": limit} | (
+            {"include_archived": "true"} if self._include_archived else {}
         )
+        projects = await self._pages("/projects", "projects", project_query)
         documents = await self._pages("/documents", "documents", {})
         initiatives = await self._pages(
             "/initiatives", "initiatives", {"team_id": self._team_id, "limit": limit}
@@ -285,15 +306,19 @@ class StanduplessCleaner:
 class LinearCleaner:
     """Removes tagged issues, documents, initiatives, projects and labels from Linear e2e."""
 
-    def __init__(self, client: LinearClient, team_id: str) -> None:
+    def __init__(
+        self, client: LinearClient, team_id: str, *, run: RunNamespace | None = None
+    ) -> None:
         """Create a cleaner.
 
         Args:
             client: A client acting as the e2e app actor.
             team_id: The e2e team, the only one the cleaner lists issues in.
+            run: The one run to list, or None for every run.
         """
         self._client = client
         self._team_id = team_id
+        self._tag = _listing_tag(run)
 
     @property
     def system(self) -> str:
@@ -330,17 +355,15 @@ class LinearCleaner:
             The tagged objects.
         """
         issues = await self._nodes(
-            "E2eIssues", LINEAR_ISSUES, "issues", {"team": self._team_id, "tag": TAG_PREFIX}
+            "E2eIssues", LINEAR_ISSUES, "issues", {"team": self._team_id, "tag": self._tag}
         )
-        projects = await self._nodes(
-            "E2eProjects", LINEAR_PROJECTS, "projects", {"tag": TAG_PREFIX}
-        )
-        labels = await self._nodes("E2eLabels", LINEAR_LABELS, "issueLabels", {"tag": TAG_PREFIX})
+        projects = await self._nodes("E2eProjects", LINEAR_PROJECTS, "projects", {"tag": self._tag})
+        labels = await self._nodes("E2eLabels", LINEAR_LABELS, "issueLabels", {"tag": self._tag})
         documents = await self._nodes(
-            "E2eDocuments", LINEAR_DOCUMENTS, "documents", {"tag": TAG_PREFIX}
+            "E2eDocuments", LINEAR_DOCUMENTS, "documents", {"tag": self._tag}
         )
         initiatives = await self._nodes(
-            "E2eInitiatives", LINEAR_INITIATIVES, "initiatives", {"tag": TAG_PREFIX}
+            "E2eInitiatives", LINEAR_INITIATIVES, "initiatives", {"tag": self._tag}
         )
         found = [
             *(
@@ -392,16 +415,20 @@ class LinearCleaner:
 class GitHubCleaner:
     """Closes tagged pull requests and deletes tagged branches in the sandbox repository."""
 
-    def __init__(self, http: httpx.AsyncClient, repo: str) -> None:
+    def __init__(
+        self, http: httpx.AsyncClient, repo: str, *, run: RunNamespace | None = None
+    ) -> None:
         """Create a cleaner.
 
         Args:
             http: A client whose base URL is the GitHub API and that sends a token
                 allowed to write the sandbox repository's contents and pull requests.
             repo: The sandbox repository, as `owner/name`.
+            run: The one run to list, or None for every run.
         """
         self._http = http
         self._repo = repo
+        self._ref_prefix = f"{TAG_PREFIX}-" if run is None else f"{run.tag}/"
 
     @property
     def system(self) -> str:
@@ -424,7 +451,9 @@ class GitHubCleaner:
         )
         refs = as_list(
             _json(
-                await self._http.get(f"/repos/{self._repo}/git/matching-refs/heads/{TAG_PREFIX}-")
+                await self._http.get(
+                    f"/repos/{self._repo}/git/matching-refs/heads/{self._ref_prefix}"
+                )
             ),
             "refs",
         )

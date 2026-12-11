@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from contextlib import AsyncExitStack
 
     from omnissiah.adapters.github.auth import PermissionLevel
-    from tests.e2e.isolation import Cleaner
+    from tests.e2e.isolation import Cleaner, RunNamespace
 
 REQUIRED_FLAG: Final = "OMNISSIAH_E2E_REQUIRED"
 LINEAR_CLIENT_ID: Final = "LINEAR_E2E_CLIENT_ID"
@@ -413,6 +413,7 @@ async def _standupless_cleaner(
     environ: Mapping[str, str],
     *,
     sweep: bool,
+    run: RunNamespace | None,
 ) -> StanduplessCleaner:
     """Open the Standupless cleaner.
 
@@ -425,23 +426,30 @@ async def _standupless_cleaner(
         tenant: The Standupless e2e workspace.
         environ: The environment.
         sweep: Whether the cleaner is for the orphan sweep.
+        run: The one run to list, or None for every run.
 
     Returns:
         The cleaner.
     """
     http = await stack.enter_async_context(tenant.client())
     if not sweep:
-        return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id)
+        return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, run=run)
     key = standupless_sweep_key(environ)
     if key is None:
         sys.stdout.write(STANDUPLESS_SWEEP_KEY_MISSING + "\n")
-        return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, delete_projects=False)
+        return StanduplessCleaner(
+            http, tenant.workspace_id, tenant.team_id, delete_projects=False, run=run
+        )
     project_http = await stack.enter_async_context(tenant.client(key))
-    return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, project_http)
+    return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, project_http, run=run)
 
 
 async def open_cleaners(
-    stack: AsyncExitStack, environ: Mapping[str, str] = os.environ, *, sweep: bool = False
+    stack: AsyncExitStack,
+    environ: Mapping[str, str] = os.environ,
+    *,
+    sweep: bool = False,
+    run: RunNamespace | None = None,
 ) -> list[Cleaner]:
     """Open a cleaner for every configured tenant.
 
@@ -450,6 +458,7 @@ async def open_cleaners(
         environ: The environment.
         sweep: Whether the cleaners are for the orphan sweep rather than a run's
             own teardown.
+        run: The one run whose objects the cleaners list, or None for every run.
 
     Returns:
         One cleaner per configured tenant.
@@ -457,18 +466,20 @@ async def open_cleaners(
     cleaners: list[Cleaner] = []
     standupless = standupless_tenant(environ)
     if standupless is not None:
-        cleaners.append(await _standupless_cleaner(stack, standupless, environ, sweep=sweep))
+        cleaners.append(
+            await _standupless_cleaner(stack, standupless, environ, sweep=sweep, run=run)
+        )
     linear = linear_tenant(environ)
     if linear is not None and linear.team_id:
         client = await linear.client()
         stack.push_async_callback(client.aclose)
-        cleaners.append(LinearCleaner(client, linear.team_id))
+        cleaners.append(LinearCleaner(client, linear.team_id, run=run))
     github = github_tenant(environ)
     github_app = github_app_tenant(environ)
     if github is not None:
         http = await stack.enter_async_context(github.client())
-        cleaners.append(GitHubCleaner(http, github.repo))
+        cleaners.append(GitHubCleaner(http, github.repo, run=run))
     elif github_app is not None:
         _, http = await github_app.open(stack)
-        cleaners.append(GitHubCleaner(http, github_app.repo.full_name))
+        cleaners.append(GitHubCleaner(http, github_app.repo.full_name, run=run))
     return cleaners
