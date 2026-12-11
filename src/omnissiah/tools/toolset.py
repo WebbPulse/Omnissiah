@@ -975,7 +975,8 @@ class SmeToolset:
             _Tool(
                 "read_decision",
                 "Read the owner's answer to a decision you asked with escalate_decision: the "
-                "option they chose, or their own words, or that nobody has answered yet.",
+                "option they chose, or their own words, or that nobody has answered yet. Only "
+                "a reply from one of the workspace's configured answerers counts.",
                 _schema(
                     {
                         "issue": _string("The issue the decision was asked on"),
@@ -1520,12 +1521,15 @@ class SmeToolset:
         """The notifier the SME escalates through.
 
         Returns:
-            The context's notifier, or one through the tracker and the manifest's queue.
+            The context's notifier, or one through the tracker with the manifest's queue
+            and answerers.
         """
         if self._context.notifier is not None:
             return self._context.notifier
-        queue = self._context.manifest.escalation.human_action_queue
-        return TrackerNotifier(self._context.tracker, queue)
+        settings = self._context.manifest.escalation
+        return TrackerNotifier(
+            self._context.tracker, settings.human_action_queue, settings.answerers
+        )
 
     async def _watch(self, key: IssueKey) -> None:
         """Record an issue as summoned to the SME, so its replies keep waking it.

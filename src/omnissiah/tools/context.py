@@ -228,7 +228,8 @@ class ToolContext:
         ledger: Where an issue the SME creates is recorded as summoned to it, so it may
             keep working the issue in later turns. With None, only for this turn.
         notifier: How the SME escalates to the owner. With None, through the tracker,
-            filing human actions in the manifest's human-action queue.
+            filing human actions in the manifest's human-action queue and taking answers
+            only from its answerers.
     """
 
     agent_id: AgentId

@@ -60,7 +60,9 @@ is optional, and the ad-hoc SME exists whether or not the manifest names it.
 `escalation` configures how SMEs escalate to the owner (see `omnissiah.core.escalation`):
 `human_action_queue` names the team, title prefix, project, labels and priority that
 human-action issues are filed with. Left out, each is filed beside the issue it comes
-from, so no workspace's own queue is built in.
+from, so no workspace's own queue is built in. `answerers` names the tracker actor ids
+whose replies answer a decision; left out, no reply does, so nobody but a named owner can
+settle what an SME escalates.
 
 `daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
 global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
@@ -929,7 +931,8 @@ def _escalation(settings: dict[str, Any]) -> EscalationSettings:
             project_id=queue.get("project"),
             labels=tuple(queue.get("labels", ())),
             priority=IssuePriority(queue.get("priority", IssuePriority.NONE)),
-        )
+        ),
+        answerers=frozenset(settings.get("answerers", ())),
     )
 
 

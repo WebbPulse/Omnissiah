@@ -501,6 +501,7 @@ def test_a_scope_cannot_report_to_the_adhoc_kind() -> None:
 def test_escalation_defaults_to_no_human_action_queue() -> None:
     """Left out, human actions are filed beside their origin with no workspace convention."""
     assert parse_manifest(EXAMPLE).escalation == EscalationSettings(HumanActionQueue())
+    assert parse_manifest(EXAMPLE).escalation.answerers == frozenset()
 
 
 def test_escalation_block_configures_the_human_action_queue() -> None:
@@ -508,9 +509,11 @@ def test_escalation_block_configures_the_human_action_queue() -> None:
     text = EXAMPLE + (
         "escalation:\n  human_action_queue:\n    team: OWN\n    title_prefix: 'Owner: '\n"
         "    project: p-own\n    labels: [human]\n    priority: high\n"
+        "  answerers: [u-1, u-2]\n"
     )
     assert parse_manifest(text).escalation == EscalationSettings(
-        HumanActionQueue("OWN", "Owner: ", "p-own", ("human",), IssuePriority.HIGH)
+        HumanActionQueue("OWN", "Owner: ", "p-own", ("human",), IssuePriority.HIGH),
+        frozenset({"u-1", "u-2"}),
     )
 
 
@@ -521,6 +524,9 @@ def test_escalation_block_configures_the_human_action_queue() -> None:
         "escalation: {human_action_queue: {priority: someday}}\n",
         "escalation: {human_action_queue: {assignee: tyler}}\n",
         "escalation: {slack: {channel: owners}}\n",
+        "escalation: {answerers: ['']}\n",
+        "escalation: {answerers: [u-1, u-1]}\n",
+        "escalation: {answerers: u-1}\n",
     ],
 )
 def test_invalid_escalation_block_is_a_problem(block: str) -> None:

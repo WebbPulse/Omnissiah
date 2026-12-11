@@ -28,6 +28,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "answerers": {
+          "description": "The tracker actor ids, such as user ids, whose replies answer a decision. Left out or empty, no reply answers, so decisions wait until owners are named.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
         "human_action_queue": {
           "description": "Where human-action issues are filed. Left out, each is filed in the team and project of the issue it comes from, with no title prefix.",
           "type": "object",

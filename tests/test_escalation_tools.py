@@ -49,6 +49,7 @@ ACTION = {
     "why": "The API key cannot be issued until the terms are accepted.",
 }
 QUEUE = HumanActionQueue(team_key="OWN", title_prefix="Owner: ")
+ANSWERING = replace(MANIFEST, escalation=EscalationSettings(answerers=frozenset({HUMAN.actor_id})))
 
 
 def elsewhere(world: World) -> IssueKey:
@@ -112,21 +113,34 @@ async def test_escalate_decision_outside_scope_is_denied() -> None:
 
 async def test_read_decision_returns_the_owners_choice() -> None:
     """The owner's reply in the decision's thread reads back as the chosen option."""
-    world = World(Autonomy.OBSERVE)
+    world = World(Autonomy.OBSERVE, ANSWERING)
     result, _ = await world.call("escalate_decision", **DECISION)
     comment_id = json.loads(result)["comment_id"]
     unanswered, error = await world.call("read_decision", issue=ISSUE, comment_id=comment_id)
     assert not error
     assert json.loads(unanswered) == {"answered": False}
     world.tracker.comments[ISSUE].append(
-        Comment("r1", ISSUE, HUMAN, "2, we already run Kinesis", world.clock(), comment_id)
+        Comment("r1", ISSUE, HUMAN, "2\nWe already run Kinesis", world.clock(), comment_id)
     )
     answered, error = await world.call("read_decision", issue=ISSUE, comment_id=comment_id)
     assert not error
     answer = json.loads(answered)
     assert answer["answered"] is True
     assert answer["answer"]["option"]["label"] == "Kinesis"
-    assert answer["answer"]["text"] == "2, we already run Kinesis"
+    assert answer["answer"]["text"] == "2\nWe already run Kinesis"
+
+
+async def test_read_decision_ignores_a_reply_without_configured_answerers() -> None:
+    """With no answerers in the manifest, even a human reply leaves the decision open."""
+    world = World(Autonomy.OBSERVE)
+    result, _ = await world.call("escalate_decision", **DECISION)
+    comment_id = json.loads(result)["comment_id"]
+    world.tracker.comments[ISSUE].append(
+        Comment("r1", ISSUE, HUMAN, "2", world.clock(), comment_id)
+    )
+    unanswered, error = await world.call("read_decision", issue=ISSUE, comment_id=comment_id)
+    assert not error
+    assert json.loads(unanswered) == {"answered": False}
 
 
 async def test_request_human_action_files_in_the_configured_queue() -> None:

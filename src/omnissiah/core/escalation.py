@@ -14,7 +14,8 @@ An SME escalates in one of two ways:
   blocks and what the SME does meanwhile. `TrackerNotifier` posts it as a structured
   comment on the issue. The owner's reply in that comment's thread is a new comment on a
   watched issue, so it wakes the SME, which reads the chosen option back with
-  `Notifier.read_answer`.
+  `Notifier.read_answer`. Only a reply from one of the configured `answerers` counts; with
+  none configured, no reply does.
 - A `HumanActionRequest`: something only a person can physically do, with the exact steps
   and the issues it unblocks. `TrackerNotifier` files it as an issue in the configured
   queue, marks it as blocking each of those issues, and notes it on the issue it came from.
@@ -50,7 +51,7 @@ _OPTION_LINE: Final = re.compile(
     r"(?P<recommended>\s*\\?\(recommended\\?\))?(?:\s*:\s*(?P<reasoning>.*))?$",
     re.IGNORECASE,
 )
-_CHOSEN_NUMBER: Final = re.compile(r"^(?:option\s*)?#?(?P<number>\d+)(?![\w.])", re.IGNORECASE)
+_CHOSEN_NUMBER: Final = re.compile(r"(?:option\s*|#)?(?P<number>\d+)", re.IGNORECASE)
 _WHITESPACE: Final = re.compile(r"\s+")
 _ESCAPED: Final = re.compile(r"\\([!-/:-@\[-`{-~])")
 _TRAILING: Final = ".,;:!"
@@ -241,9 +242,12 @@ class EscalationSettings:
 
     Attributes:
         human_action_queue: Where human-action issues are filed.
+        answerers: The tracker actor ids whose replies answer a decision. Empty, no
+            reply answers, so a workspace must name its owners for answers to count.
     """
 
     human_action_queue: HumanActionQueue = HumanActionQueue()
+    answerers: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,8 +364,10 @@ def _unescape(text: str) -> str:
 def choose(options: Sequence[DecisionOption], reply: str) -> DecisionOption | None:
     """Find the option a reply chose.
 
-    The reply's first non-blank line decides: an option's number, such as `2`, `#2` or
-    `option 2`; an option's label, alone or followed by more words; or `recommended`.
+    The reply's first non-blank line decides: an option's number on its own, such as `2`,
+    `2.`, `#2` or `option 2`; an option's label, alone or followed by more words; or
+    `recommended`. A line that merely starts with a number, such as `3 weeks is too long`,
+    names no option.
 
     Args:
         options: The decision's options, in order.
@@ -374,7 +380,7 @@ def choose(options: Sequence[DecisionOption], reply: str) -> DecisionOption | No
     said = _one_line(first).strip("*_`> ").rstrip(_TRAILING).casefold()
     if not said:
         return None
-    number = _CHOSEN_NUMBER.match(said)
+    number = _CHOSEN_NUMBER.fullmatch(said)
     if number is not None:
         index = int(number["number"]) - 1
         return options[index] if 0 <= index < len(options) else None
@@ -427,32 +433,42 @@ def render_human_action(request: HumanActionRequest) -> str:
     )
 
 
-def answer_from(question: Comment, comments: Sequence[Comment]) -> DecisionAnswer | None:
+def answer_from(
+    question: Comment,
+    comments: Sequence[Comment],
+    *,
+    asker: str,
+    answerers: frozenset[str],
+) -> DecisionAnswer | None:
     """Read the owner's answer to a decision from its issue's comments.
 
-    The answer is the latest reply in the decision's thread from a human other than the
-    decision's author. An app's or agent's reply never answers.
+    The answer is the latest reply in the decision's thread from a human named in
+    `answerers`, other than the asker. Anyone else's reply, a teammate's, a guest's, a
+    synced comment's or an agent's, never answers. With no answerers, nothing does.
 
     Args:
         question: The decision comment.
         comments: The issue's comments, oldest first.
+        asker: The actor id the decision was asked as; the comment must be its own.
+        answerers: The actor ids whose replies answer.
 
     Returns:
-        The answer, or None while nobody has answered.
+        The answer, or None while no answerer has answered.
 
     Raises:
-        ValueError: If the comment is not a decision.
+        ValueError: If the comment is not a decision the asker posted.
     """
     options = parse_decision(question.body)
-    if options is None:
-        msg = f"comment {question.comment_id} is not a decision"
+    if options is None or question.author.actor_id != asker:
+        msg = f"comment {question.comment_id} is not a decision asked by {asker}"
         raise ValueError(msg)
     replies = [
         comment
         for comment in comments
         if comment.parent_id == question.comment_id
         and comment.author.kind is ActorKind.HUMAN
-        and comment.author.actor_id != question.author.actor_id
+        and comment.author.actor_id in answerers
+        and comment.author.actor_id != asker
         and comment.body.strip()
     ]
     if not replies:
@@ -472,17 +488,26 @@ class TrackerNotifier:
     Attributes:
         tracker: The tracker to escalate through.
         queue: Where human-action issues are filed.
+        answerers: The tracker actor ids whose replies answer a decision.
     """
 
-    def __init__(self, tracker: Tracker, queue: HumanActionQueue | None = None) -> None:
+    def __init__(
+        self,
+        tracker: Tracker,
+        queue: HumanActionQueue | None = None,
+        answerers: frozenset[str] = frozenset(),
+    ) -> None:
         """Create the notifier.
 
         Args:
             tracker: The tracker to escalate through.
             queue: Where human-action issues are filed, or None for the origin's team.
+            answerers: The tracker actor ids whose replies answer a decision. Empty, no
+                reply answers.
         """
         self.tracker = tracker
         self.queue = queue if queue is not None else HumanActionQueue()
+        self.answerers = answerers
 
     async def escalate(self, escalation: Escalation) -> EscalationReceipt:
         """Ask a decision on its issue, or file a human action in the queue.
@@ -546,7 +571,8 @@ class TrackerNotifier:
 
         Raises:
             KeyError: If the tracker has no such issue or decision comment.
-            ValueError: If the comment is not a decision.
+            ValueError: If the comment is not a decision this notifier's tracker identity
+                posted.
         """
         if receipt.kind is not EscalationKind.DECISION or receipt.comment_id is None:
             return None
@@ -555,4 +581,5 @@ class TrackerNotifier:
         if question is None:
             msg = f"no comment {receipt.comment_id} on {receipt.issue}"
             raise KeyError(msg)
-        return answer_from(question, comments)
+        me = await self.tracker.whoami()
+        return answer_from(question, comments, asker=me.actor_id, answerers=self.answerers)

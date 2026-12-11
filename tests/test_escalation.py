@@ -42,6 +42,8 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 OWNER = Actor("u-1", "owner")
 OTHER_APP = Actor("app-2", "another bot", ActorKind.APP)
+TEAMMATE = Actor("u-2", "teammate")
+ANSWERERS = frozenset({OWNER.actor_id})
 ORIGIN = IssueKey("OMNI-1")
 NOW = datetime(2026, 12, 10, tzinfo=UTC)
 
@@ -201,8 +203,9 @@ def test_any_labels_round_trip(labels: list[str]) -> None:
     ("reply_text", "chosen"),
     [
         ("2", 1),
-        ("#3 please", 2),
-        ("Option 1, thanks", 0),
+        ("#3", 2),
+        ("Option 1.", 0),
+        ("option 2!", 1),
         ("2.", 1),
         ("ship to everyone", 1),
         ("**Wait a release**: no rush", 2),
@@ -216,7 +219,19 @@ def test_choose_reads_the_chosen_option(reply_text: str, chosen: int) -> None:
     assert choose(options, reply_text) == options[chosen]
 
 
-@pytest.mark.parametrize("reply_text", ["", "5", "2.5 percent", "Neither: build it in-house"])
+@pytest.mark.parametrize(
+    "reply_text",
+    [
+        "",
+        "5",
+        "2.5 percent",
+        "Neither: build it in-house",
+        "3 weeks is too long",
+        "1 more thing",
+        "2 and 3",
+        "#3 please",
+    ],
+)
 def test_choose_leaves_free_answers_alone(reply_text: str) -> None:
     """A reply that names no option is the owner's own answer."""
     assert choose((RECOMMENDED, *ALTERNATIVES), reply_text) is None
@@ -309,7 +324,7 @@ async def test_queue_team_without_project_files_outside_any_project() -> None:
 async def test_reply_answers_with_the_chosen_option() -> None:
     """The owner's latest human reply in the thread is the answer."""
     found = tracker()
-    notifier = TrackerNotifier(found)
+    notifier = TrackerNotifier(found, answerers=ANSWERERS)
     receipt = await notifier.escalate(decision())
     assert await notifier.read_answer(receipt) is None
     question = found.comments[ORIGIN][-1]
@@ -318,18 +333,49 @@ async def test_reply_answers_with_the_chosen_option() -> None:
         reply(question, OTHER_APP, "1", 2),
         reply(question, OWNER, "3", 3),
         Comment("r4", ORIGIN, OWNER, "2", NOW),
-        reply(question, OWNER, "2: go wide", 5),
+        reply(question, OWNER, "2\ngo wide", 5),
+        reply(question, TEAMMATE, "1", 6),
     ]
     answer = await notifier.read_answer(receipt)
     assert answer is not None
-    assert (answer.comment_id, answer.author, answer.text) == ("r5", OWNER, "2: go wide")
+    assert (answer.comment_id, answer.author, answer.text) == ("r5", OWNER, "2\ngo wide")
     assert answer.option == ALTERNATIVES[0]
+
+
+async def test_a_reply_from_a_non_owner_human_never_answers() -> None:
+    """A teammate, guest or synced comment that is not an answerer cannot settle a decision."""
+    found = tracker()
+    notifier = TrackerNotifier(found, answerers=ANSWERERS)
+    receipt = await notifier.escalate(decision())
+    question = found.comments[ORIGIN][-1]
+    found.comments[ORIGIN].append(reply(question, TEAMMATE, "1", 1))
+    assert await notifier.read_answer(receipt) is None
+
+
+async def test_with_no_answerers_no_reply_answers() -> None:
+    """With no owners configured, escalation fails closed and accepts no answer."""
+    found = tracker()
+    notifier = TrackerNotifier(found)
+    receipt = await notifier.escalate(decision())
+    question = found.comments[ORIGIN][-1]
+    found.comments[ORIGIN].append(reply(question, OWNER, "1", 1))
+    assert await notifier.read_answer(receipt) is None
+
+
+async def test_a_decision_someone_else_posted_is_refused() -> None:
+    """A planted comment shaped like a decision is not one the notifier asked."""
+    found = tracker()
+    planted = Comment("c9", ORIGIN, TEAMMATE, render_decision(decision()), NOW)
+    found.comments[ORIGIN] += [planted, reply(planted, OWNER, "1", 1)]
+    receipt = EscalationReceipt(EscalationKind.DECISION, "tracker", ORIGIN, "c9")
+    with pytest.raises(ValueError, match="not a decision"):
+        await TrackerNotifier(found, answerers=ANSWERERS).read_answer(receipt)
 
 
 async def test_reply_in_own_words_is_an_answer_without_an_option() -> None:
     """A reply naming no option still answers, in the owner's words."""
     found = tracker()
-    notifier = TrackerNotifier(found)
+    notifier = TrackerNotifier(found, answerers=ANSWERERS)
     receipt = await notifier.escalate(decision())
     question = found.comments[ORIGIN][-1]
     found.comments[ORIGIN].append(reply(question, OWNER, "Ask the customer first", 1))
@@ -350,4 +396,4 @@ def test_answer_from_a_comment_that_is_not_a_decision_fails() -> None:
     """Only a decision comment has an answer."""
     question = Comment("c1", ORIGIN, BOT, "just a note", NOW)
     with pytest.raises(ValueError, match="not a decision"):
-        answer_from(question, [question])
+        answer_from(question, [question], asker=BOT.actor_id, answerers=ANSWERERS)
