@@ -22,6 +22,8 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Literal
 
+import httpx
+
 from omnissiah.adapters.github._payload import (
     GitHubApiError,
     as_list,
@@ -57,8 +59,6 @@ from omnissiah.observability import SpanName, api_span
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-
-    import httpx
 
     from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
     from omnissiah.core.models import MergeMethod, PullRequestDraft
@@ -624,21 +624,33 @@ class GitHubForge:
         Returns:
             The log's last `LOG_BYTE_LIMIT` bytes as text, or None when the token cannot
             be minted with `actions: read`, GitHub refuses the request, or the storage URL
-            does not answer.
+            does not answer or fails part way.
         """
         try:
-            with api_span(SpanName.FORGE_API):
-                response = await self._client.get(
-                    f"{self._base}/actions/jobs/{job_id}/logs",
-                    auth=self._log_auth,
-                    follow_redirects=False,
-                    headers={
-                        "Accept": "application/vnd.github+json",
-                        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-                    },
-                )
-        except GitHubApiError:
+            return await self._read_job_log(job_id)
+        except (GitHubApiError, httpx.HTTPError):
             return None
+
+    async def _read_job_log(self, job_id: str) -> str | None:
+        """Follow an Actions job's log redirect and keep the end of what it serves.
+
+        Args:
+            job_id: The job, whose ID is its check run's.
+
+        Returns:
+            The log's last `LOG_BYTE_LIMIT` bytes as text, or None when GitHub answers
+            without a redirect or the storage URL answers with an error.
+        """
+        with api_span(SpanName.FORGE_API):
+            response = await self._client.get(
+                f"{self._base}/actions/jobs/{job_id}/logs",
+                auth=self._log_auth,
+                follow_redirects=False,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                },
+            )
         location = response.headers.get("location")
         if not response.is_redirect or not location:
             return None

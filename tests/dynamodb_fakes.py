@@ -45,9 +45,10 @@ TRANSACTION_CANCELED: Final = "TransactionCanceledException"
 VALIDATION: Final = "ValidationException"
 TRANSACTION_LIMIT: Final = 100
 NOT_EXISTS: Final = re.compile(r"attribute_not_exists\((\w+)\)")
+EXISTS: Final = re.compile(r"attribute_exists\((\w+)\)")
 EQUALS: Final = re.compile(r"(#\w+) = (:\w+)")
 AT_MOST: Final = re.compile(r"(#\w+) <= (:\w+)")
-ADD: Final = re.compile(r"ADD (#\w+) (:\w+)")
+ADD: Final = re.compile(r"ADD (#\w+) (:\w+)(?: REMOVE (#\w+))?")
 PARTITION_AND_PREFIX: Final = re.compile(r"pk = :pk AND begins_with\(sk, (:\w+)\)")
 
 
@@ -214,6 +215,8 @@ class FakeDynamoDB:
         """
         if match := NOT_EXISTS.fullmatch(clause):
             return stored is None or match[1] not in stored
+        if match := EXISTS.fullmatch(clause):
+            return stored is not None and match[1] in stored
         if match := EQUALS.fullmatch(clause):
             return stored is not None and stored.get(names[match[1]]) == _typed(values[match[2]])
         if match := AT_MOST.fullmatch(clause):
@@ -260,7 +263,8 @@ class FakeDynamoDB:
         """Add to one number attribute atomically, creating the item if needed.
 
         Args:
-            **kwargs: The request; its update must be `ADD #name :value`.
+            **kwargs: The request; its update must be `ADD #name :value`, optionally
+                followed by `REMOVE #other`.
 
         Returns:
             The response, holding the attribute's new value.
@@ -283,6 +287,8 @@ class FakeDynamoDB:
                 raise FakeClientError(VALIDATION)
             total = int(current) + step
             item[name] = {"N": str(total)}
+            if match[3] is not None:
+                item.pop(kwargs.get("ExpressionAttributeNames", {})[match[3]], None)
             return {
                 "Attributes": {name: {"N": str(total)}},
                 "ConsumedCapacity": {},
