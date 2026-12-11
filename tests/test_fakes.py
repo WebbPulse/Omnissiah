@@ -30,6 +30,7 @@ from omnissiah.core import (
     LeaseLostError,
     LockQueue,
     MergeMethod,
+    Notifier,
     PlanStep,
     PlanStepStatus,
     PullRequestDraft,
@@ -64,6 +65,7 @@ from tests.fakes import (
     InMemorySessionStore,
     InMemoryTracker,
     ManualClock,
+    RecordingNotifier,
     ScriptedRuntime,
     ScriptedVerifier,
     StaticCredentialProvider,
@@ -119,10 +121,12 @@ def test_fakes_satisfy_protocols() -> None:
         ScriptedVerifier(),
     )
     keychain: Keychain = InMemoryKeychain()
+    notifier: Notifier = RecordingNotifier()
     fenced: FencedSessionStore = InMemorySessionStore(clock)
     assert isinstance(fenced, InMemorySessionStore)
     assert len(core) + len(control) == 13
     assert keychain.get_password("omnissiah", "missing") is None
+    assert isinstance(notifier, RecordingNotifier)
 
 
 async def test_event_source_pages_with_a_cursor() -> None:

@@ -25,6 +25,14 @@ from omnissiah.core import (
     Scope,
     StatusCategory,
 )
+from omnissiah.core.escalation import (
+    DecisionOption,
+    DecisionRequest,
+    HumanActionQueue,
+    HumanActionRequest,
+    TrackerNotifier,
+    parse_decision,
+)
 from omnissiah.core.registry import TrackerScopeState
 
 if TYPE_CHECKING:
@@ -48,6 +56,11 @@ UPLOAD: Final = FileUpload(
     data=b"Uploaded by the Omnissiah tracker contract.\n",
 )
 DOCUMENT_CONTENT: Final = "Written by the Omnissiah tracker contract."
+DECISION_OPTIONS: Final = (
+    DecisionOption("Ship behind a flag (v2)", "Reversible: off by default", recommended=True),
+    DecisionOption("Ship to everyone"),
+    DecisionOption("Wait for the next release"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,3 +357,51 @@ class TrackerContract:
         missing = IssueKey(f"{backend.team_key}-{UNKNOWN_NUMBER}")
         with pytest.raises(KeyError):
             await backend.tracker.relate_issues(issue.key, missing, RelationKind.BLOCKS)
+
+    async def test_decision_comment_reads_back_its_options(self, backend: TrackerBackend) -> None:
+        """A decision asked through the tracker reads back with every option intact."""
+        created = await _file(backend, "Decision")
+        notifier = TrackerNotifier(backend.tracker)
+        receipt = await notifier.escalate(
+            DecisionRequest(
+                issue=created.key,
+                question="Which rollout does the contract recommend?",
+                options=DECISION_OPTIONS,
+                blocked="Nothing; this is a contract test",
+                meanwhile="Running the rest of the contract",
+            )
+        )
+        listed = {
+            comment.comment_id: comment
+            for comment in await backend.tracker.list_comments(created.key)
+        }
+        assert receipt.comment_id is not None
+        assert parse_decision(listed[receipt.comment_id].body) == DECISION_OPTIONS
+        await backend.tracker.comment(created.key, "1", parent_id=receipt.comment_id)
+        assert await notifier.read_answer(receipt) is None
+
+    async def test_human_action_lands_in_the_queue_blocking_its_issue(
+        self, backend: TrackerBackend
+    ) -> None:
+        """A human action is filed in the configured queue and blocks the issue it unblocks."""
+        origin = await _file(backend, "Human action origin")
+        queue = HumanActionQueue(
+            team_key=backend.team_key, title_prefix="Owner: ", project_id=backend.project_id
+        )
+        receipt = await TrackerNotifier(backend.tracker, queue).escalate(
+            HumanActionRequest(
+                origin=origin.key,
+                title=backend.tag("Human action"),
+                steps=("Read this contract issue", "Close it"),
+                why="The tracker contract checks where human actions land.",
+                unblocks=(origin.key,),
+            )
+        )
+        filed = await backend.tracker.get_issue(receipt.issue)
+        assert filed.title == f"Owner: {backend.tag('Human action')}"
+        assert filed.team_key == backend.team_key
+        assert filed.project_id == backend.project_id
+        assert (RelationKind.BLOCKED_BY, filed.key) in await backend.relations(origin.key)
+        assert any(
+            filed.key in comment.body for comment in await backend.tracker.list_comments(origin.key)
+        )

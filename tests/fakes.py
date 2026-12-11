@@ -39,6 +39,7 @@ from omnissiah.core import (
     unseen_entries,
 )
 from omnissiah.core.directive import directive_from_description
+from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
+    from omnissiah.core.escalation import DecisionAnswer, Escalation
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
     from omnissiah.core.registry import (
         Sme,
@@ -930,6 +932,62 @@ class InMemoryAuditSink:
             event: The event.
         """
         self.events.append(event)
+
+
+class RecordingNotifier:
+    """A notifier that keeps every escalation and returns the answers a test scripts.
+
+    Attributes:
+        escalations: Every escalation delivered, in order.
+        answers: The scripted answer for each receipt, as `answer` sets it.
+    """
+
+    CHANNEL = "recording"
+
+    def __init__(self) -> None:
+        """Create a notifier with nothing delivered and nothing answered."""
+        self.escalations: list[Escalation] = []
+        self.answers: dict[EscalationReceipt, DecisionAnswer] = {}
+
+    async def escalate(self, escalation: Escalation) -> EscalationReceipt:
+        """Keep an escalation and make up where it went.
+
+        Args:
+            escalation: The escalation.
+
+        Returns:
+            A receipt: a decision on its own issue with comment id `n{count}`, or a human
+            action on a made-up `HUMAN-{count}` issue.
+        """
+        self.escalations.append(escalation)
+        number = len(self.escalations)
+        if isinstance(escalation, DecisionRequest):
+            return EscalationReceipt(
+                EscalationKind.DECISION, self.CHANNEL, escalation.issue, f"n{number}"
+            )
+        return EscalationReceipt(
+            EscalationKind.HUMAN_ACTION, self.CHANNEL, IssueKey(f"HUMAN-{number}")
+        )
+
+    def answer(self, receipt: EscalationReceipt, answer: DecisionAnswer) -> None:
+        """Script the answer `read_answer` returns for a receipt.
+
+        Args:
+            receipt: The receipt, with any channel.
+            answer: The answer.
+        """
+        self.answers[replace(receipt, channel=self.CHANNEL)] = answer
+
+    async def read_answer(self, receipt: EscalationReceipt) -> DecisionAnswer | None:
+        """Return the scripted answer for a receipt.
+
+        Args:
+            receipt: The receipt, with any channel.
+
+        Returns:
+            The scripted answer, or None.
+        """
+        return self.answers.get(replace(receipt, channel=self.CHANNEL))
 
 
 class InMemoryAutonomyOverrides:
