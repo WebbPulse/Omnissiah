@@ -84,6 +84,10 @@ def test_example_config_parses_with_a_multi_repo_area() -> None:
     assert platform is not None
     assert len(platform.repos) > 1
     assert config.owners_of("WebbPulse/webbpulse-python", "src/x.py") == {"platform-libraries"}
+    grant = config.tools.grant(["omnissiah"])
+    assert "webbpulse-gh" in grant.binaries
+    assert [server.name for server in grant.mcp_servers] == ["browser"]
+    assert all(ref.kind.value == "command" for ref in grant.secrets.values())
 
 
 def test_routes_a_ticket_in_an_area_project_to_that_scope() -> None:

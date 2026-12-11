@@ -35,3 +35,20 @@ areas:
     repos:
       - repo: WebbPulse/Omnissiah
         paths: ["**"]
+tools:
+  profiles:
+    area-orchestrator:
+      binaries: [webbpulse-gh, git, aws, terraform]
+      mcp_servers:
+        browser:
+          command: [npx, "@playwright/mcp"]
+      env:
+        AWS_PROFILE: Omnissiah/AgentToolkit
+        AWS_REGION: us-west-2
+      secrets:
+        TF_TOKEN_api_terraform_webbpulse_com:
+          command: [security, find-generic-password, -w, -s, webbpulse-terraform-api]
+  scopes:
+    platform-infra: area-orchestrator
+    platform-libraries: area-orchestrator
+    omnissiah: area-orchestrator

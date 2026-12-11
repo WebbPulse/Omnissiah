@@ -134,6 +134,7 @@ from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
+from omnissiah.core.tool_profiles import registry_grants
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -157,6 +158,7 @@ from omnissiah.local.config import (
     lookup_secret,
     scope_budget_warnings,
 )
+from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.ownership_store import SqliteOwnershipStore
 from omnissiah.local.recovery import recover_after_restart
@@ -228,6 +230,7 @@ if TYPE_CHECKING:
     from omnissiah.core.rules import RulesResolver
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
     from omnissiah.core.summons import Summons, SummonsLedger, SummonsRouter
+    from omnissiah.core.tool_profiles import GrantResolver
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
@@ -1139,6 +1142,8 @@ class RuntimeInputs:
         profiles: Resolves each SME's model and system prompt.
         workdir: Maps an SME to its working directory.
         tools: Builds each turn's toolset.
+        grants: Resolves what each SME's tool profile grants, or None for the minimal
+            environment.
     """
 
     config: RuntimeConfig
@@ -1147,6 +1152,7 @@ class RuntimeInputs:
     profiles: ProfileResolver
     workdir: WorkdirResolver
     tools: SmeTools
+    grants: GrantResolver | None = None
 
 
 type RuntimeFactory = Callable[[RuntimeInputs], Runtime]
@@ -1168,6 +1174,7 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
         inputs.profiles,
         workdir=inputs.workdir,
         tools=inputs.tools,
+        grants=inputs.grants,
     )
 
 
@@ -2179,6 +2186,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             ),
             workdir=workdir,
             tools=tools,
+            grants=registry_grants(
+                store, ownership.current, LocalCredentialSource(os.environ), inputs.redactor.add
+            ),
         )
     )
     poller_inputs = PollerInputs(
