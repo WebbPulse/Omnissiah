@@ -210,8 +210,22 @@ def test_rate_limit_parking() -> None:
     )
     warning = RateLimit(RateLimitStatus.ALLOWED_WARNING, resets_at=resets)
     assert warning.park_until(NOW, jitter) is None
-    assert not warning.accepts_new_work
     assert RateLimit(RateLimitStatus.ALLOWED).accepts_new_work
+
+
+def test_rate_limit_warning_pauses_only_at_high_utilization() -> None:
+    """A warning keeps work going below 0.9 utilization and stops it at or above."""
+    resets = NOW + timedelta(days=6)
+
+    def warned(utilization: float | None) -> RateLimit:
+        return RateLimit(RateLimitStatus.ALLOWED_WARNING, "seven_day", resets, utilization)
+
+    assert warned(0.38).accepts_new_work
+    assert warned(None).accepts_new_work
+    assert warned(0.89).accepts_new_work
+    assert not warned(0.9).accepts_new_work
+    assert not warned(0.97).accepts_new_work
+    assert not RateLimit(RateLimitStatus.REJECTED, "seven_day", resets, 0.38).accepts_new_work
 
 
 def test_rate_limit_from_epoch_is_aware_utc() -> None:
