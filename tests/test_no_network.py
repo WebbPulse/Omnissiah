@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import platform
 import socket
-import subprocess  # nosec B404
+import subprocess
 import sys
 import textwrap
 from typing import Final
@@ -192,7 +192,7 @@ def test_a_blocked_check_cannot_connect_to_a_listening_host() -> None:
     """Under the block a check and its children cannot open a TCP connection; Unix sockets work."""
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]
-        result = subprocess.run(  # noqa: S603  # nosec B603
+        result = subprocess.run(  # noqa: S603
             (
                 sys.executable,
                 "-I",
@@ -214,7 +214,7 @@ def test_a_blocked_check_cannot_connect_to_a_listening_host() -> None:
 @pytest.mark.skipif(not SECCOMP_LINUX, reason="the seccomp filter runs only on Linux")
 def test_the_block_reports_a_program_it_cannot_run() -> None:
     """A missing program fails with a message, after the block is in place."""
-    result = subprocess.run(  # noqa: S603  # nosec B603
+    result = subprocess.run(  # noqa: S603
         (sys.executable, "-I", str(NETWORK_BLOCK_PROGRAM), "/nonexistent/check"),
         capture_output=True,
         text=True,
@@ -229,7 +229,7 @@ def test_the_block_reports_a_program_it_cannot_run() -> None:
 @pytest.mark.skipif(not SECCOMP_LINUX, reason="the seccomp filter runs only on Linux")
 def test_the_operator_keeps_its_network() -> None:
     """Running a blocked check leaves the calling process able to open Internet sockets."""
-    subprocess.run(  # noqa: S603  # nosec B603
+    subprocess.run(  # noqa: S603
         (sys.executable, "-I", str(NETWORK_BLOCK_PROGRAM), "/bin/true"),
         check=True,
         timeout=60,
