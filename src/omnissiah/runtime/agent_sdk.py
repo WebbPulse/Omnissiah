@@ -23,8 +23,9 @@ one of Omnissiah's own, so a built-in pre-approved by mistake still warns.
 When the runtime is given a grant resolver, each turn of an SME at or above the edit
 autonomy floor, outside shadow, also gets what its scopes' tool profile grants: Bash
 confined to the granted programs, the granted MCP servers, and the granted variables and
-credentials laid over the minimal environment. Without one, below the floor, or for a scope
-with no profile, the turn runs in the minimal environment. Granted servers are never
+credentials laid over the minimal environment, plus, when Bash is granted, a git
+environment that loads no program from any configuration. Without one, below the floor,
+or for a scope with no profile, the turn runs in the minimal environment. Granted servers are never
 pre-approved, so the guard decides each call, and Omnissiah's own server always wins its
 name. A PostToolUse hook masks the turn's credential values and known token shapes in
 every Bash and granted server result before the model sees it, and every transcript entry
@@ -69,6 +70,7 @@ from omnissiah.core.turn import render_wake
 from omnissiah.observability.redaction import Redactor, redact_tokens_deep
 from omnissiah.tools import SERVER_NAME, BuiltinGuard, no_builtins
 from omnissiah.tools.builtins import SHELL_TOOL
+from omnissiah.tools.program_arguments import confined_git_environment
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -438,6 +440,19 @@ def granted_servers(grant: ToolGrant) -> dict[str, McpServerConfig]:
     }
 
 
+def shell_environment(guard: BuiltinGuard) -> dict[str, str]:
+    """Build the variables a turn's Bash runs under.
+
+    Args:
+        guard: The turn's guard.
+
+    Returns:
+        The confined git environment when the guard grants Bash, so a granted git never
+        loads a hook, pager, editor or helper from any configuration, or nothing.
+    """
+    return confined_git_environment() if SHELL_TOOL in guard.policy.tools else {}
+
+
 def masking_hooks(guard: BuiltinGuard, known: Redactor) -> dict[HookEvent, list[HookMatcher]]:
     """Build the PostToolUse hook that masks credentials in granted tools' results.
 
@@ -750,7 +765,7 @@ class AgentSdkRuntime:
             system_prompt=profile.system_prompt,
             cwd=workdir,
             resume=None if session is None else session.session_id,
-            env=await self._env() | granted.environment(),
+            env=await self._env() | granted.environment() | shell_environment(guard),
             session_store=mirrored_store(self._sessions, known),
             session_store_flush="eager",
             setting_sources=[],

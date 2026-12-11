@@ -13,6 +13,8 @@ so every agent gets an explicit list of them and a permission check over each ca
   Bash unless its scopes' tool profile grants it programs, and then each Bash call must be
   one plain command whose program is one of them: no shell operators, substitutions,
   redirections or paths to a program, so a granted `gh` cannot chain into anything else.
+  A granted `git` or `gh` is further held to an argument allowlist, so neither can run
+  another program through its own options, configuration, aliases or extensions.
 - An SME may call the tools of an MCP server its tool profile grants, and no other.
 - No file tool may reach a `.git` directory or file, or name one in a pattern, so an
   agent can neither read a repository's credentials and config nor rewrite its hooks.
@@ -40,6 +42,7 @@ from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import AuditEvent, AuditOutcome
 from omnissiah.core.tool_profiles import runs_programs
 from omnissiah.observability.redaction import redact_text
+from omnissiah.tools.program_arguments import argument_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -202,7 +205,8 @@ def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
 
     Returns:
         Why the command is refused, or None if it is one plain call of a granted program
-        that neither runs another program nor prints a credential.
+        that neither runs another program, directly or through its own arguments, nor
+        prints a credential.
     """
     if not isinstance(command, str) or not command.strip():
         return "Bash needs a command"
@@ -222,7 +226,7 @@ def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
         return f"Bash may not run {program!r}: this agent's tool profile grants {granted}"
     if _prints_token(words):
         return f"Bash may not run {program!r} to print a credential"
-    return None
+    return argument_refusal(words)
 
 
 def _prints_token(words: list[str]) -> bool:
