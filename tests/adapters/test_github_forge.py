@@ -17,7 +17,9 @@ from omnissiah.core.models import (
     Actor,
     ActorKind,
     AuthMode,
+    CheckAnnotation,
     CheckConclusion,
+    CheckReport,
     CheckRun,
     CheckStatus,
     MergeMethod,
@@ -25,7 +27,9 @@ from omnissiah.core.models import (
     PullRequestDraft,
     PullRequestState,
     ReviewState,
+    ReviewThread,
     Secret,
+    ThreadComment,
 )
 from tests.fakes import StaticCredentialProvider
 
@@ -614,3 +618,200 @@ async def test_mark_ready_fails_when_github_leaves_it_a_draft(
 
     with pytest.raises(GitHubApiError, match="left pull request 5 a draft"):
         await forge.mark_ready_for_review(5)
+
+
+CHECK_RUNS = "/repos/WebbPulse/omnissiah/check-runs"
+STORAGE = "https://logs.example.invalid/job/77"
+
+
+def _check_payload(app: str) -> dict[str, object]:
+    """Build a failed check run payload.
+
+    Args:
+        app: The slug of the App that ran the check.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "id": 77,
+        "name": "pytest",
+        "status": "completed",
+        "conclusion": "failure",
+        "app": {"slug": app},
+        "output": {"title": "1 failed", "summary": "tests/test_x.py::test_y failed"},
+    }
+
+
+async def test_list_checks_keeps_each_runs_id(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """A run's ID is kept so its report and log can be read."""
+    router.get(f"/repos/WebbPulse/omnissiah/commits/{HEAD}/check-runs").respond(
+        200,
+        json={
+            "check_runs": [{"id": 77, "name": "t", "status": "completed", "conclusion": "failure"}]
+        },
+    )
+
+    (run,) = await forge.list_checks(HEAD)
+
+    assert run.check_id == "77"
+
+
+async def test_check_report_reads_output_annotations_and_the_log_tail(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """An Actions job's log is fetched from the signed URL, without the installation token."""
+    router.get(f"{CHECK_RUNS}/77").respond(200, json=_check_payload("github-actions"))
+    router.get(f"{CHECK_RUNS}/77/annotations").respond(
+        200,
+        json=[
+            {
+                "path": "tests/test_x.py",
+                "start_line": 12,
+                "annotation_level": "failure",
+                "message": "assert 1 == 2",
+            }
+        ],
+    )
+    logs = router.get("/repos/WebbPulse/omnissiah/actions/jobs/77/logs").respond(
+        302, headers={"Location": STORAGE}
+    )
+    stored = router.get(STORAGE).respond(200, text="line one\nFAILED tests/test_x.py\n")
+
+    report = await forge.check_report("77")
+
+    assert report == CheckReport(
+        name="pytest",
+        conclusion=CheckConclusion.FAILURE,
+        title="1 failed",
+        summary="tests/test_x.py::test_y failed",
+        annotations=(CheckAnnotation("tests/test_x.py", 12, "failure", "assert 1 == 2"),),
+        log="line one\nFAILED tests/test_x.py\n",
+    )
+    assert logs.calls.last.request.headers["Authorization"] == f"Bearer {MINTED}"
+    assert "Authorization" not in stored.calls.last.request.headers
+
+
+async def test_check_report_without_log_access_still_reports(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A refused log request leaves the log out instead of failing the report."""
+    router.get(f"{CHECK_RUNS}/77").respond(200, json=_check_payload("github-actions"))
+    router.get(f"{CHECK_RUNS}/77/annotations").respond(200, json=[])
+    router.get("/repos/WebbPulse/omnissiah/actions/jobs/77/logs").respond(
+        403, json={"message": "Resource not accessible by integration"}
+    )
+
+    report = await forge.check_report("77")
+
+    assert report.log is None
+    assert report.title == "1 failed"
+
+
+async def test_check_report_reads_no_log_for_other_apps(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Only GitHub Actions runs have a job log to read."""
+    router.get(f"{CHECK_RUNS}/77").respond(200, json=_check_payload("some-ci"))
+    router.get(f"{CHECK_RUNS}/77/annotations").respond(200, json=[])
+    logs = router.get("/repos/WebbPulse/omnissiah/actions/jobs/77/logs").respond(500)
+
+    report = await forge.check_report("77")
+
+    assert report.log is None
+    assert not logs.called
+
+
+async def test_check_report_of_a_missing_run(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """A run GitHub does not have is a `KeyError`."""
+    router.get(f"{CHECK_RUNS}/77").respond(404, json={"message": "Not Found"})
+
+    with pytest.raises(KeyError):
+        await forge.check_report("77")
+
+
+async def test_list_review_threads_maps_nodes(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """Threads come back with their place in the diff, state and comments."""
+    route = router.post("/graphql").respond(
+        200,
+        json={
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [
+                                {
+                                    "id": "PRRT_1",
+                                    "isResolved": False,
+                                    "isOutdated": True,
+                                    "path": "src/a.py",
+                                    "line": None,
+                                    "comments": {
+                                        "nodes": [
+                                            {"author": {"login": "T-Webb1"}, "body": "rename"},
+                                            {"author": None, "body": "ghost"},
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+    )
+
+    threads = await forge.list_review_threads(5)
+
+    assert threads == (
+        ReviewThread(
+            thread_id="PRRT_1",
+            path="src/a.py",
+            line=None,
+            resolved=False,
+            outdated=True,
+            comments=(ThreadComment("T-Webb1", "rename"), ThreadComment("", "ghost")),
+        ),
+    )
+    sent = _body(route)
+    assert isinstance(sent, dict)
+    assert sent["variables"] == {"owner": "WebbPulse", "name": "omnissiah", "number": 5}
+
+
+async def test_list_review_threads_of_a_missing_pull_request(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request GitHub does not have is a `KeyError`."""
+    router.post("/graphql").respond(200, json={"data": {"repository": {"pullRequest": None}}})
+
+    with pytest.raises(KeyError):
+        await forge.list_review_threads(5)
+
+
+async def test_reply_and_resolve_run_their_mutations(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A reply and a resolve each send their mutation on the thread's node."""
+    route = router.post("/graphql").respond(200, json={"data": {}})
+
+    await forge.reply_to_review_thread("PRRT_1", "done in abc123")
+    reply = _body(route)
+    await forge.resolve_review_thread("PRRT_1")
+    resolve = _body(route)
+
+    assert isinstance(reply, dict)
+    assert isinstance(resolve, dict)
+    assert "addPullRequestReviewThreadReply" in reply["query"]
+    assert reply["variables"] == {"id": "PRRT_1", "body": "done in abc123"}
+    assert "resolveReviewThread" in resolve["query"]
+    assert resolve["variables"] == {"id": "PRRT_1"}
+
+
+async def test_thread_mutation_errors_surface(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """GraphQL refusals fail the call."""
+    router.post("/graphql").respond(
+        200, json={"data": None, "errors": [{"message": "Could not resolve to a node"}]}
+    )
+
+    with pytest.raises(GitHubApiError, match="Could not resolve"):
+        await forge.resolve_review_thread("PRRT_x")

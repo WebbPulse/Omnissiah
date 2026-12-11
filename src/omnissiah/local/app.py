@@ -128,6 +128,7 @@ from omnissiah.core.registry import (
     effective_autonomy,
     sync_registry,
 )
+from omnissiah.core.repair import RepairLedger, RepairPolicy, count_attempts, over_cap
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
@@ -165,6 +166,7 @@ from omnissiah.local.reload import (
     clear_reload_state,
     current_settings,
 )
+from omnissiah.local.repair_store import SqliteRepairLedger
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
@@ -899,6 +901,8 @@ class SmeTools:
         repos: RepoResolver | None = None,
         ledger: SummonsLedger | None = None,
         app_slug: str | None = None,
+        repairs: RepairLedger | None = None,
+        repair_policy: RepairPolicy | None = None,
     ) -> None:
         """Create the factory.
 
@@ -917,7 +921,13 @@ class SmeTools:
                 touch, or None to confine every SME to its tracker scope.
             app_slug: The GitHub App's slug, named when an SME reports a repository the
                 App cannot reach, or None when there is no App.
+            repairs: Counts each SME's capped repair attempts on each pull request, or
+                None to cap none.
+            repair_policy: The repair attempt cap, or None for the default.
         """
+        self._repairs = repairs
+        self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
+        self._wakes: dict[AgentId, Wake] = {}
         self._ledger = ledger
         self._app_slug = app_slug
         self._tickets: dict[AgentId, tuple[IssueKey, ...]] = {}
@@ -934,12 +944,20 @@ class SmeTools:
     async def __call__(self, agent_id: AgentId) -> SmeToolset:
         """Build a toolset for one turn of an SME.
 
+        The repairs the turn's wake asks for are counted here, once per wake, and the
+        pull requests past the cap are closed to further pushes and rebases.
+
         Args:
             agent_id: The SME.
 
         Returns:
             The toolset, also kept for `take`.
         """
+        wake = self._wakes.pop(agent_id, None)
+        exhausted: dict[tuple[str, int], int] = {}
+        if wake is not None and self._repairs is not None:
+            counts = await count_attempts(self._repairs, wake)
+            exhausted = over_cap(counts, self._repair_policy)
         sme = await self._registry.get(agent_id)
         scopes = tracker_scopes(await self._registry.list_smes())
         context = ToolContext(
@@ -955,17 +973,19 @@ class SmeTools:
             tickets=self._tickets.pop(agent_id, ()),
             app_slug=self._app_slug,
             ledger=self._ledger,
+            exhausted_repairs=exhausted,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
         return toolset
 
     def expect(self, wake: Wake) -> None:
-        """Note the tickets of the wake an SME's next turn handles.
+        """Note the wake an SME's next turn handles, and its tickets.
 
         Args:
             wake: The wake.
         """
+        self._wakes[wake.agent_id] = wake
         self._tickets[wake.agent_id] = tuple(
             dict.fromkeys(event.issue for event in wake.events if event.issue is not None)
         )
@@ -2010,6 +2030,21 @@ def open_audit(config: LocalConfig, stack: AsyncExitStack) -> FanOutAuditSink:
     return FanOutAuditSink(LogAuditSink(), stored)
 
 
+def open_repairs(config: LocalConfig, stack: AsyncExitStack) -> SqliteRepairLedger:
+    """Open the ledger of each SME's repair attempts on its pull requests.
+
+    Args:
+        config: The configuration, naming the data directory.
+        stack: Closes the ledger when local mode exits.
+
+    Returns:
+        The ledger.
+    """
+    repairs = SqliteRepairLedger(config.data_dir)
+    stack.callback(repairs.close)
+    return repairs
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2082,6 +2117,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         repos,
         ledger,
         app_slug=None if config.github is None else config.github.app_slug,
+        repairs=open_repairs(config, stack),
+        repair_policy=RepairPolicy(max_attempts=config.repair_max_attempts),
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(

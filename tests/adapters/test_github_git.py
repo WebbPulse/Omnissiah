@@ -21,7 +21,7 @@ from omnissiah.adapters.github import (
     UntrustedWorktreeError,
 )
 from omnissiah.core.manifest import VerificationCheck
-from omnissiah.core.models import AgentId, Secret
+from omnissiah.core.models import AgentId, RebaseOutcome, Secret
 from omnissiah.core.subagents import SubagentPool, SubagentSpec, SubagentStatus
 from omnissiah.core.worktrees import (
     Worktree,
@@ -648,3 +648,142 @@ async def test_remove_repairs_a_redirected_worktree(setup: Setup) -> None:
 
     assert not path.exists()
     assert path.resolve() not in {e.path for e in await setup.workspace.list_worktrees()}
+
+
+def _advance_staging(setup: Setup, name: str, content: str) -> str:
+    """Land a commit on the origin's `staging` from the seed checkout.
+
+    Args:
+        setup: The setup.
+        name: The file the commit writes.
+        content: What it writes there.
+
+    Returns:
+        The new `staging` commit.
+    """
+    seed = setup.tmp_path / "seed"
+    _git(seed, "switch", "--quiet", "staging")
+    (seed / name).write_text(content)
+    _git(seed, "add", name)
+    _git(seed, "commit", "--quiet", "-m", f"staging {name}")
+    _git(seed, "push", "--quiet", "origin", "staging")
+    return _git(seed, "rev-parse", "HEAD")
+
+
+async def _pushed_branch(setup: Setup, name: str, content: str) -> tuple[Path, str]:
+    """Push a branch of the App's that writes one file, from its own worktree.
+
+    Args:
+        setup: The setup.
+        name: The file the branch writes.
+        content: What it writes there.
+
+    Returns:
+        The branch's worktree and its pushed commit.
+    """
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/repair")
+    (path / name).write_text(content)
+    sha = await setup.workspace.commit(path, "OMNI-301: Add a file")
+    await setup.workspace.push(path, "tw/repair")
+    return path, sha
+
+
+async def test_checkout_worktree_picks_up_the_remote_branch(setup: Setup) -> None:
+    """An existing branch is checked out again at the remote's commit, tracking nothing."""
+    path, sha = await _pushed_branch(setup, "fix.txt", "fix\n")
+    await setup.workspace.remove_worktree(path)
+
+    again = await setup.workspace.checkout_worktree(setup.tmp_path / "again", "tw/repair")
+
+    assert _git(again, "rev-parse", "HEAD") == sha
+    assert _git(again, "branch", "--show-current") == "tw/repair"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(again, "rev-parse", "--abbrev-ref", "@{upstream}")
+
+
+async def test_checkout_worktree_keeps_an_existing_worktree(setup: Setup) -> None:
+    """Checking out a branch whose worktree exists keeps the work in it."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    (path / "draft.txt").write_text("unsaved\n")
+
+    again = await setup.workspace.checkout_worktree(path, "tw/repair")
+
+    assert again == path
+    assert (path / "draft.txt").read_text() == "unsaved\n"
+
+
+async def test_checkout_worktree_refuses_protected_or_missing_branches(setup: Setup) -> None:
+    """A protected branch or one the remote lacks is never checked out to write."""
+    await setup.workspace.sync()
+    with pytest.raises(ValueError, match="protected"):
+        await setup.workspace.checkout_worktree(setup.tmp_path / "wt", "staging")
+    with pytest.raises(ValueError, match="no branch"):
+        await setup.workspace.checkout_worktree(setup.tmp_path / "wt", "tw/nowhere")
+
+
+async def test_rebase_onto_a_moved_base_and_force_push_with_the_lease(setup: Setup) -> None:
+    """A clean rebase lands on the new base and replaces the branch under its lease."""
+    path, sha = await _pushed_branch(setup, "fix.txt", "fix\n")
+    base = _advance_staging(setup, "other.txt", "other\n")
+
+    outcome = await setup.workspace.rebase(path, "staging")
+
+    assert outcome.conflicts == ()
+    assert outcome.sha is not None
+    assert _git(path, "rev-parse", "HEAD~1") == base
+    await setup.workspace.force_push(path, "tw/repair", expected_sha=sha)
+    assert _git(setup.origin, "rev-parse", "refs/heads/tw/repair") == outcome.sha
+
+
+async def test_force_push_fails_when_the_lease_no_longer_holds(setup: Setup) -> None:
+    """A branch that moved since it was last seen is never overwritten."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    _advance_staging(setup, "other.txt", "other\n")
+    outcome = await setup.workspace.rebase(path, "staging")
+    assert outcome.sha is not None
+
+    with pytest.raises(GitCommandError):
+        await setup.workspace.force_push(path, "tw/repair", expected_sha="0" * 40)
+
+
+@pytest.mark.parametrize("branch", ["main", "staging", "master"])
+async def test_force_push_refuses_protected_branches(setup: Setup, branch: str) -> None:
+    """A force push never targets a protected branch, lease or not."""
+    path, sha = await _pushed_branch(setup, "fix.txt", "fix\n")
+    with pytest.raises(ValueError, match="protected"):
+        await setup.workspace.force_push(path, branch, expected_sha=sha)
+
+
+async def test_rebase_stops_on_conflicts_then_continues(setup: Setup) -> None:
+    """Conflicts leave the rebase in progress; resolving them and continuing finishes it."""
+    path, _ = await _pushed_branch(setup, "README", "branch\n")
+    _advance_staging(setup, "README", "moved\n")
+
+    stopped = await setup.workspace.rebase(path, "staging")
+
+    assert stopped == RebaseOutcome(sha=None, conflicts=("README",))
+    (path / "README").write_text("resolved\n")
+    finished = await setup.workspace.continue_rebase(path)
+    assert finished.conflicts == ()
+    assert finished.sha == _git(path, "rev-parse", "HEAD")
+    assert (path / "README").read_text() == "resolved\n"
+
+
+async def test_abort_rebase_restores_the_branch(setup: Setup) -> None:
+    """Aborting a stopped rebase puts the branch back where it was."""
+    path, sha = await _pushed_branch(setup, "README", "branch\n")
+    _advance_staging(setup, "README", "moved\n")
+    await setup.workspace.rebase(path, "staging")
+
+    assert await setup.workspace.abort_rebase(path) == sha
+    with pytest.raises(ValueError, match="no rebase"):
+        await setup.workspace.continue_rebase(path)
+
+
+async def test_rebase_refuses_uncommitted_changes(setup: Setup) -> None:
+    """A dirty worktree is never rebased, so no uncommitted work is lost."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    (path / "fix.txt").write_text("dirty\n")
+    with pytest.raises(ValueError, match="uncommitted"):
+        await setup.workspace.rebase(path, "staging")
