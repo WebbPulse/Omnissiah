@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.anyio
 
+LINEAR_READ_LAG_SECONDS: Final = 10.0
 LABEL_QUARANTINE: Final = (
     "STUP-938: a Standupless workspace key acts as a team member, and creating a team "
     "label needs team admin; remove this quarantine once it ships"
@@ -283,6 +284,7 @@ class TestLinearTrackerContract(TrackerContract):
                 attachments=attachments,
                 add_document=add_document,
                 add_initiative=add_initiative,
+                read_lag=LINEAR_READ_LAG_SECONDS,
             )
         finally:
             await client.aclose()

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 import anyio
 
 from omnissiah.core import MergeState
+from tests.e2e.settle import await_settled
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -20,8 +21,6 @@ if TYPE_CHECKING:
     from omnissiah.core import PullRequest
 
 MERGEABILITY_TIMEOUT_SECONDS: Final = 60.0
-FIRST_DELAY_SECONDS: Final = 0.5
-MAX_DELAY_SECONDS: Final = 8.0
 
 
 class PullRequestReader(Protocol):
@@ -46,8 +45,7 @@ async def await_mergeability(
 ) -> PullRequest:
     """Poll a pull request until the forge reports a computed mergeability.
 
-    The delay between reads starts at `FIRST_DELAY_SECONDS` and doubles up to
-    `MAX_DELAY_SECONDS`, never sleeping past the deadline.
+    Reads back off as `await_settled` does, never sleeping past the deadline.
 
     Args:
         forge: The forge to read the pull request from.
@@ -62,18 +60,11 @@ async def await_mergeability(
     Raises:
         TimeoutError: If the forge still reports the merge state as unknown at the deadline.
     """
-    deadline = clock() + within
-    delay = FIRST_DELAY_SECONDS
-    pull_request = await forge.get_pull_request(number)
-    while pull_request.merge_state is MergeState.UNKNOWN:
-        remaining = deadline - clock()
-        if remaining <= 0:
-            msg = (
-                f"the forge still reports pull request {number} mergeability as unknown "
-                f"after {within:g}s"
-            )
-            raise TimeoutError(msg)
-        await sleep(min(delay, remaining))
-        delay = min(delay * 2, MAX_DELAY_SECONDS)
-        pull_request = await forge.get_pull_request(number)
-    return pull_request
+    return await await_settled(
+        lambda: forge.get_pull_request(number),
+        lambda pull_request: pull_request.merge_state is not MergeState.UNKNOWN,
+        within=within,
+        pending=f"the forge still reports pull request {number} mergeability as unknown",
+        sleep=sleep,
+        clock=clock,
+    )

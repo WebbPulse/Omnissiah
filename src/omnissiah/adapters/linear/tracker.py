@@ -97,7 +97,9 @@ class LinearTracker:
     Linear's reads lag its writes: an `issue` query sent right after an `issueUpdate` can
     still answer the state from before it. The tracker remembers the issue each of its own
     writes returned, stamped with Linear's `updatedAt`, and `get_issue` answers that
-    instead of a read stamped earlier, so a caller always reads its own writes.
+    instead of a read stamped earlier, so a caller always reads its own writes. Comment
+    edits are remembered the same way, and `list_comments` answers them in place of a
+    listed comment stamped earlier.
     """
 
     def __init__(self, client: LinearClient) -> None:
@@ -111,6 +113,7 @@ class LinearTracker:
         self._issue_ids: dict[IssueKey, str] = {}
         self._sessions: dict[IssueKey, AgentSessionRef] = {}
         self._written: dict[IssueKey, tuple[datetime, Issue]] = {}
+        self._edited: dict[str, tuple[datetime, Comment]] = {}
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
@@ -173,7 +176,8 @@ class LinearTracker:
             key: The issue whose comments to list.
 
         Returns:
-            The comments, oldest first.
+            The comments, oldest first, each comment this tracker edited answered as its
+            edit returned it if Linear's read is stamped earlier than that edit.
 
         Raises:
             KeyError: If Linear has no such issue.
@@ -181,7 +185,7 @@ class LinearTracker:
         nodes = await self._paginate(
             "IssueComments", queries.ISSUE_COMMENTS, {"id": key}, _issue_of(key), "comments"
         )
-        comments = [comment_from_node(key, node) for node in nodes]
+        comments = [self._listed_comment(key, node) for node in nodes]
         return sorted(comments, key=lambda comment: comment.created_at)
 
     async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
@@ -224,8 +228,10 @@ class LinearTracker:
         data = await self._client.execute(
             "CommentUpdate", queries.COMMENT_UPDATE, {"id": comment_id, "input": {"body": body}}
         )
-        payload = _succeeded("commentUpdate", data)
-        return comment_from_node(key, field_object(payload, "comment"))
+        node = field_object(_succeeded("commentUpdate", data), "comment")
+        comment = comment_from_node(key, node)
+        self._edited[comment.comment_id] = (field_datetime(node, "updatedAt"), comment)
+        return comment
 
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first workflow state in a category.
@@ -853,6 +859,23 @@ class LinearTracker:
         issue = self._issue(node)
         self._written[issue.key] = (field_datetime(node, "updatedAt"), issue)
         return issue
+
+    def _listed_comment(self, key: IssueKey, node: Mapping[str, object]) -> Comment:
+        """Convert a listed comment node, preferring this tracker's own later edit of it.
+
+        Args:
+            key: The issue the comment is on.
+            node: The comment node, with its `updatedAt`.
+
+        Returns:
+            The comment as listed, or as this tracker's edit returned it if the listing is
+            stamped earlier than that edit.
+        """
+        comment = comment_from_node(key, node)
+        edited = self._edited.get(comment.comment_id)
+        if edited is not None and field_datetime(node, "updatedAt") < edited[0]:
+            return edited[1]
+        return comment
 
     async def _paginate(  # noqa: PLR0913
         self,

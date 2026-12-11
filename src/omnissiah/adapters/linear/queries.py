@@ -75,7 +75,7 @@ query IssueComments($id: String!, $after: String) {{
     identifier
     comments(first: {PAGE_SIZE}, after: $after) {{
       nodes {{
-        id body createdAt
+        id body createdAt updatedAt
         parent {{ id }}
         user {{ {_USER_FIELDS} }}
         botActor {{ id name }}
@@ -107,7 +107,7 @@ mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
   commentUpdate(id: $id, input: $input) {
     success
     comment {
-      id body createdAt
+      id body createdAt updatedAt
       parent { id }
       user { id displayName app }
       botActor { id name }
