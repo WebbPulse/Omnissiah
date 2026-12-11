@@ -133,7 +133,7 @@ def change(  # noqa: PLR0913
         ChangeKind.SESSION: WakeReason.DELEGATION,
         ChangeKind.PROMPT: WakeReason.DELEGATION,
         ChangeKind.COMMENT: WakeReason.COMMENT,
-        ChangeKind.ISSUE: WakeReason.ISSUE_ENTERED_SCOPE,
+        ChangeKind.ISSUE: WakeReason.DELEGATION,
     }
     return IngressChange(
         origin=Origin(org_id=ORG, provider=provider, received_at=NOW, delivery_id="d1"),

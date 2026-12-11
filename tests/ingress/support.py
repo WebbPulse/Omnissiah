@@ -286,6 +286,7 @@ def standupless_payload(kind: str) -> dict[str, Json]:
                 "identifier": "OMNI-1",
                 "title": "Ship it",
                 "updatedAt": "2026-01-01T00:00:00Z",
+                "delegateId": "app-user-1",
             },
         },
     }

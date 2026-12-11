@@ -9,8 +9,14 @@ Each change's `event_id` is derived the way the matching poller derives it:
   do.
 - Standupless keys a comment by its ID under `standupless:<team>`, as the poller does.
 
-Issue creates and updates become `issue` changes without an `event_id`: whether the issue
-entered an agent's scope, and that key, depend on the agent, so the router decides.
+Nothing wakes because an issue entered a scope (Tyler, 2026-12-09). A Standupless issue
+create or update becomes an `issue` change only when it newly delegates or assigns the
+issue: a `delegation` summons naming the new delegate, or else the new assignee, as
+`app_user_id`, for the router to route to the SME whose scope holds the issue. It is keyed
+as the poller keys the summons when the issue's activity does not name the change: a
+delegation by `<key>@<updatedAt>`, an assignment by `assigned`, the key and `updatedAt`.
+A Linear issue change is dropped: Linear opens an agent session when it delegates an
+issue to the app, and that session's change summons the SME.
 Every other event is acknowledged and dropped.
 """
 
@@ -38,6 +44,7 @@ from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, Origin, c
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.core.events import event_key
 from omnissiah.core.models import Actor, ActorKind, WakeReason
+from omnissiah.core.summons import ASSIGNMENT_KEY_PART
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -45,6 +52,8 @@ if TYPE_CHECKING:
     from omnissiah.cloud.ingress.signatures import VerifiedDelivery
 
 _ISSUE_ACTIONS: Final = frozenset({"create", "update"})
+_DELEGATE: Final = "delegateId"
+_HANDOVER_FIELDS: Final = (_DELEGATE, "assigneeId")
 
 
 class PayloadError(ValueError):
@@ -216,13 +225,6 @@ def linear_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
             return [_linear_prompt(origin, payload)]
         case "Comment", "create":
             return [_linear_comment(origin, _obj(payload, "data"))]
-        case "Issue", str() as action if action in _ISSUE_ACTIONS:
-            data = _obj(payload, "data")
-            return [
-                _issue_change(
-                    origin, source=LINEAR_SOURCE, key=_opt_str(data, "identifier"), data=data
-                )
-            ]
         case _:
             return []
 
@@ -356,9 +358,7 @@ def standupless_changes(delivery: VerifiedDelivery, origin: Origin) -> list[Ingr
         case "Comment", "create":
             return [_standupless_comment(origin, _obj(payload, "data"))]
         case "Issue", str() as action if action in _ISSUE_ACTIONS:
-            data = _obj(payload, "data")
-            key = _str(data, "identifier")
-            return [_issue_change(origin, source=_standupless_source(key), key=key, data=data)]
+            return _handover(origin, payload)
         case _:
             return []
 
@@ -417,37 +417,66 @@ def _standupless_source(key: str) -> str:
     return f"{SOURCE_PREFIX}{team}"
 
 
-def _issue_change(
-    origin: Origin, *, source: str, key: str | None, data: Mapping[str, object]
-) -> IngressChange:
-    """Describe an issue create or update, for the router to check against scopes.
+def _handover(origin: Origin, payload: Mapping[str, object]) -> list[IngressChange]:
+    """Describe a Standupless issue create or update that hands the issue to someone.
 
     Args:
         origin: Where and when the delivery was received.
-        source: The upstream stream.
-        key: The issue's key, if the payload has it.
-        data: The `Issue` webhook's `data`, with the issue's `id`, `title` and
-            `updatedAt`, which the router keys entries by.
+        payload: The `Issue` webhook's body, whose `data` holds the issue and whose
+            `updatedFrom`, on an update, the previous value of every changed field.
 
     Returns:
-        The change, without an `event_id`.
+        One `delegation` summons when the change newly set the issue's delegate, or else
+        its assignee; otherwise none.
 
     Raises:
-        PayloadError: If `updatedAt` is missing or malformed.
+        PayloadError: If the payload is malformed.
     """
-    upstream_id = _opt_str(data, "id")
-    if key is None and not upstream_id:
-        msg = "the issue has neither an identifier nor an id"
-        raise PayloadError(msg)
+    data = _obj(payload, "data")
+    previous = _opt_obj(payload, "updatedFrom")
+    if payload.get("action") == "update" and previous is None:
+        return []
+    for field in _HANDOVER_FIELDS:
+        holder = _opt_str(data, field)
+        if holder and (previous is None or (field in previous and previous[field] != holder)):
+            return [_summons(origin, data, holder=holder, delegated=field == _DELEGATE)]
+    return []
+
+
+def _summons(
+    origin: Origin, data: Mapping[str, object], *, holder: str, delegated: bool
+) -> IngressChange:
+    """Build the summons of an issue newly delegated or assigned to `holder`.
+
+    Args:
+        origin: Where and when the delivery was received.
+        data: The `Issue` webhook's `data`.
+        holder: The new delegate or assignee.
+        delegated: Whether the issue was delegated rather than assigned.
+
+    Returns:
+        A `delegation` issue change, keyed as the poller keys the summons by the issue's
+        `updatedAt`.
+
+    Raises:
+        PayloadError: If the identifier or `updatedAt` is missing or malformed.
+    """
+    key = _str(data, "identifier")
+    source = _standupless_source(key)
+    at = _time(data, "updatedAt")
+    stamp = at.isoformat()
+    parts = (f"{key}@{stamp}",) if delegated else (ASSIGNMENT_KEY_PART, key, stamp)
     return IngressChange(
         origin=origin,
         kind=ChangeKind.ISSUE,
-        reason=WakeReason.ISSUE_ENTERED_SCOPE,
+        reason=WakeReason.DELEGATION,
         source=source,
-        occurred_at=_time(data, "updatedAt"),
+        occurred_at=at,
+        event_id=event_key(WakeReason.DELEGATION, source, *parts),
         subject=_opt_str(data, "title") or "",
         issue=key,
-        upstream_issue_id=upstream_id,
+        upstream_issue_id=_opt_str(data, "id"),
+        app_user_id=holder,
     )
 
 

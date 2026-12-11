@@ -1,8 +1,9 @@
-"""Tracker issues the router reads to route issue changes and tracker comments by scope.
+"""Tracker issues the router reads to route summonses and tracker comments by scope.
 
-An issue change, or a comment on a tracker issue, reaches the agents whose tracker scope
-holds the issue, which needs the issue's team, project and labels. The router reads them
-through the `Tracker` port, as Standupless and Linear alike:
+A summons, an agent session several SMEs could answer, or a comment on a tracker issue,
+reaches the agents whose tracker scope holds the issue, which needs the issue's team,
+project and labels. The router reads them through the `Tracker` port, as Standupless and
+Linear alike:
 
 - Standupless with the API key in the `trackers/standupless` parameter, against the
   workspace the org's routing table names.
