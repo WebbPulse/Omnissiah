@@ -34,7 +34,9 @@ DEFAULT_RESTART_SECONDS = 10
 STOP_TIMEOUT_SECONDS = 150
 LOG_NAME = "service.log"
 CARRIED_VARIABLES = ("PATH", "HOME", "LANG")
-SYSTEMD_SPECIALS = str.maketrans({"\\": "\\\\", '"': '\\"', "%": "%%", "$": "$$"})
+SYSTEMD_COMMAND_SPECIALS = str.maketrans({"\\": "\\\\", '"': '\\"', "%": "%%", "$": "$$"})
+SYSTEMD_VALUE_SPECIALS = str.maketrans({"\\": "\\\\", '"': '\\"', "%": "%%"})
+SYSTEMD_PATH_SPECIALS = str.maketrans({"%": "%%"})
 
 
 class ServiceManager(StrEnum):
@@ -156,8 +158,8 @@ def launchd_plist(spec: ServiceSpec) -> str:
     return plistlib.dumps(document, sort_keys=True).decode()
 
 
-def _systemd_quote(value: str) -> str:
-    """Quote one word for a systemd unit file.
+def _systemd_word(value: str) -> str:
+    """Quote one `ExecStart=` word, which systemd expands specifiers and variables in.
 
     Args:
         value: The word.
@@ -165,7 +167,32 @@ def _systemd_quote(value: str) -> str:
     Returns:
         The word in double quotes, with specifiers and variables escaped.
     """
-    return f'"{value.translate(SYSTEMD_SPECIALS)}"'
+    return f'"{value.translate(SYSTEMD_COMMAND_SPECIALS)}"'
+
+
+def _systemd_assignment(name: str, value: str) -> str:
+    """Quote one `Environment=` assignment, which systemd expands specifiers in but not variables.
+
+    Args:
+        name: The variable.
+        value: Its value.
+
+    Returns:
+        The assignment in double quotes, with specifiers escaped.
+    """
+    return f'"{name}={value.translate(SYSTEMD_VALUE_SPECIALS)}"'
+
+
+def _systemd_path(path: Path) -> str:
+    """Write a path for a setting systemd reads unquoted, escaping its specifiers.
+
+    Args:
+        path: The path.
+
+    Returns:
+        The path with each `%` doubled.
+    """
+    return str(path).translate(SYSTEMD_PATH_SPECIALS)
 
 
 def systemd_unit(spec: ServiceSpec) -> str:
@@ -178,27 +205,25 @@ def systemd_unit(spec: ServiceSpec) -> str:
         The unit file.
     """
     environment = [
-        f"Environment={_systemd_quote(f'{name}={value}')}"
+        f"Environment={_systemd_assignment(name, value)}"
         for name, value in sorted(spec.environment.items())
     ]
     lines = [
         "[Unit]",
         "Description=Omnissiah local mode",
-        "After=network-online.target",
-        "Wants=network-online.target",
         "StartLimitIntervalSec=0",
         "",
         "[Service]",
         "Type=simple",
-        f"ExecStart={' '.join(_systemd_quote(word) for word in spec.argv)}",
-        f"WorkingDirectory={_systemd_quote(str(spec.data_dir))}",
+        f"ExecStart={' '.join(_systemd_word(word) for word in spec.argv)}",
+        f"WorkingDirectory={_systemd_path(spec.data_dir)}",
         *environment,
         "Restart=always",
         f"RestartSec={spec.restart_seconds}",
         "KillSignal=SIGTERM",
         f"TimeoutStopSec={STOP_TIMEOUT_SECONDS}",
-        f"StandardOutput=append:{spec.log_path}",
-        f"StandardError=append:{spec.log_path}",
+        f"StandardOutput=append:{_systemd_path(spec.log_path)}",
+        f"StandardError=append:{_systemd_path(spec.log_path)}",
         "",
         "[Install]",
         "WantedBy=default.target",

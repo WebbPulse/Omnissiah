@@ -135,10 +135,24 @@ def test_systemd_unit_restarts_always_and_quotes_arguments() -> None:
     assert f"StandardOutput=append:{DATA / 'service.log'}" in lines
 
 
-def test_systemd_unit_escapes_specifiers_and_variables() -> None:
-    """A `%`, `$`, quote or backslash in a value cannot be expanded by systemd."""
-    unit = systemd_unit(_spec(environment={"PATH": '/a%b/$c/"d"\\e'}))
-    assert 'Environment="PATH=/a%%b/$$c/\\"d\\"\\\\e"' in unit.splitlines()
+def test_systemd_unit_escapes_each_setting_as_systemd_reads_it() -> None:
+    """Specifiers are escaped everywhere, variables only in ExecStart, and paths stay unquoted."""
+    data = Path("/srv/100%/$HOME")
+    spec = _spec(
+        executable=Path("/opt/$x/omnissiah"),
+        data_dir=data,
+        environment={"PATH": '/a%b/$c/"d"\\e'},
+    )
+    lines = systemd_unit(spec).splitlines()
+    assert 'Environment="PATH=/a%%b/$c/\\"d\\"\\\\e"' in lines
+    assert lines[lines.index("[Service]") + 2].startswith('ExecStart="/opt/$$x/omnissiah" ')
+    assert "WorkingDirectory=/srv/100%%/$HOME" in lines
+    assert "StandardOutput=append:/srv/100%%/$HOME/service.log" in lines
+
+
+def test_systemd_user_unit_has_no_system_targets() -> None:
+    """A user unit cannot order against `network-online.target`, so it names none."""
+    assert "network-online" not in systemd_unit(_spec())
 
 
 def test_spec_rejects_relative_paths_and_unsafe_labels() -> None:

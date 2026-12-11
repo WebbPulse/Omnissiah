@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import platform
 import queue
+import shlex
 import subprocess  # nosec B404
 import threading
 from dataclasses import dataclass
@@ -117,7 +118,8 @@ def grant_hint(service: str, account: str) -> str:
     """
     return (
         f"store it so {SECURITY_BINARY} may read it without a prompt: "
-        f"`security add-generic-password -U -s {service} -a {account} -T {SECURITY_BINARY} -w`, "
+        f"`security add-generic-password -U -s {shlex.quote(service)} -a {shlex.quote(account)} "
+        f"-T {SECURITY_BINARY} -w`, "
         "or supply it through its environment variable instead"
     )
 

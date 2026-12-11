@@ -154,6 +154,14 @@ def test_security_timeout_fails_fast_with_the_grant_command() -> None:
     assert isinstance(raised.value, ConfigError)
 
 
+def test_grant_command_quotes_names_for_the_shell() -> None:
+    """A service or account with spaces or quotes is shell-quoted in the grant command."""
+    keychain = SecurityCliKeychain(ScriptedSecurity(None))
+    with pytest.raises(SecretReadError) as raised:
+        keychain.get_password("my service", "o'brien")
+    assert "-s 'my service' -a 'o'\"'\"'brien'" in str(raised.value)
+
+
 @pytest.mark.parametrize(
     ("returncode", "expected"),
     [
