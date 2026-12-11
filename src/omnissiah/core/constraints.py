@@ -9,6 +9,9 @@ area SME checks them before it merges a pull request or cuts a release. Two kind
   in the same release as these pull requests". A member may merge only once every other
   member is ready or merged, and a release that carries some members must carry them all.
 
+A store row that can no longer be read becomes an `UnreadableRule`, which fails closed: it
+blocks every merge and release until a person, or the agent that recorded it, lifts it.
+
 Constraints live in a configured `ConstraintStore`, never in a product repository, so
 people can read, add and lift them as well as agents. A person may lift any constraint;
 an agent may lift only the ones it recorded. `ConstraintGate` is the seam the merge and
@@ -32,10 +35,17 @@ MIN_SAME_RELEASE_MEMBERS: Final = 2
 
 
 class ConstraintKind(StrEnum):
-    """The kinds of cross-area constraint."""
+    """The kinds of cross-area constraint.
+
+    Attributes:
+        RELEASE_FREEZE: A `ReleaseFreeze`.
+        SAME_RELEASE: A `SameRelease`.
+        UNREADABLE: A stored constraint that can no longer be read, an `UnreadableRule`.
+    """
 
     RELEASE_FREEZE = "release_freeze"
     SAME_RELEASE = "same_release"
+    UNREADABLE = "unreadable"
 
 
 class GatedAction(StrEnum):
@@ -107,6 +117,19 @@ class ReleaseFreeze:
     branch: str | None = None
     until: datetime | None = None
 
+    def __post_init__(self) -> None:
+        """Check the freeze names a repository and, if it ends, a timezone-aware end.
+
+        Raises:
+            ValueError: If the repository is blank or `until` is timezone-naive.
+        """
+        if not self.repo.strip():
+            msg = "a release freeze needs a repo"
+            raise ValueError(msg)
+        if self.until is not None and self.until.utcoffset() is None:
+            msg = "a release freeze's until must be timezone-aware"
+            raise ValueError(msg)
+
     def covers(self, repo: str, branch: str) -> bool:
         """Tell whether the freeze covers a branch.
 
@@ -144,7 +167,22 @@ class SameRelease:
         object.__setattr__(self, "members", normalized)
 
 
+@dataclass(frozen=True, slots=True)
+class UnreadableRule:
+    """A stored constraint whose rule can no longer be read.
+
+    It is never recorded, only read back: a store reports a row it cannot parse as one,
+    so that the row blocks every action rather than vanishing or breaking every read.
+
+    Attributes:
+        detail: Why it could not be read.
+    """
+
+    detail: str
+
+
 type Rule = ReleaseFreeze | SameRelease
+type StoredRule = Rule | UnreadableRule
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +200,7 @@ class Constraint:
     """
 
     id: str
-    rule: Rule
+    rule: StoredRule
     reason: str
     created_by: Principal
     created_at: datetime
@@ -174,7 +212,9 @@ class Constraint:
         """The kind of constraint its rule makes it."""
         if isinstance(self.rule, ReleaseFreeze):
             return ConstraintKind.RELEASE_FREEZE
-        return ConstraintKind.SAME_RELEASE
+        if isinstance(self.rule, SameRelease):
+            return ConstraintKind.SAME_RELEASE
+        return ConstraintKind.UNREADABLE
 
     def active(self, now: datetime) -> bool:
         """Tell whether the constraint holds at a moment.
@@ -299,14 +339,21 @@ def blocks(
         Empty when the action may go ahead.
     """
     found: list[Block] = []
+    known = {_normalize_ref(change): state for change, state in states.items()}
     for constraint in constraints:
         if not constraint.active(now):
             continue
         rule = constraint.rule
         if isinstance(rule, ReleaseFreeze):
             block = _freeze_block(constraint, rule, request)
+        elif isinstance(rule, SameRelease):
+            block = _same_release_block(constraint, rule, request, known)
         else:
-            block = _same_release_block(constraint, rule, request, states)
+            block = Block(
+                constraint.id,
+                f"constraint {constraint.id} cannot be read ({rule.detail}), so it blocks "
+                f"every merge and release until it is lifted: {constraint.reason}",
+            )
         if block is not None:
             found.append(block)
     return tuple(sorted(found, key=lambda block: block.constraint_id))

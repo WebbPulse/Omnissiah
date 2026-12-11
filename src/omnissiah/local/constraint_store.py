@@ -5,7 +5,13 @@
 when. Lifting never deletes a row, so the history of every freeze and same-release tie
 stays readable. A person may lift any constraint; an agent only the ones it recorded
 (`omnissiah.core.constraints.authorize_lift`). Every attempt is also recorded in the audit
-trail (OMNI-85) when the store is given an `AuditSink`.
+trail (OMNI-85) when the store is given an `AuditSink`; a person is recorded as
+`person:<id>`, so a person is never taken for an agent of the same name.
+
+A row whose rule can no longer be parsed is read back as an `UnreadableRule`, which blocks
+every action until it is lifted, so one bad row neither hides the others nor lets a merge
+through. Two lifts that race are settled by the database: only the first takes effect, and
+the second is answered with the constraint as the first left it.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ from omnissiah.core.constraints import (
     Constraint,
     LiftRefusedError,
     Rule,
+    StoredRule,
+    UnreadableRule,
     authorize_lift,
     rule_document,
     rule_from_document,
@@ -93,6 +101,38 @@ def _moment(micros: object) -> datetime:
     return UNIX_EPOCH + int(str(micros)) * MICROSECOND
 
 
+def _rule(stored: object) -> StoredRule:
+    """Parse a stored rule, or describe why it cannot be parsed.
+
+    Args:
+        stored: The stored JSON text.
+
+    Returns:
+        The rule, or an `UnreadableRule` saying what is wrong with it.
+    """
+    try:
+        document: object = json.loads(str(stored))
+        if not isinstance(document, dict):
+            return UnreadableRule("the stored rule is not a JSON object")
+        return rule_from_document(cast("dict[str, object]", document))
+    except ValueError as error:
+        return UnreadableRule(str(error))
+
+
+def _audit_id(principal: Principal) -> AgentId:
+    """Name a principal in the audit trail.
+
+    Args:
+        principal: The principal.
+
+    Returns:
+        An agent's own id, or `person:<id>` for a person.
+    """
+    if principal.kind is PrincipalKind.AGENT:
+        return AgentId(principal.id)
+    return AgentId(f"{principal.kind.value}:{principal.id}")
+
+
 def _constraint(row: tuple[object, ...]) -> Constraint:
     """Build a constraint from a row.
 
@@ -103,11 +143,10 @@ def _constraint(row: tuple[object, ...]) -> Constraint:
         The constraint.
     """
     number, rule, reason, author, author_kind, created_at, lifter, lifter_kind, lifted_at = row
-    document = cast("dict[str, object]", json.loads(str(rule)))
     lifted_by = None if lifter is None else Principal(str(lifter), PrincipalKind(str(lifter_kind)))
     return Constraint(
         id=str(number),
-        rule=rule_from_document(document),
+        rule=_rule(rule),
         reason=str(reason),
         created_by=Principal(str(author), PrincipalKind(str(author_kind))),
         created_at=_moment(created_at),
@@ -222,7 +261,8 @@ class SqliteConstraintStore:
             principal: Who lifts it.
 
         Returns:
-            The lifted constraint, or the constraint as it was if it was already lifted.
+            The lifted constraint, or the constraint as it was if it was already lifted,
+            including when a concurrent lift won the race; its `lifted_by` says who lifted it.
 
         Raises:
             KeyError: If there is no such constraint.
@@ -241,9 +281,16 @@ class SqliteConstraintStore:
             raise
         at = self._clock()
         values = (principal.id, principal.kind.value, _micros(at), int(constraint_id))
-        await asyncio.to_thread(
+        changed = await asyncio.to_thread(
             self._call, lambda connection: connection.execute(LIFT, values).rowcount
         )
+        if changed == 0:
+            settled = {item.id: item for item in await self.constraints()}[constraint_id]
+            lifter = settled.lifted_by.id if settled.lifted_by is not None else "someone else"
+            await self._record(
+                principal, LIFT_TOOL, AuditOutcome.DENIED, target, f"already lifted by {lifter}"
+            )
+            return settled
         await self._record(principal, LIFT_TOOL, AuditOutcome.DONE, target, "")
         return Constraint(
             found.id,
@@ -270,7 +317,7 @@ class SqliteConstraintStore:
         if self._audit is None:
             return
         event = AuditEvent(
-            agent_id=AgentId(principal.id),
+            agent_id=_audit_id(principal),
             tool=tool,
             outcome=outcome,
             at=self._clock(),

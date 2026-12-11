@@ -1,7 +1,7 @@
 """Tests for cross-area constraints: release freezes, same-release ties and the merge gate."""
 
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -18,6 +18,8 @@ from omnissiah.core.constraints import (
     ReleaseFreeze,
     Rule,
     SameRelease,
+    StoredRule,
+    UnreadableRule,
     authorize_lift,
     blocks,
     change_ref,
@@ -29,13 +31,13 @@ from tests.fakes import EPOCH, InMemoryConstraintStore, ManualClock
 
 HUB = Principal("workspace-acme", PrincipalKind.AGENT)
 SHOP_SME = Principal("project-shop", PrincipalKind.AGENT)
-OWNER = Principal("alice")
+OWNER = Principal("alice", PrincipalKind.PERSON)
 SHOP_FIX = change_ref("acme/shop", 12)
 MODULE_BUMP = change_ref("acme/modules", 40)
 
 
 def _constraint(
-    rule: Rule, constraint_id: str = "1", *, lifted_by: Principal | None = None
+    rule: StoredRule, constraint_id: str = "1", *, lifted_by: Principal | None = None
 ) -> Constraint:
     """Build a constraint the hub recorded at the epoch, lifted at the epoch if `lifted_by`."""
     lifted_at = None if lifted_by is None else EPOCH
@@ -199,3 +201,29 @@ async def test_the_gate_reads_the_store_and_the_forge_states() -> None:
     await store.lift(freeze.id, OWNER)
     await store.lift(tie.id, HUB)
     assert await gate.check(request) == ()
+
+
+def test_a_freeze_refuses_a_timezone_naive_end_or_a_blank_repository() -> None:
+    """A freeze that could not be compared or stored safely is never built."""
+    with pytest.raises(ValueError, match="timezone-aware"):
+        ReleaseFreeze("acme/shop", until=datetime(2026, 12, 10, 12))  # noqa: DTZ001
+    with pytest.raises(ValueError, match="needs a repo"):
+        ReleaseFreeze(" ")
+
+
+def test_an_unreadable_constraint_blocks_every_action_until_lifted() -> None:
+    """A stored row that cannot be read fails closed, on any repository."""
+    unreadable = _constraint(UnreadableRule("bad JSON"))
+    assert unreadable.kind is ConstraintKind.UNREADABLE
+    for request in (_merge("acme/modules"), _release(SHOP_FIX)):
+        (block,) = blocks([unreadable], request, {}, EPOCH)
+        assert "cannot be read (bad JSON)" in block.reason
+    lifted = _constraint(UnreadableRule("bad JSON"), lifted_by=OWNER)
+    assert blocks([lifted], _merge("acme/modules"), {}, EPOCH) == ()
+
+
+def test_same_release_states_match_whatever_their_case() -> None:
+    """A forge that reports a member in another case still clears the tie."""
+    tie = _constraint(SameRelease(frozenset({SHOP_FIX, MODULE_BUMP})))
+    states = {"Acme/Modules#40": ChangeState.READY}
+    assert blocks([tie], _merge("acme/shop", "staging", "ACME/shop#12"), states, EPOCH) == ()

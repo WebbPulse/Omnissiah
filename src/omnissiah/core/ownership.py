@@ -106,11 +106,12 @@ class Principal:
 
     Attributes:
         id: The principal's identifier, as named in `owner` and `writers`.
-        kind: Whether it is a person or an agent, such as an SME.
+        kind: Whether it is a person or an agent, such as an SME. Required, so that no
+            caller is taken for a person by default.
     """
 
     id: str
-    kind: PrincipalKind = PrincipalKind.PERSON
+    kind: PrincipalKind
 
 
 @dataclass(frozen=True, slots=True)

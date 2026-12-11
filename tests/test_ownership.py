@@ -206,15 +206,15 @@ def test_an_sme_can_never_write_even_when_listed_as_a_writer() -> None:
 def test_owner_and_designated_writers_may_write() -> None:
     """Owner and designated writers may write."""
     current = parse_ownership(PLATFORM)
-    authorize_write(current, current, Principal("alice"))
-    authorize_write(current, current, Principal("bob"))
+    authorize_write(current, current, Principal("alice", PrincipalKind.PERSON))
+    authorize_write(current, current, Principal("bob", PrincipalKind.PERSON))
 
 
 def test_others_may_not_write() -> None:
     """Others may not write."""
     current = parse_ownership(PLATFORM)
     with pytest.raises(WriteRefusedError, match="neither the owner"):
-        authorize_write(current, current, Principal("mallory"))
+        authorize_write(current, current, Principal("mallory", PrincipalKind.PERSON))
 
 
 def test_only_the_owner_changes_who_writes() -> None:
@@ -222,13 +222,13 @@ def test_only_the_owner_changes_who_writes() -> None:
     current = parse_ownership(PLATFORM)
     widened = parse_ownership(PLATFORM.replace("writers: [bob]", "writers: [bob, carol]"))
     with pytest.raises(WriteRefusedError, match="only the owner"):
-        authorize_write(current, widened, Principal("bob"))
-    authorize_write(current, widened, Principal("alice"))
+        authorize_write(current, widened, Principal("bob", PrincipalKind.PERSON))
+    authorize_write(current, widened, Principal("alice", PrincipalKind.PERSON))
 
 
 def test_the_first_write_must_name_its_writer_as_owner() -> None:
     """The first write must name its writer as owner."""
     proposed = parse_ownership(PLATFORM)
-    authorize_write(None, proposed, Principal("alice"))
+    authorize_write(None, proposed, Principal("alice", PrincipalKind.PERSON))
     with pytest.raises(WriteRefusedError, match="as owner"):
-        authorize_write(None, proposed, Principal("bob"))
+        authorize_write(None, proposed, Principal("bob", PrincipalKind.PERSON))
