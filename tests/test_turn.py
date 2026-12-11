@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 
@@ -39,6 +40,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.prompt import build_sme_prompt
 from omnissiah.core.registry import ADHOC_AGENT_ID, DEFAULT_AUTONOMY, Sme, SmeStatus, adhoc_sme
+from omnissiah.core.rules import OperatingRules, RuleLayer, RuleSource, RuleSourceKind, RuleText
 from omnissiah.core.stop import STOPPED_NOTE, StopBoard
 from omnissiah.core.turn import (
     SmeUnavailableError,
@@ -461,6 +463,35 @@ async def test_registry_profiles_reads_the_directive_every_turn(manifest: Manife
         first.directive_version,
         second.directive_version,
     ]
+
+
+async def test_registry_profiles_layers_operating_rules_ahead_of_the_directive(
+    manifest: Manifest,
+) -> None:
+    """The operator's rules, read each turn, precede the scope directive in the prompt."""
+    tracker = InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP))
+    tracker.describe_scope("OMNI", "## Agent directive\nShip the CLI first.")
+    texts = {"/rules.txt": "Branch from staging."}
+
+    async def rules(scope_ids: Sequence[str]) -> OperatingRules:
+        """Read the workspace rules."""
+        assert tuple(scope_ids) == ("omnissiah",)
+        source = RuleSource(RuleSourceKind.FILE, "/rules.txt")
+        return OperatingRules((RuleText(RuleLayer.WORKSPACE, source, texts[source.location]),))
+
+    resolve = registry_profiles(
+        _registry(_sme("omnissiah")),
+        manifest,
+        directives=tracker_directives(tracker, clock=ManualClock()),
+        rules=rules,
+    )
+    first = await resolve(OMNI)
+    prompt = first.system_prompt
+    assert prompt.index("Branch from staging.") < prompt.index("# Directive")
+    texts["/rules.txt"] = "Branch from main."
+    second = await resolve(OMNI)
+    assert "Branch from main." in second.system_prompt
+    assert first.rules_version != second.rules_version != "none"
 
 
 async def test_untrusted_directive_is_not_rendered(manifest: Manifest) -> None:

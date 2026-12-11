@@ -39,7 +39,7 @@ the hard floor beneath it.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
 from importlib import resources
@@ -54,6 +54,13 @@ from omnissiah.core.manifest import (
     matches,
     normalize_path,
     specificity,
+)
+from omnissiah.core.rules import (
+    DEFAULT_CACHE_SECONDS,
+    DEFAULT_MAX_BYTES,
+    RuleSettings,
+    RuleSource,
+    RuleSourceKind,
 )
 
 if TYPE_CHECKING:
@@ -141,6 +148,7 @@ class Area:
         default_scope: The scope that takes the area's tickets that sit in no project.
         repos: The repositories and paths the area owns.
         description: A human-readable summary, or an empty string.
+        rules: The operating rule sources the area's SMEs read.
     """
 
     id: str
@@ -149,6 +157,7 @@ class Area:
     default_scope: str
     repos: tuple[AreaRepo, ...] = ()
     description: str = ""
+    rules: tuple[RuleSource, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,12 +169,14 @@ class OwnershipConfig:
         owner: The principal that owns the config.
         writers: The principals the owner designates to write it.
         areas: The areas, in document order.
+        rules: The workspace operating rule sources and the limits on reading them.
     """
 
     version: int
     owner: str
     writers: tuple[str, ...] = ()
     areas: tuple[Area, ...] = ()
+    rules: RuleSettings = field(default_factory=RuleSettings)
 
     def may_write(self, principal: Principal) -> bool:
         """Tell whether a principal may write this config.
@@ -368,14 +379,47 @@ def _build(document: dict[str, Any]) -> OwnershipConfig:
                 default_scope=default,
                 repos=repos,
                 description=area.get("description", ""),
+                rules=_sources(area.get("rules", [])),
             )
         )
+    settings = document.get("rules", {})
     return OwnershipConfig(
         version=document["version"],
         owner=document["owner"],
         writers=tuple(document.get("writers", [])),
         areas=tuple(areas),
+        rules=RuleSettings(
+            workspace=_sources(settings.get("workspace", [])),
+            gotchas=_sources(settings.get("gotchas", [])),
+            max_bytes=settings.get("max_bytes", DEFAULT_MAX_BYTES),
+            cache_seconds=settings.get("cache_seconds", DEFAULT_CACHE_SECONDS),
+        ),
     )
+
+
+def _sources(entries: list[dict[str, str]]) -> tuple[RuleSource, ...]:
+    """Build rule sources from validated schema entries.
+
+    Args:
+        entries: The `rules` entries, each naming a file, a URL or a tracker document.
+
+    Returns:
+        The sources, in document order.
+    """
+    sources: list[RuleSource] = []
+    for entry in entries:
+        title = entry.get("title", "")
+        if "file" in entry:
+            sources.append(RuleSource(RuleSourceKind.FILE, entry["file"], title=title))
+        elif "url" in entry:
+            sources.append(RuleSource(RuleSourceKind.URL, entry["url"], title=title))
+        else:
+            sources.append(
+                RuleSource(
+                    RuleSourceKind.DOCUMENT, entry["document"], entry["project"], title=title
+                )
+            )
+    return tuple(sources)
 
 
 def _area_problems(config: OwnershipConfig) -> list[str]:

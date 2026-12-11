@@ -155,6 +155,8 @@ An area maps a tracker team to the SME scopes that own its repositories, so a te
 2. `omnissiah ownership set areas.yaml -c config.toml` validates the file against the manifest and stores it as the next version. Two areas claiming overlapping paths in one repository are refused unless both rules say `shared: true`.
 3. `omnissiah ownership history` lists the versions, and `omnissiah ownership revert <version>` restores one.
 
+The same config names the operator's operating rules, the house rules every SME starts each turn with. `rules.workspace` applies to every SME, an area's `rules` to that area's SMEs, and `rules.gotchas` holds operational notes. Each entry is a `file` (absolute or `~/` path), an HTTPS `url`, or a tracker `document` with its `project`. They are layered into the system prompt in that order, ahead of the scope's directive. Sources are re-read when their cache expires (`rules.cache_seconds`, 30 by default), so an edit applies without a restart. A source over `rules.max_bytes` (32 KiB by default) is refused, never truncated.
+
 A ticket in an area's project goes to that project's SME. A ticket on the area's team in no project goes to the SME of the area's `default_scope` rather than the ad-hoc SME.
 
 ### Prototype: one SME on the sandbox repository
