@@ -114,9 +114,10 @@ def run_namespace() -> RunNamespace:
     """The namespace every live object this e2e run creates is tagged with.
 
     Returns:
-        A namespace no concurrent run shares.
+        A namespace no concurrent run shares, derived from the GitHub Actions run
+        attempt when there is one so a cancelled run can still be swept.
     """
-    return RunNamespace.new()
+    return RunNamespace.for_environment(os.environ)
 
 
 @dataclass(frozen=True, slots=True)

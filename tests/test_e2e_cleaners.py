@@ -540,7 +540,7 @@ async def test_the_sweep_deletes_projects_with_the_sweep_key(
     _serve_tenants(monkeypatch, server)
     environ = {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": "sweep-key"}
 
-    report = await run_sweep(environ, timedelta(hours=2), NOW)
+    report = await run_sweep(environ, older_than(NOW, timedelta(hours=2)))
 
     assert report.ok, report.summary()
     assert server.issues == {}
@@ -559,7 +559,7 @@ async def test_the_sweep_archives_projects_without_the_sweep_key(
     _serve_tenants(monkeypatch, server)
 
     report = await run_sweep(
-        {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": ""}, timedelta(hours=2), NOW
+        {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": ""}, older_than(NOW, timedelta(hours=2))
     )
 
     assert report.ok, report.summary()
@@ -935,6 +935,46 @@ def test_the_sweeper_succeeds_with_nothing_configured(capsys: pytest.CaptureFixt
     """With no tenant configured the sweep removes nothing and exits cleanly."""
     assert main(["--max-age-hours", "2"], {}) == 0
     assert capsys.readouterr().out == "removed 0, kept 0, failed 0\n"
+
+
+def test_the_sweeper_removes_exactly_one_github_run_however_young(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--run` sweeps a cancelled run attempt's objects and leaves every other run's."""
+    cancelled = RunNamespace.for_environment(
+        {"GITHUB_RUN_ID": "9001", "GITHUB_RUN_ATTEMPT": "2"}, datetime.now(UTC)
+    )
+    earlier_attempt = RunNamespace.for_environment(
+        {"GITHUB_RUN_ID": "9001", "GITHUB_RUN_ATTEMPT": "1"}, datetime.now(UTC)
+    )
+    server = StanduplessServer(
+        issues={"i1": cancelled.title("a"), "i2": earlier_attempt.title("b"), "i3": OLD.title("c")},
+        projects={"p1": cancelled.name("project"), "p2": FRESH.name("project")},
+        project_key="sweep-key",
+    )
+    _serve_tenants(monkeypatch, server)
+    environ = {**SWEEP_ENVIRON, "STANDUPLESS_E2E_SWEEP_API_KEY": "sweep-key"}
+
+    assert main(["--run", "9001-2"], environ) == 0
+
+    assert set(server.issues) == {"i2", "i3"}
+    assert set(server.projects) == {"p2"}
+    assert capsys.readouterr().out.startswith("removed 2, kept ")
+
+
+@pytest.mark.parametrize("run", ["9001", "9001-0", "0-1", "abc-1", "9001-2-3", ""])
+def test_the_sweeper_refuses_a_run_that_is_not_a_github_run_attempt(run: str) -> None:
+    """A malformed `--run` is refused before anything is listed."""
+    with pytest.raises(SystemExit) as refused:
+        main(["--run", run], {})
+    assert refused.value.code == 2
+
+
+def test_the_sweeper_takes_a_run_or_an_age_but_not_both() -> None:
+    """`--run` and `--max-age-hours` are alternative selections."""
+    with pytest.raises(SystemExit) as refused:
+        main(["--run", "9001-2", "--max-age-hours", "24"], {})
+    assert refused.value.code == 2
 
 
 def test_the_sweeper_refuses_an_age_a_run_in_flight_could_have() -> None:

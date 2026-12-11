@@ -4,7 +4,9 @@ Every e2e run takes a `RunNamespace`. Each object the run creates on a live serv
 carries the namespace's tag in its title, name or branch, so a run, or the scheduled
 sweeper, can find exactly what a run made and nothing else. The tag holds the run's
 start time, so the sweeper can tell an abandoned run from one still in flight without
-trusting any service's own timestamps.
+trusting any service's own timestamps. A GitHub Actions run derives its nonce from the
+run's id and attempt, so a step that runs after the run is cancelled can sweep exactly
+its objects.
 
 Two runs never share a tag, so a staging-merge run and a nightly run can overlap:
 each run's teardown removes only its own objects, and the sweeper only removes those
@@ -13,6 +15,7 @@ of runs older than its age limit.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -24,7 +27,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 import anyio
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
 TAG_PREFIX: Final = "omx-e2e"
@@ -38,6 +41,9 @@ TAG_PATTERN: Final = re.compile(
     rf"{TAG_PREFIX}-(?P<stamp>\d{{8}}T\d{{6}}Z)"
     rf"-(?P<nonce>[0-9a-f]{{{NONCE_DIGITS}}})(?![0-9a-f])"
 )
+GITHUB_RUN_ID: Final = "GITHUB_RUN_ID"
+GITHUB_RUN_ATTEMPT: Final = "GITHUB_RUN_ATTEMPT"
+GITHUB_RUN_PATTERN: Final = re.compile(r"(?P<run_id>[1-9]\d*)-(?P<attempt>[1-9]\d*)")
 
 type Cleanup = Callable[[], Awaitable[None]]
 type RunFilter = Callable[[RunNamespace], bool]
@@ -67,6 +73,26 @@ class RunNamespace:
         """
         moment = (now if now is not None else datetime.now(UTC)).astimezone(UTC)
         return cls(moment.replace(microsecond=0), secrets.token_hex(NONCE_BYTES))
+
+    @classmethod
+    def for_environment(
+        cls, environ: Mapping[str, str], now: datetime | None = None
+    ) -> RunNamespace:
+        """Start the namespace of the GitHub Actions run attempt, or a fresh one locally.
+
+        Args:
+            environ: The environment, read for `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`.
+            now: The run's start time, or None for the current time.
+
+        Returns:
+            A namespace whose nonce derives from the run's id and attempt when both are
+            set, or a random one otherwise.
+        """
+        fresh = cls.new(now)
+        key = f"{environ.get(GITHUB_RUN_ID, '')}-{environ.get(GITHUB_RUN_ATTEMPT, '')}"
+        if GITHUB_RUN_PATTERN.fullmatch(key) is None:
+            return fresh
+        return cls(fresh.started_at, github_run_nonce(key))
 
     @classmethod
     def find(cls, text: str) -> RunNamespace | None:
@@ -178,6 +204,37 @@ def only(namespace: RunNamespace) -> RunFilter:
         The filter.
     """
     return lambda run: run == namespace
+
+
+def github_run_nonce(key: str) -> str:
+    """Derive the nonce of a GitHub Actions run attempt's namespace.
+
+    Args:
+        key: The run's id and attempt, as `RUN_ID-ATTEMPT`.
+
+    Returns:
+        The nonce every namespace of that run attempt carries.
+
+    Raises:
+        ValueError: If the key is not two positive integers joined by a hyphen.
+    """
+    if GITHUB_RUN_PATTERN.fullmatch(key) is None:
+        msg = f"not a GitHub run id and attempt: {key!r}"
+        raise ValueError(msg)
+    return hashlib.sha256(f"github-actions-{key}".encode()).hexdigest()[:NONCE_DIGITS]
+
+
+def github_run(key: str) -> RunFilter:
+    """Select the run of one GitHub Actions run attempt, however old it is.
+
+    Args:
+        key: The run's id and attempt, as `RUN_ID-ATTEMPT`.
+
+    Returns:
+        The filter.
+    """
+    nonce = github_run_nonce(key)
+    return lambda run: run.nonce == nonce
 
 
 class LeftoverKind(IntEnum):
