@@ -1,0 +1,7 @@
+package: @webbpulse/config
+version: 0.14.1
+source: https://github.com/WebbPulse/webbpulse-typescript/tree/v0.50.0/packages/config
+tag: v0.50.0
+commit: 7ba063c1c64c491c77aca4decba4bd60a73398e6
+copied: package.json, src/
+omitted: README.md, CHANGELOG.md, tsconfig.json, tsup.config.ts

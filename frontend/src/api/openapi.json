@@ -1,0 +1,2025 @@
+{
+  "components": {
+    "schemas": {
+      "AdhocView": {
+        "additionalProperties": false,
+        "description": "The ad-hoc SME, which a summons outside every enabled scope wakes.\n\nAttributes:\n    autonomy: The autonomy the manifest gives it.",
+        "properties": {
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          }
+        },
+        "required": [
+          "autonomy"
+        ],
+        "title": "AdhocView",
+        "type": "object"
+      },
+      "AgentList": {
+        "additionalProperties": false,
+        "description": "Every SME and the kill switch, as of one moment.\n\nAttributes:\n    as_of: When the stores were read, for relative times.\n    kill_switch: The kill switch's state if it is engaged, or None.\n    agents: One entry per SME, retired ones included, sorted by agent ID.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/AgentView"
+            },
+            "title": "Agents",
+            "type": "array"
+          },
+          "as_of": {
+            "format": "date-time",
+            "title": "As Of",
+            "type": "string"
+          },
+          "kill_switch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KillSwitchView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "as_of",
+          "kill_switch",
+          "agents"
+        ],
+        "title": "AgentList",
+        "type": "object"
+      },
+      "AgentSpend": {
+        "additionalProperties": false,
+        "description": "One SME's spend in today's budget day.\n\nAttributes:\n    agent_id: The SME.\n    spent_usd: Its settled spend, in US dollars.\n    reserved_usd: What its turns still running hold against the cap, in US dollars.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "reserved_usd": {
+            "title": "Reserved Usd",
+            "type": "number"
+          },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "agent_id",
+          "spent_usd",
+          "reserved_usd"
+        ],
+        "title": "AgentSpend",
+        "type": "object"
+      },
+      "AgentView": {
+        "additionalProperties": false,
+        "description": "One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.\n\nAttributes:\n    agent_id: The SME.\n    name: The tracker project or initiative it owns, or the ad-hoc SME's name.\n    kind: Whether it stands for a project, an initiative or the ad-hoc SME.\n    scope_ids: The manifest scopes attached to it; empty for an unlisted SME.\n    status: Dormant, running, paused or retired.\n    paused_by: Why it is paused, or None unless it is.\n    autonomy: The autonomy its turns run at, override included.\n    overridden: Whether an operator overrode its autonomy.\n    last_wake: When it last woke, or None if never.\n    pending_events: Events waiting for its next wake.\n    not_before: When its next wake may run, or None if nothing is pending.\n    lease_holder: Who is running it now, or None.\n    lease_expires_at: When the current lease lapses unless renewed, or None.\n    last_capped: When a turn of its last stopped at a per-turn limit, or None.\n    spent_today_usd: Its settled spend in today's budget day, in US dollars.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TrackerScopeKind"
+          },
+          "last_capped": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Capped"
+          },
+          "last_wake": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Wake"
+          },
+          "lease_expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Expires At"
+          },
+          "lease_holder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Holder"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "not_before": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Not Before"
+          },
+          "overridden": {
+            "title": "Overridden",
+            "type": "boolean"
+          },
+          "paused_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PauseOrigin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending_events": {
+            "title": "Pending Events",
+            "type": "integer"
+          },
+          "scope_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scope Ids",
+            "type": "array"
+          },
+          "spent_today_usd": {
+            "title": "Spent Today Usd",
+            "type": "number"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SmeStatus"
+          }
+        },
+        "required": [
+          "agent_id",
+          "name",
+          "kind",
+          "scope_ids",
+          "status",
+          "paused_by",
+          "autonomy",
+          "overridden",
+          "last_wake",
+          "pending_events",
+          "not_before",
+          "lease_holder",
+          "lease_expires_at",
+          "last_capped",
+          "spent_today_usd"
+        ],
+        "title": "AgentView",
+        "type": "object"
+      },
+      "AuditEntry": {
+        "additionalProperties": false,
+        "description": "One stored action, as the local UI and `omnissiah logs --audit` show it.\n\nAttributes:\n    seq: Its place in the trail; later actions have larger numbers.\n    at: When it was attempted.\n    agent_id: The SME that attempted it.\n    tool: The tool's name.\n    outcome: Whether it ran, was refused, failed or was shadowed.\n    target: What it acted on, or an empty string.\n    detail: Why it was refused or how it failed, redacted, or an empty string.\n    writes: Whether it changes the tracker, the forge or a repository.\n    shadow: Whether the SME ran in shadow, so nothing reached the tracker.\n    issue: The tracker issue it named, or None.\n    cause: The wake events that led to it; empty if unknown.\n    turn: The turn it belongs to, from `turn_of`; empty if unknown.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          },
+          "cause": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cause",
+            "type": "array"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditOutcome"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "shadow": {
+            "title": "Shadow",
+            "type": "boolean"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          },
+          "turn": {
+            "title": "Turn",
+            "type": "string"
+          },
+          "writes": {
+            "title": "Writes",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "seq",
+          "at",
+          "agent_id",
+          "tool",
+          "outcome",
+          "target",
+          "detail",
+          "writes",
+          "shadow",
+          "issue",
+          "cause",
+          "turn"
+        ],
+        "title": "AuditEntry",
+        "type": "object"
+      },
+      "AuditLatest": {
+        "additionalProperties": false,
+        "description": "Each SME's most recent action.\n\nAttributes:\n    entries: One action per SME that has any, sorted by agent ID.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "title": "AuditLatest",
+        "type": "object"
+      },
+      "AuditOutcome": {
+        "description": "What became of an action an agent attempted through a tool.\n\nAttributes:\n    DONE: The action ran and succeeded.\n    DENIED: The agent's autonomy, or a gate such as required checks, refused it.\n    FAILED: The action ran and raised.\n    SHADOWED: The agent runs in shadow, so the write was recorded and not performed.",
+        "enum": [
+          "done",
+          "denied",
+          "failed",
+          "shadowed"
+        ],
+        "title": "AuditOutcome",
+        "type": "string"
+      },
+      "AuditPage": {
+        "additionalProperties": false,
+        "description": "One page of the trail, newest first.\n\nAttributes:\n    entries: The actions, newest first.\n    next_before: The `before` that reads the next, older page, or None at the end.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          }
+        },
+        "required": [
+          "entries",
+          "next_before"
+        ],
+        "title": "AuditPage",
+        "type": "object"
+      },
+      "Autonomy": {
+        "description": "How far a scope's SME may act without a human, least first.\n\nThe levels are the promotion ladder a scope climbs: shadow, comment-only, PR-only and\nmerge-when-allowed.\n\nAttributes:\n    SHADOW: Read, and attempt anything up to `PROPOSE`, but every write is recorded in\n        the audit log instead of performed.\n    OBSERVE: Comment-only. Read code and the tracker, and comment. No pushes.\n    PROPOSE: PR-only. Also push branches and open pull requests, but never merge.\n    ACT: Merge-when-allowed. Also merge its own pull requests once every required check\n        passes.",
+        "enum": [
+          "shadow",
+          "observe",
+          "propose",
+          "act"
+        ],
+        "title": "Autonomy",
+        "type": "string"
+      },
+      "AutonomySetting": {
+        "additionalProperties": false,
+        "description": "A scope's autonomy after an override is set or cleared.\n\nAttributes:\n    scope_id: The manifest scope.\n    autonomy: The level it runs at from its SME's next turn.\n    source: `override` when an operator override sets that level, else `manifest`.",
+        "properties": {
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/AutonomySource"
+          }
+        },
+        "required": [
+          "scope_id",
+          "autonomy",
+          "source"
+        ],
+        "title": "AutonomySetting",
+        "type": "object"
+      },
+      "AutonomySource": {
+        "enum": [
+          "manifest",
+          "override"
+        ],
+        "type": "string"
+      },
+      "AutonomyUpdate": {
+        "additionalProperties": false,
+        "description": "A requested autonomy override.\n\nAttributes:\n    autonomy: The level the scope's SME runs at from its next turn.",
+        "properties": {
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          }
+        },
+        "required": [
+          "autonomy"
+        ],
+        "title": "AutonomyUpdate",
+        "type": "object"
+      },
+      "BudgetsView": {
+        "additionalProperties": false,
+        "description": "Every daily budget and today's use of it, as the Budgets screen shows them.\n\nAttributes:\n    day: The budget day, a UTC date.\n    resets_at: When every budget resets, the next midnight UTC.\n    ceiling: The global daily ceiling and where it is set.\n    spent_usd: What every turn has settled today, in US dollars.\n    committed_usd: What every turn has settled or still holds today, in US dollars.\n    remaining_usd: The ceiling less what is committed, never below zero, or None\n        when there is no ceiling.\n    at_cap: Whether what is committed has reached the ceiling.\n    strict_scope_budgets: Whether scope budgets over the ceiling fail start-up\n        rather than warn.\n    scopes: One entry per manifest scope, in manifest order.\n    warnings: Problems with the budgets that do not stop local mode, such as scope\n        budgets that add up to more than the ceiling.",
+        "properties": {
+          "at_cap": {
+            "title": "At Cap",
+            "type": "boolean"
+          },
+          "ceiling": {
+            "$ref": "#/components/schemas/GlobalCap"
+          },
+          "committed_usd": {
+            "title": "Committed Usd",
+            "type": "number"
+          },
+          "day": {
+            "format": "date",
+            "title": "Day",
+            "type": "string"
+          },
+          "remaining_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Usd"
+          },
+          "resets_at": {
+            "format": "date-time",
+            "title": "Resets At",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeBudget"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          },
+          "strict_scope_budgets": {
+            "title": "Strict Scope Budgets",
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "day",
+          "resets_at",
+          "ceiling",
+          "spent_usd",
+          "committed_usd",
+          "remaining_usd",
+          "at_cap",
+          "strict_scope_budgets",
+          "scopes",
+          "warnings"
+        ],
+        "title": "BudgetsView",
+        "type": "object"
+      },
+      "CapSource": {
+        "enum": [
+          "file",
+          "environment",
+          "unset"
+        ],
+        "type": "string"
+      },
+      "DirectiveSource": {
+        "description": "Where the directive a turn ran under came from.\n\nAttributes:\n    TRACKER: The `Agent directive` section of the tracker project or initiative.\n    MANIFEST: The scope's `description` in the manifest, the fallback.\n    NONE: Neither: the prompt carries no directive.",
+        "enum": [
+          "tracker",
+          "manifest",
+          "none"
+        ],
+        "title": "DirectiveSource",
+        "type": "string"
+      },
+      "DirectiveView": {
+        "additionalProperties": false,
+        "description": "The standing directive a scope's SME follows, and what its tracker holds.\n\nAttributes:\n    scope_id: The manifest scope.\n    tracker_kind: The tracker the scope reports to, which names the edit link.\n    tracker_scope: The tracker project or initiative it is read from, as `kind id`.\n    source: Where the followed text comes from: `tracker`, `manifest` or `none`.\n    text: The text the SME follows; empty when the source is `none`.\n    version: The followed directive's version, or `manifest` or `none`.\n    trusted: Whether the tracker's directive is followed as the owner's instructions.\n    rejected: Why the tracker's directive is not followed, or an empty string.\n    tracker_text: The directive the tracker holds, followed or not, or None if none.\n    tracker_version: Its version, or None if the tracker holds none.\n    updated_at: When the tracker's description was last edited, or None.\n    author_ids: Whose edits made it, or empty if the tracker cannot say.\n    edit_url: Where a person edits it in the tracker, or an empty string if unknown.\n    error: Why the tracker could not be read, or an empty string. When set, the\n        other fields describe the manifest fallback alone.",
+        "properties": {
+          "author_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Author Ids",
+            "type": "array"
+          },
+          "edit_url": {
+            "title": "Edit Url",
+            "type": "string"
+          },
+          "error": {
+            "title": "Error",
+            "type": "string"
+          },
+          "rejected": {
+            "title": "Rejected",
+            "type": "string"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/DirectiveSource"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "tracker_kind": {
+            "$ref": "#/components/schemas/TrackerKind"
+          },
+          "tracker_scope": {
+            "title": "Tracker Scope",
+            "type": "string"
+          },
+          "tracker_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tracker Text"
+          },
+          "tracker_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tracker Version"
+          },
+          "trusted": {
+            "title": "Trusted",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "tracker_kind",
+          "tracker_scope",
+          "source",
+          "text",
+          "version",
+          "trusted",
+          "rejected",
+          "tracker_text",
+          "tracker_version",
+          "updated_at",
+          "author_ids",
+          "edit_url",
+          "error"
+        ],
+        "title": "DirectiveView",
+        "type": "object"
+      },
+      "EnabledUpdate": {
+        "additionalProperties": false,
+        "description": "A requested opt-in flag for a scope.\n\nAttributes:\n    enabled: True to opt the scope in, False to opt it out.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "EnabledUpdate",
+        "type": "object"
+      },
+      "GlobalCap": {
+        "additionalProperties": false,
+        "description": "The global daily spending cap across every SME.\n\nAttributes:\n    daily_budget_usd: The cap in force, in US dollars, or None for no cap.\n    source: `environment` when an `OMNISSIAH_` variable sets it over the file, `file`\n        when the config file does, `unset` when neither does.",
+        "properties": {
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/CapSource"
+          }
+        },
+        "required": [
+          "daily_budget_usd",
+          "source"
+        ],
+        "title": "GlobalCap",
+        "type": "object"
+      },
+      "GlobalCapUpdate": {
+        "additionalProperties": false,
+        "description": "A requested global daily cap.\n\nAttributes:\n    daily_budget_usd: The cap in US dollars, or None to remove it.",
+        "properties": {
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "daily_budget_usd"
+        ],
+        "title": "GlobalCapUpdate",
+        "type": "object"
+      },
+      "Health": {
+        "additionalProperties": false,
+        "description": "The answer to a health check.\n\nAttributes:\n    status: Always `ok` when the server answers.",
+        "properties": {
+          "status": {
+            "const": "ok",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "Health",
+        "type": "object"
+      },
+      "KillSwitchView": {
+        "additionalProperties": false,
+        "description": "The global kill switch while it is engaged.\n\nAttributes:\n    engaged_at: When it was engaged.\n    reason: Why, as the operator gave it.",
+        "properties": {
+          "engaged_at": {
+            "format": "date-time",
+            "title": "Engaged At",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "engaged_at",
+          "reason"
+        ],
+        "title": "KillSwitchView",
+        "type": "object"
+      },
+      "PauseChange": {
+        "additionalProperties": false,
+        "description": "The result of pausing or resuming.\n\nAttributes:\n    paused: True for a pause, False for a resume.\n    changed: The SMEs whose state changed; empty when none needed to.",
+        "properties": {
+          "changed": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed",
+            "type": "array"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused",
+          "changed"
+        ],
+        "title": "PauseChange",
+        "type": "object"
+      },
+      "PauseOrigin": {
+        "description": "Why a paused SME is paused.\n\nAttributes:\n    MANIFEST: No manifest scope names its tracker scope. A sync lifts it once one does.\n    OPERATOR: An operator paused it. Only an operator resumes it.",
+        "enum": [
+          "manifest",
+          "operator"
+        ],
+        "title": "PauseOrigin",
+        "type": "string"
+      },
+      "PositiveUsd": {
+        "exclusiveMinimum": 0.0,
+        "type": "number"
+      },
+      "Problem": {
+        "additionalProperties": false,
+        "description": "Why a request failed.\n\nAttributes:\n    detail: One line on what went wrong.\n    problems: Every specific problem found, one line each; may be empty.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "problems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Problems",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "Problem",
+        "type": "object"
+      },
+      "ScopeBudget": {
+        "additionalProperties": false,
+        "description": "One manifest scope's daily budget and what it has used today.\n\nAttributes:\n    scope_id: The manifest scope.\n    enabled: Whether the scope is opted in. An opted-out scope's budget is not\n        enforced.\n    daily_budget_usd: Its daily budget in US dollars, or None for none of its own.\n    spent_usd: What its turns have settled today, in US dollars.\n    committed_usd: What its turns have settled or still hold today, in US dollars.\n    remaining_usd: Its budget less what is committed, never below zero, or None\n        when it has no budget of its own.\n    at_cap: Whether what is committed has reached its budget.",
+        "properties": {
+          "at_cap": {
+            "title": "At Cap",
+            "type": "boolean"
+          },
+          "committed_usd": {
+            "title": "Committed Usd",
+            "type": "number"
+          },
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "remaining_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Usd"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "scope_id",
+          "enabled",
+          "daily_budget_usd",
+          "spent_usd",
+          "committed_usd",
+          "remaining_usd",
+          "at_cap"
+        ],
+        "title": "ScopeBudget",
+        "type": "object"
+      },
+      "ScopeBudgetSetting": {
+        "additionalProperties": false,
+        "description": "A scope's daily budget after it is set or removed.\n\nAttributes:\n    scope_id: The manifest scope.\n    daily_budget_usd: Its daily budget in US dollars, or None for none of its own.\n    changed: Whether the manifest file was rewritten; False when it already had\n        that budget.",
+        "properties": {
+          "changed": {
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "daily_budget_usd",
+          "changed"
+        ],
+        "title": "ScopeBudgetSetting",
+        "type": "object"
+      },
+      "ScopeBudgetUpdate": {
+        "additionalProperties": false,
+        "description": "A requested scope daily budget.\n\nAttributes:\n    daily_budget_usd: The budget in US dollars, or None to remove it.",
+        "properties": {
+          "daily_budget_usd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PositiveUsd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "daily_budget_usd"
+        ],
+        "title": "ScopeBudgetUpdate",
+        "type": "object"
+      },
+      "ScopeDetail": {
+        "additionalProperties": false,
+        "description": "What the manifest says about a scope beyond its controls.\n\nAttributes:\n    scope_id: The manifest scope.\n    description: The manifest's description of it; empty when it has none.\n    repos: The repositories its SME may touch, in manifest order.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "repos": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Repos",
+            "type": "array"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "description",
+          "repos"
+        ],
+        "title": "ScopeDetail",
+        "type": "object"
+      },
+      "ScopeEnabled": {
+        "additionalProperties": false,
+        "description": "A scope's opt-in flag after it is set.\n\nAttributes:\n    scope_id: The manifest scope.\n    enabled: Whether the scope is opted in.\n    changed: Whether the manifest file was rewritten; False when the flag already\n        had that value.",
+        "properties": {
+          "changed": {
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "enabled",
+          "changed"
+        ],
+        "title": "ScopeEnabled",
+        "type": "object"
+      },
+      "ScopeList": {
+        "additionalProperties": false,
+        "description": "Every manifest scope, in manifest order, and the ad-hoc SME.\n\nAttributes:\n    scopes: One entry per scope.\n    details: The manifest details of each scope, in the same order.\n    adhoc: The ad-hoc SME's settings.",
+        "properties": {
+          "adhoc": {
+            "$ref": "#/components/schemas/AdhocView"
+          },
+          "details": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeDetail"
+            },
+            "title": "Details",
+            "type": "array"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ScopeView"
+            },
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes",
+          "details",
+          "adhoc"
+        ],
+        "title": "ScopeList",
+        "type": "object"
+      },
+      "ScopeView": {
+        "additionalProperties": false,
+        "description": "One manifest scope as the operator controls it.\n\nAttributes:\n    scope_id: The manifest scope.\n    tracker: The tracker scope it stands for, as `kind id`.\n    enabled: Whether the scope is opted in. An opted-out scope gets no SME.\n    manifest_autonomy: The autonomy the manifest gives it.\n    autonomy: The autonomy its SME's next turn runs at.\n    source: `override` when an operator override sets that autonomy, else `manifest`.\n    agent_id: The SME it attaches to, or None before `omnissiah up` creates it.\n    sme_status: That SME's status, or None when there is no SME yet.\n    paused: Whether that SME is paused.",
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "manifest_autonomy": {
+            "$ref": "#/components/schemas/Autonomy"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "sme_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SmeStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/AutonomySource"
+          },
+          "tracker": {
+            "title": "Tracker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "tracker",
+          "enabled",
+          "manifest_autonomy",
+          "autonomy",
+          "source",
+          "agent_id",
+          "sme_status",
+          "paused"
+        ],
+        "title": "ScopeView",
+        "type": "object"
+      },
+      "SmeStatus": {
+        "description": "What an SME is doing.\n\nAttributes:\n    DORMANT: Waiting for a wake.\n    RUNNING: Holding a lease and running a turn.\n    PAUSED: Held by a human. Wakes queue up but do not run.\n    RETIRED: Its project or initiative is closed, archived or gone. A sync revives it\n        if the tracker scope reopens, with its session pointer intact.",
+        "enum": [
+          "dormant",
+          "running",
+          "paused",
+          "retired"
+        ],
+        "title": "SmeStatus",
+        "type": "string"
+      },
+      "SpendSummary": {
+        "additionalProperties": false,
+        "description": "Today's spend across every SME against the global daily cap.\n\nAttributes:\n    day: The budget day, a UTC calendar date.\n    resets_at: When the next budget day starts.\n    spent_usd: Settled spend today, in US dollars.\n    reserved_usd: What turns still running hold against the cap, in US dollars.\n    cap: The global daily cap in force and where it comes from.\n    remaining_usd: The cap less settled and held spend, never below zero, or None\n        when there is no cap.\n    agents: Each SME with any spend or hold today, sorted by agent ID.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/AgentSpend"
+            },
+            "title": "Agents",
+            "type": "array"
+          },
+          "cap": {
+            "$ref": "#/components/schemas/GlobalCap"
+          },
+          "day": {
+            "format": "date",
+            "title": "Day",
+            "type": "string"
+          },
+          "remaining_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Usd"
+          },
+          "reserved_usd": {
+            "title": "Reserved Usd",
+            "type": "number"
+          },
+          "resets_at": {
+            "format": "date-time",
+            "title": "Resets At",
+            "type": "string"
+          },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "day",
+          "resets_at",
+          "spent_usd",
+          "reserved_usd",
+          "cap",
+          "remaining_usd",
+          "agents"
+        ],
+        "title": "SpendSummary",
+        "type": "object"
+      },
+      "TrackerKind": {
+        "description": "The issue trackers local mode can be pointed at: Linear, or Standupless for dogfooding.",
+        "enum": [
+          "linear",
+          "standupless"
+        ],
+        "title": "TrackerKind",
+        "type": "string"
+      },
+      "TrackerScopeKind": {
+        "description": "The kinds of tracker scope an SME stands for.\n\nA manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc\nSME that summonses outside every enabled scope wake; the manifest schema does not\naccept it on a scope.",
+        "enum": [
+          "project",
+          "initiative",
+          "adhoc"
+        ],
+        "title": "TrackerScopeKind",
+        "type": "string"
+      },
+      "WakeQueued": {
+        "additionalProperties": false,
+        "description": "The manual wake that was queued.\n\nAttributes:\n    agent_id: The SME it wakes.\n    event_id: The queued event.\n    subject: What the SME sees as the wake's subject.\n    occurred_at: When it was asked for.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "event_id",
+          "subject",
+          "occurred_at"
+        ],
+        "title": "WakeQueued",
+        "type": "object"
+      },
+      "WakeRequest": {
+        "additionalProperties": false,
+        "description": "A requested manual wake.\n\nAttributes:\n    note: Why, which the SME sees as the wake's subject; empty for the default.",
+        "properties": {
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "title": "WakeRequest",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "Omnissiah local config API",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/agents": {
+      "get": {
+        "description": "List every SME as `omnissiah status` shows it, with its spend today.",
+        "operationId": "listAgents",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Agents"
+      }
+    },
+    "/api/agents/{agent_id}/pause": {
+      "post": {
+        "description": "Pause an SME, as `omnissiah pause` does.",
+        "operationId": "pauseAgent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseChange"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Pause Agent"
+      }
+    },
+    "/api/agents/{agent_id}/resume": {
+      "post": {
+        "description": "Resume an SME, as `omnissiah resume` does.",
+        "operationId": "resumeAgent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseChange"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Resume Agent"
+      }
+    },
+    "/api/agents/{agent_id}/wake": {
+      "post": {
+        "description": "Queue a manual wake for an SME, as `omnissiah wake` does.",
+        "operationId": "wakeAgent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WakeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WakeQueued"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Wake Agent"
+      }
+    },
+    "/api/audit": {
+      "get": {
+        "description": "List recorded actions newest first, filtered by SME, issue and turn.",
+        "operationId": "listAudit",
+        "parameters": [
+          {
+            "description": "Only this SME's actions.",
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this SME's actions.",
+              "title": "Agent"
+            }
+          },
+          {
+            "description": "Only actions naming this issue.",
+            "in": "query",
+            "name": "issue",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only actions naming this issue.",
+              "title": "Issue"
+            }
+          },
+          {
+            "description": "Only this turn's actions.",
+            "in": "query",
+            "name": "turn",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only this turn's actions.",
+              "title": "Turn"
+            }
+          },
+          {
+            "description": "Only actions older than this `seq`.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only actions older than this `seq`.",
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "List Audit"
+      }
+    },
+    "/api/audit/latest": {
+      "get": {
+        "description": "List each SME's most recent recorded action.",
+        "operationId": "latestAudit",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditLatest"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Latest Audit"
+      }
+    },
+    "/api/budgets": {
+      "get": {
+        "description": "Read the global ceiling, every scope's budget, today's use of each and warnings.",
+        "operationId": "getBudgets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetsView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Budgets"
+      }
+    },
+    "/api/budgets/scopes/{scope_id}": {
+      "put": {
+        "description": "Set a scope's daily budget in the manifest, or remove it with null.",
+        "operationId": "setScopeBudget",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScopeBudgetUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeBudgetSetting"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Scope Budget"
+      }
+    },
+    "/api/global-cap": {
+      "get": {
+        "description": "Read the global daily cap in force and where it comes from.",
+        "operationId": "getGlobalCap",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalCap"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Global Cap"
+      },
+      "put": {
+        "description": "Set or remove the global daily cap in the config file.",
+        "operationId": "setGlobalCap",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlobalCapUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalCap"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Global Cap"
+      }
+    },
+    "/api/health": {
+      "get": {
+        "description": "Report that the server is up.",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Health"
+      }
+    },
+    "/api/scopes": {
+      "get": {
+        "description": "List every manifest scope with its effective autonomy and pause state.",
+        "operationId": "listScopes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Scopes"
+      }
+    },
+    "/api/scopes/{scope_id}/autonomy": {
+      "delete": {
+        "description": "Clear a scope's autonomy override, going back to the manifest's level.",
+        "operationId": "clearScopeAutonomy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutonomySetting"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Clear Scope Autonomy"
+      },
+      "put": {
+        "description": "Override a scope's autonomy from its SME's next turn on.",
+        "operationId": "setScopeAutonomy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutonomyUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutonomySetting"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Scope Autonomy"
+      }
+    },
+    "/api/scopes/{scope_id}/directive": {
+      "get": {
+        "description": "Read the standing directive a scope's SME follows from its tracker.",
+        "operationId": "getScopeDirective",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectiveView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Get Scope Directive"
+      }
+    },
+    "/api/scopes/{scope_id}/enabled": {
+      "put": {
+        "description": "Opt a scope in or out by writing its `enabled` flag to the manifest.",
+        "operationId": "setScopeEnabled",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnabledUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeEnabled"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Set Scope Enabled"
+      }
+    },
+    "/api/scopes/{scope_id}/pause": {
+      "post": {
+        "description": "Pause the SME a scope attaches to, which pauses every scope that SME carries.",
+        "operationId": "pauseScope",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseChange"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Pause Scope"
+      }
+    },
+    "/api/scopes/{scope_id}/resume": {
+      "post": {
+        "description": "Resume the SME a scope attaches to.",
+        "operationId": "resumeScope",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "title": "Scope Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseChange"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Resume Scope"
+      }
+    },
+    "/api/spend": {
+      "get": {
+        "description": "Sum today's recorded spend, per SME and in total, against the global daily cap.",
+        "operationId": "getSpend",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpendSummary"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Spend"
+      }
+    }
+  }
+}

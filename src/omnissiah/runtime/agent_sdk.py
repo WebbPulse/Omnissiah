@@ -13,17 +13,26 @@ back the threshold the SDK actually applies.
 When the runtime is given a toolset factory, each turn gets a fresh `SmeToolset` for its
 SME, served in process under `mcp_servers` and pre-approved through `allowed_tools`. The
 factory's caller keeps the toolset to collect the re-wakes and requests made in the turn.
+
+Pre-approving those tools means the SDK never consults `can_use_tool` for them, which it
+reports as a `CanUseToolShadowedWarning` on every turn. That is intended: the callback only
+gates the CLI's built-in tools, and each toolset tool checks autonomy and audits its own
+calls in its handler. The runtime silences the warning only when every tool it names is
+one of Omnissiah's own, so a built-in pre-approved by mistake still warns.
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ClaudeSDKError,
@@ -120,6 +129,38 @@ SDK_MANAGED_ENV = frozenset(
     }
 )
 
+CLI_STDERR_LOGGER = logging.getLogger("omnissiah.runtime.cli")
+
+
+def log_cli_stderr(line: str) -> None:
+    """Log one line the Claude Code CLI wrote to stderr, through the redacting formatter.
+
+    Without this callback the SDK lets the CLI inherit the process's stderr, so its output
+    reaches the container log, and CloudWatch, without passing the redactor.
+
+    Args:
+        line: The line, without its newline.
+    """
+    CLI_STDERR_LOGGER.warning("claude code cli stderr: %s", line)
+
+
+OWN_TOOLS_SHADOWED = (
+    r"can_use_tool will not be invoked for: "
+    rf"mcp__{SERVER_NAME}__\w+(, mcp__{SERVER_NAME}__\w+)*\. "
+)
+
+
+def silence_own_tools_shadowing() -> None:
+    """Stop the SDK warning that `can_use_tool` is shadowed for the toolset's own tools.
+
+    The filter matches only a warning whose every tool is served by Omnissiah's MCP
+    server, so a built-in pre-approved in `allowed_tools` still warns. Adding it again
+    replaces the earlier copy rather than stacking.
+    """
+    warnings.filterwarnings(
+        "ignore", message=OWN_TOOLS_SHADOWED, category=CanUseToolShadowedWarning
+    )
+
 
 class SdkClient(Protocol):
     """The part of `ClaudeSDKClient` the runtime uses, so tests can stand in for it."""
@@ -154,6 +195,21 @@ class SdkClient(Protocol):
 
     async def disconnect(self) -> None:
         """Stop the CLI subprocess."""
+        ...
+
+
+class TurnInbox(Protocol):
+    """Where events that arrive while a turn runs reach that turn."""
+
+    async def take(self, agent_id: AgentId) -> Wake | None:
+        """Take the events that arrived for an agent since the last take.
+
+        Args:
+            agent_id: The agent whose turn is running.
+
+        Returns:
+            A wake carrying them, or None if none arrived.
+        """
         ...
 
 
@@ -350,7 +406,8 @@ class _TurnState:
     """What the runtime has learned from a turn's messages so far.
 
     Attributes:
-        result: The turn's result message, once it arrives.
+        result: The turn's latest result message, once one arrives.
+        spent_usd: What every result so far reported spending, summed.
         rate_limit: The latest usage-limit state the SDK reported.
         auth_failed: Whether the API refused the credential or the account.
         rate_limited: Whether the API refused the request for usage limits.
@@ -358,6 +415,7 @@ class _TurnState:
     """
 
     result: ResultMessage | None = None
+    spent_usd: float = 0.0
     rate_limit: RateLimit | None = None
     auth_failed: bool = False
     rate_limited: bool = False
@@ -383,6 +441,7 @@ class _TurnState:
             self.rate_limited |= message.error == "rate_limit"
         elif isinstance(message, ResultMessage):
             self.result = message
+            self.spent_usd += message.total_cost_usd or 0.0
             self.auth_failed |= message.api_error_status in AUTH_STATUSES
             self.rate_limited |= message.api_error_status == RATE_LIMIT_STATUS
             if message.is_error:
@@ -429,7 +488,7 @@ class _TurnState:
             session = SessionRef(
                 agent_id=agent_id, project_key=project_key, session_id=self.result.session_id
             )
-            cost = round((self.result.total_cost_usd or 0.0) * MICRO_USD_PER_USD)
+            cost = round(self.spent_usd * MICRO_USD_PER_USD)
         return TurnResult(
             agent_id=agent_id,
             outcome=outcome,
@@ -469,6 +528,7 @@ class AgentSdkRuntime:
         environ: Mapping[str, str] | None = None,
         tools: ToolsetFactory | None = None,
         max_turns: int | None = DEFAULT_MAX_TURNS,
+        inbox: TurnInbox | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -483,6 +543,9 @@ class AgentSdkRuntime:
             tools: Builds the toolset for each turn of an SME, or None to run turns
                 without Omnissiah's tools.
             max_turns: The most agentic turns in one SME turn, or None for no limit.
+            inbox: Where events that arrive during a turn come from. After each result
+                the runtime takes them and sends them to the same session, so the SME
+                answers them in this turn. None ends the turn at its first result.
         """
         self._config = config
         self._credentials = credentials
@@ -493,6 +556,8 @@ class AgentSdkRuntime:
         self._environ = os.environ if environ is None else environ
         self._tools = tools
         self._max_turns = max_turns
+        silence_own_tools_shadowing()
+        self._inbox = inbox
 
     def project_key(self, agent_id: AgentId) -> str:
         """Name the store scope an agent's sessions live under.
@@ -528,7 +593,10 @@ class AgentSdkRuntime:
             ClaudeSDKError: If the CLI cannot start.
         """
         options = ClaudeAgentOptions(
-            model=self._config.model, env=await self._env(), setting_sources=[]
+            model=self._config.model,
+            env=await self._env(),
+            setting_sources=[],
+            stderr=log_cli_stderr,
         )
         client = self._client_factory(options)
         await client.connect()
@@ -574,17 +642,35 @@ class AgentSdkRuntime:
             allowed_tools=[] if toolset is None else toolset.allowed_tools,
             **guarded_options(guard, self._max_turns),
             max_budget_usd=profile.limits.max_budget_usd,
+            stderr=log_cli_stderr,
         )
         state = _TurnState()
         client = self._client_factory(options)
         try:
             await client.connect()
             try:
-                await client.query(render_wake(wake))
-                async for message in client.receive_response():
-                    state.observe(message)
+                prompt: Wake | None = wake
+                while prompt is not None:
+                    await client.query(render_wake(prompt))
+                    async for message in client.receive_response():
+                        state.observe(message)
+                    prompt = await self._follow_up(agent_id, state)
             finally:
                 await client.disconnect()
         except ClaudeSDKError as error:
             state.notes.append(f"sdk error: {type(error).__name__}")
         return state.turn_result(agent_id, project_key_for_directory(workdir))
+
+    async def _follow_up(self, agent_id: AgentId, state: _TurnState) -> Wake | None:
+        """Take the events that arrived while the turn ran, if it can answer them.
+
+        Args:
+            agent_id: The agent whose turn is running.
+            state: What the turn has reported so far.
+
+        Returns:
+            The wake to send next, or None to end the turn.
+        """
+        if self._inbox is None or state.outcome() is not TurnOutcome.COMPLETED:
+            return None
+        return await self._inbox.take(agent_id)

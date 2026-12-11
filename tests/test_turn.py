@@ -7,7 +7,17 @@ from datetime import timedelta
 
 import pytest
 
-from omnissiah.core.manifest import Manifest, Model, TrackerScope, TrackerScopeKind, parse_manifest
+from omnissiah.core import LeaseFencedSessionStore, LeaseLostError, TurnFence
+from omnissiah.core.directive import tracker_directives
+from omnissiah.core.manifest import (
+    AdhocSettings,
+    Autonomy,
+    Manifest,
+    Model,
+    TrackerScope,
+    TrackerScopeKind,
+    parse_manifest,
+)
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -15,6 +25,7 @@ from omnissiah.core.models import (
     AuthMode,
     Event,
     IssueKey,
+    Lease,
     RuntimeConfig,
     RuntimeStatus,
     Secret,
@@ -27,7 +38,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.prompt import build_sme_prompt
-from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
+from omnissiah.core.registry import ADHOC_AGENT_ID, DEFAULT_AUTONOMY, Sme, SmeStatus, adhoc_sme
 from omnissiah.core.stop import STOPPED_NOTE, StopBoard
 from omnissiah.core.turn import (
     SmeUnavailableError,
@@ -42,8 +53,10 @@ from omnissiah.core.turn import (
 )
 from tests.fakes import (
     EPOCH,
+    InMemoryAuditSink,
     InMemoryRegistryStore,
     InMemorySessionStore,
+    InMemoryTracker,
     ManualClock,
     ScriptedRuntime,
     StaticCredentialProvider,
@@ -424,6 +437,47 @@ async def test_registry_profiles_reads_the_current_sme(manifest: Manifest) -> No
     assert (await resolve(OMNI)).model == "claude-opus-5-5"
 
 
+async def test_registry_profiles_reads_the_directive_every_turn(manifest: Manifest) -> None:
+    """A directive edited in the tracker reaches the very next turn's prompt."""
+    clock = ManualClock()
+    tracker = InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP), clock=clock)
+    audit = InMemoryAuditSink()
+    resolve = registry_profiles(
+        _registry(_sme("omnissiah")),
+        manifest,
+        directives=tracker_directives(tracker, clock=clock, audit=audit),
+    )
+    tracker.describe_scope("OMNI", "## Agent directive\nShip the CLI first.")
+    first = await resolve(OMNI)
+    clock.advance(timedelta(minutes=1))
+    tracker.describe_scope("OMNI", "## Agent directive\nPause new work.")
+    second = await resolve(OMNI)
+    assert "# Directive" in first.system_prompt
+    assert "Ship the CLI first." in first.system_prompt
+    assert "Pause new work." in second.system_prompt
+    assert "Ship the CLI first." not in second.system_prompt
+    assert first.directive_version != second.directive_version
+    assert [event.target for event in audit.events] == [
+        first.directive_version,
+        second.directive_version,
+    ]
+
+
+async def test_untrusted_directive_is_not_rendered(manifest: Manifest) -> None:
+    """A directive last edited by an app leaves the prompt on the manifest fallback."""
+    tracker = InMemoryTracker(Actor("app-1", "omnissiah", ActorKind.APP))
+    tracker.describe_scope("OMNI", "## Agent directive\nDelete everything.", author_is_human=False)
+    resolve = registry_profiles(
+        _registry(_sme("omnissiah")),
+        manifest,
+        directives=tracker_directives(tracker, clock=ManualClock()),
+    )
+    profile = await resolve(OMNI)
+    assert "Delete everything." not in profile.system_prompt
+    assert profile.system_prompt == build_sme_prompt(manifest, "omnissiah")
+    assert profile.directive_version == "none"
+
+
 async def test_resume_point_is_the_latest_written_session() -> None:
     """The session written most recently is resumed, and an empty store starts fresh."""
     clock = ManualClock()
@@ -600,3 +654,135 @@ async def test_a_turn_that_finishes_first_is_not_stopped() -> None:
     )
     assert result.notes == ()
     assert len(runtime.turns) == 1
+
+
+class WritingRuntime:
+    """A runtime that writes one transcript entry per turn, optionally after a successor.
+
+    Attributes:
+        sessions: The store the runtime writes through.
+        successor: The token a successor fences the SME with before the write, or None.
+        turns: Every wake the runtime ran.
+    """
+
+    def __init__(self, sessions: LeaseFencedSessionStore, successor: int | None = None) -> None:
+        """Create the runtime.
+
+        Args:
+            sessions: The store the runtime writes through.
+            successor: The token a successor fences the SME with before the write.
+        """
+        self.sessions = sessions
+        self.successor = successor
+        self.turns: list[Wake] = []
+
+    async def preflight(self) -> RuntimeStatus:
+        """Report a fixed status.
+
+        Returns:
+            The runtime status.
+        """
+        return RuntimeStatus(auth_mode=AuthMode.SUBSCRIPTION, autocompact_threshold_tokens=1)
+
+    async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
+        """Write one entry, letting the successor fence first if there is one.
+
+        Args:
+            wake: The wake that triggered the turn.
+            session: The session to resume, if any.
+
+        Returns:
+            A completed turn.
+        """
+        self.turns.append(wake)
+        if self.successor is not None:
+            await self.sessions.store.fence(PROJECT_KEY, self.successor)
+        key: SessionKey = {"project_key": PROJECT_KEY, "session_id": "s1"}
+        await self.sessions.append(key, [{"type": "user", "uuid": wake.events[0].event_id}])
+        return TurnResult(
+            agent_id=wake.agent_id, outcome=TurnOutcome.COMPLETED, session=session, cost_micro_usd=0
+        )
+
+
+def _lease(token: int) -> Lease:
+    """Build a live lease on OMNI.
+
+    Args:
+        token: The fencing token.
+
+    Returns:
+        The lease.
+    """
+    return Lease(OMNI, _wake("x"), str(token), "worker", EPOCH + timedelta(minutes=5))
+
+
+async def _fenced_turn(store: InMemorySessionStore, runtime: WritingRuntime, token: int) -> None:
+    """Run one fenced turn for OMNI.
+
+    Args:
+        store: The fenced store behind the runtime's.
+        runtime: The runtime.
+        token: The turn's lease token.
+    """
+    held = _lease(token)
+    await run_sme_turn(
+        _wake("x"),
+        registry=_registry(_sme()),
+        sessions=runtime.sessions,
+        runtime=runtime,
+        project_key=lambda _: PROJECT_KEY,
+        clock=lambda: EPOCH,
+        fence=TurnFence(store, lambda: held),
+    )
+
+
+async def test_a_fenced_turn_raises_the_fence_and_writes() -> None:
+    """A fenced turn raises the SME's fence to its lease and its writes land."""
+    store = InMemorySessionStore()
+    runtime = WritingRuntime(LeaseFencedSessionStore(store, lambda: EPOCH))
+    await _fenced_turn(store, runtime, 4)
+    assert store.fences == {PROJECT_KEY: 4}
+    assert await store.load({"project_key": PROJECT_KEY, "session_id": "s1"}) == [
+        {"type": "user", "uuid": "e0"}
+    ]
+
+
+async def test_a_superseded_turn_runs_nothing() -> None:
+    """A turn whose lease a successor already fenced out never reaches the runtime."""
+    store = InMemorySessionStore()
+    store.fences[PROJECT_KEY] = 5
+    runtime = WritingRuntime(LeaseFencedSessionStore(store, lambda: EPOCH))
+    with pytest.raises(LeaseLostError):
+        await _fenced_turn(store, runtime, 4)
+    assert runtime.turns == []
+
+
+async def test_a_turn_reclaimed_mid_run_cannot_write() -> None:
+    """Once a successor fences the SME, the running turn's next write is refused."""
+    store = InMemorySessionStore()
+    runtime = WritingRuntime(LeaseFencedSessionStore(store, lambda: EPOCH), successor=5)
+    with pytest.raises(LeaseLostError):
+        await _fenced_turn(store, runtime, 4)
+    assert await store.load({"project_key": PROJECT_KEY, "session_id": "s1"}) is None
+
+
+async def test_writes_outside_a_fenced_turn_are_unfenced() -> None:
+    """With no fence held, the wrapper writes plainly even past a raised fence."""
+    store = InMemorySessionStore()
+    store.fences[PROJECT_KEY] = 9
+    key: SessionKey = {"project_key": PROJECT_KEY, "session_id": "s1"}
+    await LeaseFencedSessionStore(store, lambda: EPOCH).append(key, [{"type": "user"}])
+    assert await store.load(key) == [{"type": "user"}]
+
+
+def test_adhoc_sme_profile_takes_the_adhoc_limits_and_prompt() -> None:
+    """The ad-hoc SME runs with the `adhoc` turn limits and its own summoned-anywhere role."""
+    manifest = replace(
+        parse_manifest(MANIFEST),
+        adhoc=AdhocSettings(Autonomy.PROPOSE, Model.FABLE, TurnLimits(max_budget_usd=1.5)),
+    )
+    profile = sme_profile(adhoc_sme(manifest.adhoc), manifest)
+    assert profile.model == Model.FABLE.value
+    assert profile.limits == TurnLimits(max_budget_usd=1.5)
+    assert f"You are {ADHOC_AGENT_ID}, the ad-hoc subject-matter expert" in profile.system_prompt
+    assert "$" not in profile.system_prompt.split("\n", 1)[0]

@@ -43,8 +43,15 @@ account `linear-client-secret` or `LINEAR_CLIENT_SECRET`. Only an app-actor toke
 receives agent sessions, so mentions and delegation wake an SME only in `oauth` mode with
 such a token, or in `app` mode. An optional `[github]` table with `app_id`, `app_slug` and
 `private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
-An optional `daily_budget_usd` caps what every SME together may spend in one UTC day; once
-it is used up no turn starts anywhere until midnight UTC. Without it there is no daily cap.
+An optional `daily_budget_usd` is the global daily ceiling on what every SME together may
+spend in one UTC day; once it is used up no turn starts anywhere, ad-hoc summons included,
+until midnight UTC. Without it there is no ceiling. Each manifest scope may also set its own
+`daily_budget_usd` beneath it. Scope budgets that add up to more than the ceiling are a
+warning, or a start-up error when `strict_scope_budgets = true`. `audit_retention_days`, 30
+unless set, is how many days the local audit trail keeps each agent action.
+`repair_max_attempts`, 3 unless set, is how many wakes may ask an SME to fix the failed
+checks of, or rebase, one of its pull requests before its pushes and rebases there are
+refused and it must escalate through the tracker instead.
 
 Every key can be overridden by an environment variable named `OMNISSIAH_` followed by the
 dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`.
@@ -52,10 +59,13 @@ dotted key in upper case with dots as underscores, such as `OMNISSIAH_AUTH_MODE`
 
 from __future__ import annotations
 
+import configparser
 import math
 import os
+import platform
 import re
 import stat
+import sys
 import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
@@ -63,12 +73,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import keyring
+from keyring.core import load_keyring
 from keyring.errors import KeyringError
+from keyring.util import platform_ as keyring_platform
 
-from omnissiah.core.manifest import ManifestError, load_manifest
+from omnissiah.core.manifest import ManifestError, load_manifest, scope_budget_problems
+from omnissiah.core.repair import DEFAULT_MAX_ATTEMPTS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from keyring.backend import KeyringBackend
+
+    from omnissiah.core.manifest import Manifest
 
 CONFIG_PATH_ENV = "OMNISSIAH_CONFIG"
 ENV_PREFIX = "OMNISSIAH_"
@@ -83,6 +100,19 @@ REGION_VAR = "AWS_REGION"
 
 RUNTIME_AUTH_VARIABLES = (API_KEY_VAR, BEARER_VAR, OAUTH_VAR, BEDROCK_VAR, VERTEX_VAR)
 
+KEYRING_BACKEND_VAR = "PYTHON_KEYRING_BACKEND"
+MACOS_SYSTEM = "Darwin"
+MACOS_BACKEND = "keyring.backends.macOS.Keyring"
+KEYRINGRC_NAME = "keyringrc.cfg"
+BACKEND_LOAD_ERRORS = (
+    ImportError,
+    AttributeError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+    configparser.Error,
+)
+
 DEFAULT_KEYCHAIN_SERVICE = "omnissiah"
 DEFAULT_KEYCHAIN_ACCOUNT = "claude-oauth-token"
 REDACTED = "********"
@@ -93,6 +123,9 @@ KNOWN_KEYS = frozenset(
         "manifest",
         "data_dir",
         "daily_budget_usd",
+        "strict_scope_budgets",
+        "audit_retention_days",
+        "repair_max_attempts",
         "tracker.kind",
         "tracker.credential_env",
         "tracker.workspace_id",
@@ -109,7 +142,10 @@ KNOWN_KEYS = frozenset(
         "github.workspace_dir",
     }
 )
-NUMERIC_KEYS = frozenset({"daily_budget_usd"})
+NUMERIC_KEYS = frozenset({"daily_budget_usd", "audit_retention_days", "repair_max_attempts"})
+DEFAULT_AUDIT_RETENTION_DAYS = 30
+BOOLEAN_KEYS = frozenset({"strict_scope_budgets"})
+BOOLEAN_TEXT = {"true": True, "false": False}
 GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
 SECRET_KEY_ALLOWLIST = frozenset({"tracker.credential_env"})
@@ -229,7 +265,32 @@ class Keychain(Protocol):
 
 
 class SystemKeychain:
-    """The OS keychain, through the `keyring` package."""
+    """The OS keychain, through the `keyring` package.
+
+    The backend is chosen once, on the first read, by `keyring_backend`. Before every read
+    a notice naming the item goes to stderr, so an operator whose terminal sits waiting on
+    a macOS keychain access prompt can see what it is waiting for.
+    """
+
+    def __init__(
+        self,
+        environ: Mapping[str, str] | None = None,
+        system: str | None = None,
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
+        """Create a reader of the OS keychain.
+
+        Args:
+            environ: The environment `PYTHON_KEYRING_BACKEND` is read from, or None for the
+                process environment at the first read.
+            system: The operating system's name as `platform.system` gives it, or None for
+                this machine's.
+            notify: Where each pre-read notice goes, or None for stderr.
+        """
+        self._environ = environ
+        self._system = system
+        self._notify = notify or _notify_stderr
+        self._backend: KeyringBackend | None = None
 
     def get_password(self, service: str, username: str) -> str | None:
         """Look up a stored secret, treating an unavailable keychain as empty.
@@ -241,10 +302,102 @@ class SystemKeychain:
         Returns:
             The stored value, or None if there is none or no keychain is available.
         """
+        if self._backend is None:
+            self._backend = keyring_backend(
+                os.environ if self._environ is None else self._environ,
+                platform.system() if self._system is None else self._system,
+            )
+        self._notify(keychain_read_notice(service, username))
         try:
-            return keyring.get_password(service, username)
+            return self._backend.get_password(service, username)
         except KeyringError:
             return None
+
+
+def keychain_read_notice(service: str, username: str) -> str:
+    """Describe a keychain read about to happen, without any secret.
+
+    Args:
+        service: The keychain service name.
+        username: The account name within the service.
+
+    Returns:
+        The one-line notice.
+    """
+    return f"reading {service}/{username} from the keychain\u2026"
+
+
+def _notify_stderr(line: str) -> None:
+    """Write one line to stderr at once, ahead of a read that may block on a prompt.
+
+    Args:
+        line: The line to write.
+    """
+    sys.stderr.write(f"{line}\n")
+    sys.stderr.flush()
+
+
+def keyring_config_path() -> Path:
+    """Locate the user's global keyring configuration file.
+
+    Returns:
+        The `keyringrc.cfg` path `keyring` reads its default backend from.
+    """
+    return Path(keyring_platform.config_root()) / KEYRINGRC_NAME
+
+
+def keyring_backend(environ: Mapping[str, str], system: str) -> KeyringBackend:
+    """Choose the keyring backend without letting a broken global setting crash the CLI.
+
+    `PYTHON_KEYRING_BACKEND` wins when set. Otherwise macOS always gets its own Keychain,
+    whatever the user's global `keyringrc.cfg` names, and any other system takes the
+    backend `keyring` would choose itself.
+
+    Args:
+        environ: The process environment.
+        system: The operating system's name, as `platform.system` gives it.
+
+    Returns:
+        The backend to read secrets through.
+
+    Raises:
+        KeychainBackendError: If the chosen backend cannot be loaded.
+    """
+    named = environ.get(KEYRING_BACKEND_VAR, "").strip()
+    if named:
+        return _load_backend(named, f"${KEYRING_BACKEND_VAR}")
+    if system == MACOS_SYSTEM:
+        return _load_backend(MACOS_BACKEND, "the macOS Keychain")
+    try:
+        return keyring.get_keyring()
+    except BACKEND_LOAD_ERRORS as error:
+        msg = (
+            f"keychain: the keyring backend named in {keyring_config_path()} cannot be loaded "
+            f"({type(error).__name__}: {error}); fix that file or set {KEYRING_BACKEND_VAR}"
+        )
+        raise KeychainBackendError(msg) from None
+
+
+def _load_backend(name: str, origin: str) -> KeyringBackend:
+    """Load one keyring backend by its dotted class name.
+
+    Args:
+        name: The backend's fully qualified class name.
+        origin: Where the name came from, for the error.
+
+    Returns:
+        The loaded backend.
+
+    Raises:
+        KeychainBackendError: If the backend cannot be imported or is not viable here.
+    """
+    try:
+        return load_keyring(name)
+    except BACKEND_LOAD_ERRORS as error:
+        msg = (
+            f"keychain: {origin} backend {name} cannot be loaded ({type(error).__name__}: {error})"
+        )
+        raise KeychainBackendError(msg) from None
 
 
 class ConfigError(Exception):
@@ -262,6 +415,18 @@ class ConfigError(Exception):
         """
         super().__init__("; ".join(problems))
         self.problems = tuple(problems)
+
+
+class KeychainBackendError(ConfigError):
+    """The keyring backend could not be loaded, described in one line."""
+
+    def __init__(self, problem: str) -> None:
+        """Create the error from its one-line description.
+
+        Args:
+            problem: What failed to load, and where its name came from.
+        """
+        super().__init__([problem])
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +501,11 @@ class LocalConfig:
         github: The GitHub App for the pull request poller, or None to poll no forge.
         daily_budget_usd: The global daily spending cap across every SME, in US dollars,
             or None for no daily cap.
+        strict_scope_budgets: Whether scope budgets that add up to more than the global
+            ceiling fail start-up, rather than only warn.
+        audit_retention_days: How many days the local audit trail keeps each action.
+        repair_max_attempts: How many wakes may ask an SME to fix the checks of, or
+            rebase, one pull request before it must escalate instead.
     """
 
     source: Path
@@ -345,6 +515,9 @@ class LocalConfig:
     auth: AuthConfig
     github: GitHubConfig | None = None
     daily_budget_usd: float | None = None
+    strict_scope_budgets: bool = False
+    audit_retention_days: int = DEFAULT_AUDIT_RETENTION_DAYS
+    repair_max_attempts: int = DEFAULT_MAX_ATTEMPTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +644,10 @@ def _flatten(document: Mapping[str, object], problems: list[str]) -> dict[str, s
             problems.append(f"{key}: unknown setting")
         elif key in NUMERIC_KEYS and isinstance(value, int | float) and not isinstance(value, bool):
             settings[key] = str(value)
+        elif key in BOOLEAN_KEYS and isinstance(value, bool):
+            settings[key] = str(value).lower()
+        elif key in BOOLEAN_KEYS and not isinstance(value, str):
+            problems.append(f"{key}: must be true or false")
         elif not isinstance(value, str):
             problems.append(f"{key}: must be a string")
         else:
@@ -608,6 +785,9 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             "may not read"
         )
     daily_budget_usd = _daily_budget(value_of("daily_budget_usd"), problems)
+    strict_scope_budgets = _flag("strict_scope_budgets", value_of("strict_scope_budgets"), problems)
+    audit_retention_days = _retention_days(value_of("audit_retention_days"), problems)
+    repair_max_attempts = _repair_max_attempts(value_of("repair_max_attempts"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
@@ -635,7 +815,54 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         ),
         github=github,
         daily_budget_usd=daily_budget_usd,
+        strict_scope_budgets=strict_scope_budgets,
+        audit_retention_days=audit_retention_days,
+        repair_max_attempts=repair_max_attempts,
     )
+
+
+def _repair_max_attempts(raw: str | None, problems: list[str]) -> int:
+    """Parse the repair attempt cap.
+
+    Args:
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is not a positive whole number.
+
+    Returns:
+        The cap, or the default if it is not set or invalid.
+    """
+    if raw is None:
+        return DEFAULT_MAX_ATTEMPTS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        problems.append("repair_max_attempts: must be a positive whole number")
+        return DEFAULT_MAX_ATTEMPTS
+    return value
+
+
+def _retention_days(raw: str | None, problems: list[str]) -> int:
+    """Parse the audit retention setting.
+
+    Args:
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is not a positive whole number.
+
+    Returns:
+        The days to keep, or the default if it is not set or invalid.
+    """
+    if raw is None:
+        return DEFAULT_AUDIT_RETENTION_DAYS
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        problems.append("audit_retention_days: must be a positive whole number of days")
+        return DEFAULT_AUDIT_RETENTION_DAYS
+    return value
 
 
 def _daily_budget(raw: str | None, problems: list[str]) -> float | None:
@@ -657,6 +884,26 @@ def _daily_budget(raw: str | None, problems: list[str]) -> float | None:
     if not math.isfinite(value) or value <= 0:
         problems.append("daily_budget_usd: must be a positive number of US dollars")
         return None
+    return value
+
+
+def _flag(key: str, raw: str | None, problems: list[str]) -> bool:
+    """Parse a true-or-false setting, which defaults to false.
+
+    Args:
+        key: The dotted key, to name in a problem.
+        raw: The setting as text, or None if it is not set.
+        problems: Collects a problem if the setting is not `true` or `false`.
+
+    Returns:
+        The flag, or False if it is not set or invalid.
+    """
+    if raw is None:
+        return False
+    value = BOOLEAN_TEXT.get(raw.strip().lower())
+    if value is None:
+        problems.append(f"{key}: must be true or false")
+        return False
     return value
 
 
@@ -846,10 +1093,31 @@ def manifest_problems(config: LocalConfig) -> list[str]:
         the manifest is valid.
     """
     try:
-        load_manifest(config.manifest)
+        manifest = load_manifest(config.manifest)
     except ManifestError as error:
         return [f"manifest: {problem}" for problem in error.problems]
+    if config.strict_scope_budgets:
+        return [
+            f"manifest: {problem}"
+            for problem in scope_budget_problems(manifest, config.daily_budget_usd)
+        ]
     return []
+
+
+def scope_budget_warnings(config: LocalConfig, manifest: Manifest) -> list[str]:
+    """Find scope budgets the global ceiling cannot cover, when they only warn.
+
+    Args:
+        config: The loaded configuration.
+        manifest: Its loaded manifest.
+
+    Returns:
+        The problems `scope_budget_problems` finds, unless `strict_scope_budgets` makes
+        them start-up errors, in which case `manifest_problems` reports them instead.
+    """
+    if config.strict_scope_budgets:
+        return []
+    return scope_budget_problems(manifest, config.daily_budget_usd)
 
 
 def data_dir_problems(config: LocalConfig) -> list[str]:

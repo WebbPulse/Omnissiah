@@ -51,6 +51,8 @@ from omnissiah.adapters.standupless.poller import (
 from omnissiah.adapters.standupless.tracker import StanduplessConfig, StanduplessTracker
 from omnissiah.core.events import decode_event, encode_event
 from omnissiah.core.models import Actor, ActorKind, AgentId, AuthMode, IssueKey, Scope, Secret
+from omnissiah.core.registry import ADHOC_AGENT_ID
+from omnissiah.core.summons import route_summons
 from tests.fakes import StaticCredentialProvider
 
 if TYPE_CHECKING:
@@ -67,6 +69,7 @@ OWNER: Final = AgentId("owner")
 SLUG: Final = "omnissiah"
 SCOPES: Final[Mapping[AgentId, Scope]] = {OWNER: Scope(team_keys=frozenset({"ENG"}))}
 ME: Final = Actor("app-1", "Omnissiah", ActorKind.APP)
+ME_URL: Final = "https://linear.app/acme/profiles/omnissiah"
 STANDUPLESS: Final = StanduplessTracker(
     StanduplessConfig(workspace_id="ws1"),
     StaticCredentialProvider(AuthMode.API_KEY, Secret("sk-fuzz")),
@@ -349,7 +352,7 @@ CURSOR_SEEDS: Final[dict[str, dict[str, Json]]] = {
         ).encode()
     ),
     "standupless": {
-        "version": 1,
+        "version": 2,
         "synced_at": "2026-01-01T00:00:00+00:00",
         "scopes": {"owner": "digest"},
         "issues": {
@@ -357,10 +360,13 @@ CURSOR_SEEDS: Final[dict[str, dict[str, Json]]] = {
                 "key": "OMNI-1",
                 "title": "Title",
                 "agents": ["owner"],
+                "summoned": ["adhoc"],
                 "seen_at": "2026-01-01T00:00:00+00:00",
                 "seen_ids": ["c1"],
             }
         },
+        "held": {"id-OMNI-1": {"delegated": True, "assigned": False}},
+        "inbox": {"at": "2026-01-01T00:00:00+00:00", "ids": ["n1"]},
     },
 }
 CURSOR_DECODERS: Final[dict[str, tuple[Callable[[str], object], type[Exception]]]] = {
@@ -438,8 +444,12 @@ def test_linear_session_nodes_reject_or_normalize(
     except LinearResponseError:
         return
 
-    if change is not None:
-        assert_valid(linear_normalize.normalize(change, SCOPES), SCOPES)
+    agents = {*SCOPES, ADHOC_AGENT_ID}
+    if isinstance(change, linear_normalize.LinearSessionCreated):
+        summons = linear_normalize.session_summons(change)
+        assert_valid([route_summons(summons, sorted(SCOPES.items()))], agents)
+    elif isinstance(change, linear_normalize.LinearPrompted):
+        assert_valid(linear_normalize.normalize(change, SCOPES), agents)
 
 
 @FUZZ
@@ -452,7 +462,14 @@ def test_linear_comment_nodes_reject_or_normalize(node: dict[str, object]) -> No
         return
 
     if change is not None:
-        assert_valid(linear_normalize.comment_events(change, SCOPES, ME), SCOPES)
+        summoned = {change.issue.key}
+        events = linear_normalize.comment_events(change, SCOPES, ME, summoned=summoned)
+        assert_valid(events, {*SCOPES, ADHOC_AGENT_ID})
+        summons = linear_normalize.comment_summons(change, ME, me_url=ME_URL)
+        if summons is not None:
+            assert_valid(
+                [route_summons(summons, sorted(SCOPES.items()))], {*SCOPES, ADHOC_AGENT_ID}
+            )
 
 
 @FUZZ

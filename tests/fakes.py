@@ -13,6 +13,7 @@ from omnissiah.core import (
     MERGEABLE_STATES,
     AgentSessionRef,
     AuthMode,
+    BudgetRefusal,
     Comment,
     DailyLedger,
     EventPage,
@@ -37,13 +38,16 @@ from omnissiah.core import (
     merged_not_before,
     unseen_entries,
 )
+from omnissiah.core.directive import directive_from_description
+from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
+from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from omnissiah.core import (
@@ -53,13 +57,16 @@ if TYPE_CHECKING:
         AuditEvent,
         CheckRun,
         CredentialProvider,
+        Directive,
         Document,
         Event,
         FileUpload,
         IssueDraft,
+        IssuePriority,
         MergeMethod,
         PlanStep,
         PullRequestDraft,
+        RelationKind,
         RuntimeConfig,
         Scope,
         SdkEnv,
@@ -72,7 +79,9 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
-    from omnissiah.core.manifest import Autonomy, VerificationCheck
+    from omnissiah.core.escalation import DecisionAnswer, Escalation
+    from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
+    from omnissiah.core.models import CheckReport, ReviewThread
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -80,6 +89,7 @@ if TYPE_CHECKING:
         TrackerInitiative,
         TrackerProject,
     )
+    from omnissiah.core.repair import Repair, RepairKind
     from omnissiah.core.subagents import SubagentSpec
     from omnissiah.core.worktrees import Worktree
     from omnissiah.tools import ReviewVerdict
@@ -188,7 +198,11 @@ class InMemoryTracker:
         self.initiatives: dict[str, TrackerInitiative] = {}
         self.teams: set[str] | None = None
         self.drafts: list[IssueDraft] = []
+        self.relations: dict[IssueKey, set[tuple[RelationKind, IssueKey]]] = {}
         self.uploads: dict[IssueKey, list[FileUpload]] = {}
+        self.priorities: dict[IssueKey, IssuePriority] = {}
+        self.directives: dict[str, Directive | None] = {}
+        self.directive_reads: list[str] = []
         self._ids = itertools.count(1)
 
     def add_project(self, project: TrackerProject) -> None:
@@ -302,6 +316,28 @@ class InMemoryTracker:
         self.comments[key].append(posted)
         return posted
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite a comment's body in place, keeping its position and author.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If there is no such issue or comment.
+        """
+        self._issue(key)
+        comments = self.comments[key]
+        for index, existing in enumerate(comments):
+            if existing.comment_id == comment_id:
+                comments[index] = replace(existing, body=body)
+                return comments[index]
+        raise KeyError(comment_id)
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to a category, using the category's name as the status name.
 
@@ -342,7 +378,7 @@ class InMemoryTracker:
         self.links.setdefault(key, {}).setdefault(url, title)
 
     async def create_issue(self, draft: IssueDraft) -> Issue:
-        """Create an issue in the draft's team, numbered after every issue so far.
+        """Create an issue in the draft's team, numbered after the team's highest issue.
 
         Args:
             draft: What to create.
@@ -351,26 +387,55 @@ class InMemoryTracker:
             The created issue, in triage or the backlog.
 
         Raises:
-            KeyError: If `teams` is set and lacks the draft's team.
+            KeyError: If `teams` is set and lacks the draft's team, or the draft's parent
+                is not an issue here.
         """
         if self.teams is not None and draft.team_key not in self.teams:
             raise KeyError(draft.team_key)
+        if draft.parent is not None:
+            self._issue(draft.parent)
         self.drafts.append(draft)
         status = (
             Status("Triage", StatusCategory.TRIAGE)
             if draft.triage
             else Status("Backlog", StatusCategory.BACKLOG)
         )
+        taken = [
+            int(number)
+            for team, _, number in (key.rpartition("-") for key in self.issues)
+            if team == draft.team_key and number.isdigit()
+        ]
         created = Issue(
-            key=IssueKey(f"{draft.team_key}-{len(self.drafts)}"),
+            key=IssueKey(f"{draft.team_key}-{max(taken, default=0) + 1}"),
             title=draft.title,
             status=status,
             body=draft.body,
             labels=tuple(dict.fromkeys(draft.labels)),
             project_id=draft.project_id,
+            parent=draft.parent,
         )
         self.add_issue(created)
+        self.priorities[created.key] = draft.priority
         return created
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate two issues once, keeping the inverse on the target.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            ValueError: If the issue and the target are the same issue.
+        """
+        self._issue(issue)
+        self._issue(target)
+        if issue == target:
+            msg = f"issue {issue} cannot be related to itself"
+            raise ValueError(msg)
+        self.relations.setdefault(issue, set()).add((kind, target))
+        self.relations.setdefault(target, set()).add((kind.inverse, issue))
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Keep an uploaded file against its issue.
@@ -396,6 +461,42 @@ class InMemoryTracker:
             The documents.
         """
         return tuple(self.documents[project_id])
+
+    def describe_scope(
+        self,
+        scope_id: str,
+        description: str | None,
+        *,
+        author_ids: tuple[str, ...] = ("user-owner",),
+        author_is_human: bool = True,
+    ) -> None:
+        """Store a project's or initiative's description, as edited now.
+
+        Args:
+            scope_id: The project or initiative.
+            description: Its Markdown description, or None for none.
+            author_ids: Who edited it, or empty if unknown.
+            author_is_human: Whether those authors are human members of the workspace.
+        """
+        self.directives[scope_id] = directive_from_description(
+            description,
+            updated_at=self.clock(),
+            author_ids=author_ids,
+            author_is_human=author_is_human,
+            url=f"https://tracker.test/{scope_id}",
+        )
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the directive of a project or initiative given a description.
+
+        Args:
+            scope: The project or initiative.
+
+        Returns:
+            Its directive, or None if it has no description or no directive section.
+        """
+        self.directive_reads.append(scope.id)
+        return self.directives.get(scope.id)
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
         """Open, or reuse, the agent session on an issue.
@@ -501,6 +602,10 @@ class InMemoryForge:
         self.merges: list[tuple[int, MergeMethod]] = []
         self.files: dict[int, tuple[str, ...]] = {}
         self.readied: list[int] = []
+        self.reports: dict[str, CheckReport] = {}
+        self.threads: dict[int, list[ReviewThread]] = {}
+        self.replies: list[tuple[str, str]] = []
+        self.resolved: list[str] = []
         self._numbers = itertools.count(1)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
@@ -595,6 +700,49 @@ class InMemoryForge:
         """
         self._pull_request(number)
         return self.files.get(number, ())
+
+    async def check_report(self, check_id: str) -> CheckReport:
+        """Read a check run's report, as set on `reports`.
+
+        Args:
+            check_id: The run's identifier.
+
+        Returns:
+            The report.
+
+        Raises:
+            KeyError: If `reports` has no entry for it.
+        """
+        return self.reports[check_id]
+
+    async def list_review_threads(self, number: int) -> Sequence[ReviewThread]:
+        """List a pull request's review threads, as set on `threads`.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The threads, or none if `threads` has no entry for it.
+        """
+        self._pull_request(number)
+        return tuple(self.threads.get(number, ()))
+
+    async def reply_to_review_thread(self, thread_id: str, body: str) -> None:
+        """Record a reply on `replies`.
+
+        Args:
+            thread_id: The thread.
+            body: The reply.
+        """
+        self.replies.append((thread_id, body))
+
+    async def resolve_review_thread(self, thread_id: str) -> None:
+        """Record a resolved thread on `resolved`.
+
+        Args:
+            thread_id: The thread.
+        """
+        self.resolved.append(thread_id)
 
     async def list_checks(self, sha: str) -> Sequence[CheckRun]:
         """List the check runs on a commit.
@@ -723,6 +871,11 @@ class InMemoryWorkspace:
         self.commits: dict[Path, str] = {}
         self.changed: dict[Path, set[str]] = {}
         self.bases: list[str | None] = []
+        self.conflicts: dict[Path, tuple[str, ...]] = {}
+        self.rebasing: set[Path] = set()
+        self.rebased: list[tuple[Path, str]] = []
+        self.rebase_origins: dict[Path, str] = {}
+        self.force_pushes: list[tuple[str, str, str]] = []
         self._shas = itertools.count(1)
 
     def edit(self, worktree: Path, *paths: str) -> None:
@@ -819,6 +972,123 @@ class InMemoryWorkspace:
         self.bases.append(base)
         return tuple(sorted(self.changed.get(worktree, set())))
 
+    async def checkout_worktree(self, path: Path, branch: str) -> Path:
+        """Record an existing branch's worktree, at the forge's head for the branch.
+
+        A worktree already recorded at the path is kept as it is.
+
+        Args:
+            path: Where the worktree would live.
+            branch: The branch, which must have a head on the forge.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch is protected or the forge has no head for it.
+        """
+        if branch in {"main", "staging"} or branch not in self.forge.heads:
+            msg = f"cannot check out branch {branch!r}"
+            raise ValueError(msg)
+        if path in self.worktrees:
+            return path
+        self.worktrees[path] = branch
+        self.commits[path] = self.forge.heads[branch]
+        return path
+
+    async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
+        """Rebase a worktree, stopping on the paths set on `conflicts` for it.
+
+        Args:
+            worktree: The worktree.
+            onto: The branch rebased onto, recorded on `rebased`.
+
+        Returns:
+            A new commit, or the conflicted paths.
+
+        Raises:
+            KeyError: If the worktree is unknown.
+        """
+        if worktree not in self.worktrees:
+            raise KeyError(worktree)
+        self.rebased.append((worktree, onto))
+        started_from = self.commits.get(worktree, BASE_SHA)
+        conflicts = self.conflicts.pop(worktree, ())
+        if conflicts:
+            self.rebasing.add(worktree)
+            self.rebase_origins[worktree] = started_from
+            return RebaseOutcome(sha=None, started_from=started_from, conflicts=conflicts)
+        return RebaseOutcome(sha=self._new_commit(worktree), started_from=started_from)
+
+    async def continue_rebase(self, worktree: Path) -> RebaseOutcome:
+        """Finish a stopped rebase.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            A new commit.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+        """
+        if worktree not in self.rebasing:
+            msg = "no rebase is in progress"
+            raise ValueError(msg)
+        self.rebasing.discard(worktree)
+        self.dirty.discard(worktree)
+        started_from = self.rebase_origins.pop(worktree)
+        return RebaseOutcome(sha=self._new_commit(worktree), started_from=started_from)
+
+    async def abort_rebase(self, worktree: Path) -> str:
+        """Abandon a stopped rebase.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The worktree's commit, unchanged.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+        """
+        if worktree not in self.rebasing:
+            msg = "no rebase is in progress"
+            raise ValueError(msg)
+        self.rebasing.discard(worktree)
+        self.rebase_origins.pop(worktree, None)
+        return self.commits.get(worktree, BASE_SHA)
+
+    async def force_push(self, worktree: Path, branch: str, *, expected_sha: str) -> None:
+        """Replace the forge's branch head if it is still at `expected_sha`.
+
+        Args:
+            worktree: The worktree.
+            branch: The branch to replace.
+            expected_sha: The commit the branch must still be at.
+
+        Raises:
+            ValueError: If the branch is protected or moved since `expected_sha`.
+        """
+        if branch in {"main", "staging"} or self.forge.heads.get(branch) != expected_sha:
+            msg = f"refusing to force-push {branch!r}"
+            raise ValueError(msg)
+        self.force_pushes.append((branch, expected_sha, self.commits[worktree]))
+        self.forge.heads[branch] = self.commits[worktree]
+
+    def _new_commit(self, worktree: Path) -> str:
+        """Give a worktree a new commit.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The new commit's SHA.
+        """
+        sha = f"{next(self._shas):040x}"
+        self.commits[worktree] = sha
+        return sha
+
 
 class InMemoryAuditSink:
     """An audit sink that keeps every event in a list."""
@@ -834,6 +1104,62 @@ class InMemoryAuditSink:
             event: The event.
         """
         self.events.append(event)
+
+
+class RecordingNotifier:
+    """A notifier that keeps every escalation and returns the answers a test scripts.
+
+    Attributes:
+        escalations: Every escalation delivered, in order.
+        answers: The scripted answer for each receipt, as `answer` sets it.
+    """
+
+    CHANNEL = "recording"
+
+    def __init__(self) -> None:
+        """Create a notifier with nothing delivered and nothing answered."""
+        self.escalations: list[Escalation] = []
+        self.answers: dict[EscalationReceipt, DecisionAnswer] = {}
+
+    async def escalate(self, escalation: Escalation) -> EscalationReceipt:
+        """Keep an escalation and make up where it went.
+
+        Args:
+            escalation: The escalation.
+
+        Returns:
+            A receipt: a decision on its own issue with comment id `n{count}`, or a human
+            action on a made-up `HUMAN-{count}` issue.
+        """
+        self.escalations.append(escalation)
+        number = len(self.escalations)
+        if isinstance(escalation, DecisionRequest):
+            return EscalationReceipt(
+                EscalationKind.DECISION, self.CHANNEL, escalation.issue, f"n{number}"
+            )
+        return EscalationReceipt(
+            EscalationKind.HUMAN_ACTION, self.CHANNEL, IssueKey(f"HUMAN-{number}")
+        )
+
+    def answer(self, receipt: EscalationReceipt, answer: DecisionAnswer) -> None:
+        """Script the answer `read_answer` returns for a receipt.
+
+        Args:
+            receipt: The receipt, with any channel.
+            answer: The answer.
+        """
+        self.answers[replace(receipt, channel=self.CHANNEL)] = answer
+
+    async def read_answer(self, receipt: EscalationReceipt) -> DecisionAnswer | None:
+        """Return the scripted answer for a receipt.
+
+        Args:
+            receipt: The receipt, with any channel.
+
+        Returns:
+            The scripted answer, or None.
+        """
+        return self.answers.get(replace(receipt, channel=self.CHANNEL))
 
 
 class InMemoryAutonomyOverrides:
@@ -880,6 +1206,7 @@ class InMemorySessionStore:
         self.entries: dict[_StoreKey, list[SessionStoreEntry]] = {}
         self.uuids: dict[_StoreKey, set[str]] = {}
         self.mtimes: dict[tuple[str, str], int] = {}
+        self.fences: dict[str, int] = {}
 
     def _now_ms(self) -> int:
         """Return the current time in Unix epoch milliseconds.
@@ -967,6 +1294,47 @@ class InMemorySessionStore:
             if (project, session_id) == (key["project_key"], key["session_id"])
             and subpath is not None
         ]
+
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise a project key's fence to a token.
+
+        Args:
+            project_key: The project key.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the fence is already larger than the token.
+        """
+        current = self.fences.get(project_key, 0)
+        if current > token:
+            msg = f"{project_key}: fencing token {token} is superseded by {current}"
+            raise LeaseLostError(msg)
+        self.fences[project_key] = token
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append unless a larger token has been seen for the key's project.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+        """
+        if not entries:
+            return
+        await self.fence(key["project_key"], token)
+        await self.append(key, entries)
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete unless a larger token has been seen for the key's project.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+        """
+        await self.fence(key["project_key"], token)
+        await self.delete(key)
 
 
 @dataclass(slots=True)
@@ -1212,33 +1580,67 @@ class ScriptedRuntime:
 
 
 class InMemoryBudget:
-    """A budget over a `DailyLedger`, with idempotent settlement."""
+    """A global ledger and per-scope ledgers over `DailyLedger`, with idempotent settlement.
 
-    def __init__(self, cap_micro_usd: int) -> None:
+    Like `SqliteBudget`, a scope whose budget is below the amount holds its whole budget.
+    """
+
+    def __init__(
+        self,
+        cap_micro_usd: int,
+        scope_caps: Mapping[str, int] | None = None,
+        *,
+        resets_at: datetime = EPOCH + timedelta(days=1),
+    ) -> None:
         """Create a budget.
 
         Args:
-            cap_micro_usd: The daily cap, in millionths of a US dollar.
+            cap_micro_usd: The global daily cap, in millionths of a US dollar.
+            scope_caps: Each budgeted scope's daily cap, by scope id.
+            resets_at: The reset time every refusal names.
         """
         self.ledger = DailyLedger(cap_micro_usd=cap_micro_usd)
+        self.scopes = {
+            scope_id: DailyLedger(cap_micro_usd=cap) for scope_id, cap in (scope_caps or {}).items()
+        }
+        self.resets_at = resets_at
         self.settled: set[str] = set()
+        self.reserved: list[tuple[AgentId, tuple[str, ...]]] = []
+        self._holds: dict[str, dict[str, int]] = {}
         self._ids = itertools.count(1)
 
-    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
-        """Hold an amount if it fits.
+    async def reserve(
+        self, agent_id: AgentId, micro_usd: int, scope_ids: Sequence[str] = ()
+    ) -> Reservation | BudgetRefusal:
+        """Hold an amount if it fits the global cap and every budgeted scope.
 
         Args:
             agent_id: The agent the turn is for.
             micro_usd: The amount to hold.
+            scope_ids: The agent's scopes.
 
         Returns:
-            The reservation, or None if it does not fit.
+            The reservation, or a refusal naming the first cap it would exceed.
         """
-        if not self.ledger.try_reserve(micro_usd):
-            return None
-        return Reservation(
+        self.reserved.append((agent_id, tuple(scope_ids)))
+        if micro_usd > self.ledger.remaining_micro_usd:
+            return BudgetRefusal(scope_id=None, resets_at=self.resets_at)
+        holds = {
+            scope_id: min(micro_usd, self.scopes[scope_id].cap_micro_usd)
+            for scope_id in dict.fromkeys(scope_ids)
+            if scope_id in self.scopes
+        }
+        for scope_id, held in holds.items():
+            if held > self.scopes[scope_id].remaining_micro_usd:
+                return BudgetRefusal(scope_id=scope_id, resets_at=self.resets_at)
+        self.ledger.try_reserve(micro_usd)
+        for scope_id, held in holds.items():
+            self.scopes[scope_id].try_reserve(held)
+        reservation = Reservation(
             reservation_id=f"r{next(self._ids)}", agent_id=agent_id, micro_usd=micro_usd
         )
+        self._holds[reservation.reservation_id] = holds
+        return reservation
 
     async def settle(self, reservation: Reservation, spent_micro_usd: int) -> None:
         """Settle a reservation once.
@@ -1250,6 +1652,8 @@ class InMemoryBudget:
         if reservation.reservation_id in self.settled:
             return
         self.ledger.settle(reservation.micro_usd, spent_micro_usd)
+        for scope_id, held in self._holds.pop(reservation.reservation_id, {}).items():
+            self.scopes[scope_id].settle(held, spent_micro_usd)
         self.settled.add(reservation.reservation_id)
 
     async def remaining_micro_usd(self) -> int:
@@ -1528,6 +1932,40 @@ class InMemoryTrafficStore:
         self.states[agent_id] = state
 
 
+class InMemorySummonsLedger:
+    """A summons ledger held in a dictionary.
+
+    Attributes:
+        entries: When each SME was first summoned to each issue.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty ledger."""
+        self.entries: dict[tuple[AgentId, IssueKey], datetime] = {}
+
+    async def record(self, agent_id: AgentId, issue: IssueKey, at: datetime) -> None:
+        """Remember a summons, keeping the earliest time.
+
+        Args:
+            agent_id: The SME.
+            issue: The issue.
+            at: When the summons happened.
+        """
+        key = (agent_id, issue)
+        self.entries[key] = min(at, self.entries.get(key, at))
+
+    async def summoned(self, agent_id: AgentId) -> frozenset[IssueKey]:
+        """Read every issue an SME was summoned to.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The issues' keys.
+        """
+        return frozenset(issue for sme, issue in self.entries if sme == agent_id)
+
+
 type ScriptedReply = SubagentReply | Exception
 
 
@@ -1681,3 +2119,54 @@ class StaticSnapshots:
         """
         self.messages.append((worktree, message))
         return self.shas.get(worktree, BASE_SHA)
+
+
+class InMemoryRepairLedger:
+    """Repair attempts counted in a dictionary."""
+
+    def __init__(self) -> None:
+        """Create an empty ledger."""
+        self.counts: dict[tuple[AgentId, str, int, RepairKind], int] = {}
+
+    async def record(self, agent_id: AgentId, repair: Repair) -> int:
+        """Count one more attempt at a repair.
+
+        Args:
+            agent_id: The SME.
+            repair: The repair.
+
+        Returns:
+            The attempts at this kind of repair on the pull request, this one included.
+        """
+        key = (agent_id, repair.repo.casefold(), repair.number, repair.kind)
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    async def clear(
+        self, agent_id: AgentId, repo: str, number: int, kinds: Iterable[RepairKind]
+    ) -> None:
+        """Forget the attempts at some kinds of repair on a pull request.
+
+        Args:
+            agent_id: The SME.
+            repo: The repository, as `owner/name`.
+            number: The pull request number.
+            kinds: The repair kinds to forget.
+        """
+        for kind in kinds:
+            self.counts.pop((agent_id, repo.casefold(), number, kind), None)
+
+    async def attempts(self, agent_id: AgentId) -> Mapping[tuple[str, int], int]:
+        """Read the attempts an SME has made on each pull request.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The highest count among the repair kinds on each pull request.
+        """
+        result: dict[tuple[str, int], int] = {}
+        for (agent, repo, number, _), count in self.counts.items():
+            if agent == agent_id:
+                result[repo, number] = max(result.get((repo, number), 0), count)
+        return result

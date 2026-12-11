@@ -11,6 +11,8 @@ produce the same `event_id`:
 |---|---|---|
 | review, review comment | `pr_review` | repository, review ID |
 | conversation comment | `comment` | comment ID |
+| conversation comment that mentions the App | `mention` | comment ID |
+| review whose body mentions the App | `mention` | repository, review ID |
 | failed check run | `ci_failed` | repository, check run ID |
 | passed check run | `ci_passed` | repository, check run ID |
 | merge conflict | `merge_conflict` | repository, pull request number, head SHA, base SHA |
@@ -18,8 +20,9 @@ produce the same `event_id`:
 | closed unmerged | `pr_closed` | repository, pull request number |
 
 A review comment always belongs to a review, so it shares the review's key and the two
-coalesce into one event. Changes the App made itself yield no events, so the App never
-wakes an agent with its own work.
+coalesce into one event. A mention shares the comment key family, so a comment seen once
+as a mention and once as a plain comment still coalesces. Changes the App made itself
+yield no events, so the App never wakes an agent with its own work.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from omnissiah.adapters.github._payload import (
     get_str,
 )
 from omnissiah.core.events import event_key
+from omnissiah.core.mentions import mentions
 from omnissiah.core.models import (
     PASSING_CONCLUSIONS,
     Actor,
@@ -60,6 +64,7 @@ class ChangeKind(StrEnum):
 
     REVIEW = "review"
     COMMENT = "comment"
+    MENTION = "mention"
     CI_FAILED = "ci_failed"
     CI_PASSED = "ci_passed"
     MERGE_CONFLICT = "merge_conflict"
@@ -70,6 +75,7 @@ class ChangeKind(StrEnum):
 CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
     ChangeKind.REVIEW: WakeReason.PR_REVIEW,
     ChangeKind.COMMENT: WakeReason.COMMENT,
+    ChangeKind.MENTION: WakeReason.MENTION,
     ChangeKind.CI_FAILED: WakeReason.CI_FAILED,
     ChangeKind.CI_PASSED: WakeReason.CI_PASSED,
     ChangeKind.MERGE_CONFLICT: WakeReason.MERGE_CONFLICT,
@@ -128,13 +134,17 @@ def user_actor(payload: Mapping[str, object]) -> Actor:
     return Actor(str(get_int(payload, "id")), get_id(payload, "login"), kind)
 
 
-def review_change(repo: RepoRef, number: int, review: Mapping[str, object]) -> GitHubChange | None:
+def review_change(
+    repo: RepoRef, number: int, review: Mapping[str, object], *, app_slug: str | None = None
+) -> GitHubChange | None:
     """Normalize a pull request review.
 
     Args:
         repo: The repository.
         number: The pull request number.
         review: The review object.
+        app_slug: The App's slug, so a review whose body mentions it is a mention, or
+            None to read every review as a review.
 
     Returns:
         The change, or None for a pending review that was never submitted.
@@ -142,13 +152,15 @@ def review_change(repo: RepoRef, number: int, review: Mapping[str, object]) -> G
     state = get_str(review, "state")
     if state == "PENDING":
         return None
+    mentioned = _mentions_app(review, app_slug)
     return GitHubChange(
-        kind=ChangeKind.REVIEW,
+        kind=ChangeKind.MENTION if mentioned else ChangeKind.REVIEW,
         repo=repo,
         pull_request=number,
         key_parts=(repo.full_name, get_int(review, "id")),
         occurred_at=get_datetime(review, "submitted_at"),
-        subject=f"{state.lower()} review on {repo.full_name}#{number}",
+        subject=f"{'mention in a ' if mentioned else ''}{state.lower()} review on "
+        f"{repo.full_name}#{number}",
         actor=_optional_actor(review, "user"),
     )
 
@@ -179,24 +191,29 @@ def review_comment_change(
     )
 
 
-def issue_comment_change(repo: RepoRef, number: int, comment: Mapping[str, object]) -> GitHubChange:
+def issue_comment_change(
+    repo: RepoRef, number: int, comment: Mapping[str, object], *, app_slug: str | None = None
+) -> GitHubChange:
     """Normalize a conversation comment on a pull request.
 
     Args:
         repo: The repository.
         number: The pull request number.
         comment: The issue comment object.
+        app_slug: The App's slug, so a comment that mentions it is a mention, or None to
+            read every comment as a comment.
 
     Returns:
         The change.
     """
+    mentioned = _mentions_app(comment, app_slug)
     return GitHubChange(
-        kind=ChangeKind.COMMENT,
+        kind=ChangeKind.MENTION if mentioned else ChangeKind.COMMENT,
         repo=repo,
         pull_request=number,
         key_parts=(get_int(comment, "id"),),
         occurred_at=get_datetime(comment, "created_at"),
-        subject=f"comment on {repo.full_name}#{number}",
+        subject=f"{'mention in a ' if mentioned else ''}comment on {repo.full_name}#{number}",
         actor=_optional_actor(comment, "user"),
     )
 
@@ -244,17 +261,22 @@ def check_run_change(
 def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
     """Normalize a pull request's mergeability into a conflict, if it has one.
 
+    A head that is behind its base, which a branch rule may require to be up to date,
+    counts as a conflict too: either way the fix is to rebase.
+
     Args:
         repo: The repository.
         pull: The full pull request object, which carries `mergeable`.
 
     Returns:
-        The change when GitHub reports the open pull request cannot merge cleanly, or None
-        when it can, is closed, or GitHub has not finished computing mergeability.
+        The change when GitHub reports the open pull request cannot merge cleanly or is
+        behind its base, or None when it can merge, is closed, or GitHub has not finished
+        computing mergeability.
     """
     if get_str(pull, "state") != "open":
         return None
-    if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty":
+    behind = pull.get("mergeable_state") == "behind"
+    if pull.get("mergeable") is not False and pull.get("mergeable_state") != "dirty" and not behind:
         return None
     number = get_int(pull, "number")
     head_sha = get_str(get_object(pull, "head"), "sha")
@@ -265,7 +287,11 @@ def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange |
         pull_request=number,
         key_parts=(repo.full_name, number, head_sha, base_sha),
         occurred_at=get_datetime(pull, "updated_at"),
-        subject=f"merge conflict on {repo.full_name}#{number}",
+        subject=(
+            f"{repo.full_name}#{number} is behind its base"
+            if behind
+            else f"merge conflict on {repo.full_name}#{number}"
+        ),
     )
 
 
@@ -342,6 +368,22 @@ def change_events(
         )
         for agent in sorted(set(agents))
     )
+
+
+def _mentions_app(payload: Mapping[str, object], app_slug: str | None) -> bool:
+    """Report whether a comment or review body mentions the App.
+
+    Args:
+        payload: The comment or review object.
+        app_slug: The App's slug, or None.
+
+    Returns:
+        True when there is a slug and the body mentions it outside code.
+    """
+    if app_slug is None:
+        return False
+    body = get_optional_str(payload, "body")
+    return body is not None and mentions(body, app_slug)
 
 
 def _optional_actor(payload: Mapping[str, object], key: str) -> Actor | None:

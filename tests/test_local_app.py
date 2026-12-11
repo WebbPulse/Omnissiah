@@ -5,7 +5,7 @@ import json
 import subprocess  # nosec B404
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -55,6 +55,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.qa_accounts import ProvisioningError, provisioned_accounts
 from omnissiah.core.registry import (
+    ADHOC_AGENT_ID,
     ChangeKind,
     PauseOrigin,
     Sme,
@@ -101,6 +102,7 @@ from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.observability.redaction import redact_text
@@ -588,6 +590,7 @@ async def test_assembled_tools_check_out_an_sme_branch_from_its_manifest_repo(
     tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
     tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
     with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installed(github, "WebbPulse/Omnissiah")
         github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
         github.post("/app/installations/42/access_tokens").respond(
             201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
@@ -614,6 +617,70 @@ async def test_assembled_tools_check_out_an_sme_branch_from_its_manifest_repo(
     assert bot.call_count == 1
 
 
+async def test_assembled_tools_reach_every_repo_the_app_is_installed_on(
+    tmp_path: Path,
+) -> None:
+    """An installed repository outside the manifest is reachable; an uninstalled one is not."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installed(github, "WebbPulse/Omnissiah", "WebbPulse/Sandbox")
+        github.post("/app/installations/42/access_tokens").respond(
+            201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
+        )
+        github.get("/users/omnissiah[bot]").respond(200, json=BOT_USER)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST, origin=origin
+            )
+            _app_key(tmp_path / "key.pem")
+            installed = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Sandbox", branch="tw/omni-1"
+            )
+            missing = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Elsewhere", branch="tw/omni-1"
+            )
+    assert "worktree" in json.loads(installed)
+    prefix, _, body = missing.partition(": ")
+    assert prefix == "missing access"
+    assert json.loads(body)["missing_access"]["repo"] == "WebbPulse/Elsewhere"
+
+
+async def test_missing_access_is_reported_on_the_ticket_the_turn_was_woken_for(
+    tmp_path: Path,
+) -> None:
+    """The ticket an SME's wake concerns gets the missing-access comment, naming the App."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_issue(_issue(1))
+    wake = Wake(
+        agent_id=CORE,
+        events=(
+            Event(
+                event_id="comment-1",
+                agent_id=CORE,
+                reason=WakeReason.COMMENT,
+                occurred_at=NOW,
+                subject="comment",
+                issue=IssueKey("OMNI-1"),
+            ),
+        ),
+    )
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST)
+            _app_key(tmp_path / "key.pem")
+            inputs.tools.expect(wake)
+            missing = await _call(
+                inputs.tools, "create_branch", repo="WebbPulse/Elsewhere", branch="tw/omni-1"
+            )
+    assert json.loads(missing.partition(": ")[2])["missing_access"]["reported_on"] == "OMNI-1"
+    (comment,) = tracker.comments[IssueKey("OMNI-1")]
+    assert "`WebbPulse/Elsewhere`" in comment.body
+
+
 async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
     """`assemble` syncs the registry and hands the runtime the verifier-backed tools."""
     tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
@@ -625,6 +692,26 @@ async def test_assemble_wires_tools_runtime_and_pollers(tmp_path: Path) -> None:
         assert runtime_inputs.workdir(CORE) == tmp_path / "data" / "work" / CORE
         assert await _call(runtime_inputs.tools, "wake_me_in", duration="1h", reason="r")
         assert supervisor.paused_until is None
+
+
+async def test_assemble_gives_an_opted_out_scope_no_active_sme(tmp_path: Path) -> None:
+    """An opted-out scope's tracker scope SME is paused by the manifest from the first sync."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    opted_out = MANIFEST.replace("  - id: omnissiah\n", "  - id: omnissiah\n    enabled: false\n")
+    async with AsyncExitStack() as stack:
+        await _assembled(tmp_path, tracker, stack, manifest=opted_out)
+        store = SqliteRegistryStore(tmp_path / "data")
+        try:
+            smes = {sme.agent_id: sme for sme in await store.list_smes()}
+        finally:
+            store.close()
+    core = smes[CORE]
+    assert (core.status, core.paused_by, core.scope_ids) == (
+        SmeStatus.PAUSED,
+        PauseOrigin.MANIFEST,
+        (),
+    )
 
 
 ROADMAP = AgentId("initiative-INIT")
@@ -683,12 +770,26 @@ def _app_key(path: Path) -> None:
     path.chmod(0o600)
 
 
+def _installed(github: respx.MockRouter, *repos: str) -> None:
+    """Answer the App's listing of the repositories its one installation covers.
+
+    Args:
+        github: The GitHub API mock.
+        *repos: The installed repositories, as `owner/name`.
+    """
+    github.get("/app/installations").respond(200, json=[{"id": 42}])
+    github.get("/installation/repositories").respond(
+        200, json={"repositories": [{"full_name": repo} for repo in repos]}
+    )
+
+
 def _installation(github: respx.MockRouter) -> None:
-    """Answer the App's installation lookup and token mint.
+    """Answer the App's installation listing and lookup, and its token mint.
 
     Args:
         github: The GitHub API mock.
     """
+    _installed(github, "WebbPulse/Omnissiah")
     github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
     github.post("/app/installations/42/access_tokens").respond(
         201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
@@ -816,6 +917,7 @@ async def test_a_minted_github_token_is_masked_from_tool_writes(tmp_path: Path) 
     tracker.add_issue(_issue(1))
     polled = anyio.Event()
     with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installed(github, "WebbPulse/Omnissiah")
         github.get("/repos/WebbPulse/Omnissiah/installation").respond(200, json={"id": 42})
         github.post("/app/installations/42/access_tokens").respond(
             201, json={"token": MINTED, "expires_at": "2099-01-01T00:00:00Z"}
@@ -1001,6 +1103,297 @@ async def test_build_pollers_stops_a_running_turn_when_linear_reports_a_stop(
     lease = await queue.claim("test", timedelta(minutes=1))
     assert lease is not None
     assert [event.reason for event in lease.wake.events] == [WakeReason.STOP]
+    store.close()
+
+
+@dataclass
+class UnscopedLinear:
+    """A Linear API with an issue outside every scope, delegated and then replied to."""
+
+    comments: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
+    def issue(self) -> dict[str, object]:
+        """Build the unscoped issue's node.
+
+        Returns:
+            The node of WEB-1, in a project no scope routes.
+        """
+        return {
+            "id": "issue-web-1",
+            "identifier": "WEB-1",
+            "title": "t",
+            "description": "",
+            "url": "",
+            "state": {"name": "Todo", "type": "unstarted"},
+            "assignee": None,
+            "delegate": {"id": BOT.actor_id, "displayName": BOT.name, "app": True},
+            "labels": {"nodes": []},
+            "project": {"id": "WEB"},
+            "parent": None,
+        }
+
+    def reply(self) -> None:
+        """Have a human reply on the issue with a plain comment."""
+        self.comments.append(
+            {
+                "id": "comment-1",
+                "body": "Any news?",
+                "createdAt": datetime.now(UTC).isoformat(),
+                "parent": None,
+                "user": {"id": "user-1", "displayName": "Operator", "app": False},
+                "botActor": None,
+                "externalUser": None,
+                "agentSession": None,
+                "issue": self.issue(),
+            }
+        )
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        """Answer the Linear poller.
+
+        Args:
+            request: The GraphQL request.
+
+        Returns:
+            The response for its operation.
+        """
+        stamp = datetime.now(UTC).isoformat()
+        person = {"id": "user-1", "displayName": "Operator", "app": False}
+        session: dict[str, object] = {
+            "id": "session-1",
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "appUser": {"id": BOT.actor_id},
+            "creator": person,
+            "comment": None,
+            "issue": self.issue(),
+        }
+        sessions = [] if self.comments else [session]
+        nodes: dict[str, tuple[str, list[dict[str, object]]]] = {
+            "UpdatedAgentSessions": ("agentSessions", sessions),
+            "PromptActivities": ("agentActivities", []),
+            "Issues": ("issues", []),
+            "UpdatedIssues": ("issues", []),
+            "NewComments": ("comments", self.comments),
+        }
+        operation = json.loads(request.content)["operationName"]
+        if operation == "Viewer":
+            viewer = {"id": BOT.actor_id, "displayName": BOT.name, "app": True, "url": None}
+            return httpx.Response(200, json={"data": {"viewer": viewer}})
+        name, found = nodes[operation]
+        page = {"nodes": found, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        return httpx.Response(200, json={"data": {name: page}})
+
+
+async def test_build_pollers_records_a_linear_summons_and_routes_its_follow_up(
+    tmp_path: Path,
+) -> None:
+    """A delegation outside every scope is recorded for the ad-hoc SME, which gets replies."""
+    config = _config(tmp_path, "linear")
+    store = SqliteRegistryStore(config.data_dir)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    ledger = SqliteSummonsLedger(config.data_dir)
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    upstream = UnscopedLinear()
+    with respx.mock(assert_all_called=False) as linear:
+        linear.post(LINEAR_GRAPHQL).mock(side_effect=upstream.answer)
+        async with AsyncExitStack() as stack:
+            http = await stack.enter_async_context(httpx.AsyncClient())
+            client = LinearClient(Secret("t"), http=http)
+            inputs = PollerInputs(
+                config, parse_manifest(MANIFEST), store, queue, _credentials(), client, http
+            )
+            inputs = replace(inputs, ledger=ledger)
+            (poller, *_) = await build_pollers(inputs, stack)
+            assert isinstance(poller, PollLoop)
+            await poller.poll_once()
+            summoned = await queue.claim("test", timedelta(minutes=1))
+            assert summoned is not None
+            await queue.complete(summoned)
+            upstream.reply()
+            await poller.poll_once()
+    followed = await queue.claim("test", timedelta(minutes=1))
+    assert summoned.wake.agent_id == ADHOC_AGENT_ID
+    assert [e.reason for e in summoned.wake.events] == [WakeReason.DELEGATION]
+    assert await ledger.summoned(ADHOC_AGENT_ID) == {IssueKey("WEB-1")}
+    assert followed is not None
+    assert followed.wake.agent_id == ADHOC_AGENT_ID
+    assert [(e.reason, e.issue) for e in followed.wake.events] == [
+        (WakeReason.COMMENT, IssueKey("WEB-1"))
+    ]
+    ledger.close()
+    store.close()
+
+
+STANDUPLESS_API = "https://api.standupless.dev"
+STANDUPLESS_WS = "/api/workspaces/ws-1"
+
+
+@dataclass
+class UnscopedStandupless:
+    """A Standupless workspace with an issue outside every scope, delegated, then replied to.
+
+    Attributes:
+        delegated: Whether the issue is delegated to the bot yet.
+        comments: The comments on the issue.
+    """
+
+    delegated: bool = False
+    comments: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
+    def issue(self) -> dict[str, object]:
+        """Build the unscoped issue's row.
+
+        Returns:
+            The row of WEB-1, in no project any scope routes.
+        """
+        return {
+            "id": "issue-web-1",
+            "key": "WEB-1",
+            "title": "t",
+            "team_id": "team-web",
+            "status_id": "st-todo",
+            "body": "",
+            "label_ids": [],
+            "assignee_id": None,
+            "delegate_id": BOT.actor_id if self.delegated else None,
+            "project_id": None,
+            "parent_key": None,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+
+    def delegate(self) -> None:
+        """Delegate the issue to the bot."""
+        self.delegated = True
+
+    def reply(self) -> None:
+        """Have a person comment on the issue."""
+        self.comments.append(
+            {
+                "comment_id": "comment-1",
+                "issue_id": "issue-web-1",
+                "body": "Any news?",
+                "parent_comment_id": None,
+                "author_id": "user-1",
+                "author": {"user_id": "user-1", "display_name": "Operator"},
+                "mentions": [],
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def issues(self, request: httpx.Request) -> httpx.Response:
+        """Answer an issue list read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The open issues, all of them changed.
+        """
+        del request
+        body = {
+            "issues": [self.issue()],
+            "removed_ids": [],
+            "resync_required": False,
+            "synced_at": datetime.now(UTC).isoformat(),
+            "next_cursor": None,
+        }
+        return httpx.Response(200, json=body)
+
+    def activity(self, request: httpx.Request) -> httpx.Response:
+        """Answer the issue's activity read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The delegation by a person.
+        """
+        del request
+        row = {
+            "activity_id": "activity-1",
+            "actor_id": "user-1",
+            "actor_kind": "user",
+            "created_at": datetime.now(UTC).isoformat(),
+            "field": "delegate_id",
+            "from": None,
+            "to": BOT.actor_id,
+            "kind": "field_changed",
+        }
+        return httpx.Response(200, json={"activity": [row], "next_cursor": None})
+
+    def comment_page(self, request: httpx.Request) -> httpx.Response:
+        """Answer the issue's comment read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The comments.
+        """
+        del request
+        return httpx.Response(200, json={"comments": self.comments, "next_cursor": None})
+
+    def mock(self, api: respx.MockRouter) -> None:
+        """Route the workspace's reads to this fake.
+
+        Args:
+            api: The mock router.
+        """
+        statuses = [{"id": "st-todo", "name": "Todo", "category": "unstarted", "position": 1}]
+        api.get(STANDUPLESS_WS).respond(json={"id": "ws-1", "slug": "acme", "name": "Acme"})
+        api.get("/api/users/me").respond(json={"id": BOT.actor_id, "display_name": BOT.name})
+        api.get(f"{STANDUPLESS_WS}/teams/team-web/statuses").respond(json={"statuses": statuses})
+        api.get(f"{STANDUPLESS_WS}/teams/team-web/labels").respond(json={"labels": []})
+        api.get(f"{STANDUPLESS_WS}/members").respond(
+            json={"members": [{"user_id": "user-1", "display_name": "Operator"}]}
+        )
+        api.get(f"{STANDUPLESS_WS}/inbox").respond(json={"notifications": [], "next_cursor": None})
+        api.get(f"{STANDUPLESS_WS}/issues").mock(side_effect=self.issues)
+        api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/activity").mock(side_effect=self.activity)
+        api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/comments").mock(side_effect=self.comment_page)
+
+
+async def test_build_pollers_records_a_standupless_summons_and_routes_its_follow_up(
+    tmp_path: Path,
+) -> None:
+    """A Standupless delegation outside every scope is recorded for the ad-hoc SME's replies."""
+    config = _config(tmp_path)
+    store = SqliteRegistryStore(config.data_dir)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    ledger = SqliteSummonsLedger(config.data_dir)
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    upstream = UnscopedStandupless()
+    with respx.mock(base_url=STANDUPLESS_API, assert_all_called=False) as api:
+        upstream.mock(api)
+        async with AsyncExitStack() as stack:
+            http = await stack.enter_async_context(httpx.AsyncClient())
+            inputs = PollerInputs(
+                config, parse_manifest(MANIFEST), store, queue, _credentials(), None, http
+            )
+            inputs = replace(inputs, ledger=ledger)
+            (poller, *_) = await build_pollers(inputs, stack)
+            assert isinstance(poller, PollLoop)
+            await poller.poll_once()
+            upstream.delegate()
+            await poller.poll_once()
+            summoned = await queue.claim("test", timedelta(minutes=1))
+            assert summoned is not None
+            await queue.complete(summoned)
+            upstream.reply()
+            await poller.poll_once()
+    followed = await queue.claim("test", timedelta(minutes=1))
+    assert summoned.wake.agent_id == ADHOC_AGENT_ID
+    assert [(e.reason, e.actor) for e in summoned.wake.events] == [
+        (WakeReason.DELEGATION, Actor("user-1", "Operator", ActorKind.HUMAN))
+    ]
+    assert await ledger.summoned(ADHOC_AGENT_ID) == {IssueKey("WEB-1")}
+    assert followed is not None
+    assert followed.wake.agent_id == ADHOC_AGENT_ID
+    assert [(e.reason, e.issue) for e in followed.wake.events] == [
+        (WakeReason.COMMENT, IssueKey("WEB-1"))
+    ]
+    ledger.close()
     store.close()
 
 

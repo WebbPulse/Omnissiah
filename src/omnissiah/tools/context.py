@@ -22,10 +22,20 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from pathlib import Path
 
-    from omnissiah.core.interfaces import Tracker, Verifier
+    from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import Actor, AgentId, PullRequest, Review
+    from omnissiah.core.models import (
+        Actor,
+        AgentId,
+        CheckReport,
+        IssueKey,
+        PullRequest,
+        RebaseOutcome,
+        Review,
+        ReviewThread,
+    )
     from omnissiah.core.subagents import SubagentPool
+    from omnissiah.core.summons import SummonsLedger
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
@@ -80,6 +90,57 @@ class ReviewingForge(Forge, Protocol):
 
         Raises:
             KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def check_report(self, check_id: str) -> CheckReport:
+        """Read what a check run reported: its output, annotations and, if readable, log.
+
+        Args:
+            check_id: The run's identifier, from `CheckRun.check_id`.
+
+        Returns:
+            The report. Its log is None when the forge cannot read it.
+
+        Raises:
+            KeyError: If the forge has no such check run.
+        """
+        ...
+
+    async def list_review_threads(self, number: int) -> Sequence[ReviewThread]:
+        """List a pull request's review threads.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The threads, oldest first.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def reply_to_review_thread(self, thread_id: str, body: str) -> None:
+        """Reply in a review thread.
+
+        Args:
+            thread_id: The thread, from `ReviewThread.thread_id`.
+            body: The reply.
+
+        Raises:
+            KeyError: If the forge has no such thread.
+        """
+        ...
+
+    async def resolve_review_thread(self, thread_id: str) -> None:
+        """Mark a review thread resolved.
+
+        Args:
+            thread_id: The thread, from `ReviewThread.thread_id`.
+
+        Raises:
+            KeyError: If the forge has no such thread.
         """
         ...
 
@@ -153,6 +214,83 @@ class BranchWorkspace(Protocol):
         """
         ...
 
+    async def checkout_worktree(self, path: Path, branch: str) -> Path:
+        """Check out an existing remote branch in its own worktree, at the remote's commit.
+
+        A worktree that already exists at the path keeps any work in it, and is brought
+        up to the remote's commit only when that loses nothing.
+
+        Args:
+            path: Where to create the worktree.
+            branch: The branch, which must already exist on the remote.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+        """
+        ...
+
+    async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
+        """Fetch the remote and rebase a worktree's branch onto a remote branch.
+
+        A rebase that stops on conflicts is left in progress, so they can be resolved in
+        the worktree and the rebase continued or aborted.
+
+        Args:
+            worktree: The worktree.
+            onto: The remote branch to rebase onto.
+
+        Returns:
+            The rebased HEAD, or the conflicted paths.
+        """
+        ...
+
+    async def continue_rebase(self, worktree: Path) -> RebaseOutcome:
+        """Stage every change in a worktree and continue its stopped rebase.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The rebased HEAD, or the paths the next commit leaves conflicted.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+        """
+        ...
+
+    async def abort_rebase(self, worktree: Path) -> str:
+        """Abandon a worktree's stopped rebase, back to the commit it started from.
+
+        Args:
+            worktree: The worktree.
+
+        Returns:
+            The SHA of the worktree's HEAD afterward.
+
+        Raises:
+            ValueError: If no rebase is in progress.
+        """
+        ...
+
+    async def force_push(self, worktree: Path, branch: str, *, expected_sha: str) -> None:
+        """Replace a branch on the remote with a worktree's HEAD, with a lease.
+
+        The push fails unless the remote branch is still at `expected_sha`, so it never
+        overwrites commits it has not seen.
+
+        Args:
+            worktree: The worktree.
+            branch: The remote branch to replace.
+            expected_sha: The commit the remote branch must still be at.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected.
+        """
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class RepoAccess:
@@ -218,6 +356,23 @@ class ToolContext:
             request's state: branches, pushes, subagents, opening, readying, review
             requests and merges. With None, a project SME gets them and an initiative SME,
             which coordinates rather than writes code, does not.
+        summoned: The issues the SME was summoned to by delegation, assignment or
+            @mention. Its tracker tools may touch them as well as its tracker scope.
+        tickets: The issues the turn's wake concerns. A call that names a repository
+            the GitHub App cannot reach, and no issue of its own, is reported on the first.
+        app_slug: The GitHub App's slug, named in what a missing-access report asks
+            for, or None when it is not known.
+        ledger: Where an issue the SME creates is recorded as summoned to it, so it may
+            keep working the issue in later turns. With None, only for this turn.
+        notifier: How the SME escalates to the owner. With None, through the tracker,
+            filing human actions in the manifest's human-action queue and taking answers
+            only from its answerers.
+        exhausted_repairs: The pull requests, by repository (case-folded) and number,
+            whose capped repairs passed the repair attempt cap, with the attempts so far.
+            Pushing to one or rebasing it is refused, so the SME escalates instead.
+        escalated_repairs: The pull requests among `exhausted_repairs` that an earlier
+            turn already passed the cap on, and so already escalated. Their refusals say
+            not to escalate again.
     """
 
     agent_id: AgentId
@@ -229,6 +384,15 @@ class ToolContext:
     tracker_scope: Scope | None = None
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
+    summoned: frozenset[IssueKey] = frozenset()
+    tickets: tuple[IssueKey, ...] = ()
+    app_slug: str | None = None
+    ledger: SummonsLedger | None = None
+    notifier: Notifier | None = None
+    exhausted_repairs: Mapping[tuple[str, int], int] = field(
+        default_factory=dict[tuple[str, int], int]
+    )
+    escalated_repairs: frozenset[tuple[str, int]] = frozenset()
 
     @property
     def coordinates(self) -> bool:

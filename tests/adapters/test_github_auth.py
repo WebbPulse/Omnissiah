@@ -453,3 +453,118 @@ async def test_forge_mints_only_the_permissions_its_endpoints_use(
         "repositories": ["omnissiah"],
         "permissions": {"pull_requests": "write", "contents": "write", "checks": "read"},
     }
+
+
+def _list_installations(router: respx.MockRouter, *installation_ids: int) -> respx.Route:
+    """Register the App's installation listing.
+
+    Args:
+        router: The router.
+        *installation_ids: The installations to list.
+
+    Returns:
+        The route.
+    """
+    return router.get("/app/installations").respond(
+        200, json=[{"id": installation_id} for installation_id in installation_ids]
+    )
+
+
+def _list_repositories(router: respx.MockRouter, *listings: list[list[str]]) -> respx.Route:
+    """Register installation repository listings, one page per call.
+
+    Args:
+        router: The router.
+        *listings: Each listing's pages of full names, in the order they are read; every
+            page of a listing but its last links the next.
+
+    Returns:
+        The route.
+    """
+    responses: list[httpx.Response] = []
+    for pages in listings:
+        for index, names in enumerate(pages):
+            headers = (
+                {"Link": f'<{API}/installation/repositories?page={index + 2}>; rel="next"'}
+                if index + 1 < len(pages)
+                else {}
+            )
+            body = {"repositories": [{"full_name": name} for name in names]}
+            responses.append(httpx.Response(200, json=body, headers=headers))
+    return router.get("/installation/repositories").mock(side_effect=responses)
+
+
+async def test_installed_repos_lists_every_installation_across_pages(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """The listing walks every installation and page, with a metadata-only token each."""
+    _list_installations(router, 42, 43)
+    first = _mint(router, MINTED, installation_id=42)
+    second = _mint(router, REMINTED, installation_id=43)
+    listing = _list_repositories(
+        router,
+        [["WebbPulse/omnissiah"], ["WebbPulse/sandbox"]],
+        [["Other/site", "Other/bad name"]],
+    )
+
+    repos = await auth.installed_repos()
+
+    assert repos == (RepoRef("Other", "site"), REPO, OTHER)
+    assert json.loads(first.calls.last.request.content) == {"permissions": {"metadata": "read"}}
+    assert json.loads(second.calls.last.request.content) == {"permissions": {"metadata": "read"}}
+    assert listing.call_count == 3
+    assert listing.calls.last.request.headers["Authorization"] == f"Bearer {REMINTED}"
+
+
+async def test_installed_repos_is_cached_for_the_listing_tokens_lifetime(
+    auth: GitHubAppAuth, router: respx.MockRouter, clock: ManualClock
+) -> None:
+    """The listing is reused until five minutes before its token expires, then read again."""
+    installations = _list_installations(router, 42)
+    _mint(router, MINTED, REMINTED)
+    _list_repositories(router, [["WebbPulse/omnissiah"]], [["WebbPulse/omnissiah"]])
+    await auth.installed_repos()
+    clock.advance(timedelta(minutes=54))
+    await auth.installed_repos()
+    assert installations.call_count == 1
+    clock.advance(timedelta(minutes=1))
+    await auth.installed_repos()
+    assert installations.call_count == 2
+
+
+async def test_installed_repos_remembers_each_repos_installation(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A token for a listed repository is minted without looking its installation up."""
+    _list_installations(router, 42)
+    _mint(router, MINTED, REMINTED)
+    _list_repositories(router, [["WebbPulse/omnissiah"]])
+    lookup = _install(router, REPO)
+    await auth.installed_repos()
+    token = await auth.installation_token(REPO)
+    assert token.token.reveal() == REMINTED
+    assert lookup.call_count == 0
+
+
+async def test_installed_repos_raises_when_github_refuses_the_listing(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A refused installation listing is an auth error, not an empty listing."""
+    router.get("/app/installations").respond(401)
+    with pytest.raises(GitHubAuthError, match="installations listing"):
+        await auth.installed_repos()
+
+
+async def test_installed_repos_refuses_to_follow_a_page_outside_the_api(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A next-page link off the API host is never sent a credential."""
+    _list_installations(router, 42)
+    _mint(router, MINTED)
+    router.get("/installation/repositories").respond(
+        200,
+        json={"repositories": []},
+        headers={"Link": '<https://evil.example/steal>; rel="next"'},
+    )
+    with pytest.raises(GitHubAuthError, match="outside the GitHub API"):
+        await auth.installed_repos()

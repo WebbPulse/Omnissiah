@@ -16,7 +16,24 @@ Pre-alpha. Nothing here is usable yet.
 - **Local mode:** polling, a SQLite queue and lock, a CLI (`up`, `status`, `wake`, `attach`, `logs`, `pause`, `resume`, `autonomy`) and an MCP server.
 - **Cloud mode:** API Gateway, Lambda and SQS for events; DynamoDB and S3 for state; one Fargate task per agent turn; a single global daily budget.
 
+## Two packages
+
+The repository is a uv workspace with two distributions:
+
+- **`omnissiah`** (`src/omnissiah`): the self-installable tool. It installs from pypi.org alone and never depends on or imports WebbPulse packages or the SaaS layer. The `core-wheel` CI job builds its wheel and fails if the wheel, its requirements or its locked dependency set contain a `webbpulse` or `omnissiah-saas` distribution.
+- **`omnissiah-saas`** (`saas/`, package `omnissiah_saas`): the hosted layer for hosting, tenancy, billing and the control plane. It depends on `omnissiah`, reaches it only through public (non-underscore) modules, and is the only place allowed to depend on WebbPulse packages. The `saas` CI job lints, type-checks and tests it on its own.
+
+A plain `uv sync` installs only `omnissiah`; run `uv sync` inside `saas/` to work on the SaaS layer.
+
 ## Running locally
+
+From a source checkout, start the local config UI with one command:
+
+```
+uv run omnissiah ui
+```
+
+The first run builds the UI from `frontend/`, using pnpm at the version `frontend/package.json` pins through corepack or npx. It needs Node.js 22 or later and only the public npm registry. Later runs rebuild only when a frontend source changes; `--no-build` skips that check. An installed wheel ships the built UI and never builds.
 
 Local mode reads `~/.config/omnissiah/config.toml` (or the file `$OMNISSIAH_CONFIG` or `--config` names) and keeps its state under `~/.local/share/omnissiah`. With a `[github]` App configured, each SME's clones and worktrees go under `~/.cache/omnissiah/repos`. Set `github.workspace_dir` to move them anywhere outside the data directory.
 
@@ -62,6 +79,20 @@ security add-generic-password -s omnissiah -a linear-client-secret -w
 security add-generic-password -s omnissiah -a standupless-api-token -w
 ```
 
+A Standupless key needs the scopes `issues:read`, `issues:write`, `comments:write`, `projects:read`, `teams:read`, `members:read` and `notifications:read`; Standupless has no `comments:read`. `omnissiah config check` reads once with each read scope, using only `GET` requests, and fails naming every one the key lacks. It cannot check the write scopes without writing, so it lists them as not probed.
+
+Before each keychain read, `omnissiah` prints `reading <service>/<account> from the keychain…` to stderr. On macOS it always reads the macOS Keychain, whatever backend `~/.config/python_keyring/keyringrc.cfg` names, unless `PYTHON_KEYRING_BACKEND` names another. A backend that cannot be loaded is reported in one line naming where its name came from.
+
+### Driving it from Claude Code
+
+`omnissiah mcp` serves the operator controls as a stdio MCP server: `status`, `wake` (with a message the SME sees), `pause`, `resume`, `autonomy`, `scope_enabled`, `logs`, `attach`, `config_check` and `plan`. They call the same functions as the CLI commands and work whether or not `omnissiah up` is running. Register it once:
+
+```
+claude mcp add omnissiah -- omnissiah mcp
+```
+
+Add `--config <file>` after `omnissiah mcp` to point it at a config other than the default.
+
 ### Setting up the Linear app
 
 SMEs wake on Linear agent sessions, which Linear opens only for an OAuth app acting as itself. A personal API key (`linear_auth = "api_key"`, the default) can read and write issues but receives no agent sessions, so mentions and delegation never wake an SME.
@@ -85,6 +116,7 @@ curl -u <client id> https://api.linear.app/oauth/token \
 |---|---|
 | Check the config and credentials | `omnissiah config check` |
 | Validate a manifest in a repository's CI | `git ls-files \| omnissiah validate manifest.yaml --repo <owner/name> --files - --project <ID>` |
+| Rehearse `up`: each scope's SME and the App's reach, changing nothing | `omnissiah plan` |
 | Start, in the foreground | `omnissiah up` |
 | Stop | Ctrl-C, or `SIGTERM`. Turns in flight finish first. |
 | See every SME, its queue and lease | `omnissiah status` |
@@ -92,10 +124,67 @@ curl -u <client id> https://api.linear.app/oauth/token \
 | Pause one SME, or all of them | `omnissiah pause <agent id>` or `omnissiah pause all` |
 | Resume | `omnissiah resume <agent id>` or `omnissiah resume all` |
 | Change a scope's autonomy from the next turn | `omnissiah autonomy <scope id> shadow` (or `observe`, `propose`, `act`, `manifest` to clear) |
+| Opt a scope out without deleting it, or back in, by setting its `enabled` flag | `omnissiah scope disable <scope id>` or `omnissiah scope enable <scope id>` |
+| List every manifest scope with whether it is opted in, its autonomy, where that comes from, and whether it is paused | `omnissiah scopes` |
+| Set the global daily cap, keeping the config file's comments | `omnissiah config set daily-budget 12.5` (or `off` to remove it) |
+| Give a scope its own daily budget under the global cap; its SME pauses with one comment per issue at the cap and resumes at midnight UTC | `omnissiah scope budget <scope id> 5` (or `off` to remove it) |
+| Show the global cap, each scope's budget and today's spend against each | `omnissiah budgets` |
 | Open an SME's latest session | `omnissiah attach <agent id>` |
 | Read the log, including every tool call | `omnissiah logs --sme <agent id> -f` |
 
 The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every tool an SME calls is written there with `"audit": true`, its outcome and its target.
+
+### Dogfooding on the OMNI team
+
+`dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: one scope per OMNI project, each owning its slice of this repository, all at `propose`: agents may open any pull request, review and CI gates still apply, and no agent merges its own. Agents act only as their own identities, never a person's keys. To run it:
+
+1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above. The Standupless token must be an agent API key, whose `/users/me` reports `kind` `app`, not a person's key.
+2. Save the Omnissiah Agent GitHub App's private key from 1Password to `~/.config/omnissiah/github-app.pem`, readable only by you.
+3. `omnissiah config check -c dogfood/omni/config.toml` confirms the config and credentials.
+4. `omnissiah plan -c dogfood/omni/config.toml` reads the OMNI projects and shows the SME each scope attaches to, and confirms the App can reach the repository. It writes nothing and starts no turn.
+5. `omnissiah up -c dogfood/omni/config.toml` starts the SMEs.
+6. Drop a scope to `observe` with `omnissiah autonomy <scope id> observe` if its pull requests need reining in.
+
+The same steps run a Linear team: point a config's `[tracker]` at Linear and name Linear project IDs in its manifest.
+
+### Areas: one team, several repositories
+
+An area maps a tracker team to the SME scopes that own its repositories, so a team that spans several repositories needs no repository of its own. The ownership config lives in Omnissiah's own config store under the data directory, never in a product repository. Only its owner or a designated writer changes it, an SME never does, and every write keeps who made it, when, and the config before and after.
+
+1. `omnissiah ownership schema` prints the format. `examples/ownership/webbpulse-areas.example.yaml` is an example of a platform area spanning several repositories; it is not a default.
+2. `omnissiah ownership set areas.yaml -c config.toml` validates the file against the manifest and stores it as the next version. Two areas claiming overlapping paths in one repository are refused unless both rules say `shared: true`.
+3. `omnissiah ownership history` lists the versions, and `omnissiah ownership revert <version>` restores one.
+
+A ticket in an area's project goes to that project's SME. A ticket on the area's team in no project goes to the SME of the area's `default_scope` rather than the ad-hoc SME.
+
+### Prototype: one SME on the sandbox repository
+
+`dogfood/prototype/` holds narrow configs for a first live run. Each runs one scope with one SME at `propose` against `WebbPulse/omnissiah-e2e-sandbox`, as the Omnissiah Agent GitHub App. Each keeps its state in its own `omnissiah-prototype` data and clone directories, apart from the OMNI dogfood.
+
+| Config | Tracker | Picks up tickets in | Keychain accounts (service `omnissiah`) |
+|---|---|---|---|
+| `standupless.toml` | Standupless production, as an agent API key | the OMNI project "Prototype sandbox" | `claude-oauth-token`, `standupless-prod-agent-token` |
+| `standupless-staging.toml` | Standupless staging (`https://api.staging.standupless.dev`), as an agent API key | the "Prototype sandbox" project in the staging workspace "test" | `claude-oauth-token`, `standupless-staging-agent-token` |
+| `linear.toml` | Linear, `linear_auth = "app"` | a project in the Linear `E2E` team | `claude-oauth-token`, `linear-client-id`, `linear-client-secret` |
+
+1. Store each account the config needs, and save the App's private key to `~/.config/omnissiah/github-app.pem`, as for the OMNI dogfood.
+2. `omnissiah config check -c dogfood/prototype/standupless.toml` (or `linear.toml`) confirms the config, the credentials and, for Standupless, the key's scopes. The first read of each keychain item from a new interpreter, such as a fresh checkout's `.venv/bin/python`, raises a macOS keychain access prompt, and the command waits until it is answered; the stderr notice names the item. "Always Allow" applies only to that interpreter's path, so a new virtual environment prompts again.
+3. `omnissiah plan -c dogfood/prototype/standupless.toml` should show the one scope attached to one SME.
+4. `omnissiah up -c dogfood/prototype/standupless.toml` starts it. File a ticket in the scope's project, and the SME answers in comments and opens a draft pull request in the sandbox.
+
+`standupless.toml` reads the production agent key from keychain account `standupless-prod-agent-token`, or from `STANDUPLESS_PROD_API_TOKEN`, and never from the default `standupless-api-token`, which may hold an operator's personal key:
+
+```
+security add-generic-password -s omnissiah -a standupless-prod-agent-token -w
+```
+
+`standupless-staging.toml` runs the same prototype against Standupless staging. It reads the staging agent key from keychain account `standupless-staging-agent-token`, or from `STANDUPLESS_STAGING_API_TOKEN`, and never from `standupless-api-token`, so storing it leaves the production key alone:
+
+```
+security add-generic-password -s omnissiah -a standupless-staging-agent-token -w
+```
+
+Its manifest names the staging project by a `PENDING-STAGING-PROTOTYPE-SANDBOX-PROJECT-ID` placeholder until the "Prototype sandbox" project exists in the staging workspace. Until then `omnissiah plan` reports the scope as not an open project. Replace the placeholder with that project's ID in `manifest-standupless-staging.yaml`.
 
 ## Branches
 

@@ -1,26 +1,47 @@
 """The local-mode `EventSource` for Standupless: polls the workspace and emits events.
 
+Only a summons wakes an SME for an issue, so an issue entering a scope wakes nobody.
 Each poll reads what changed in the workspace's open issues, through the issue list's
-delta read (`updated_since`), and the new comments on every issue inside an agent's
-scope. It turns them into normalized events, each keyed by `event_key` from upstream
-identifiers alone, so a later webhook path produces the same keys:
+delta read (`updated_since`), the agent's `mentioned` notifications, and the new comments
+on every issue it watches. It turns them into normalized events, each keyed by
+`event_key` from upstream identifiers alone, so a later webhook path produces the same
+keys:
 
-- `issue_entered_scope` when an open issue newly falls inside an agent's scope: it was
-  created there, moved there by a team, project or label change, or reopened. Keyed by
-  issue key, agent ID and the issue's `updated_at`.
-- `mention` or `comment` for a new comment, as `omnissiah.core.events.comment_reason`
-  classifies it, keyed by comment ID. Omnissiah's own comments are dropped. Sign-off and
-  advice requests never come from comment text; the SME tools deliver them as events.
+- A summons, handed to the summons router, which picks the one SME it wakes: the scope
+  SME whose scope holds the issue, or the ad-hoc SME. An issue anywhere in the workspace
+  newly delegated to the agent's own user is a `delegation`; one newly assigned to it is
+  an `assignment`; a `mentioned` notification in the agent's inbox is a `mention`. The
+  issue's activity names who made a delegation or an assignment, and one made by the
+  agent itself summons nobody.
+- `mention` or `comment` for a new comment on a watched issue, as
+  `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
+  own comments are dropped. Sign-off and advice requests never come from comment text;
+  the SME tools deliver them as events.
 
-Every agent whose scope holds the issue gets its own copy of the event.
+A watched issue is an open issue inside an agent's scope, or one an SME was summoned to:
+every scope SME holding it, and every SME summoned to it, gets its own copy of each
+comment event. The ad-hoc SME's summoned issues are also read from the summons ledger,
+so its follow-ups survive a lost cursor.
 
 All poll state lives in the cursor the poll returns, an opaque versioned JSON string:
-the delta read's `synced_at`, each agent's scope, and for every tracked issue its key,
-the agents holding it and the newest comments seen. `CursorFile` keeps it on disk and
-the loop from `standupless_poll_loop` saves it only after the events are handed off, so
-a restart neither replays nor misses events. The first poll, or a poll after a scope
-changes or the API asks for a resync, reads the open issues in full; the first one
-treats the comments already on an issue as history rather than as events.
+the delta read's `synced_at`, each agent's scope, what the agent holds of each open
+issue, the inbox's read mark, and for every watched issue its key, the agents watching
+it and a `Mark` of the comments seen. `CursorFile` keeps it on disk and the loop from
+`standupless_poll_loop` saves it only after the events are handed off, so a restart
+neither replays nor misses events. The first poll, or a poll after a scope changes or
+the API asks for a resync, reads the open issues in full; the first one treats the
+delegations, assignments, mentions and comments already there as history rather than as
+events.
+
+Standupless stamps `created_at` and `updated_at` before a change is visible, so a change
+stamped earlier than one already read can still appear. The delta read's `synced_at`
+already trails the newest change by the API's overlap, and rereading an issue the agent
+already holds summons nobody. A comment or inbox mark never passes `settle` before the
+poll and keeps the IDs it returned from there on, so a comment or mention shown late
+inside that window wakes its agents once.
+
+An API key that cannot read its inbox, such as one without `notifications:read`, still
+wakes on mentions in the comments of watched issues; the refusal is logged.
 
 The API key is resolved before every request and sent only in its header; it never
 reaches the cursor, a log line or an error message.
@@ -31,16 +52,24 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self, cast
 from urllib.parse import quote
 
 import httpx
 
+from omnissiah.adapters.marks import Mark, MarkError
 from omnissiah.adapters.polling import PollLoop, Pushback
 from omnissiah.adapters.standupless._http import QueryValue, StanduplessRateLimitError
+from omnissiah.adapters.standupless._summons import (
+    Handover,
+    Holding,
+    MentionNotice,
+    handover_from_activity,
+    mention_notice,
+)
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
@@ -63,48 +92,63 @@ from omnissiah.core.models import (
     AgentId,
     Event,
     EventPage,
+    Issue,
     IssueKey,
     WakeReason,
 )
+from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.scheduling import event_order
+from omnissiah.core.summons import Summons, SummonsKind, route_summons
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
     from types import TracebackType
 
     from omnissiah.adapters.polling import CursorFile, EventSink, PollSchedule, PollTiming
     from omnissiah.adapters.standupless.tracker import StanduplessConfig
     from omnissiah.core.interfaces import CredentialProvider, EventSource
-    from omnissiah.core.models import Comment, Issue, Scope
+    from omnissiah.core.models import Comment, Scope
+    from omnissiah.core.summons import SummonsRouter
 
 SOURCE_PREFIX = "standupless:"
-CURSOR_VERSION = 1
+CURSOR_VERSION = 2
+DEFAULT_SETTLE = timedelta(minutes=1)
+MENTION_KINDS = ["mentioned"]
+INBOX_PAGE_LIMIT = 100
+INBOX_MAX_PAGES = 10
 
 type ScopeProvider = Callable[[], Awaitable[Mapping[AgentId, Scope]]]
+type SummonedProvider = Callable[[], Awaitable[frozenset[IssueKey]]]
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
 class _Tracked:
-    """An open issue inside at least one agent's scope.
+    """An issue whose comments are watched: inside an agent's scope, or summoned to.
 
     Attributes:
         key: The issue's key.
         title: The issue's title, used as its events' subject.
         agents: The agents whose scope holds the issue, sorted.
-        seen_at: When the newest comment already seen was created, or None if none was.
-        seen_ids: The IDs of the comments seen that were created at `seen_at`.
+        seen: How far the issue's comments have been read, or None if none was.
         baseline: Whether the comments on the issue are history rather than events,
             as on the first poll. Never stored in the cursor.
+        summoned: The agents summoned to the issue, sorted, who keep hearing its
+            comments whether or not their scope holds it.
     """
 
     key: IssueKey
     title: str
     agents: tuple[AgentId, ...]
-    seen_at: datetime | None = None
-    seen_ids: tuple[str, ...] = ()
+    seen: Mark | None = None
     baseline: bool = False
+    summoned: tuple[AgentId, ...] = ()
+
+    @property
+    def watchers(self) -> tuple[AgentId, ...]:
+        """The agents each new comment on the issue wakes, sorted."""
+        return tuple(sorted({*self.agents, *self.summoned}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,25 +158,110 @@ class _State:
     Attributes:
         synced_at: The delta read's cursor, as the API sent it.
         scopes: Each agent's scope, as a digest from `_scope_digest`.
-        issues: The tracked issues, by issue ID.
+        issues: The watched issues, by issue ID.
+        held: What the agent holds of each open issue delegated or assigned to it, by
+            issue ID.
+        inbox: How far the agent's mention notifications have been read, or None if
+            they never were.
     """
 
     synced_at: str
     scopes: dict[AgentId, str] = field(default_factory=dict[AgentId, str])
     issues: dict[str, _Tracked] = field(default_factory=dict[str, _Tracked])
+    held: dict[str, Holding] = field(default_factory=dict[str, Holding])
+    inbox: Mark | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Summoned:
+    """A summons the router has routed, with what the poll needs to watch its issue.
+
+    Attributes:
+        issue_id: The ID of the issue the summons is on.
+        issue: The issue.
+        event: The event the router built for the SME it wakes.
+    """
+
+    issue_id: str
+    issue: Issue
+    event: Event
+
+
+@dataclass(slots=True)
+class _Watch:
+    """The issues a poll watches and holds, updated row by row as it reads the issues.
+
+    Attributes:
+        previous: The last poll's state, or None on the first poll.
+        scopes: Each agent's scope.
+        followed: The issues the ad-hoc SME was summoned to, from the summons ledger.
+        tracked: The watched issues, by ID.
+        held: What the agent holds of each open issue, by ID.
+        issues: Every issue read this poll, by ID.
+    """
+
+    previous: _State | None
+    scopes: Mapping[AgentId, Scope]
+    followed: frozenset[IssueKey]
+    tracked: dict[str, _Tracked]
+    held: dict[str, Holding]
+    issues: dict[str, Issue] = field(default_factory=dict[str, Issue])
+
+    async def absorb(
+        self, row: JsonObject, issue: Issue, me: Actor
+    ) -> tuple[str, Issue, SummonsKind, JsonObject] | None:
+        """Record one issue read this poll, and say whether it was just handed to the agent.
+
+        Args:
+            row: The issue's row from the issue list.
+            issue: The issue, read from the row.
+            me: The actor Omnissiah acts as.
+
+        Returns:
+            The issue's ID, the issue, how it was handed to the agent and its row, when
+            this row newly delegates or assigns it to the agent after the first poll;
+            else None.
+        """
+        issue_id = identifier(row, "id")
+        self.issues[issue_id] = issue
+        previous = self.previous
+        known = previous.issues.get(issue_id) if previous is not None else None
+        holding = Holding.of(row, me.actor_id)
+        before = previous.held.get(issue_id) if previous is not None else None
+        if holding:
+            self.held[issue_id] = holding
+        else:
+            self.held.pop(issue_id, None)
+        agents = _agents_holding(issue, self.scopes)
+        summoned = _summoned_to(known, issue, self.followed)
+        if agents or summoned:
+            self.tracked[issue_id] = _track(issue, agents, summoned, known, previous)
+        else:
+            self.tracked.pop(issue_id, None)
+        kind = holding.newly(before)
+        if previous is None or kind is None:
+            return None
+        return issue_id, issue, kind, row
 
 
 class StanduplessPoller:
     """An `EventSource` that polls one Standupless workspace for agents' events.
 
-    Close the poller, or use it as an async context manager, to release its connections.
+    A 429 is raised at once rather than retried in the request, so the poll loop's
+    backoff is the only wait. Close the poller, or use it as an async context manager,
+    to release its connections.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         config: StanduplessConfig,
         credentials: CredentialProvider,
         scopes: ScopeProvider,
+        *,
+        router: SummonsRouter | None = None,
+        summoned: SummonedProvider | None = None,
+        settle: timedelta = DEFAULT_SETTLE,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Create a poller for one workspace.
 
@@ -140,11 +269,28 @@ class StanduplessPoller:
             config: Where to reach Standupless.
             credentials: Resolves the Standupless API key before every request.
             scopes: Returns each agent's scope, read again on every poll.
+            router: Routes each summons to the SME it wakes, such as
+                `omnissiah.local.app.summons_router`, or None to route it by `scopes`
+                alone, in agent order, without remembering it anywhere.
+            summoned: Returns the issues the ad-hoc SME was summoned to, read again on
+                every poll, whose comments keep waking it; or None for only those this
+                poller's cursor remembers.
+            settle: How long before a poll each issue's comments, and the agent's mention
+                notifications, are read again on the next one, so a change Standupless
+                stamped earlier but showed late is still seen.
+            clock: Returns the current time, timezone-aware.
         """
-        self._tracker = StanduplessTracker(config, credentials)
+        self._tracker = StanduplessTracker(config, credentials, rate_limit_retries=0)
         self._http = self._tracker.http
         self._scopes = scopes
+        self._router = router
+        self._summoned = summoned
+        self._settle = settle
+        self._clock = clock
         self._issues_path = f"{self._http.workspace_path}/issues"
+        self._inbox_path = f"{self._http.workspace_path}/inbox"
+        self._members_path = f"{self._http.workspace_path}/members"
+        self._names: dict[str, str] | None = None
 
     async def __aenter__(self) -> Self:
         """Enter the poller's context.
@@ -191,50 +337,120 @@ class StanduplessPoller:
             MissingCredentialError: If the credential provider returns no key.
         """
         previous = decode_cursor(cursor) if cursor is not None else None
+        horizon = self._clock().astimezone(UTC) - self._settle
         scopes = dict(await self._scopes())
         digests = {agent_id: _scope_digest(scope) for agent_id, scope in scopes.items()}
         me = await self._tracker.whoami()
+        followed = await self._summoned() if self._summoned is not None else frozenset[IssueKey]()
+        router = self._router if self._router is not None else _scope_router(scopes)
+        synced_at, tracked, held, rows = await self._resume(previous, digests)
+        watch = _Watch(previous, scopes, followed, tracked, held)
+        handed = [
+            await watch.absorb(row, await self._tracker.issue_from_wire(row), me) for row in rows
+        ]
+        routed = [
+            _Summoned(issue_id, issue, await router(summons))
+            for issue_id, issue, kind, row in (hand for hand in handed if hand is not None)
+            if (summons := await self._handover(issue_id, issue, kind, row, me)) is not None
+        ]
+        notices, inbox = await self._mentions(
+            previous.inbox if previous is not None else None, horizon
+        )
+        for notice in notices:
+            summons = await self._mention(notice, watch.issues, me)
+            if summons is not None:
+                routed.append(_Summoned(notice.issue_id, summons.issue, await router(summons)))
+        for summoned in routed:
+            tracked[summoned.issue_id] = _follow(tracked.get(summoned.issue_id), summoned, previous)
+        flat = [summoned.event for summoned in routed]
+        flat.extend(await self._watched_comments(tracked, horizon, me))
+        state = _State(synced_at=synced_at, scopes=digests, issues=tracked, held=held, inbox=inbox)
+        return EventPage(
+            events=tuple(sorted(_unique(flat), key=event_order)), cursor=encode_cursor(state)
+        )
+
+    async def _resume(
+        self, previous: _State | None, digests: Mapping[AgentId, str]
+    ) -> tuple[str, dict[str, _Tracked], dict[str, Holding], list[JsonObject]]:
+        """Read the open issues that changed since the last poll, or all of them.
+
+        A delta read is used when the last poll's scopes match the current ones and the
+        API does not ask for a resync; otherwise every open issue is read and the state
+        is rebuilt from them.
+
+        Args:
+            previous: The last poll's state, or None on the first poll.
+            digests: Each agent's current scope digest.
+
+        Returns:
+            The next delta cursor, the watched issues and holdings carried over with
+            closed and deleted issues dropped, and the issue rows read.
+        """
         delta = None
         if previous is not None and previous.scopes == digests:
             delta = await self._read_delta(previous.synced_at)
-        if delta is None:
+        if previous is None or delta is None:
             rows, synced_at = await self._read_all()
-            removed: tuple[str, ...] = ()
-            tracked: dict[str, _Tracked] = {}
-        else:
-            rows, removed, synced_at = delta
-            tracked = dict(previous.issues) if previous is not None else {}
+            return synced_at, {}, {}, rows
+        rows, removed, synced_at = delta
+        tracked = dict(previous.issues)
+        held = dict(previous.held)
         for issue_id in removed:
             tracked.pop(issue_id, None)
+            held.pop(issue_id, None)
+        return synced_at, tracked, held, rows
 
-        events: list[_Pending | None] = []
-        for row in rows:
-            issue_id = identifier(row, "id")
-            issue = await self._tracker.issue_from_wire(row)
-            agents = _agents_holding(issue, scopes)
-            if not agents:
-                tracked.pop(issue_id, None)
-                continue
-            known = previous.issues.get(issue_id) if previous is not None else None
-            had = set(known.agents) if known is not None else set[AgentId]()
-            occurred_at = _utc(timestamp(row, "updated_at"))
-            events.extend(
-                _entered(issue, agent_id, occurred_at) for agent_id in agents if agent_id not in had
-            )
-            tracked[issue_id] = _track(issue, agents, known, previous)
+    async def _mention(
+        self, notice: MentionNotice, issues: Mapping[str, Issue], me: Actor
+    ) -> Summons | None:
+        """Describe a mention of the agent as a summons.
 
+        Args:
+            notice: The mention.
+            issues: The issues this poll already read, by ID.
+            me: The actor Omnissiah acts as.
+
+        Returns:
+            The summons, or None for the agent's own mention or one on an issue gone.
+        """
+        if notice.actor.actor_id == me.actor_id:
+            return None
+        issue = issues.get(notice.issue_id) or await self._issue(notice.issue_id)
+        if issue is None:
+            return None
+        return Summons(
+            kind=SummonsKind.MENTION,
+            issue=issue,
+            upstream_id=notice.upstream_id,
+            occurred_at=_utc(notice.occurred_at),
+            source=_source(issue.key),
+            actor=notice.actor,
+        )
+
+    async def _watched_comments(
+        self, tracked: dict[str, _Tracked], horizon: datetime, me: Actor
+    ) -> list[Event]:
+        """Read the new comments on every watched issue, advancing their marks in place.
+
+        Args:
+            tracked: The watched issues, by ID; an issue found gone is dropped.
+            horizon: The latest time a comment mark may move to.
+            me: The actor Omnissiah acts as.
+
+        Returns:
+            One event per new comment for each agent watching its issue.
+        """
+        events: list[Event] = []
         for issue_id, entry in sorted(tracked.items()):
             comments = await self._comments(issue_id, entry.key)
             if comments is None:
                 del tracked[issue_id]
                 continue
-            found, tracked[issue_id] = _new_comments(entry, comments)
+            found, tracked[issue_id] = _new_comments(entry, comments, horizon)
             if not entry.baseline:
-                events.extend(_comment_events(entry, comment, me) for comment in found)
-
-        state = _State(synced_at=synced_at, scopes=digests, issues=tracked)
-        flat = [event for group in events for event in _flatten(group)]
-        return EventPage(events=tuple(sorted(flat, key=event_order)), cursor=encode_cursor(state))
+                for comment in found:
+                    events.extend(_flatten(_comment_events(entry, comment, me)))
+        return events
 
     async def _read_delta(
         self, synced_at: str
@@ -300,10 +516,198 @@ class StanduplessPoller:
             return None
         return [(self._tracker.comment_from_wire(key, row), row) for row in rows]
 
+    async def _issue(self, issue_id: str) -> Issue | None:
+        """Read one issue by ID.
+
+        Args:
+            issue_id: The issue's ID.
+
+        Returns:
+            The issue, or None if it is gone.
+        """
+        path = f"{self._issues_path}/{quote(issue_id, safe='')}"
+        try:
+            row = await self._http.request("GET", path, missing=path)
+        except KeyError:
+            return None
+        return await self._tracker.issue_from_wire(row)
+
+    async def _handover(
+        self, issue_id: str, issue: Issue, kind: SummonsKind, row: JsonObject, me: Actor
+    ) -> Summons | None:
+        """Describe an issue newly delegated or assigned to the agent as a summons.
+
+        Args:
+            issue_id: The issue's ID.
+            issue: The issue.
+            kind: Whether it was delegated or assigned.
+            row: The issue's row from the issue list.
+            me: The actor Omnissiah acts as.
+
+        Returns:
+            The summons, or None when the agent made the change itself.
+        """
+        updated_at = _utc(timestamp(row, "updated_at"))
+        stand_in = updated_at.isoformat()
+        if kind is SummonsKind.DELEGATION:
+            stand_in = f"{issue.key}@{stand_in}"
+        path = f"{self._issues_path}/{quote(issue_id, safe='')}/activity"
+        fallback = Handover(upstream_id=stand_in, occurred_at=updated_at)
+        try:
+            body = await self._http.request("GET", path, params={"limit": PAGE_LIMIT}, missing=path)
+        except KeyError:
+            handover = fallback
+        else:
+            handover = handover_from_activity(
+                objects(body, "activity"), kind, me.actor_id, fallback
+            )
+        if handover.actor_id == me.actor_id:
+            return None
+        actor = None
+        if handover.actor_id is not None:
+            name = await self._name(handover.actor_id)
+            actor = Actor(handover.actor_id, name, handover.actor_kind)
+        return Summons(
+            kind=kind,
+            issue=issue,
+            upstream_id=handover.upstream_id,
+            occurred_at=_utc(handover.occurred_at),
+            source=_source(issue.key),
+            actor=actor,
+        )
+
+    async def _name(self, user_id: str) -> str:
+        """Name a workspace member, reading the member list once.
+
+        Args:
+            user_id: The member's user ID.
+
+        Returns:
+            The member's display name, or the ID when the workspace does not list them.
+        """
+        if self._names is None:
+            body = await self._http.request("GET", self._members_path, missing=self._members_path)
+            self._names = {
+                identifier(member, "user_id"): string(member, "display_name")
+                for member in objects(body, "members")
+            }
+        return self._names.get(user_id, user_id)
+
+    async def _mentions(
+        self, mark: Mark | None, horizon: datetime
+    ) -> tuple[list[MentionNotice], Mark | None]:
+        """Read the mentions of the agent its inbox gained since the last poll.
+
+        Without a mark, as on the first poll, the mentions already there are history:
+        the newest page sets the mark and wakes nobody.
+
+        Args:
+            mark: How far the inbox was read, or None if it never was.
+            horizon: The latest time the mark may move to.
+
+        Returns:
+            The new mentions, oldest first, and the inbox's new mark. A key the API
+            refuses the inbox to answers no mentions and keeps the mark.
+        """
+        try:
+            rows = await self._inbox_since(mark)
+        except StanduplessAPIError as error:
+            if error.status_code != HTTPStatus.FORBIDDEN:
+                raise
+            logger.warning(
+                "The Standupless key cannot read its inbox, so only mentions in watched "
+                "issues' comments wake agents: %s",
+                error,
+            )
+            return [], mark
+        except KeyError:
+            logger.warning("The Standupless workspace has no inbox for this key")
+            return [], mark
+        stamped = [
+            (identifier(row, "notification_id"), _utc(timestamp(row, "created_at"))) for row in rows
+        ]
+        if mark is None:
+            return [], Mark(at=horizon).advance(stamped, horizon)
+        found = [
+            notice
+            for row, (notification_id, stamp) in zip(rows, stamped, strict=True)
+            if mark.is_new(notification_id, stamp) and (notice := mention_notice(row)) is not None
+        ]
+        found.sort(key=lambda notice: (_utc(notice.occurred_at), notice.notification_id))
+        return found, mark.advance(stamped, horizon)
+
+    async def _inbox_since(self, mark: Mark | None) -> list[JsonObject]:
+        """Read the agent's mention notifications, newest first, back to a mark.
+
+        Args:
+            mark: How far the inbox was read, or None to read only the newest page.
+
+        Returns:
+            The notifications read, newest first.
+        """
+        rows: list[JsonObject] = []
+        page_cursor: str | None = None
+        for _ in range(INBOX_MAX_PAGES):
+            params: dict[str, QueryValue] = {
+                "kind": MENTION_KINDS,
+                "include_snoozed": True,
+                "limit": INBOX_PAGE_LIMIT,
+            }
+            if page_cursor is not None:
+                params["cursor"] = page_cursor
+            body = await self._http.request(
+                "GET", self._inbox_path, params=params, missing=self._inbox_path
+            )
+            page = objects(body, "notifications")
+            rows.extend(page)
+            page_cursor = optional_string(body, "next_cursor")
+            if mark is None or page_cursor is None or _reaches(page, mark):
+                break
+        return rows
+
+
+def _reaches(page: Sequence[JsonObject], mark: Mark) -> bool:
+    """Report whether a page of notifications reaches back past a mark.
+
+    Args:
+        page: The notifications, newest first.
+        mark: How far the inbox was read.
+
+    Returns:
+        True if any notification on the page is stamped before the mark.
+    """
+    return any(_utc(timestamp(row, "created_at")) < mark.at for row in page)
+
+
+def _scope_router(scopes: Mapping[AgentId, Scope]) -> SummonsRouter:
+    """Build a router that routes each summons by the agents' scopes alone.
+
+    Args:
+        scopes: Each agent's scope.
+
+    Returns:
+        A router waking the first agent, in agent order, whose scope holds the issue,
+        or the ad-hoc SME.
+    """
+    owners = sorted(scopes.items())
+
+    async def route(summons: Summons) -> Event:
+        """Route one summons.
+
+        Args:
+            summons: The summons.
+
+        Returns:
+            The event for the SME it wakes.
+        """
+        return route_summons(summons, owners)
+
+    return route
+
 
 @dataclass(frozen=True, slots=True)
 class _Pending:
-    """One upstream change, to be copied to every agent whose scope holds its issue.
+    """One upstream change, to be copied to every agent watching its issue.
 
     Attributes:
         agents: The agents to copy it to.
@@ -353,26 +757,25 @@ def _flatten(pending: _Pending | None) -> list[Event]:
     ]
 
 
-def _entered(issue: Issue, agent_id: AgentId, occurred_at: datetime) -> _Pending:
-    """Describe an issue entering one agent's scope.
+def _unique(events: Iterable[Event]) -> list[Event]:
+    """Keep the first event of each key for each agent.
+
+    A mention seen both in the inbox and in a watched issue's comments shares its key, so
+    the summons, listed first, is the copy kept.
 
     Args:
-        issue: The issue.
-        agent_id: The agent whose scope it entered.
-        occurred_at: The issue's `updated_at` at the transition.
+        events: The events, summonses first.
 
     Returns:
-        The change.
+        The events without repeats, in the same order.
     """
-    return _Pending(
-        agents=(agent_id,),
-        reason=WakeReason.ISSUE_ENTERED_SCOPE,
-        key_parts=(issue.key, agent_id, occurred_at.isoformat()),
-        occurred_at=occurred_at,
-        subject=issue.title,
-        issue=issue.key,
-        source=_source(issue.key),
-    )
+    seen: set[tuple[str, AgentId]] = set()
+    kept: list[Event] = []
+    for event in events:
+        if (event.event_id, event.agent_id) not in seen:
+            seen.add((event.event_id, event.agent_id))
+            kept.append(event)
+    return kept
 
 
 def _comment_events(
@@ -381,7 +784,7 @@ def _comment_events(
     """Describe a new comment, or drop it.
 
     Args:
-        entry: The tracked issue the comment is on.
+        entry: The watched issue the comment is on.
         found: The comment and its raw row.
         me: The actor Omnissiah acts as.
 
@@ -393,7 +796,7 @@ def _comment_events(
     if reason is None:
         return None
     return _Pending(
-        agents=entry.agents,
+        agents=entry.watchers,
         reason=reason,
         key_parts=(comment.comment_id,),
         occurred_at=_utc(comment.created_at),
@@ -405,49 +808,71 @@ def _comment_events(
 
 
 def _new_comments(
-    entry: _Tracked, comments: Sequence[tuple[Comment, JsonObject]]
+    entry: _Tracked, comments: Sequence[tuple[Comment, JsonObject]], horizon: datetime
 ) -> tuple[list[tuple[Comment, JsonObject]], _Tracked]:
-    """Pick out the comments not seen before and advance the issue's high-water mark.
+    """Pick out the comments not seen before and advance the issue's comment mark.
 
     Args:
-        entry: The tracked issue.
+        entry: The watched issue.
         comments: Every comment on it.
+        horizon: The latest time the mark may move to.
 
     Returns:
         The new comments, oldest first, and the issue with its mark moved past them.
     """
-    seen_ids = set(entry.seen_ids)
+    stamped = [(comment.comment_id, _utc(comment.created_at)) for comment, _ in comments]
+    seen = entry.seen
+    if seen is None:
+        if not stamped:
+            return [], replace(entry, baseline=False)
+        seen = Mark(at=min([horizon, *(stamp for _, stamp in stamped)]))
     found = [
         (comment, row)
-        for comment, row in comments
-        if entry.seen_at is None
-        or _utc(comment.created_at) > entry.seen_at
-        or (_utc(comment.created_at) == entry.seen_at and comment.comment_id not in seen_ids)
+        for (comment, row), (comment_id, stamp) in zip(comments, stamped, strict=True)
+        if seen.is_new(comment_id, stamp)
     ]
-    if not comments:
-        return found, _Tracked(entry.key, entry.title, entry.agents, entry.seen_at, entry.seen_ids)
-    newest = max(_utc(comment.created_at) for comment, _ in comments)
-    if entry.seen_at is not None and newest < entry.seen_at:
-        return found, _Tracked(entry.key, entry.title, entry.agents, entry.seen_at, entry.seen_ids)
-    at_newest = {c.comment_id for c, _ in comments if _utc(c.created_at) == newest}
-    if entry.seen_at == newest:
-        at_newest |= seen_ids
-    return found, _Tracked(entry.key, entry.title, entry.agents, newest, tuple(sorted(at_newest)))
+    mark = seen.advance(stamped, horizon)
+    return found, replace(entry, seen=mark, baseline=False)
+
+
+def _summoned_to(
+    known: _Tracked | None, issue: Issue, followed: frozenset[IssueKey]
+) -> tuple[AgentId, ...]:
+    """Find the agents summoned to an issue.
+
+    Args:
+        known: What the last poll recorded for the issue, if anything.
+        issue: The issue.
+        followed: The issues the ad-hoc SME was summoned to, from the summons ledger.
+
+    Returns:
+        The agents the cursor remembers summoning to it, and the ad-hoc SME if the
+        ledger holds it, sorted.
+    """
+    agents = set(known.summoned) if known is not None else set[AgentId]()
+    if issue.key in followed:
+        agents.add(ADHOC_AGENT_ID)
+    return tuple(sorted(agents))
 
 
 def _track(
-    issue: Issue, agents: tuple[AgentId, ...], known: _Tracked | None, previous: _State | None
+    issue: Issue,
+    agents: tuple[AgentId, ...],
+    summoned: tuple[AgentId, ...],
+    known: _Tracked | None,
+    previous: _State | None,
 ) -> _Tracked:
-    """Record an issue's place in agents' scopes, keeping its comment high-water mark.
+    """Record who watches an issue, keeping its comment high-water mark.
 
-    An issue tracked for the first time on the first poll has its comments treated as
-    history. One tracked for the first time later counts every comment written since
-    the last poll's read as new, so a request posted just as the issue entered a scope
+    An issue watched for the first time on the first poll has its comments treated as
+    history. One watched for the first time later counts every comment written since
+    the last poll's read as new, so a request posted just as the issue came into view
     still wakes its agents.
 
     Args:
         issue: The issue.
         agents: The agents whose scope holds it.
+        summoned: The agents summoned to it.
         known: What the last poll recorded for it, if anything.
         previous: The last poll's state, or None on the first poll.
 
@@ -455,11 +880,28 @@ def _track(
         The issue's new tracking record.
     """
     if known is not None:
-        return _Tracked(issue.key, issue.title, agents, known.seen_at, known.seen_ids)
+        return _Tracked(issue.key, issue.title, agents, known.seen, summoned=summoned)
     if previous is None:
-        return _Tracked(issue.key, issue.title, agents, baseline=True)
+        return _Tracked(issue.key, issue.title, agents, baseline=True, summoned=summoned)
     since = _parse_time(previous.synced_at)
-    return _Tracked(issue.key, issue.title, agents, seen_at=since)
+    return _Tracked(issue.key, issue.title, agents, seen=Mark(at=since), summoned=summoned)
+
+
+def _follow(entry: _Tracked | None, summoned: _Summoned, previous: _State | None) -> _Tracked:
+    """Watch the issue a summons was routed to on behalf of the SME it woke.
+
+    Args:
+        entry: The issue's tracking record, if it is already watched.
+        summoned: The routed summons.
+        previous: The last poll's state, or None on the first poll.
+
+    Returns:
+        The issue's tracking record, with the SME among those summoned to it.
+    """
+    agent_id = summoned.event.agent_id
+    if entry is None:
+        return _track(summoned.issue, (), (agent_id,), None, previous)
+    return replace(entry, summoned=tuple(sorted({*entry.summoned, agent_id})))
 
 
 def _agents_holding(issue: Issue, scopes: Mapping[AgentId, Scope]) -> tuple[AgentId, ...]:
@@ -572,11 +1014,19 @@ def encode_cursor(state: _State) -> str:
                 "key": entry.key,
                 "title": entry.title,
                 "agents": list(entry.agents),
-                "seen_at": None if entry.seen_at is None else entry.seen_at.isoformat(),
-                "seen_ids": list(entry.seen_ids),
+                "summoned": list(entry.summoned),
+                "seen_at": None if entry.seen is None else entry.seen.at.isoformat(),
+                "seen_ids": {} if entry.seen is None else entry.seen.ids_body(),
             }
             for issue_id, entry in sorted(state.issues.items())
         },
+        "held": {
+            issue_id: {"delegated": holding.delegated, "assigned": holding.assigned}
+            for issue_id, holding in sorted(state.held.items())
+        },
+        "inbox": None
+        if state.inbox is None
+        else {"at": state.inbox.at.isoformat(), "ids": state.inbox.ids_body()},
     }
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -622,7 +1072,18 @@ def _decode_state(cursor: str) -> _State:
             issue_id: _decode_tracked(_object(raw, "issue"))
             for issue_id, raw in _object(body.get("issues"), "issues").items()
         }
-        return _State(_text(body.get("synced_at"), "synced_at"), scopes, issues)
+        held = {
+            issue_id: _decode_holding(_object(raw, "holding"))
+            for issue_id, raw in _object(body.get("held"), "held").items()
+        }
+        inbox = body.get("inbox")
+        return _State(
+            _text(body.get("synced_at"), "synced_at"),
+            scopes,
+            issues,
+            held,
+            None if inbox is None else _decode_mark(_object(inbox, "inbox")),
+        )
     except (ValueError, TypeError, OverflowError) as error:
         if isinstance(error, CursorError):
             raise
@@ -631,25 +1092,66 @@ def _decode_state(cursor: str) -> _State:
 
 
 def _decode_tracked(raw: dict[str, object]) -> _Tracked:
-    """Parse one tracked issue from a cursor.
+    """Parse one watched issue from a cursor.
 
     Args:
         raw: The issue's entry.
 
     Returns:
-        The tracked issue.
+        The watched issue.
 
     Raises:
         CursorError: If the entry is malformed.
     """
     seen_at = raw.get("seen_at")
+    seen = None
+    if seen_at is not None:
+        seen = _decode_mark({"at": seen_at, "ids": raw.get("seen_ids")})
     return _Tracked(
         key=IssueKey(_text(raw.get("key"), "key")),
         title=_text(raw.get("title"), "title"),
         agents=tuple(AgentId(_text(item, "agent")) for item in _list(raw.get("agents"))),
-        seen_at=None if seen_at is None else _parse_time(_text(seen_at, "seen_at")),
-        seen_ids=tuple(_text(item, "seen id") for item in _list(raw.get("seen_ids"))),
+        seen=seen,
+        summoned=tuple(AgentId(_text(item, "agent")) for item in _list(raw.get("summoned"))),
     )
+
+
+def _decode_holding(raw: dict[str, object]) -> Holding:
+    """Parse what the agent holds of one issue from a cursor.
+
+    Args:
+        raw: The holding's entry.
+
+    Returns:
+        The holding.
+
+    Raises:
+        CursorError: If the entry is malformed.
+    """
+    delegated = raw.get("delegated")
+    assigned = raw.get("assigned")
+    if not isinstance(delegated, bool) or not isinstance(assigned, bool):
+        msg = "a holding must name two booleans"
+        raise CursorError(msg)
+    return Holding(delegated=delegated, assigned=assigned)
+
+
+def _decode_mark(raw: dict[str, object]) -> Mark:
+    """Parse a read mark from a cursor.
+
+    Args:
+        raw: The mark's time under `at` and its kept IDs under `ids`.
+
+    Returns:
+        The mark.
+
+    Raises:
+        CursorError: If the mark is malformed.
+    """
+    try:
+        return Mark.parse(_parse_time(_text(raw.get("at"), "mark time")), raw.get("ids"))
+    except MarkError as error:
+        raise CursorError(str(error)) from error
 
 
 def _object(value: object, what: str) -> dict[str, object]:

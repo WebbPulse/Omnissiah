@@ -1,0 +1,10 @@
+manifest = "manifest.yaml"
+
+[tracker]
+kind = "standupless"
+workspace_id = "01M3GTY1YSN5K9Y8GBE7R3PNKC"
+
+[github]
+app_id = "6113810"
+app_slug = "omnissiah-agent"
+private_key_file = "~/.config/omnissiah/github-app.pem"

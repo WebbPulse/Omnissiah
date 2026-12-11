@@ -43,6 +43,7 @@ from omnissiah.adapters.standupless.poller import (
 from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, decode_change, encode_change
 from omnissiah.cloud.ingress.normalize import PayloadError, normalize
 from omnissiah.cloud.ingress.signatures import Provider, VerifiedDelivery
+from omnissiah.core.events import event_key
 from omnissiah.core.models import Actor, ActorKind, AgentId, IssueKey, WakeReason
 from tests.adapters.test_normalizer_fuzz import (
     FUZZ,
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
 
     from omnissiah.adapters.github.normalize import GitHubChange
     from omnissiah.core.models import Comment
+    from tests.adapters.test_normalizer_fuzz import Json
 
 AGENT: Final = AgentId("owner")
 ME: Final = Actor("app-1", "Omnissiah", ActorKind.APP)
@@ -208,6 +210,39 @@ def test_a_check_run_yields_one_change_per_pull_request() -> None:
     assert {change.reason for change in found} == {WakeReason.CI_FAILED}
 
 
+@pytest.mark.parametrize(
+    ("event", "head_sha"),
+    [
+        ("pull_request", "a" * 40),
+        ("pull_request_closed", "a" * 40),
+        ("pull_request_review", "a" * 40),
+        ("pull_request_review_comment", "a" * 40),
+        ("issue_comment", None),
+    ],
+)
+def test_a_github_change_carries_the_head_commit_its_payload_names(
+    event: str, head_sha: str | None
+) -> None:
+    """A GitHub change names the pull request's head commit when its payload does."""
+    payload = github_payload(event)
+
+    change = only(changes_of(Provider.GITHUB, payload, event.removesuffix("_closed")))
+
+    assert change.head_sha == head_sha
+
+
+def test_a_check_run_names_each_pull_requests_head_commit() -> None:
+    """Each check run change carries its own pull request's head, if the payload names it."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    check_run["pull_requests"] = [{"number": 5, "head": {"sha": "c" * 40}}, {"number": 6}]
+
+    found = changes_of(Provider.GITHUB, payload, "check_run")
+
+    assert [change.head_sha for change in found] == ["c" * 40, None]
+
+
 def test_a_comment_on_a_plain_issue_is_dropped() -> None:
     """GitHub's `issue_comment` on an issue that is not a pull request carries nothing."""
     payload = github_payload("issue_comment")
@@ -301,23 +336,93 @@ def test_a_standupless_comment_key_matches_the_poller() -> None:
     assert change.issue == "OMNI-1"
 
 
-@pytest.mark.parametrize(
-    ("provider", "payload", "key", "source"),
-    [
-        (Provider.LINEAR, linear_payload("issue"), "ENG-1", "linear"),
-        (Provider.STANDUPLESS, standupless_payload("issue"), "OMNI-1", "standupless:OMNI"),
-    ],
-)
-def test_an_issue_change_leaves_the_key_to_the_router(
-    provider: Provider, payload: Mapping[str, object], key: str, source: str
-) -> None:
-    """An issue update has no key yet: whether it entered a scope depends on the agent."""
-    change = only(changes_of(provider, payload))
+STAMP: Final = "2026-01-01T00:00:00+00:00"
+
+
+def handover(data: Mapping[str, Json], **body: Json) -> dict[str, Json]:
+    """Build a Standupless issue webhook with some fields of its `data` replaced.
+
+    Args:
+        data: The fields to replace.
+        **body: Top-level fields to replace, such as `action` and `updatedFrom`.
+
+    Returns:
+        The body.
+    """
+    payload = standupless_payload("issue")
+    current = payload["data"]
+    assert isinstance(current, dict)
+    return {**payload, "data": {**current, **data}, **body}
+
+
+def test_a_linear_issue_change_is_dropped_for_its_agent_session() -> None:
+    """Linear opens an agent session when it delegates an issue, so the issue change is dropped."""
+    assert changes_of(Provider.LINEAR, linear_payload("issue")) == []
+
+
+def test_an_issue_created_delegated_summons_its_delegate() -> None:
+    """A Standupless issue created delegated is a summons keyed as the poller keys it."""
+    change = only(changes_of(Provider.STANDUPLESS, standupless_payload("issue")))
+
     assert change.kind is ChangeKind.ISSUE
-    assert change.event_id is None
-    assert change.reason is WakeReason.ISSUE_ENTERED_SCOPE
-    assert change.issue == key
-    assert change.source == source
+    assert change.reason is WakeReason.DELEGATION
+    assert (change.issue, change.source) == ("OMNI-1", "standupless:OMNI")
+    assert change.app_user_id == "app-user-1"
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", f"OMNI-1@{STAMP}"
+    )
+
+
+def test_an_issue_newly_assigned_summons_its_assignee() -> None:
+    """An update that assigns the issue is a summons keyed as an assignment."""
+    payload = handover(
+        {"delegateId": None, "assigneeId": "app-user-1"},
+        action="update",
+        updatedFrom={"assigneeId": None},
+    )
+
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+
+    assert change.app_user_id == "app-user-1"
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", "assigned", "OMNI-1", STAMP
+    )
+
+
+def test_a_delegation_outranks_an_assignment_in_one_change() -> None:
+    """An issue both delegated and assigned at once is summoned as delegated."""
+    payload = handover(
+        {"assigneeId": "person"},
+        action="update",
+        updatedFrom={
+            "delegateId": None,
+            "assigneeId": None,
+        },
+    )
+
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+
+    assert change.app_user_id == "app-user-1"
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", f"OMNI-1@{STAMP}"
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        handover({}, action="update", updatedFrom={"title": "Old"}),
+        handover({}, action="update"),
+        handover({"delegateId": None}, action="update", updatedFrom={"delegateId": "app-user-1"}),
+        handover({"delegateId": None}),
+    ],
+    ids=["unrelated-update", "no-updated-from", "undelegated", "created-unassigned"],
+)
+def test_an_issue_change_that_hands_the_issue_to_no_one_is_dropped(
+    payload: dict[str, Json],
+) -> None:
+    """Nothing wakes because an issue changed or entered a scope, only a new handover."""
+    assert changes_of(Provider.STANDUPLESS, payload) == []
 
 
 @pytest.mark.parametrize("provider", [Provider.LINEAR, Provider.STANDUPLESS])
@@ -359,10 +464,7 @@ SEEDS: Final = (
         (Provider.GITHUB, event.removesuffix("_closed"), github_payload(event))
         for event in (*GITHUB_EQUIVALENTS, "check_run")
     ]
-    + [
-        (Provider.LINEAR, "", linear_payload(kind))
-        for kind in ("session", "prompt", "comment", "issue")
-    ]
+    + [(Provider.LINEAR, "", linear_payload(kind)) for kind in ("session", "prompt", "comment")]
     + [(Provider.STANDUPLESS, "", standupless_payload(kind)) for kind in ("comment", "issue")]
 )
 
@@ -381,7 +483,7 @@ def test_hostile_payloads_normalize_or_raise_payload_error(
         return
     for change in found:
         assert change.occurred_at.tzinfo is not None
-        assert change.event_id is not None or change.kind is ChangeKind.ISSUE
+        assert change.event_id is not None
         assert decode_change(encode_change(change)) == change
 
 
@@ -399,3 +501,37 @@ def test_times_are_utc() -> None:
     payload["data"] = {**data, "createdAt": "2026-01-01T02:00:00+02:00"}
     change = only(changes_of(Provider.STANDUPLESS, payload))
     assert change.occurred_at == datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _open_pull(*, mergeable: bool | None, state: str) -> dict[str, object]:
+    """Build an open pull request payload with a mergeability.
+
+    Args:
+        mergeable: GitHub's `mergeable`, or None while it computes it.
+        state: GitHub's `mergeable_state`.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "state": "open",
+        "number": 5,
+        "mergeable": mergeable,
+        "mergeable_state": state,
+        "updated_at": "2026-12-10T00:00:00Z",
+        "head": {"sha": "a" * 40},
+        "base": {"sha": "b" * 40},
+    }
+
+
+def test_a_pull_request_behind_its_base_asks_for_a_rebase() -> None:
+    """A head behind its base is reported like a conflict, under its own subject."""
+    behind = conflict_change(REPO, _open_pull(mergeable=True, state="behind"))
+    dirty = conflict_change(REPO, _open_pull(mergeable=False, state="dirty"))
+
+    assert behind is not None
+    assert dirty is not None
+    assert behind.kind is dirty.kind
+    assert behind.subject == "WebbPulse/omnissiah#5 is behind its base"
+    assert dirty.subject == "merge conflict on WebbPulse/omnissiah#5"
+    assert conflict_change(REPO, _open_pull(mergeable=True, state="clean")) is None

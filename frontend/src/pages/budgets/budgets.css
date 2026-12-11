@@ -1,0 +1,132 @@
+.budgets-ceiling {
+  margin-bottom: 1.5rem;
+}
+
+.budgets-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 2rem;
+  margin: 0 0 0.5rem;
+}
+
+.budgets-figures dt {
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.budgets-figures dd {
+  margin: 0;
+  font-size: 1.25em;
+  font-variant-numeric: tabular-nums;
+}
+
+.budgets-meter {
+  display: block;
+  width: 100%;
+  max-width: 24rem;
+  margin: 0.25rem 0;
+}
+
+.budgets-table .budgets-meter {
+  max-width: 8rem;
+}
+
+.budgets-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.budgets-table caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 0.5rem;
+}
+
+.budgets-table th,
+.budgets-table td {
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.budgets-table thead th {
+  font-weight: 600;
+}
+
+.budgets-table tbody th {
+  font-weight: normal;
+}
+
+.budgets-table tr[aria-busy='true'] {
+  opacity: 0.6;
+}
+
+.budgets-row-at-cap {
+  background: color-mix(in srgb, #c62828 10%, transparent);
+}
+
+.budgets-switch[aria-checked='true'] {
+  font-weight: 600;
+}
+
+.budgets-amount,
+.budgets-editor,
+.budgets-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+}
+
+.budgets-editor input {
+  width: 7rem;
+}
+
+.budgets-editor p {
+  flex-basis: 100%;
+}
+
+.budgets-muted {
+  margin: 0.25rem 0 0;
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.budgets-error {
+  margin: 0.25rem 0 0;
+  color: #c62828;
+}
+
+.budgets-at-cap,
+.budgets-warnings {
+  padding: 0.5rem 0.75rem;
+  border-left: 4px solid #c62828;
+  background: color-mix(in srgb, #c62828 8%, transparent);
+}
+
+.budgets-warnings {
+  border-left-color: #ef6c00;
+  background: color-mix(in srgb, #ef6c00 8%, transparent);
+  margin-bottom: 1rem;
+}
+
+.budgets-warnings ul {
+  margin: 0.25rem 0 0;
+}
+
+.budgets-dialog {
+  position: static;
+  margin: 0.75rem 0;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+}
+
+.budgets-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

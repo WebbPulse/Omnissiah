@@ -8,6 +8,8 @@ from datetime import timedelta
 
 import pytest
 
+from omnissiah.adapters.linear.client import LinearError
+from omnissiah.adapters.standupless.tracker import AgentSessionsUnavailableError
 from omnissiah.core.manifest import Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import (
     ActivityKind,
@@ -15,6 +17,7 @@ from omnissiah.core.models import (
     ActorKind,
     AgentActivity,
     AgentId,
+    AgentSessionRef,
     AuditEvent,
     AuditOutcome,
     AuthMode,
@@ -35,15 +38,18 @@ from omnissiah.core.progress import (
     CRASHED_ERROR,
     DONE_RESPONSE,
     OUTCOME_ERRORS,
+    REFUSAL_REASON_LIMIT,
     STOPPED_RESPONSE,
     LiveSessions,
     SessionProgress,
     closing_activity,
+    refusal_reason,
 )
 from omnissiah.core.registry import DEFAULT_AUTONOMY, Sme, SmeStatus
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.turn import run_sme_turn
 from omnissiah.observability import TrackerAuditMirror
+from omnissiah.observability.redaction import REDACTED, Redactor
 from tests.fakes import (
     EPOCH,
     InMemoryAuditSink,
@@ -416,3 +422,97 @@ def test_closing_activity_covers_every_ending() -> None:
     assert closing_activity(done, stopped=True).body == STOPPED_RESPONSE
     assert closing_activity(None) == AgentActivity(ActivityKind.ERROR, CRASHED_ERROR)
     assert set(OUTCOME_ERRORS) == set(TurnOutcome) - {TurnOutcome.COMPLETED}
+
+
+class RefusingTracker(InMemoryTracker):
+    """A tracker that refuses every agent session step with one error."""
+
+    def __init__(self, error: Exception) -> None:
+        """Hold OMNI-1 and the error to raise.
+
+        Args:
+            error: What each session step raises.
+        """
+        super().__init__(BOT)
+        self.add_issue(Issue(ISSUE, "t", Status("Todo", StatusCategory.UNSTARTED)))
+        self.error = error
+
+    async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
+        """Refuse to open a session.
+
+        Args:
+            key: The issue the session is for.
+
+        Raises:
+            Exception: The configured error, always.
+        """
+        del key
+        raise self.error
+
+    async def post_activity(self, session: AgentSessionRef, activity: AgentActivity) -> None:
+        """Refuse to post an activity.
+
+        Args:
+            session: The session to report into.
+            activity: The progress to report.
+
+        Raises:
+            Exception: The configured error, always.
+        """
+        del session, activity
+        raise self.error
+
+
+async def test_a_linear_refusal_to_open_logs_linears_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Linear's reason for refusing a session reaches the log, not only the error type."""
+    error = LinearError("Linear agentSessionCreateOnIssue failed: agent sessions disabled")
+    progress = SessionProgress(RefusingTracker(error))
+    with caplog.at_level(logging.WARNING, logger="omnissiah.core.progress"):
+        assert await progress.open(Wake(OMNI, (_event(),))) is None
+    assert (
+        "agent session open on OMNI-1 failed: LinearError: "
+        "Linear agentSessionCreateOnIssue failed: agent sessions disabled"
+    ) in caplog.text
+
+
+async def test_a_standupless_refusal_to_open_logs_its_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Standupless's reason for refusing a session reaches the log."""
+    error = AgentSessionsUnavailableError("this Standupless key may not open agent sessions")
+    progress = SessionProgress(RefusingTracker(error))
+    with caplog.at_level(logging.WARNING, logger="omnissiah.core.progress"):
+        assert await progress.open(Wake(OMNI, (_event(),))) is None
+    assert (
+        "agent session open on OMNI-1 failed: AgentSessionsUnavailableError: "
+        "this Standupless key may not open agent sessions"
+    ) in caplog.text
+
+
+async def test_a_refusal_reason_is_logged_without_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Token shapes and the process's known secrets never reach the logged reason."""
+    shaped = "lin_api_" + "a" * 40
+    known = "minted-installation-credential-value"
+    error = LinearError(f"Linear agentActivityCreate failed: bad {shaped} or {known}")
+    progress = SessionProgress(RefusingTracker(error), redactor=Redactor([known]))
+    session = AgentSessionRef(session_id="s1", issue=ISSUE)
+    with caplog.at_level(logging.WARNING, logger="omnissiah.core.progress"):
+        await progress.acknowledge(session)
+    assert shaped not in caplog.text
+    assert known not in caplog.text
+    assert (
+        "agent session thought on OMNI-1 failed: LinearError: "
+        f"Linear agentActivityCreate failed: bad {REDACTED} or {REDACTED}" in caplog.text
+    )
+
+
+def test_a_long_refusal_reason_is_cut_and_an_empty_one_is_the_type() -> None:
+    """The reason stays bounded, and an error with no message is named by its type."""
+    reason = refusal_reason(LinearError("x" * 1000))
+    assert reason.startswith("LinearError: xxx")
+    assert len(reason) == len("LinearError: ") + REFUSAL_REASON_LIMIT
+    assert refusal_reason(LinearError()) == "LinearError"

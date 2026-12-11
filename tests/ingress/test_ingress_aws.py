@@ -160,8 +160,8 @@ def test_deduplication_follows_the_event_key() -> None:
 
 
 def test_issue_changes_dedupe_on_their_update_time() -> None:
-    """An issue change has no key, so it dedupes on the issue and when it changed."""
-    change = issue_change()
+    """An issue change an older ingress queued has no key, so it dedupes on its update time."""
+    change = replace(issue_change(), event_id=None)
     later = replace(change, occurred_at=change.occurred_at + timedelta(seconds=1))
     assert deduplication_id(change) != deduplication_id(later)
     assert deduplication_id(change) == deduplication_id(replace(change))
@@ -211,6 +211,22 @@ def test_every_provider_round_trips(provider: Provider) -> None:
     assert decode_change(encode_change(change).encode()) == change
 
 
+def test_a_head_commit_round_trips() -> None:
+    """A pull request change's head commit survives encoding."""
+    change = replace(comment_change(Provider.GITHUB), head_sha="a" * 40)
+
+    assert decode_change(encode_change(change)) == change
+
+
+def test_a_message_from_before_head_commits_decodes() -> None:
+    """A message an older ingress wrote, with no head commit field, still decodes."""
+    change = comment_change(Provider.GITHUB)
+    message = json.loads(encode_change(change))
+    del message["change"]["head_sha"]
+
+    assert decode_change(json.dumps(message)) == change
+
+
 def mutate(change_json: str, path: tuple[str, ...], value: object) -> str:
     """Set one field of an encoded message.
 
@@ -246,6 +262,7 @@ def mutate(change_json: str, path: tuple[str, ...], value: object) -> str:
         (("change", "session_apps"), [1]),
         (("change", "actor"), {"actor_id": "a"}),
         (("change", "pull_request"), "5"),
+        (("change", "head_sha"), 5),
     ],
 )
 def test_a_malformed_message_is_refused(path: tuple[str, ...], value: object) -> None:

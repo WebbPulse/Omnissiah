@@ -16,11 +16,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  e2e:
-    name: e2e
+  deploy-gate:
+    name: deploy-gate
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 90
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Wait for this commit's Lambda deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: .github/scripts/wait-for-check.sh deploy github-actions 4800
+      - name: Wait for this commit's turn-runtime image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: .github/scripts/wait-for-check.sh publish-image github-actions 1800
+
+  e2e:
+    name: ${{ github.ref == 'refs/heads/main' && 'e2e (production)' || 'e2e (staging)' }}
+    needs: deploy-gate
+    if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
     environment: e2e
     permissions:
       contents: read
@@ -35,13 +59,23 @@ jobs:
           require-checksums: true
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider
+      - run: >-
+          timeout --signal=INT --kill-after=60s 30m
+          uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider
+          --durations=20 -rfEs --tb=short
         env:
           OMNISSIAH_E2E_REQUIRED: "1"
           LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
           LINEAR_E2E_CLIENT_SECRET: ${{ secrets.LINEAR_E2E_CLIENT_SECRET }}
+          LINEAR_E2E_DELEGATOR_CLIENT_ID: ${{ secrets.LINEAR_E2E_DELEGATOR_CLIENT_ID }}
+          LINEAR_E2E_DELEGATOR_CLIENT_SECRET: ${{ secrets.LINEAR_E2E_DELEGATOR_CLIENT_SECRET }}
           LINEAR_E2E_TEAM_ID: ${{ vars.LINEAR_E2E_TEAM_ID }}
           STANDUPLESS_E2E_API_URL: ${{ vars.STANDUPLESS_E2E_API_URL }}
           STANDUPLESS_E2E_WORKSPACE_ID: ${{ vars.STANDUPLESS_E2E_WORKSPACE_ID }}
           STANDUPLESS_E2E_TEAM_ID: ${{ vars.STANDUPLESS_E2E_TEAM_ID }}
           STANDUPLESS_E2E_API_KEY: ${{ secrets.STANDUPLESS_E2E_API_KEY }}
+          STANDUPLESS_E2E_DELEGATOR_API_KEY: ${{ secrets.STANDUPLESS_E2E_DELEGATOR_API_KEY }}
+          STANDUPLESS_E2E_SWEEP_API_KEY: ${{ secrets.STANDUPLESS_E2E_SWEEP_API_KEY }}
+          OMNISSIAH_E2E_SANDBOX_REPO: ${{ vars.OMNISSIAH_E2E_SANDBOX_REPO }}
+          OMNISSIAH_E2E_GITHUB_APP_ID: ${{ vars.OMNISSIAH_E2E_GITHUB_APP_ID }}
+          OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY: ${{ secrets.OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY }}

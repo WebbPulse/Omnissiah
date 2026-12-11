@@ -23,6 +23,7 @@ from tests.adapters.test_normalizer_fuzz import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from omnissiah.cloud.telemetry import MessageAttributeValue
     from tests.adapters.test_normalizer_fuzz import Json
 
 ORG: Final = "acme"
@@ -285,6 +286,7 @@ def standupless_payload(kind: str) -> dict[str, Json]:
                 "identifier": "OMNI-1",
                 "title": "Ship it",
                 "updatedAt": "2026-01-01T00:00:00Z",
+                "delegateId": "app-user-1",
             },
         },
     }
@@ -363,10 +365,14 @@ class FakeSqs:
 
     Attributes:
         sent: Each message's body, group ID and deduplication ID.
+        attributes: Each message's attributes, in send order.
         fail_after: How many sends succeed before every later send fails, if set.
     """
 
     sent: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
+    attributes: list[Mapping[str, MessageAttributeValue]] = field(
+        default_factory=list["Mapping[str, MessageAttributeValue]"]
+    )
     fail_after: int | None = None
 
     def send_message(
@@ -376,6 +382,7 @@ class FakeSqs:
         MessageBody: str,  # noqa: N803
         MessageGroupId: str,  # noqa: N803
         MessageDeduplicationId: str,  # noqa: N803
+        MessageAttributes: Mapping[str, MessageAttributeValue],  # noqa: N803
     ) -> Mapping[str, object]:
         """Record a message.
 
@@ -384,6 +391,7 @@ class FakeSqs:
             MessageBody: The body.
             MessageGroupId: The group.
             MessageDeduplicationId: The deduplication ID.
+            MessageAttributes: The attributes.
 
         Returns:
             An empty response.
@@ -395,6 +403,7 @@ class FakeSqs:
         if self.fail_after is not None and len(self.sent) >= self.fail_after:
             raise AwsError(UNAVAILABLE)
         self.sent.append((MessageBody, MessageGroupId, MessageDeduplicationId))
+        self.attributes.append(MessageAttributes)
         return {}
 
 

@@ -16,15 +16,18 @@ dependencies = [
     "boto3>=1.35",
     "claude-agent-sdk>=0.1.64",
     "cryptography>=51.0.1",
+    "fastapi>=0.165",
     "httpx>=0.28",
     "jsonschema>=4.23",
     "keyring>=25",
+    "mcp>=2.3",
     "opentelemetry-api>=1.29",
     "opentelemetry-sdk>=1.29",
     "pydantic>=2.14.4",
     "pyjwt[crypto]>=2.10",
     "pyyaml>=6.0.2",
     "typer>=0.15",
+    "uvicorn>=0.56",
 ]
 
 [project.scripts]
@@ -40,10 +43,12 @@ test = [
     "hypothesis>=6.120",
     "pytest>=8.3",
     "pytest-cov>=6.0",
+    "pytest-timeout>=2.3",
     "respx>=0.22",
 ]
 lint = [
     "bandit>=1.8",
+    "import-linter==2.17",
     "pyright[nodejs]>=1.1.390",
     "ruff>=0.8",
     "types-boto3-lite[dynamodb,kms,secretsmanager,sqs,ssm]>=1.35",
@@ -58,15 +63,19 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omnissiah"]
+artifacts = ["src/omnissiah/local/ui_static/**"]
 
 [tool.uv]
 default-groups = ["dev"]
+
+[tool.uv.workspace]
+members = ["saas"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py313"
 src = ["src", "tests"]
-extend-exclude = [".claude"]
+extend-exclude = [".claude", ".github/vendor"]
 
 [tool.ruff.lint]
 select = [
@@ -82,6 +91,32 @@ convention = "google"
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004"]
 
+[tool.importlinter]
+root_packages = ["omnissiah"]
+include_external_packages = true
+exclude_type_checking_imports = false
+
+[[tool.importlinter.contracts]]
+id = "saas-boundary"
+name = "The self-installable package imports no WebbPulse or SaaS-layer module"
+type = "forbidden"
+source_modules = ["omnissiah"]
+forbidden_modules = ["webbpulse", "omnissiah_saas"]
+
+[[tool.importlinter.contracts]]
+id = "core-layering"
+name = "Core imports no adapter, deployment mode, CLI, SDK or telemetry module"
+type = "forbidden"
+source_modules = ["omnissiah.core"]
+forbidden_modules = [
+    "omnissiah.adapters",
+    "omnissiah.local",
+    "omnissiah.cloud",
+    "omnissiah.cli",
+    "claude_agent_sdk",
+    "opentelemetry",
+]
+
 [tool.pyright]
 include = ["src", "tests", "scripts"]
 exclude = [".claude", ".venv"]
@@ -89,6 +124,10 @@ pythonVersion = "3.13"
 typeCheckingMode = "strict"
 venvPath = "."
 venv = ".venv"
+executionEnvironments = [
+  { root = "src/omnissiah/tenancy", reportUnknownArgumentType = "none", reportUnknownVariableType = "none" },
+  { root = "." },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

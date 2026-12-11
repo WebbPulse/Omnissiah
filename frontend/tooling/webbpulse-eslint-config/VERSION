@@ -1,0 +1,7 @@
+package: @webbpulse/eslint-config
+version: 0.15.0
+source: https://github.com/WebbPulse/webbpulse-typescript/tree/v0.50.0/packages/eslint-config
+tag: v0.50.0
+commit: 7ba063c1c64c491c77aca4decba4bd60a73398e6
+copied: package.json, base.js, index.js, prettier.json, react.js
+omitted: README.md, CHANGELOG.md, fixtures/, src/

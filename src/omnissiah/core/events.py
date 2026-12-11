@@ -15,6 +15,7 @@ The key recipe for each reason, as the parts passed to `event_key`:
 | `issue_entered_scope` | issue key, scope ID, the issue's `updated_at` at the transition |
 | `comment`, `mention` | comment ID |
 | `delegation` | agent session ID |
+| `delegation`, from an assignment summons | `assigned`, issue key, the assignment's upstream ID |
 | `pr_review` | repository, review ID |
 | `ci_failed`, `ci_passed` | repository, check run ID |
 | `merge_conflict` | repository, pull request number, head SHA, base SHA |
@@ -486,6 +487,25 @@ def _time(body: Mapping[str, object], name: str, where: str) -> datetime:
         msg = f"{where}.{name} must carry a UTC offset"
         raise EnvelopeError(msg)
     return parsed.astimezone(UTC)
+
+
+def human_identity_warning(me: Actor, tracker: str) -> str | None:
+    """Explain the risk of a tracker identity that resolves to a human member.
+
+    Args:
+        me: The actor Omnissiah acts as on the tracker.
+        tracker: The tracker's name, such as "standupless".
+
+    Returns:
+        The warning to show, or None when the identity is an app.
+    """
+    if me.kind is ActorKind.APP:
+        return None
+    return (
+        f"the {tracker} credential acts as {me.name!r} ({me.actor_id}), a human member: "
+        "Omnissiah's comments will be attributed to that person. Use an app or agent "
+        "credential so its actions can be told apart."
+    )
 
 
 def comment_reason(comment: Comment, mentions: Collection[str], me: Actor) -> WakeReason | None:

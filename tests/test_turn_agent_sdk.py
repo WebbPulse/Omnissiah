@@ -1,5 +1,7 @@
 """Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
 
+import logging
+import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -8,6 +10,7 @@ from pathlib import PurePosixPath
 import pytest
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     CLIConnectionError,
@@ -22,6 +25,7 @@ from claude_agent_sdk import (
     SessionKey,
     SystemMessage,
     ToolPermissionContext,
+    Transport,
     project_key_for_directory,
 )
 
@@ -44,12 +48,15 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.turn import TurnProfile, render_wake
+from omnissiah.observability.logs import JsonFormatter
 from omnissiah.runtime.agent_sdk import (
     DEFAULT_MAX_TURNS,
     ENV_ALLOWLIST,
     AgentSdkRuntime,
     ToolsetFactory,
+    TurnInbox,
     default_client,
+    log_cli_stderr,
     mirrored_store,
     sdk_environment,
 )
@@ -67,6 +74,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 OMNI = AgentId("omni")
 WORKDIR = PurePosixPath("/work/omni")
 TOKEN = "oauth-token"  # noqa: S105
+REFUSED = "refused before any CLI starts"
 PROFILE = TurnProfile(model="claude-opus-5-5", system_prompt="You are the OMNI SME.")
 CONFIG = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
 WAKE = Wake(
@@ -175,6 +183,7 @@ class Harness:
         fail_on: str = "",
         tools: ToolsetFactory | None = None,
         profile: TurnProfile = PROFILE,
+        inbox: TurnInbox | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -186,6 +195,7 @@ class Harness:
             fail_on: The client method that raises it.
             tools: Builds each turn's toolset, if any.
             profile: The profile every turn runs.
+            inbox: Hands the turn events that arrive while it runs, if any.
         """
         self.messages = messages
         self.turn_profile = profile
@@ -203,6 +213,7 @@ class Harness:
             client_factory=self.client,
             environ={} if environ is None else environ,
             tools=tools,
+            inbox=inbox,
         )
 
     async def profile(self, agent_id: AgentId) -> TurnProfile:
@@ -229,6 +240,37 @@ class Harness:
         client = FakeClient(options, self.messages, self.failure, self.fail_on)
         self.clients.append(client)
         return client
+
+
+class ScriptedInbox:
+    """Hands out scripted wakes, one per call, then nothing.
+
+    Attributes:
+        wakes: The wakes still to hand out.
+        calls: How many times the runtime asked.
+    """
+
+    def __init__(self, *wakes: Wake) -> None:
+        """Script the wakes.
+
+        Args:
+            wakes: The wakes, in order.
+        """
+        self.wakes = list(wakes)
+        self.calls = 0
+
+    async def take(self, agent_id: AgentId) -> Wake | None:
+        """Hand out the next wake.
+
+        Args:
+            agent_id: The agent whose turn is running.
+
+        Returns:
+            The next wake, or None once none are left.
+        """
+        assert agent_id == OMNI
+        self.calls += 1
+        return self.wakes.pop(0) if self.wakes else None
 
 
 def _result(**overrides: object) -> ResultMessage:
@@ -300,6 +342,7 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert await harness.store.load(key) == [{"type": "user", "uuid": "u1"}]
     assert options.session_store_flush == "eager"
     assert options.setting_sources == []
+    assert options.stderr is log_cli_stderr
     assert options.betas == []
     assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
     assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
@@ -502,6 +545,7 @@ async def test_preflight_reads_the_applied_threshold() -> None:
     (client,) = harness.clients
     assert client.options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
     assert client.options.setting_sources == []
+    assert client.options.stderr is log_cli_stderr
     assert client.disconnected
 
 
@@ -650,6 +694,103 @@ async def test_a_grep_is_allowed_with_git_excluded() -> None:
     assert read.updated_input is None
 
 
+class RefusingTransport(Transport):
+    """A transport that refuses to connect, so the SDK client stops before any CLI starts."""
+
+    async def connect(self) -> None:
+        """Refuse the connection.
+
+        Raises:
+            CLIConnectionError: Always.
+        """
+        raise CLIConnectionError(REFUSED)
+
+    async def write(self, data: str) -> None:
+        """Accept nothing.
+
+        Args:
+            data: The data, ignored.
+        """
+
+    def read_messages(self) -> AsyncIterator[dict[str, object]]:
+        """Read nothing.
+
+        Returns:
+            An empty stream.
+        """
+        return _no_messages()
+
+    async def close(self) -> None:
+        """Close nothing."""
+
+    def is_ready(self) -> bool:
+        """Report the transport as not ready.
+
+        Returns:
+            False.
+        """
+        return False
+
+    async def end_input(self) -> None:
+        """End nothing."""
+
+
+async def _no_messages() -> AsyncIterator[dict[str, object]]:
+    """Yield no messages.
+
+    Yields:
+        Nothing.
+    """
+    for message in ():
+        yield message
+
+
+async def _shadowing_warnings(options: ClaudeAgentOptions) -> list[str]:
+    """Connect a real SDK client with the options, collecting its shadowing warnings.
+
+    Args:
+        options: The options a turn built.
+
+    Returns:
+        The message of each `CanUseToolShadowedWarning` the SDK emitted.
+    """
+    client = ClaudeSDKClient(options, transport=RefusingTransport())
+    with warnings.catch_warnings(record=True) as caught, pytest.raises(CLIConnectionError):
+        await client.connect()
+    return [str(w.message) for w in caught if issubclass(w.category, CanUseToolShadowedWarning)]
+
+
+async def test_own_tools_are_pre_approved_and_the_guard_would_allow_them() -> None:
+    """Pre-approval bypasses no check: the guard allows every toolset tool anyway."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    check = options.can_use_tool
+    assert check is not None
+    assert options.allowed_tools
+    for name in options.allowed_tools:
+        assert name.startswith(f"mcp__{SERVER_NAME}__")
+        decision = await check(name, {"issue": "OMNI-1"}, ToolPermissionContext())
+        assert isinstance(decision, PermissionResultAllow)
+
+
+async def test_a_turn_does_not_warn_that_can_use_tool_is_shadowed() -> None:
+    """Connecting a turn's options raises no shadowing warning for the toolset's tools."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    assert await _shadowing_warnings(harness.clients[0].options) == []
+
+
+async def test_a_pre_approved_built_in_still_warns() -> None:
+    """A built-in in `allowed_tools` would skip the guard, so the SDK still warns."""
+    harness = Harness([_result()], tools=_observe_toolset(InMemoryAuditSink()))
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    shadowed = replace(options, allowed_tools=[*options.allowed_tools, "Read"])
+    [message] = await _shadowing_warnings(shadowed)
+    assert ", Read." in message
+
+
 async def test_runtime_max_turns_is_configurable() -> None:
     """The per-turn circuit breaker reaches the SDK options."""
     harness = Harness([_result()])
@@ -713,3 +854,44 @@ def test_bedrock_environment_keeps_the_aws_chain() -> None:
     assert env["STANDUPLESS_API_TOKEN"] == ""
     assert env["GH_TOKEN"] == ""
     assert env["ANTHROPIC_API_KEY"] == ""
+
+
+async def test_events_arriving_mid_turn_are_put_to_the_same_session() -> None:
+    """Each event taken after a result is sent as a follow-up, and every result costs."""
+    late = Wake(
+        agent_id=OMNI,
+        events=(Event(event_id="e2", agent_id=OMNI, reason=WakeReason.COMMENT, occurred_at=EPOCH),),
+    )
+    inbox = ScriptedInbox(late)
+    harness = Harness([_result()], inbox=inbox)
+
+    result = await harness.runtime.run_turn(WAKE, None)
+
+    (client,) = harness.clients
+    assert client.prompts == [render_wake(WAKE), render_wake(late)]
+    assert inbox.calls == 2
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.cost_micro_usd == 24_600
+
+
+async def test_a_turn_that_fails_takes_no_more_events() -> None:
+    """Once a result fails the turn, nothing more is taken from the queue."""
+    inbox = ScriptedInbox(WAKE)
+    harness = Harness([_result(is_error=True, subtype="error_max_turns")], inbox=inbox)
+
+    result = await harness.runtime.run_turn(WAKE, None)
+
+    assert result.outcome is TurnOutcome.FAILED
+    assert inbox.calls == 0
+    assert harness.clients[0].prompts == [render_wake(WAKE)]
+
+
+def test_cli_stderr_is_logged_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    """A token the CLI writes to stderr reaches the log only masked."""
+    token = "ghs_" + "a" * 36
+    with caplog.at_level(logging.WARNING, logger="omnissiah.runtime.cli"):
+        log_cli_stderr(f"push failed with {token}")
+    (record,) = caplog.records
+    line = JsonFormatter().format(record)
+    assert "push failed with" in line
+    assert token not in line

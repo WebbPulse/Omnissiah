@@ -18,7 +18,10 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
+from itertools import groupby
 from typing import TYPE_CHECKING, Final, Protocol
+
+import anyio
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -28,6 +31,8 @@ TAG_PREFIX: Final = "omx-e2e"
 STAMP_FORMAT: Final = "%Y%m%dT%H%M%SZ"
 NONCE_BYTES: Final = 4
 SWEEP_AGE: Final = timedelta(hours=24)
+SWEEP_PASSES: Final = 50
+SWEEP_CONCURRENCY: Final = 8
 NONCE_DIGITS: Final = NONCE_BYTES * 2
 TAG_PATTERN: Final = re.compile(
     rf"{TAG_PREFIX}-(?P<stamp>\d{{8}}T\d{{6}}Z)"
@@ -178,15 +183,17 @@ def only(namespace: RunNamespace) -> RunFilter:
 class LeftoverKind(IntEnum):
     """What a leftover object is, in the order a sweep removes them.
 
-    Pull requests close before their branches are deleted, and issues go before the
-    projects and labels they hang off.
+    Pull requests close before their branches are deleted, and issues, documents and
+    initiatives go before the projects and labels they hang off.
     """
 
     PULL_REQUEST = 1
     BRANCH = 2
     ISSUE = 3
-    PROJECT = 4
-    LABEL = 5
+    DOCUMENT = 4
+    INITIATIVE = 5
+    PROJECT = 6
+    LABEL = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,8 +236,19 @@ class Cleaner(Protocol):
 
         Args:
             leftover: The object.
+
+        Raises:
+            LeftoverKeptError: If the cleaner leaves this kind of object in place.
         """
         ...
+
+
+class LeftoverKeptError(Exception):
+    """Raised by a cleaner that leaves a selected object in place on purpose.
+
+    A sweep counts the object as kept rather than failed, for a cleaner that lacks
+    the credential to remove that kind of object.
+    """
 
 
 @dataclass(slots=True)
@@ -239,7 +257,8 @@ class SweepReport:
 
     Attributes:
         removed: The objects removed.
-        kept: The tagged objects left alone because their run was not selected.
+        kept: The tagged objects left alone because their run was not selected, or
+            because their cleaner may not remove them.
         failed: Each object or service the sweep could not handle, with the error.
     """
 
@@ -281,7 +300,9 @@ def _describe(error: Exception) -> str:
 async def sweep(cleaners: Sequence[Cleaner], select: RunFilter) -> SweepReport:
     """Remove the tagged objects of every selected run from every service.
 
-    One failure does not stop the rest: every other object is still tried, and the
+    Services are swept concurrently, and so are a service's objects of one kind; kinds
+    still go in `LeftoverKind` order, so dependents are removed before what they hang
+    off. One failure does not stop the rest: every other object is still tried, and the
     report lists what failed.
 
     Args:
@@ -292,24 +313,83 @@ async def sweep(cleaners: Sequence[Cleaner], select: RunFilter) -> SweepReport:
         The report.
     """
     report = SweepReport()
-    for cleaner in cleaners:
-        try:
-            found = await cleaner.leftovers()
-        except Exception as error:  # noqa: BLE001
-            report.failed.append((f"listing {cleaner.system}", _describe(error)))
-            continue
-        for leftover in sorted(found, key=lambda item: item.kind):
-            if not select(leftover.run):
-                report.kept.append(leftover)
-                continue
-            try:
-                await cleaner.remove(leftover)
-            except Exception as error:  # noqa: BLE001
-                what = f"{leftover.system} {leftover.kind.name.lower()} {leftover.label}"
-                report.failed.append((what, _describe(error)))
-            else:
-                report.removed.append(leftover)
+    async with anyio.create_task_group() as group:
+        for cleaner in cleaners:
+            group.start_soon(_sweep_service, cleaner, select, report)
     return report
+
+
+async def _sweep_service(cleaner: Cleaner, select: RunFilter, report: SweepReport) -> None:
+    """Remove one service's selected objects, one kind at a time, into a shared report.
+
+    Args:
+        cleaner: The service's cleaner.
+        select: Which runs' objects to remove.
+        report: The report to add to.
+    """
+    try:
+        found = await cleaner.leftovers()
+    except Exception as error:  # noqa: BLE001
+        report.failed.append((f"listing {cleaner.system}", _describe(error)))
+        return
+    limiter = anyio.CapacityLimiter(SWEEP_CONCURRENCY)
+    for _, of_kind in groupby(sorted(found, key=lambda item: item.kind), lambda item: item.kind):
+        async with anyio.create_task_group() as group:
+            for leftover in of_kind:
+                if select(leftover.run):
+                    group.start_soon(_remove, cleaner, leftover, report, limiter)
+                else:
+                    report.kept.append(leftover)
+
+
+async def _remove(
+    cleaner: Cleaner, leftover: Leftover, report: SweepReport, limiter: anyio.CapacityLimiter
+) -> None:
+    """Remove one object, recording the outcome in the report.
+
+    Args:
+        cleaner: The service's cleaner.
+        leftover: The object.
+        report: The report to add to.
+        limiter: Bounds how many removals the service runs at once.
+    """
+    async with limiter:
+        try:
+            await cleaner.remove(leftover)
+        except LeftoverKeptError:
+            report.kept.append(leftover)
+        except Exception as error:  # noqa: BLE001
+            what = f"{leftover.system} {leftover.kind.name.lower()} {leftover.label}"
+            report.failed.append((what, _describe(error)))
+        else:
+            report.removed.append(leftover)
+
+
+async def sweep_until_settled(
+    cleaners: Sequence[Cleaner], select: RunFilter, passes: int = SWEEP_PASSES
+) -> SweepReport:
+    """Sweep again and again until a pass removes nothing, fails, or the passes run out.
+
+    A service may list only a bounded window of its objects, as Standupless does
+    with projects, so one pass can leave objects the window did not reach. Each
+    pass that removes something frees room for the next to list more.
+
+    Args:
+        cleaners: One cleaner per live service.
+        select: Which runs' objects to remove.
+        passes: The most passes to make.
+
+    Returns:
+        Every pass's removals, with what the last pass kept and failed on.
+    """
+    removed: list[Leftover] = []
+    report = SweepReport()
+    for _ in range(passes):
+        report = await sweep(cleaners, select)
+        removed.extend(report.removed)
+        if not report.removed or not report.ok:
+            break
+    return SweepReport(removed=removed, kept=report.kept, failed=report.failed)
 
 
 class Teardown:

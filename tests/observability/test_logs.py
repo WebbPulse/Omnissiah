@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Generator
 
+import httpx
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -214,3 +215,34 @@ def test_formatter_masks_values_registered_on_its_redactor() -> None:
     [line] = _lines(stream)
     assert line["message"] == f"got {REDACTED}"
     assert line["note"] == REDACTED
+
+
+def test_configure_logging_holds_httpx_and_httpcore_at_warning() -> None:
+    """Request-line logs from httpx and httpcore are dropped while Omnissiah logs at DEBUG."""
+    root = logging.getLogger()
+    saved_handlers, saved_level = list(root.handlers), root.level
+    quiet = [logging.getLogger(name) for name in ("httpx", "httpcore")]
+    saved_quiet = [logger.level for logger in quiet]
+    stream = io.StringIO()
+    try:
+        configure_logging(logging.DEBUG, stream=stream)
+        transport = httpx.MockTransport(lambda _: httpx.Response(200))
+        with httpx.Client(transport=transport) as client:
+            client.get("https://example.test/hook?token=secret-in-url")
+        for logger in quiet:
+            logger.debug("quiet debug")
+            logger.info("quiet info")
+        logging.getLogger("httpcore.http11").debug("quiet child debug")
+        logging.getLogger("httpx").warning("loud warning")
+        logging.getLogger("omnissiah.tests.httpx").debug("own debug")
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+        for logger, level in zip(quiet, saved_quiet, strict=True):
+            logger.setLevel(level)
+
+    assert "secret-in-url" not in stream.getvalue()
+    assert [(line["logger"], line["message"]) for line in _lines(stream)] == [
+        ("httpx", "loud warning"),
+        ("omnissiah.tests.httpx", "own debug"),
+    ]

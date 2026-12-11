@@ -26,7 +26,7 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
-from omnissiah.core import AgentId, Event, Lease, LeaseLostError, Wake, WakeReason
+from omnissiah.core import AgentId, Event, Lease, LeaseLostError, Wake, WakeReason, lease_fence
 from tests.fakes import ManualClock
 
 if TYPE_CHECKING:
@@ -420,7 +420,7 @@ class LockQueueContract:
         fresh = await must_claim(queue, "w2")
         assert ids(fresh) == ["1", "2"]
         assert fresh.holder == "w2"
-        assert fresh.token != stale.token
+        assert lease_fence(fresh) > lease_fence(stale)
 
     async def test_stale_holder_is_fenced_out(self, queue: LockQueue, clock: ManualClock) -> None:
         """After reclaim the old lease can neither renew, complete nor release."""
@@ -502,7 +502,7 @@ class LockQueueContract:
         await queue.release(lease)
         again = await must_claim(queue, "w2")
         assert again.wake == lease.wake
-        assert again.token != lease.token
+        assert lease_fence(again) > lease_fence(lease)
 
     async def test_release_parks_the_wake_until_retry_at(
         self, queue: LockQueue, clock: ManualClock

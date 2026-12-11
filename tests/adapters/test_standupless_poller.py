@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import stat
 from dataclasses import dataclass, field
@@ -38,10 +39,20 @@ from omnissiah.core import (
     WakeReason,
 )
 from omnissiah.core.events import event_key
+from omnissiah.core.models import IssueKey
+from omnissiah.core.registry import ADHOC_AGENT_ID
+from omnissiah.core.summons import Summons, SummonsKind, summons_event
 from tests.fakes import InMemoryLockQueue, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from pathlib import Path
 
 type Json = dict[str, object]
@@ -94,6 +105,7 @@ def issue_json(
         "body": "Body",
         "label_ids": list(labels),
         "assignee_id": None,
+        "delegate_id": None,
         "project_id": None,
         "parent_key": None,
         "in_triage": False,
@@ -151,6 +163,12 @@ class FakeWorkspace:
         full_reads: How many full reads were served.
         delta_since: The `updated_since` of every delta read.
         comment_reads: The issue IDs whose comments were read, in order.
+        activity: The activity on each issue, newest first, by issue ID; an issue
+            without an entry answers 404.
+        inbox: The agent's notifications, newest first.
+        inbox_status: The status every inbox read answers when it is not 200.
+        inbox_reads: The query of every inbox read.
+        members: The workspace's members.
     """
 
     issues: dict[str, Json] = field(default_factory=dict[str, Json])
@@ -164,6 +182,11 @@ class FakeWorkspace:
     full_reads: int = 0
     delta_since: list[str] = field(default_factory=list[str])
     comment_reads: list[str] = field(default_factory=list[str])
+    activity: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    inbox: list[Json] = field(default_factory=list[Json])
+    inbox_status: int = 200
+    inbox_reads: list[dict[str, list[str]]] = field(default_factory=list[dict[str, list[str]]])
+    members: list[Json] = field(default_factory=list[Json])
 
     def add(self, issue: Json) -> None:
         """Put an issue in the open list.
@@ -216,6 +239,64 @@ class FakeWorkspace:
                 "synced_at": self.synced_at,
             },
         )
+
+    def serve_members(self, request: httpx.Request) -> httpx.Response:
+        """Answer a member list read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        del request
+        return httpx.Response(200, json={"members": self.members})
+
+    def serve_issue(self, request: httpx.Request) -> httpx.Response:
+        """Answer a read of one open issue by ID.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        issue_id = request.url.path.split("/")[-1]
+        for issue in self.issues.values():
+            if issue["id"] == issue_id:
+                return httpx.Response(200, json=issue)
+        return httpx.Response(404, json={"detail": "gone"})
+
+    def serve_activity(self, request: httpx.Request) -> httpx.Response:
+        """Answer an issue activity read.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        issue_id = request.url.path.split("/")[-2]
+        if issue_id not in self.activity:
+            return httpx.Response(404, json={"detail": "gone"})
+        return httpx.Response(200, json={"activity": self.activity[issue_id], "next_cursor": None})
+
+    def serve_inbox(self, request: httpx.Request) -> httpx.Response:
+        """Answer an inbox read, filtered by notification kind.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        query = parse_qs(request.url.query.decode())
+        self.inbox_reads.append(query)
+        if self.inbox_status != 200:
+            return httpx.Response(self.inbox_status, json={"detail": "refused"})
+        kinds = set(query.get("kind", []))
+        rows = [row for row in self.inbox if not kinds or row["kind"] in kinds]
+        return httpx.Response(200, json={"notifications": rows, "next_cursor": None})
 
     def serve_comments(self, request: httpx.Request) -> httpx.Response:
         """Answer a comment list read.
@@ -281,8 +362,15 @@ def api(workspace: FakeWorkspace) -> Iterator[respx.MockRouter]:
         router.get(f"{BASE}/teams/team-omni/labels").respond(
             json={"labels": [{"id": "lb-bug", "name": "bug"}, {"id": "lb-ui", "name": "ui"}]}
         )
-        router.get(f"{BASE}/members").respond(json={"members": []})
+        router.get(f"{BASE}/members").mock(side_effect=workspace.serve_members)
         router.get(f"{BASE}/issues", name="issues").mock(side_effect=workspace.serve_issues)
+        router.get(f"{BASE}/inbox", name="inbox").mock(side_effect=workspace.serve_inbox)
+        router.get(path__regex=rf"^{BASE}/issues/[^/]+$", name="issue").mock(
+            side_effect=workspace.serve_issue
+        )
+        router.get(path__regex=rf"^{BASE}/issues/[^/]+/activity$", name="activity").mock(
+            side_effect=workspace.serve_activity
+        )
         router.get(path__regex=rf"^{BASE}/issues/[^/]+/comments$", name="comments").mock(
             side_effect=workspace.serve_comments
         )
@@ -304,18 +392,70 @@ async def poller(scopes: Scopes) -> AsyncIterator[StanduplessPoller]:
         yield subject
 
 
-def entered(key: str, agent: AgentId, updated: int) -> str:
-    """Give the key of an issue's entered-scope event.
+def handed(
+    activity_id: str,
+    *,
+    field_name: str = "delegate_id",
+    to: str = ME,
+    actor: str = "u-ada",
+    created: int = 0,
+) -> Json:
+    """Build an activity row as the Standupless API returns it.
 
     Args:
-        key: The issue's key.
-        agent: The agent whose scope it entered.
-        updated: The issue's `updated_at`, in minutes after `T0`.
+        activity_id: The row's ID.
+        field_name: The field it changed.
+        to: The field's new value.
+        actor: Who made the change.
+        created: Its `created_at`, in minutes after `T0`.
 
     Returns:
-        The event key.
+        The activity row.
     """
-    return event_key(WakeReason.ISSUE_ENTERED_SCOPE, SOURCE, key, agent, at(updated))
+    return {
+        "activity_id": activity_id,
+        "actor_id": actor,
+        "actor_kind": "user",
+        "created_at": at(created),
+        "field": field_name,
+        "from": None,
+        "to": to,
+        "kind": "field_changed",
+        "source": "web",
+    }
+
+
+def mentioned(
+    notification_id: str,
+    key: str,
+    *,
+    comment_id: str | None = None,
+    actor: str = "u-ada",
+    created: int = 0,
+) -> Json:
+    """Build a `mentioned` notification as the Standupless inbox returns it.
+
+    Args:
+        notification_id: The notification's ID.
+        key: The key of the issue the mention is on.
+        comment_id: The mentioning comment's ID, if any.
+        actor: Who mentioned the agent.
+        created: Its `created_at`, in minutes after `T0`.
+
+    Returns:
+        The notification.
+    """
+    return {
+        "notification_id": notification_id,
+        "kind": "mentioned",
+        "actor_id": actor,
+        "actor_name": actor.removeprefix("u-"),
+        "comment_id": comment_id,
+        "issue_id": f"id-{key}",
+        "issue_key": key,
+        "issue_title": f"Title of {key}",
+        "created_at": at(created),
+    }
 
 
 def reasons(events: Sequence[Event]) -> list[tuple[WakeReason, str, AgentId]]:
@@ -344,28 +484,21 @@ def test_satisfies_the_event_source_protocol(scopes: Scopes) -> None:
 
 
 @pytest.mark.usefixtures("api")
-async def test_the_first_poll_reads_every_page_and_wakes_owners_of_open_in_scope_issues(
+async def test_the_first_poll_reads_every_page_and_treats_what_is_there_as_history(
     workspace: FakeWorkspace, poller: StanduplessPoller
 ) -> None:
-    """The baseline names every open issue in scope once, and treats old comments as history."""
+    """Open issues in scope, held issues, old mentions and old comments wake nobody at first."""
     workspace.page_size = 1
     workspace.add(issue_json("OMNI-1", updated=1))
-    workspace.add(issue_json("OMNI-2", labels=["lb-ui"]))
+    workspace.add(issue_json("OMNI-2", labels=["lb-ui"], delegate_id=ME))
     workspace.add(issue_json("OMNI-3", status_id="st-done"))
-    workspace.add(issue_json("OMNI-4", updated=2))
+    workspace.add(issue_json("OMNI-4", updated=2, assignee_id=ME))
     workspace.comment("OMNI-1", comment_json("c-old", mentions=[ME]))
+    workspace.inbox = [mentioned("n-old", "OMNI-2")]
 
     page = await poller.poll(None)
 
-    assert reasons(page.events) == [
-        (WakeReason.ISSUE_ENTERED_SCOPE, entered("OMNI-1", OMNI_SME, 1), OMNI_SME),
-        (WakeReason.ISSUE_ENTERED_SCOPE, entered("OMNI-4", OMNI_SME, 2), OMNI_SME),
-    ]
-    first = page.events[0]
-    assert first.issue == "OMNI-1"
-    assert first.subject == "Title of OMNI-1"
-    assert first.source == SOURCE
-    assert first.occurred_at == T0 + timedelta(minutes=1)
+    assert page.events == ()
     assert not page.has_more
     assert page.cursor is not None
     assert workspace.full_reads == 1
@@ -441,10 +574,10 @@ async def test_comments_sharing_a_timestamp_are_each_seen_once(
 
 
 @pytest.mark.usefixtures("api")
-async def test_an_issue_moving_into_scope_wakes_its_owner_with_its_new_comments(
+async def test_an_issue_moving_into_scope_wakes_its_owner_only_with_its_new_comments(
     workspace: FakeWorkspace, poller: StanduplessPoller
 ) -> None:
-    """A label change brings an issue into scope, and comments since the last read come with it."""
+    """A label change brings an issue into scope; only comments since the last read wake."""
     workspace.add(issue_json("OMNI-1"))
     workspace.add(issue_json("OMNI-2", labels=[]))
     workspace.comment("OMNI-2", comment_json("c-before", created=-5))
@@ -458,7 +591,6 @@ async def test_an_issue_moving_into_scope_wakes_its_owner_with_its_new_comments(
 
     assert reasons(page.events) == [
         (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-after"), OMNI_SME),
-        (WakeReason.ISSUE_ENTERED_SCOPE, entered("OMNI-2", OMNI_SME, 3), OMNI_SME),
     ]
 
 
@@ -484,20 +616,24 @@ async def test_issues_that_close_or_leave_scope_stop_being_watched(
 
 
 @pytest.mark.usefixtures("api")
-async def test_an_issue_that_left_and_came_back_wakes_again(
+async def test_an_issue_that_only_enters_scope_wakes_nobody(
     workspace: FakeWorkspace, poller: StanduplessPoller
 ) -> None:
-    """Re-entering scope is a new transition with a new key."""
+    """Creating, relabelling or reopening an issue into scope is not a summons."""
     workspace.add(issue_json("OMNI-1"))
+    workspace.add(issue_json("OMNI-2", labels=[]))
     cursor = (await poller.poll(None)).cursor
     workspace.removed = ["id-OMNI-1"]
     cursor = (await poller.poll(cursor)).cursor
     workspace.add(issue_json("OMNI-1", updated=9))
-    workspace.changed = ["OMNI-1"]
+    workspace.add(issue_json("OMNI-2", updated=9))
+    workspace.add(issue_json("OMNI-3", updated=9))
+    workspace.changed = ["OMNI-1", "OMNI-2", "OMNI-3"]
 
     page = await poller.poll(cursor)
 
-    assert [event.event_id for event in page.events] == [entered("OMNI-1", OMNI_SME, 9)]
+    assert page.events == ()
+    assert all(event.reason is not WakeReason.ISSUE_ENTERED_SCOPE for event in page.events)
 
 
 @pytest.mark.usefixtures("api")
@@ -519,19 +655,17 @@ async def test_a_resync_rereads_in_full_without_replaying(
 
 
 @pytest.mark.usefixtures("api")
-async def test_a_scope_change_wakes_only_the_new_owner(
+async def test_a_scope_change_wakes_nobody_until_a_comment(
     workspace: FakeWorkspace, scopes: Scopes, poller: StanduplessPoller
 ) -> None:
-    """A new agent's scope forces a full read that wakes it alone, then comments go to both."""
+    """A new agent's scope forces a quiet full read, then comments go to both owners."""
     workspace.add(issue_json("OMNI-1", labels=["lb-bug", "lb-ui"]))
     cursor = (await poller.poll(None)).cursor
     scopes.by_agent[UI_SME] = Scope(labels=frozenset({"ui"}))
 
     page = await poller.poll(cursor)
 
-    assert reasons(page.events) == [
-        (WakeReason.ISSUE_ENTERED_SCOPE, entered("OMNI-1", UI_SME, 0), UI_SME)
-    ]
+    assert page.events == ()
     assert workspace.full_reads == 2
     workspace.comment("OMNI-1", comment_json("c-1", created=1))
     shared = await poller.poll(page.cursor)
@@ -565,11 +699,14 @@ async def test_an_unreadable_cursor_starts_afresh(
     """A corrupt or foreign cursor is logged and replaced by a full read."""
     workspace.add(issue_json("OMNI-1"))
 
-    for cursor in ("not json", '{"version": 99}', '{"version": 1, "synced_at": 3}'):
-        page = await poller.poll(cursor)
-        assert [event.event_id for event in page.events] == [entered("OMNI-1", OMNI_SME, 0)]
+    workspace.comment("OMNI-1", comment_json("c-old", mentions=[ME]))
+    old = '{"version": 1, "synced_at": "2026-12-01T09:00:00+00:00", "scopes": {}, "issues": {}}'
 
-    assert workspace.full_reads == 3
+    for cursor in ("not json", '{"version": 99}', '{"version": 2, "synced_at": 3}', old):
+        page = await poller.poll(cursor)
+        assert page.events == ()
+
+    assert workspace.full_reads == 4
     assert "unreadable Standupless poll cursor" in caplog.text
 
 
@@ -705,9 +842,7 @@ async def test_a_restart_resumes_from_the_saved_cursor(
         await loop.poll_once()
         await loop.poll_once()
 
-    assert [[event.reason for event in batch] for batch in before.batches] == [
-        [WakeReason.ISSUE_ENTERED_SCOPE]
-    ]
+    assert before.batches == []
     assert [[event.event_id for event in batch] for batch in after.batches] == [
         [event_key(WakeReason.COMMENT, SOURCE, "c-1")]
     ]
@@ -797,8 +932,11 @@ async def test_the_lock_queue_sink_enqueues_one_wake_per_agent(
     workspace.add(issue_json("OMNI-1", labels=["lb-bug", "lb-ui"]))
     workspace.add(issue_json("OMNI-2"))
     queue = InMemoryLockQueue(ManualClock())
+    cursor = (await poller.poll(None)).cursor
+    workspace.comment("OMNI-1", comment_json("c-1", created=1))
+    workspace.comment("OMNI-2", comment_json("c-2", created=1))
 
-    await lock_queue_sink(queue)((await poller.poll(None)).events)
+    await lock_queue_sink(queue)((await poller.poll(cursor)).events)
 
     wakes = {}
     while (lease := await queue.claim("worker", timedelta(minutes=5))) is not None:
@@ -816,3 +954,381 @@ def test_the_schedule_rejects_nonsense_and_caps_backoff() -> None:
     schedule = PollSchedule(min_backoff=timedelta(seconds=5), max_backoff=timedelta(minutes=5))
 
     assert [schedule.backoff(n).total_seconds() for n in (1, 2, 3, 7, 100)] == [5, 10, 20, 300, 300]
+
+
+def stamped_comment(comment_id: str, moment: datetime) -> Json:
+    """Build a comment created at an exact time.
+
+    Args:
+        comment_id: The comment's ID.
+        moment: When it was created.
+
+    Returns:
+        The comment body.
+    """
+    return {**comment_json(comment_id), "created_at": moment.isoformat()}
+
+
+@pytest.fixture
+def settle_clock() -> ManualClock:
+    """A clock twenty minutes after `T0`."""
+    return ManualClock(T0 + timedelta(minutes=20))
+
+
+@pytest.fixture
+async def clocked(scopes: Scopes, settle_clock: ManualClock) -> AsyncIterator[StanduplessPoller]:
+    """A poller for the mocked workspace reading time from `settle_clock`."""
+    config = StanduplessConfig(workspace_id=WS, api_url=API)
+    credentials = StaticCredentialProvider(AuthMode.API_KEY, Secret(TOKEN))
+    async with StanduplessPoller(config, credentials, scopes, clock=settle_clock) as subject:
+        yield subject
+
+
+def comment_keys(events: Sequence[Event]) -> list[str]:
+    """Give the keys of events, in order.
+
+    Args:
+        events: The events.
+
+    Returns:
+        Each event's key.
+    """
+    return [event.event_id for event in events]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_comment_stamped_before_one_already_read_still_wakes_once(
+    workspace: FakeWorkspace, clocked: StanduplessPoller, settle_clock: ManualClock
+) -> None:
+    """A comment shown after a later-stamped one was read wakes its agent exactly once."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.comment("OMNI-1", comment_json("c-0", created=1))
+    cursor = (await clocked.poll(None)).cursor
+    workspace.comment("OMNI-1", stamped_comment("c-2", T0 + timedelta(minutes=19, seconds=50)))
+    first = await clocked.poll(cursor)
+    workspace.comment("OMNI-1", stamped_comment("c-1", T0 + timedelta(minutes=19, seconds=40)))
+
+    second = await clocked.poll(first.cursor)
+    settle_clock.advance(timedelta(minutes=5))
+    third = await clocked.poll(second.cursor)
+
+    assert comment_keys(first.events) == [event_key(WakeReason.COMMENT, SOURCE, "c-2")]
+    assert comment_keys(second.events) == [event_key(WakeReason.COMMENT, SOURCE, "c-1")]
+    assert third.events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_the_comment_mark_keeps_only_the_settle_window(
+    workspace: FakeWorkspace, clocked: StanduplessPoller, settle_clock: ManualClock
+) -> None:
+    """The cursor keeps comment IDs inside the settle window and drops them once it passes."""
+    workspace.add(issue_json("OMNI-1"))
+    cursor = (await clocked.poll(None)).cursor
+    for second in range(10, 60, 10):
+        moment = T0 + timedelta(minutes=19, seconds=second)
+        workspace.comment("OMNI-1", stamped_comment(f"c-{second}", moment))
+    first = await clocked.poll(cursor)
+    settle_clock.advance(timedelta(minutes=5))
+
+    later = await clocked.poll(first.cursor)
+
+    def seen_ids(raw: str | None) -> list[str]:
+        """Read the comment IDs the cursor keeps for OMNI-1."""
+        assert raw is not None
+        entry = json.loads(raw)["issues"]["id-OMNI-1"]
+        return sorted(entry["seen_ids"])
+
+    assert len(first.events) == 5
+    assert seen_ids(first.cursor) == ["c-10", "c-20", "c-30", "c-40", "c-50"]
+    assert later.events == ()
+    assert seen_ids(later.cursor) == ["c-50"]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_delegation_stamped_before_one_already_read_still_wakes_once(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """A delegation the delta read shows late wakes once, and the overlap's reread wakes nobody."""
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-2", updated=10, delegate_id=ME))
+    workspace.activity["id-OMNI-2"] = [handed("a-2", created=10)]
+    workspace.changed = ["OMNI-2"]
+    workspace.synced_at = at(10)
+    first = await poller.poll(cursor)
+    workspace.add(issue_json("OMNI-1", updated=9, delegate_id=ME))
+    workspace.activity["id-OMNI-1"] = [handed("a-1", created=9)]
+    workspace.changed = ["OMNI-1", "OMNI-2"]
+
+    second = await poller.poll(first.cursor)
+    workspace.changed = ["OMNI-1", "OMNI-2"]
+    third = await poller.poll(second.cursor)
+
+    assert comment_keys(first.events) == [event_key(WakeReason.DELEGATION, SOURCE, "a-2")]
+    assert comment_keys(second.events) == [event_key(WakeReason.DELEGATION, SOURCE, "a-1")]
+    assert third.events == ()
+
+
+def poller_for(
+    scopes: Scopes,
+    clock: ManualClock,
+    *,
+    router: Callable[[Summons], Awaitable[Event]] | None = None,
+    summoned: Callable[[], Awaitable[frozenset[IssueKey]]] | None = None,
+) -> StanduplessPoller:
+    """Build a poller for the mocked workspace.
+
+    Args:
+        scopes: The scopes it reads.
+        clock: The clock it reads.
+        router: The summons router, or None for routing by scope.
+        summoned: The ad-hoc SME's summoned issues, or None.
+
+    Returns:
+        The poller.
+    """
+    return StanduplessPoller(
+        StanduplessConfig(workspace_id=WS, api_url=API),
+        StaticCredentialProvider(AuthMode.API_KEY, Secret(TOKEN)),
+        scopes,
+        router=router,
+        summoned=summoned,
+        clock=clock,
+    )
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_delegation_wakes_the_scope_owner_once(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """An in-scope issue newly delegated to the agent is one delegation, keyed by its activity."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.members = [{"user_id": "u-ada", "display_name": "Ada"}]
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-1", updated=4, delegate_id=ME))
+    workspace.activity["id-OMNI-1"] = [
+        handed("a-2", field_name="title", to="New", created=5),
+        handed("a-1", created=4),
+        {**handed("a-0", created=-10), "kind": "created"},
+    ]
+    workspace.changed = ["OMNI-1"]
+
+    page = await poller.poll(cursor)
+    workspace.changed = ["OMNI-1"]
+    again = await poller.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.DELEGATION, event_key(WakeReason.DELEGATION, SOURCE, "a-1"), OMNI_SME)
+    ]
+    event = page.events[0]
+    assert event.actor == Actor("u-ada", "Ada", ActorKind.HUMAN)
+    assert event.occurred_at == T0 + timedelta(minutes=4)
+    assert event.issue == "OMNI-1"
+    assert again.events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_an_assignment_wakes_with_its_own_key_and_a_delegation_outranks_it(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """A new assignment is a summons; one change that delegates and assigns wakes once."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.add(issue_json("OMNI-2"))
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-1", updated=2, assignee_id=ME))
+    workspace.activity["id-OMNI-1"] = [handed("a-1", field_name="assignee_id", created=2)]
+    workspace.add(issue_json("OMNI-2", updated=3, assignee_id=ME, delegate_id=ME))
+    workspace.activity["id-OMNI-2"] = [
+        handed("a-3", field_name="assignee_id", created=3),
+        handed("a-2", created=3),
+    ]
+    workspace.changed = ["OMNI-1", "OMNI-2"]
+
+    page = await poller.poll(cursor)
+
+    assert reasons(page.events) == [
+        (
+            WakeReason.DELEGATION,
+            event_key(WakeReason.DELEGATION, SOURCE, "assigned", "OMNI-1", "a-1"),
+            OMNI_SME,
+        ),
+        (WakeReason.DELEGATION, event_key(WakeReason.DELEGATION, SOURCE, "a-2"), OMNI_SME),
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_the_agents_own_handover_wakes_nobody(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """An issue the agent assigned to itself is not a summons."""
+    workspace.add(issue_json("OMNI-1"))
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-1", updated=2, assignee_id=ME))
+    workspace.activity["id-OMNI-1"] = [handed("a-1", field_name="assignee_id", actor=ME)]
+    workspace.changed = ["OMNI-1"]
+
+    assert (await poller.poll(cursor)).events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_handover_without_activity_is_keyed_by_the_issue(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """When the issue's activity cannot be read, the summons is keyed by the issue's change."""
+    workspace.add(issue_json("OMNI-1"))
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-1", updated=2, delegate_id=ME))
+    workspace.changed = ["OMNI-1"]
+
+    page = await poller.poll(cursor)
+
+    assert comment_keys(page.events) == [
+        event_key(WakeReason.DELEGATION, SOURCE, f"OMNI-1@{at(2)}")
+    ]
+    assert page.events[0].actor is None
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_delegation_out_of_scope_wakes_the_adhoc_sme_and_so_do_its_follow_ups(
+    workspace: FakeWorkspace, poller: StanduplessPoller
+) -> None:
+    """The ad-hoc SME takes an out-of-scope delegation and hears its later comments."""
+    workspace.add(issue_json("OMNI-9", labels=[]))
+    cursor = (await poller.poll(None)).cursor
+    workspace.add(issue_json("OMNI-9", labels=[], updated=2, delegate_id=ME))
+    workspace.activity["id-OMNI-9"] = [handed("a-9", created=2)]
+    workspace.comment("OMNI-9", comment_json("c-1", created=1))
+    workspace.changed = ["OMNI-9"]
+
+    page = await poller.poll(cursor)
+    workspace.comment("OMNI-9", comment_json("c-2", created=3))
+    workspace.add(issue_json("OMNI-9", labels=[], updated=4, delegate_id=ME, title="Renamed"))
+    workspace.changed = ["OMNI-9"]
+    later = await poller.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-1"), ADHOC_AGENT_ID),
+        (WakeReason.DELEGATION, event_key(WakeReason.DELEGATION, SOURCE, "a-9"), ADHOC_AGENT_ID),
+    ]
+    assert reasons(later.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), ADHOC_AGENT_ID)
+    ]
+    assert later.events[0].subject == "Renamed"
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_mention_anywhere_wakes_the_adhoc_sme_and_its_follow_ups(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """An inbox mention on an out-of-scope issue is a summons, and later comments follow it."""
+    workspace.add(issue_json("OMNI-9", labels=[]))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-9", stamped_comment("c-1", T0 + timedelta(minutes=19)))
+        workspace.inbox = [
+            {**mentioned("n-1", "OMNI-9", comment_id="c-1"), "created_at": at(19)},
+            {**mentioned("n-0", "OMNI-9", actor=ME), "created_at": at(19)},
+        ]
+        first = await subject.poll(cursor)
+        settle_clock.advance(timedelta(minutes=5))
+        workspace.comment("OMNI-9", stamped_comment("c-2", T0 + timedelta(minutes=24)))
+        second = await subject.poll(first.cursor)
+
+    assert reasons(first.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), ADHOC_AGENT_ID)
+    ]
+    assert first.events[0].actor == Actor("u-ada", "ada", ActorKind.HUMAN)
+    assert reasons(second.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), ADHOC_AGENT_ID)
+    ]
+    assert workspace.inbox_reads[0]["kind"] == ["mentioned"]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_mention_seen_in_the_inbox_and_a_watched_comment_wakes_once(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A mention in an in-scope comment, also in the inbox, is one event for the owner."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment(
+            "OMNI-1",
+            {**stamped_comment("c-1", T0 + timedelta(minutes=19)), "mentions": [ME]},
+        )
+        workspace.inbox = [{**mentioned("n-1", "OMNI-1", comment_id="c-1"), "created_at": at(19)}]
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), OMNI_SME)
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_an_inbox_the_key_cannot_read_falls_back_to_watched_comments(
+    workspace: FakeWorkspace,
+    scopes: Scopes,
+    settle_clock: ManualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 403 on the inbox is logged; mentions in watched issues' comments still wake."""
+    workspace.inbox_status = 403
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-1", comment_json("c-1", created=19, mentions=[ME]))
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), OMNI_SME)
+    ]
+    assert "cannot read its inbox" in caplog.text
+
+
+@pytest.mark.usefixtures("api")
+async def test_issues_in_the_summons_ledger_keep_waking_the_adhoc_sme(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """An issue the ledger says the ad-hoc SME was summoned to is watched for it, cursor or not."""
+    workspace.add(issue_json("OMNI-9", labels=[]))
+
+    async def ledger() -> frozenset[IssueKey]:
+        """Return the ad-hoc SME's summoned issues."""
+        return frozenset({IssueKey("OMNI-9")})
+
+    async with poller_for(scopes, settle_clock, summoned=ledger) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-9", comment_json("c-1", created=19))
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-1"), ADHOC_AGENT_ID)
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_summonses_go_through_the_given_router(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """The injected router picks the SME a summons wakes, and that SME then follows the issue."""
+    routed: list[Summons] = []
+
+    async def router(summons: Summons) -> Event:
+        """Route every summons to the UI SME."""
+        routed.append(summons)
+        return summons_event(summons, UI_SME)
+
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock, router=router) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.add(issue_json("OMNI-1", updated=19, delegate_id=ME))
+        workspace.activity["id-OMNI-1"] = [handed("a-1", created=19)]
+        workspace.changed = ["OMNI-1"]
+        first = await subject.poll(cursor)
+        workspace.comment("OMNI-1", comment_json("c-1", created=19, mentions=[ME]))
+        second = await subject.poll(first.cursor)
+
+    assert [summons.kind for summons in routed] == [SummonsKind.DELEGATION]
+    assert reasons(first.events) == [
+        (WakeReason.DELEGATION, event_key(WakeReason.DELEGATION, SOURCE, "a-1"), UI_SME)
+    ]
+    assert {event.agent_id for event in second.events} == {OMNI_SME, UI_SME}

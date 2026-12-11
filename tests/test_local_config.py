@@ -1,12 +1,18 @@
 """Tests for local-mode config loading, credentials, checks and `omnissiah config check`."""
 
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
-import keyring
 import pytest
+from keyring.backend import KeyringBackend
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
+from omnissiah.cli import config as config_cli
+from omnissiah.core.manifest import load_manifest
+from omnissiah.core.models import Actor, ActorKind
+from omnissiah.local import config as local_config
+from omnissiah.local.app import UpError
 from omnissiah.local.config import (
     OAUTH_VAR,
     AuthMode,
@@ -19,9 +25,16 @@ from omnissiah.local.config import (
     check,
     default_config_path,
     load_config,
+    manifest_problems,
     override_variable,
     resolve_credentials,
     runtime_env,
+    scope_budget_warnings,
+)
+from omnissiah.local.standupless_scopes import (
+    STANDUPLESS_SCOPE_PROBES,
+    ScopeResult,
+    ScopeVerdict,
 )
 from tests.fakes import InMemoryKeychain
 
@@ -50,6 +63,134 @@ scopes:
 SENTINEL = "sk-ant-oat01-SENTINEL-must-never-leak"
 TRACKER_ENV = {"STANDUPLESS_API_TOKEN": "tracker-value"}
 NULL_KEYRING = {"PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
+
+
+AGENT = Actor("u-omni", "Omnissiah", ActorKind.APP)
+PERSON = Actor("u-tyler", "Tyler", ActorKind.HUMAN)
+
+
+def _identity(actor: Actor | None) -> Callable[..., Awaitable[Actor]]:
+    """Build a stand-in for the tracker identity probe.
+
+    Args:
+        actor: The actor it answers, or None to fail as an unreachable tracker would.
+
+    Returns:
+        The stand-in.
+    """
+
+    async def identity(*_: object) -> Actor:
+        """Answer the fixed actor, or fail.
+
+        Returns:
+            The actor.
+
+        Raises:
+            UpError: When no actor was given.
+        """
+        if actor is None:
+            msg = "unreachable"
+            raise UpError(msg)
+        return actor
+
+    return identity
+
+
+def _scopes(missing: frozenset[str] = frozenset()) -> Callable[..., Awaitable[list[ScopeResult]]]:
+    """Build a stand-in for the Standupless scope probes.
+
+    Args:
+        missing: The scopes to answer as missing; every other scope is granted.
+
+    Returns:
+        The stand-in.
+    """
+
+    async def probe(*_: object, **__: object) -> list[ScopeResult]:
+        """Answer each probe from the fixed set of missing scopes.
+
+        Returns:
+            One result per probe.
+        """
+        return [
+            ScopeResult(
+                probe,
+                ScopeVerdict.MISSING if probe.scope in missing else ScopeVerdict.GRANTED,
+            )
+            for probe in STANDUPLESS_SCOPE_PROBES
+        ]
+
+    return probe
+
+
+@pytest.fixture(autouse=True)
+def agent_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the tracker identity and scope probes offline, so no test reaches the network."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(AGENT))
+    monkeypatch.setattr(config_cli, "probe_scopes", _scopes())
+
+
+class StoredBackend(KeyringBackend):
+    """A keyring backend that answers from a fixed mapping, standing in for the OS keychain."""
+
+    def __init__(self, stored: dict[tuple[str, str], str]) -> None:
+        """Hold the stored secrets.
+
+        Args:
+            stored: The secrets, keyed by service and account.
+        """
+        super().__init__()
+        self._stored = stored
+
+    def get_password(self, service: str, username: str) -> str | None:
+        """Look up a stored secret.
+
+        Args:
+            service: The keychain service.
+            username: The keychain account.
+
+        Returns:
+            The secret, or None.
+        """
+        return self._stored.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        """Store a secret.
+
+        Args:
+            service: The keychain service.
+            username: The keychain account.
+            password: The secret.
+        """
+        self._stored[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        """Forget a secret.
+
+        Args:
+            service: The keychain service.
+            username: The keychain account.
+        """
+        self._stored.pop((service, username), None)
+
+
+def _use_backend(monkeypatch: pytest.MonkeyPatch, backend: KeyringBackend) -> None:
+    """Make every system keychain read through the given backend.
+
+    Args:
+        monkeypatch: The test's monkeypatch.
+        backend: The backend to read through.
+    """
+
+    def choose(*_: object) -> KeyringBackend:
+        """Answer the fixed backend.
+
+        Returns:
+            The backend.
+        """
+        return backend
+
+    monkeypatch.setattr(local_config, "keyring_backend", choose)
 
 
 STORED = InMemoryKeychain({("omnissiah", "claude-oauth-token"): SENTINEL})
@@ -330,7 +471,7 @@ def test_cli_config_check_reports_token_without_printing_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`omnissiah config check` passes, says where the token was found and never prints it."""
-    monkeypatch.setattr(keyring, "get_password", STORED.get_password)
+    _use_backend(monkeypatch, StoredBackend({("omnissiah", "claude-oauth-token"): SENTINEL}))
     path = _write(tmp_path)
     result = CliRunner().invoke(
         app, ["config", "check", "--config", str(path)], env={**TRACKER_ENV, OAUTH_VAR: ""}
@@ -365,6 +506,43 @@ def test_cli_config_check_reports_linear_app_mode(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "tracker:  linear via app (token found in $LINEAR_CLIENT_SECRET)" in result.output
     assert SENTINEL not in result.output
+
+
+def test_cli_config_check_reports_an_agent_identity_without_warning(tmp_path: Path) -> None:
+    """An agent tracker identity is named and draws no warning."""
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: Omnissiah (app)" in result.output
+    assert "warning" not in result.output
+
+
+def test_cli_config_check_flags_a_human_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracker credential that acts as a human member is flagged, without failing the check."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(PERSON))
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: Tyler (human)" in result.output
+    assert "warning: the standupless credential acts as 'Tyler' (u-tyler)" in result.output
+    assert "human member" in result.output
+    assert "tracker-value" not in result.output
+
+
+def test_cli_config_check_reports_an_unreachable_tracker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracker that cannot be asked is reported, not treated as a config problem."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(None))
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: not checked (UpError)" in result.output
 
 
 def test_cli_config_check_fails(tmp_path: Path) -> None:
@@ -533,3 +711,144 @@ def test_check_refuses_a_key_file_others_can_read(tmp_path: Path) -> None:
         problem.startswith("github.private_key_file")
         for problem in check(config, TRACKER_ENV, credentials)
     )
+
+
+BUDGETED_MANIFEST = MANIFEST.replace(
+    "    autonomy: propose\n", "    autonomy: propose\n    daily_budget_usd: 20\n"
+)
+
+
+def test_strict_scope_budgets_is_off_unless_set_true(tmp_path: Path) -> None:
+    """`strict_scope_budgets` defaults to off and reads a TOML boolean."""
+    assert load_config(_write(tmp_path), {}).strict_scope_budgets is False
+    path = _write(tmp_path, "strict_scope_budgets = true\n" + VALID)
+    assert load_config(path, {}).strict_scope_budgets is True
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1"])
+def test_rejects_a_strict_scope_budgets_that_is_not_a_boolean(tmp_path: Path, value: str) -> None:
+    """`strict_scope_budgets` must be true or false."""
+    path = _write(tmp_path, f"strict_scope_budgets = {value}\n" + VALID)
+    assert "strict_scope_budgets: must be true or false" in _problems(path)
+
+
+def test_scope_budgets_over_the_ceiling_warn_unless_strict(tmp_path: Path) -> None:
+    """Scope budgets past the ceiling are a warning by default and a check error when strict."""
+    path = _write(tmp_path, "daily_budget_usd = 10\n" + VALID, manifest=False)
+    (tmp_path / "manifest.yaml").write_text(BUDGETED_MANIFEST)
+    config = load_config(path, {})
+    manifest = load_manifest(config.manifest)
+    assert manifest_problems(config) == []
+    warning = (
+        "scope daily budgets add up to $20.00, more than the global daily ceiling "
+        "daily_budget_usd $10.00"
+    )
+    assert scope_budget_warnings(config, manifest) == [warning]
+    path.write_text("strict_scope_budgets = true\ndaily_budget_usd = 10\n" + VALID)
+    strict = load_config(path, {})
+    assert scope_budget_warnings(strict, manifest) == []
+    problems = manifest_problems(strict)
+    assert len(problems) == 1
+    assert problems[0].startswith("manifest: scope daily budgets add up to $20.00")
+
+
+def _lines(output: str, needle: str) -> Sequence[str]:
+    """Pick the output lines that contain a needle.
+
+    Args:
+        output: The command's output.
+        needle: The text to look for.
+
+    Returns:
+        Every matching line.
+    """
+    return [line for line in output.splitlines() if needle in line]
+
+
+def test_cli_config_check_names_each_missing_standupless_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key that lacks scopes the adapter reads with fails the check, naming each one."""
+    missing = frozenset({"projects:read", "notifications:read"})
+    monkeypatch.setattr(config_cli, "probe_scopes", _scopes(missing))
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 1
+    for scope in missing:
+        assert (
+            len(_lines(result.output, f"error: tracker: the Standupless key lacks the {scope}"))
+            == 1
+        )
+    assert "lacks the teams:read" not in result.output
+    assert "tracker-value" not in result.output
+
+
+def test_cli_config_check_lists_granted_and_unprobed_scopes(tmp_path: Path) -> None:
+    """A key with every read scope passes, and the write scopes are named as not probed."""
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "issues:read, projects:read, teams:read, members:read, notifications:read granted" in (
+        result.output
+    )
+    assert "issues:write, comments:write needed too, not probed" in result.output
+
+
+def test_cli_config_check_announces_each_keychain_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every keychain read is announced on stderr before it happens, naming the item."""
+    _use_backend(monkeypatch, StoredBackend({("omnissiah", "claude-oauth-token"): SENTINEL}))
+    path = _write(tmp_path)
+    result = CliRunner().invoke(
+        app, ["config", "check", "--config", str(path)], env={**TRACKER_ENV, OAUTH_VAR: ""}
+    )
+    assert result.exit_code == 0, result.output
+    assert "reading omnissiah/claude-oauth-token from the keychain\u2026" in result.stderr
+    assert "reading omnissiah/standupless-api-token from the keychain\u2026" in result.stderr
+    assert SENTINEL not in result.output
+
+
+def test_cli_config_check_reports_an_unloadable_keyring_backend_in_one_line(
+    tmp_path: Path,
+) -> None:
+    """A backend that cannot be imported fails the check with one line naming where it came from."""
+    path = _write(tmp_path)
+    env = {
+        "PYTHON_KEYRING_BACKEND": "keyrings.missing.Backend",
+        **TRACKER_ENV,
+        OAUTH_VAR: SENTINEL,
+    }
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 1
+    errors = _lines(result.output, "error:")
+    assert len(errors) == 1
+    assert "$PYTHON_KEYRING_BACKEND backend keyrings.missing.Backend cannot be loaded" in errors[0]
+    assert "Traceback" not in result.output
+
+
+def test_cli_config_check_reports_unchecked_scopes_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probe that cannot tell is reported as not checked, and does not fail the check."""
+
+    async def unreachable(*_: object, **__: object) -> list[ScopeResult]:
+        """Answer every probe as unchecked.
+
+        Returns:
+            One unchecked result per probe.
+        """
+        return [
+            ScopeResult(probe, ScopeVerdict.UNCHECKED, "ConnectError")
+            for probe in STANDUPLESS_SCOPE_PROBES
+        ]
+
+    monkeypatch.setattr(config_cli, "probe_scopes", unreachable)
+    path = _write(tmp_path)
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "scopes:   none granted" in result.output
+    assert "not checked: issues:read (ConnectError)" in result.output

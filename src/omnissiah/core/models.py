@@ -12,6 +12,7 @@ IssueKey = NewType("IssueKey", str)
 MIN_AUTOCOMPACT_WINDOW_TOKENS = 100_000
 DEFAULT_AUTOCOMPACT_WINDOW_TOKENS = 218_000
 DEFAULT_RATE_LIMIT_BACKOFF = timedelta(minutes=5)
+WARNING_PAUSE_UTILIZATION = 0.9
 DEFAULT_MAX_BUDGET_USD = 5.0
 CAPPED_RESULT_SUBTYPES = frozenset({"error_max_budget_usd", "error_max_turns"})
 
@@ -173,8 +174,9 @@ class Lease:
     Attributes:
         agent_id: The agent the lease locks.
         wake: The wake the holder must handle.
-        token: An opaque value that identifies this lease, so that a stale holder cannot
-            complete or renew a lease that has since been reclaimed.
+        token: The lease's fencing token: a decimal integer larger than the token of any
+            earlier lease on the same agent, so that a stale holder can neither complete
+            or renew a lease that has since been reclaimed nor write to its sessions.
         holder: Who holds the lease, such as a worker or task identifier.
         expires_at: When the lease lapses unless it is renewed.
         trace_context: The W3C trace headers (`traceparent`, `tracestate`) the wake was
@@ -338,6 +340,31 @@ class Document:
     content: str
 
 
+@dataclass(frozen=True, slots=True)
+class Directive:
+    """The standing directive a tracker project or initiative carries for its agent.
+
+    It is the `Agent directive` section of the project's or initiative's description.
+
+    Attributes:
+        text: The section's text, without its heading.
+        version: Identifies this text at this edit: a content hash and the edit time.
+        updated_at: When the description was last edited, timezone-aware.
+        author_ids: The tracker users whose edits made the current description, or empty
+            if the tracker cannot say.
+        author_is_human: Whether every one of them is an active, non-guest human member
+            of the workspace. False when any is an app or an agent, or none is known.
+        url: Where a person edits the description in the tracker, or an empty string.
+    """
+
+    text: str
+    version: str
+    updated_at: datetime
+    author_ids: tuple[str, ...]
+    author_is_human: bool
+    url: str = ""
+
+
 class IssuePriority(StrEnum):
     """How urgent a new issue is, in the scale both Linear and Standupless share."""
 
@@ -346,6 +373,29 @@ class IssuePriority(StrEnum):
     HIGH = "high"
     MEDIUM = "medium"
     LOW = "low"
+
+
+class RelationKind(StrEnum):
+    """How one issue relates to another, read from the first issue's side.
+
+    Attributes:
+        BLOCKS: The issue must be done before the other can be.
+        BLOCKED_BY: The other issue must be done before this one can be.
+        RELATES_TO: The issues are related, with no order between them.
+    """
+
+    BLOCKS = "blocks"
+    BLOCKED_BY = "blocked_by"
+    RELATES_TO = "relates_to"
+
+    @property
+    def inverse(self) -> "RelationKind":
+        """The same relation read from the other issue's side."""
+        if self is RelationKind.BLOCKS:
+            return RelationKind.BLOCKED_BY
+        if self is RelationKind.BLOCKED_BY:
+            return RelationKind.BLOCKS
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +411,8 @@ class IssueDraft:
         triage: Whether to file it into the team's triage queue rather than its
             default status.
         project_id: The project to put it in, or None.
+        parent: The issue to file it under as a sub-issue, or None. It must be in the
+            same team.
     """
 
     team_key: str
@@ -370,12 +422,14 @@ class IssueDraft:
     priority: IssuePriority = IssuePriority.NONE
     triage: bool = False
     project_id: str | None = None
+    parent: IssueKey | None = None
 
     def __post_init__(self) -> None:
         """Validate the draft.
 
         Raises:
-            ValueError: If the team key or the title is blank, or a label name is.
+            ValueError: If the team key or the title is blank, a label name is, or the
+                parent is in another team.
         """
         if not self.team_key.strip():
             msg = "an issue draft needs a team key"
@@ -385,6 +439,9 @@ class IssueDraft:
             raise ValueError(msg)
         if any(not label.strip() for label in self.labels):
             msg = "an issue draft's label names must not be blank"
+            raise ValueError(msg)
+        if self.parent is not None and self.parent.rpartition("-")[0] != self.team_key:
+            msg = f"a sub-issue must be in its parent {self.parent}'s team, not {self.team_key}"
             raise ValueError(msg)
 
 
@@ -738,11 +795,104 @@ class CheckRun:
         name: The check's name.
         status: Whether the check has finished.
         conclusion: How the check ended, or None until it has finished.
+        check_id: The forge's identifier for the run, to read its report and log by, or
+            None when the forge did not give one.
     """
 
     name: str
     status: CheckStatus
     conclusion: CheckConclusion | None = None
+    check_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckAnnotation:
+    """A line a check run flagged, such as a failing assertion or a lint error.
+
+    Attributes:
+        path: The file the annotation is on.
+        line: The first line it covers, or None when it covers no line.
+        level: The forge's severity, such as `failure` or `warning`.
+        message: What the check said.
+    """
+
+    path: str
+    line: int | None
+    level: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class CheckReport:
+    """What a finished check run reported, read to repair a failure.
+
+    Attributes:
+        name: The check's name.
+        conclusion: How the check ended, or None until it has finished.
+        title: The run's output title, or an empty string.
+        summary: The run's output summary, or an empty string.
+        annotations: The lines the run flagged, at most a forge page of them.
+        log: The raw log of the job behind the run, or None when the forge cannot read
+            it, such as when the App may not read workflow logs.
+    """
+
+    name: str
+    conclusion: CheckConclusion | None
+    title: str
+    summary: str
+    annotations: tuple[CheckAnnotation, ...]
+    log: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadComment:
+    """One comment in a pull request review thread.
+
+    Attributes:
+        author: The commenter's login, or an empty string for a deleted account.
+        body: The comment's text.
+    """
+
+    author: str
+    body: str
+
+
+@dataclass(frozen=True, slots=True)
+class RebaseOutcome:
+    """Where a rebase of a branch onto its base stopped.
+
+    Attributes:
+        sha: The rebased HEAD when the rebase finished, or None while it is stopped on
+            conflicts.
+        started_from: The commit the branch was at before the rebase began. A force
+            push of the result leases on it, so commits the rebase never saw are kept.
+        conflicts: The paths left conflicted, empty when the rebase finished.
+    """
+
+    sha: str | None
+    started_from: str
+    conflicts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewThread:
+    """A review thread on a pull request: inline comments on one place in the diff.
+
+    Attributes:
+        thread_id: The forge's identifier for the thread.
+        path: The file the thread is on.
+        line: The line it is anchored to, or None when the line is gone.
+        resolved: Whether the thread has been resolved.
+        outdated: Whether the diff moved on since the thread was started.
+        comments: Its comments, oldest first.
+    """
+
+    thread_id: str
+    path: str
+    line: int | None
+    resolved: bool
+    outdated: bool
+    comments: tuple[ThreadComment, ...]
 
 
 def combine_checks(checks: Iterable[CheckRun]) -> ChecksState:
@@ -789,6 +939,20 @@ class Reservation:
     reservation_id: str
     agent_id: AgentId
     micro_usd: int
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetRefusal:
+    """A reservation that did not fit, naming the daily cap it would have exceeded.
+
+    Attributes:
+        scope_id: The manifest scope whose daily budget is full, or None when it is the
+            global daily ceiling.
+        resets_at: When the cap's budget day ends and it frees, timezone-aware.
+    """
+
+    scope_id: str | None
+    resets_at: datetime
 
 
 class Secret:
@@ -1006,10 +1170,17 @@ class RateLimit:
     def accepts_new_work(self) -> bool:
         """Whether a worker should start new turns.
 
-        Workers stop taking new turns as soon as the limit warns, and finish the ones they
-        hold.
+        A rejected limit stops new turns. A warning stops them only once the reported
+        utilization reaches `WARNING_PAUSE_UTILIZATION`, because the SDK also warns far
+        below the limit. Workers always finish the turns they hold.
         """
-        return self.status is RateLimitStatus.ALLOWED
+        match self.status:
+            case RateLimitStatus.ALLOWED:
+                return True
+            case RateLimitStatus.REJECTED:
+                return False
+            case RateLimitStatus.ALLOWED_WARNING:
+                return self.utilization is None or self.utilization < WARNING_PAUSE_UTILIZATION
 
     def park_until(
         self,

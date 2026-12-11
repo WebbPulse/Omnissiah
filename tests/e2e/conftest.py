@@ -5,19 +5,21 @@ from __future__ import annotations
 import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NoReturn
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, NoReturn
 
 import pytest
 
-from omnissiah.adapters.linear.app_token import mint_app_token
 from tests.e2e.isolation import Cleaner, RunNamespace, Teardown, only, sweep
 from tests.e2e.live import (
     LINEAR_CLIENT_ID,
     LINEAR_CLIENT_SECRET,
     REQUIRED_FLAG,
+    STANDUPLESS_DELEGATOR_API_KEY,
     StanduplessTenant,
     linear_tenant,
     open_cleaners,
+    standupless_delegator_key,
     standupless_tenant,
 )
 
@@ -25,6 +27,23 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from omnissiah.core.models import Secret
+
+E2E_DIR: Final = Path(__file__).parent
+TEST_TIMEOUT_SECONDS: Final = 240
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Bound every e2e test by a timeout unless it declares its own.
+
+    A hung live call then fails its one test, and the rest of the suite still runs
+    and reports, instead of the whole job being cancelled at its timeout.
+
+    Args:
+        items: The collected tests.
+    """
+    for item in items:
+        if item.path.is_relative_to(E2E_DIR) and item.get_closest_marker("timeout") is None:
+            item.add_marker(pytest.mark.timeout(TEST_TIMEOUT_SECONDS))
 
 
 def _missing(reason: str) -> NoReturn:
@@ -51,7 +70,7 @@ async def linear_app_token() -> Secret:
     tenant = linear_tenant()
     if tenant is None:
         _missing(f"{LINEAR_CLIENT_ID} and {LINEAR_CLIENT_SECRET} are not set")
-    return await mint_app_token(tenant.client_id, tenant.client_secret)
+    return await tenant.token()
 
 
 @pytest.fixture
@@ -65,6 +84,29 @@ def standupless() -> StanduplessTenant:
     if tenant is None:
         _missing("the Standupless e2e workspace is not configured")
     return tenant
+
+
+@pytest.fixture
+def standupless_delegator(standupless: StanduplessTenant) -> Secret:
+    """The key of the member who delegates the scenario's ticket to the agent.
+
+    Wherever the Standupless workspace is configured, a missing delegator key fails the
+    test: the agent's own key never stands in, since the agent ignores its own changes.
+
+    Args:
+        standupless: The workspace, which must be configured first.
+
+    Returns:
+        The delegator's key.
+    """
+    del standupless
+    key = standupless_delegator_key()
+    if key is None:
+        pytest.fail(
+            f"{STANDUPLESS_DELEGATOR_API_KEY} is not set: the Standupless scenario needs a "
+            "non-agent member's key to delegate its ticket"
+        )
+    return key
 
 
 @pytest.fixture(scope="session")
@@ -110,7 +152,7 @@ async def e2e_run(run_namespace: RunNamespace) -> AsyncIterator[E2eRun]:
         AssertionError: If any of the run's objects could not be removed.
     """
     async with AsyncExitStack() as stack:
-        cleaners = tuple(await open_cleaners(stack))
+        cleaners = tuple(await open_cleaners(stack, run=run_namespace))
         run = E2eRun(run_namespace, Teardown(), cleaners)
         try:
             yield run

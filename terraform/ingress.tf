@@ -40,6 +40,7 @@ data "archive_file" "ingress_bootstrap" {
 }
 
 resource "aws_dynamodb_table" "ingress_replay" {
+  #checkov:skip=CKV_AWS_28:Replay keys expire by TTL within minutes and have no value to restore.
   name                        = "${var.name_prefix}-webhook-replay"
   billing_mode                = "PAY_PER_REQUEST"
   hash_key                    = "pk"
@@ -186,12 +187,14 @@ resource "aws_apigatewayv2_integration" "ingress" {
 }
 
 resource "aws_apigatewayv2_route" "ingress" {
+  #checkov:skip=CKV_AWS_309:Webhook senders cannot present AWS credentials; the ingress Lambda authenticates every request by its provider signature.
   api_id    = aws_apigatewayv2_api.ingress.id
   route_key = "POST /webhooks/{provider}/{org_id}"
   target    = "integrations/${aws_apigatewayv2_integration.ingress.id}"
 }
 
 resource "aws_apigatewayv2_stage" "ingress" {
+  #checkov:skip=CKV_AWS_76:The ingress Lambda logs the outcome of every request it receives and throttles show in stage metrics, so an access-log group would duplicate both at extra cost.
   api_id      = aws_apigatewayv2_api.ingress.id
   name        = "$default"
   auto_deploy = true

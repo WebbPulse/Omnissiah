@@ -14,12 +14,14 @@ from omnissiah.core import (
     ChecksState,
     CheckStatus,
     Issue,
+    IssueDraft,
     IssueKey,
     Lease,
     PlanStep,
     PullRequest,
     RateLimit,
     RateLimitStatus,
+    RelationKind,
     Scope,
     Status,
     StatusCategory,
@@ -208,8 +210,22 @@ def test_rate_limit_parking() -> None:
     )
     warning = RateLimit(RateLimitStatus.ALLOWED_WARNING, resets_at=resets)
     assert warning.park_until(NOW, jitter) is None
-    assert not warning.accepts_new_work
     assert RateLimit(RateLimitStatus.ALLOWED).accepts_new_work
+
+
+def test_rate_limit_warning_pauses_only_at_high_utilization() -> None:
+    """A warning keeps work going below 0.9 utilization and stops it at or above."""
+    resets = NOW + timedelta(days=6)
+
+    def warned(utilization: float | None) -> RateLimit:
+        return RateLimit(RateLimitStatus.ALLOWED_WARNING, "seven_day", resets, utilization)
+
+    assert warned(0.38).accepts_new_work
+    assert warned(None).accepts_new_work
+    assert warned(0.89).accepts_new_work
+    assert not warned(0.9).accepts_new_work
+    assert not warned(0.97).accepts_new_work
+    assert not RateLimit(RateLimitStatus.REJECTED, "seven_day", resets, 0.38).accepts_new_work
 
 
 def test_rate_limit_from_epoch_is_aware_utc() -> None:
@@ -217,3 +233,26 @@ def test_rate_limit_from_epoch_is_aware_utc() -> None:
     limit = RateLimit.from_epoch(RateLimitStatus.REJECTED, int(NOW.timestamp()), "five_hour")
     assert limit.resets_at == NOW
     assert RateLimit.from_epoch(RateLimitStatus.ALLOWED, None).resets_at is None
+
+
+def test_a_sub_issue_draft_is_in_its_parents_team() -> None:
+    """A draft may name a parent in its own team, and not one in another."""
+    assert IssueDraft("OMNI", "Part", parent=IssueKey("OMNI-1")).parent == "OMNI-1"
+    with pytest.raises(ValueError, match="CAR-1"):
+        IssueDraft("OMNI", "Part", parent=IssueKey("CAR-1"))
+
+
+@pytest.mark.parametrize(
+    ("kind", "inverse"),
+    [
+        (RelationKind.BLOCKS, RelationKind.BLOCKED_BY),
+        (RelationKind.BLOCKED_BY, RelationKind.BLOCKS),
+        (RelationKind.RELATES_TO, RelationKind.RELATES_TO),
+    ],
+)
+def test_a_relation_reads_as_its_inverse_from_the_other_side(
+    kind: RelationKind, inverse: RelationKind
+) -> None:
+    """Blocking reads as blocked-by from the other issue; relating reads the same."""
+    assert kind.inverse is inverse
+    assert kind.inverse.inverse is kind

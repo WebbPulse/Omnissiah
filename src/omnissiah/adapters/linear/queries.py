@@ -3,6 +3,7 @@
 from typing import Final
 
 PAGE_SIZE: Final = 50
+RELATION_PAGE_SIZE: Final = 250
 
 _USER_FIELDS: Final = "id displayName app"
 
@@ -16,11 +17,13 @@ _ISSUE_FIELDS: Final = f"""
     parent {{ identifier }}
 """
 
+_VERSIONED_ISSUE_FIELDS: Final = f"{_ISSUE_FIELDS} updatedAt"
+
 _PAGE_INFO: Final = "pageInfo { hasNextPage endCursor }"
 
 VIEWER: Final = f"query Viewer {{ viewer {{ {_USER_FIELDS} }} }}"
 
-ISSUE: Final = f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_FIELDS} }} }}"
+ISSUE: Final = f"query Issue($id: String!) {{ issue(id: $id) {{ {_VERSIONED_ISSUE_FIELDS} }} }}"
 
 ISSUES: Final = f"""
 query Issues($filter: IssueFilter, $after: String) {{
@@ -72,7 +75,7 @@ query IssueComments($id: String!, $after: String) {{
     identifier
     comments(first: {PAGE_SIZE}, after: $after) {{
       nodes {{
-        id body createdAt
+        id body createdAt updatedAt
         parent {{ id }}
         user {{ {_USER_FIELDS} }}
         botActor {{ id name }}
@@ -99,6 +102,21 @@ mutation CommentCreate($input: CommentCreateInput!) {
 }
 """
 
+COMMENT_UPDATE: Final = """
+mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) {
+  commentUpdate(id: $id, input: $input) {
+    success
+    comment {
+      id body createdAt updatedAt
+      parent { id }
+      user { id displayName app }
+      botActor { id name }
+      externalUser { id displayName }
+    }
+  }
+}
+"""
+
 TEAM_STATES: Final = """
 query TeamStates($id: String!) {
   issue(id: $id) {
@@ -110,7 +128,7 @@ query TeamStates($id: String!) {
 
 ISSUE_UPDATE: Final = f"""
 mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {{
-  issueUpdate(id: $id, input: $input) {{ success issue {{ {_ISSUE_FIELDS} }} }}
+  issueUpdate(id: $id, input: $input) {{ success issue {{ {_VERSIONED_ISSUE_FIELDS} }} }}
 }}
 """
 
@@ -127,6 +145,22 @@ mutation AttachmentLinkUrl($issueId: String!, $url: String!, $title: String!) {
 """
 
 ISSUE_ID: Final = "query IssueId($id: String!) { issue(id: $id) { id } }"
+
+ISSUE_RELATIONS: Final = f"""
+query IssueRelations($id: String!) {{
+  issue(id: $id) {{
+    id
+    relations(first: {RELATION_PAGE_SIZE}) {{ nodes {{ type relatedIssue {{ id }} }} }}
+    inverseRelations(first: {RELATION_PAGE_SIZE}) {{ nodes {{ type issue {{ id }} }} }}
+  }}
+}}
+"""
+
+ISSUE_RELATION_CREATE: Final = """
+mutation IssueRelationCreate($input: IssueRelationCreateInput!) {
+  issueRelationCreate(input: $input) { success }
+}
+"""
 
 PROJECT_DOCUMENTS: Final = f"""
 query ProjectDocuments($id: String!, $after: String) {{
@@ -256,7 +290,7 @@ mutation IssueLabelCreate($input: IssueLabelCreateInput!) {
 
 ISSUE_CREATE: Final = f"""
 mutation IssueCreate($input: IssueCreateInput!) {{
-  issueCreate(input: $input) {{ success issue {{ {_ISSUE_FIELDS} }} }}
+  issueCreate(input: $input) {{ success issue {{ {_VERSIONED_ISSUE_FIELDS} }} }}
 }}
 """
 
@@ -273,4 +307,28 @@ ATTACHMENT_CREATE: Final = """
 mutation AttachmentCreate($input: AttachmentCreateInput!) {
   attachmentCreate(input: $input) { success }
 }
+"""
+
+_DIRECTIVE_FIELDS: Final = "id url updatedAt content documentContent { id updatedAt }"
+
+PROJECT_DIRECTIVE: Final = (
+    f"query ProjectDirective($id: String!) {{ project(id: $id) {{ {_DIRECTIVE_FIELDS} }} }}"
+)
+
+INITIATIVE_DIRECTIVE: Final = (
+    f"query InitiativeDirective($id: String!) {{ initiative(id: $id) {{ {_DIRECTIVE_FIELDS} }} }}"
+)
+
+DOCUMENT_CONTENT_HISTORY: Final = """
+query DocumentContentHistory($id: String!) {
+  documentContentHistory(id: $id) { success history { actorIds contentDataSnapshotAt } }
+}
+"""
+
+DIRECTIVE_AUTHORS: Final = f"""
+query DirectiveAuthors($ids: [ID!]) {{
+  users(filter: {{ id: {{ in: $ids }} }}, includeDisabled: true, first: {PAGE_SIZE}) {{
+    nodes {{ id app guest active }}
+  }}
+}}
 """

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -31,6 +32,7 @@ from omnissiah.core.models import (
     IssuePriority,
     PlanStep,
     PlanStepStatus,
+    RelationKind,
     Scope,
     Secret,
     SessionLink,
@@ -51,6 +53,7 @@ APP_ID = "app-user-1"
 PAGE = 2
 STORE_URL = "https://uploads.example.test/signed"
 ASSET_URL = "https://uploads.example.test/assets"
+STAMPED_FROM = datetime(2026, 12, 10, 2, 21, tzinfo=UTC)
 
 type Json = dict[str, object]
 type Handler = Callable[[Mapping[str, object]], Json]
@@ -115,6 +118,23 @@ class FakeLinear:
     stored: list[httpx.Request] = field(default_factory=list[httpx.Request])
     store_status: int = 200
     file_attachments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    stale_reads: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    stale_comments: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    lagging: bool = False
+    ticks: int = 0
+    relations: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
+
+    def stamp(self) -> str:
+        """Return the next `updatedAt`, one second after the last, as Linear formats it."""
+        self.ticks += 1
+        moment = STAMPED_FROM + timedelta(seconds=self.ticks)
+        return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def touch(self, issue: Json) -> None:
+        """Stamp an issue as just updated, keeping its old version readable if Linear lags."""
+        if self.lagging:
+            self.stale_reads.setdefault(str(issue["identifier"]), []).append(dict(issue))
+        issue["updatedAt"] = self.stamp()
 
     def add_issue(self, key: str, **overrides: object) -> Json:
         """Store an issue with sensible defaults."""
@@ -130,6 +150,7 @@ class FakeLinear:
             "labels": {"nodes": []},
             "project": None,
             "parent": None,
+            "updatedAt": self.stamp(),
             "team_key": key.rpartition("-")[0],
         }
         issue.update(overrides)
@@ -168,9 +189,13 @@ class FakeLinear:
         return {"data": {"viewer": _user(APP_ID, "Omnissiah", app=True)}}
 
     def _op_Issue(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issue`."""
+        """Answer `issue`, serving a version from before a lagging write first."""
         issue = self._issue_for(variables)
-        return _not_found("Issue") if issue is None else {"data": {"issue": self._public(issue)}}
+        if issue is None:
+            return _not_found("Issue")
+        stale = self.stale_reads.get(str(issue["identifier"]))
+        served = stale.pop(0) if stale else issue
+        return {"data": {"issue": self._public(served)}}
 
     def _op_IssueId(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `issue { id }`."""
@@ -190,12 +215,13 @@ class FakeLinear:
         return {"data": {"issues": _page(matching, variables.get("after"))}}
 
     def _op_IssueComments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issue { comments }`."""
+        """Answer `issue { comments }`, serving a comment from before a lagging edit first."""
         issue = self._issue_for(variables)
         if issue is None:
             return {"data": {"issue": None}}
         key = field_str(issue, "identifier")
-        page = _page(self.comments[key], variables.get("after"))
+        served = [self._served_comment(comment) for comment in self.comments[key]]
+        page = _page(served, variables.get("after"))
         return {"data": {"issue": {"identifier": key, "comments": page}}}
 
     def _op_CommentCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
@@ -210,6 +236,7 @@ class FakeLinear:
             "id": f"comment-{len(self.comments[key]) + 1}",
             "body": comment_input["body"],
             "createdAt": "2026-12-08T12:00:00.000Z",
+            "updatedAt": self.stamp(),
             "parent": None if parent_id is None else {"id": parent_id},
             "user": _user(APP_ID, "Omnissiah", app=True),
             "botActor": None,
@@ -217,6 +244,31 @@ class FakeLinear:
         }
         self.comments[key].append(comment)
         return {"data": {"commentCreate": {"success": True, "comment": comment}}}
+
+    def _op_CommentUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `commentUpdate`, rewriting the body of a stored comment."""
+        wanted = variables.get("id")
+        for comments in self.comments.values():
+            for comment in comments:
+                if comment["id"] == wanted:
+                    if self.lagging:
+                        self.stale_comments.setdefault(str(wanted), []).append(dict(comment))
+                    comment["body"] = field_object(variables, "input")["body"]
+                    comment["updatedAt"] = self.stamp()
+                    return {"data": {"commentUpdate": {"success": True, "comment": comment}}}
+        return _not_found("Comment")
+
+    def _served_comment(self, comment: Json) -> Json:
+        """Return the version of a comment a listing serves, the pre-edit one if Linear lags.
+
+        Args:
+            comment: The stored comment.
+
+        Returns:
+            The oldest unserved pre-edit version, or the comment itself.
+        """
+        stale = self.stale_comments.get(str(comment["id"]))
+        return stale.pop(0) if stale else comment
 
     def _op_TeamStates(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `issue { team { states } }`."""
@@ -232,6 +284,7 @@ class FakeLinear:
         if issue is None:
             return _not_found("Issue")
         update = field_object(variables, "input")
+        self.touch(issue)
         if "projectId" in update:
             issue["project"] = {"id": field_str(update, "projectId")}
         else:
@@ -248,6 +301,44 @@ class FakeLinear:
         urls = self.attachments[field_str(issue, "identifier")]
         nodes = [{"id": f"att-{url}"} for url in urls if url == variables.get("url")]
         return {"data": {"issue": {"id": issue["id"], "attachments": {"nodes": nodes}}}}
+
+    def _op_IssueRelations(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issue { relations inverseRelations }`."""
+        issue = self._issue_for(variables)
+        if issue is None:
+            return {"data": {"issue": None}}
+        own = issue["id"]
+        outgoing = [
+            {"type": kind, "relatedIssue": {"id": related}}
+            for source, related, kind in self.relations
+            if source == own
+        ]
+        incoming = [
+            {"type": kind, "issue": {"id": source}}
+            for source, related, kind in self.relations
+            if related == own
+        ]
+        return {
+            "data": {
+                "issue": {
+                    "id": own,
+                    "relations": {"nodes": outgoing},
+                    "inverseRelations": {"nodes": incoming},
+                }
+            }
+        }
+
+    def _op_IssueRelationCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `issueRelationCreate`, storing the relation once per call."""
+        relation = field_object(variables, "input")
+        self.relations.append(
+            (
+                field_str(relation, "issueId"),
+                field_str(relation, "relatedIssueId"),
+                field_str(relation, "type"),
+            )
+        )
+        return {"data": {"issueRelationCreate": {"success": True}}}
 
     def _op_AttachmentLinkUrl(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `attachmentLinkURL`."""
@@ -307,8 +398,10 @@ class FakeLinear:
         assert isinstance(label_ids, list)
         names = [{"name": label["name"]} for label in self.labels if label["id"] in label_ids]
         project_id = issue_input.get("projectId")
+        parent = self._issue_for({"id": issue_input.get("parentId")})
         issue = self.add_issue(
             key,
+            parent=None if parent is None else {"identifier": parent["identifier"]},
             title=issue_input["title"],
             description=issue_input["description"],
             state={"name": state_type.title(), "type": state_type},
@@ -595,6 +688,60 @@ async def test_comment_posts_a_reply_to_the_issue(
     assert field_object(linear.variables[-1], "input")["issueId"] == "uuid-ENG-1"
 
 
+async def test_update_comment_rewrites_the_body_in_place(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An edit sends `commentUpdate` for the comment and returns it with its new body."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "First")
+    edited = await tracker.update_comment(IssueKey("ENG-1"), posted.comment_id, "Second")
+    assert edited.comment_id == posted.comment_id
+    assert edited.body == "Second"
+    assert linear.operations[-1] == "CommentUpdate"
+    assert linear.variables[-1] == {"id": posted.comment_id, "input": {"body": "Second"}}
+    (listed,) = await tracker.list_comments(IssueKey("ENG-1"))
+    assert listed.body == "Second"
+
+
+async def test_list_comments_reads_its_own_edit_when_linear_lags(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A listing stamped before the tracker's own edit answers the edited body in place."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "Before")
+    later = await tracker.comment(IssueKey("ENG-1"), "After")
+    linear.lagging = True
+    edited = await tracker.update_comment(IssueKey("ENG-1"), posted.comment_id, "Edited")
+    listed = await tracker.list_comments(IssueKey("ENG-1"))
+    assert [comment.comment_id for comment in listed] == [posted.comment_id, later.comment_id]
+    assert listed[0] == edited
+    assert listed[1].body == "After"
+    assert not linear.stale_comments[posted.comment_id]
+
+
+async def test_list_comments_prefers_an_edit_newer_than_the_trackers_own(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A comment edited elsewhere after the tracker's edit lists with that newer body."""
+    linear.add_issue("ENG-1")
+    posted = await tracker.comment(IssueKey("ENG-1"), "Before")
+    await tracker.update_comment(IssueKey("ENG-1"), posted.comment_id, "Ours")
+    (stored,) = linear.comments["ENG-1"]
+    stored["body"] = "Theirs"
+    stored["updatedAt"] = linear.stamp()
+    (listed,) = await tracker.list_comments(IssueKey("ENG-1"))
+    assert listed.body == "Theirs"
+
+
+async def test_update_comment_raises_key_error_for_a_missing_comment(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Editing a comment Linear does not have is a KeyError."""
+    linear.add_issue("ENG-1")
+    with pytest.raises(KeyError):
+        await tracker.update_comment(IssueKey("ENG-1"), "comment-404", "Body")
+
+
 async def test_set_status_moves_to_the_first_state_of_the_category(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:
@@ -635,6 +782,52 @@ async def test_set_status_rejects_a_category_the_team_lacks(
     linear.states = [{"id": "s1", "name": "Todo", "type": "unstarted", "position": 1.0}]
     with pytest.raises(ValueError, match="triage"):
         await tracker.set_status(IssueKey("ENG-1"), StatusCategory.TRIAGE)
+
+
+async def test_get_issue_reads_its_own_status_write_when_linear_lags(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A read stamped before the tracker's own write answers the written status instead."""
+    linear.add_issue("ENG-1")
+    linear.states = [
+        {"id": "s-todo", "name": "Todo", "type": "unstarted", "position": 1.0},
+        {"id": "s-progress", "name": "In Progress", "type": "started", "position": 2.0},
+        {"id": "s-done", "name": "Done", "type": "completed", "position": 3.0},
+    ]
+    linear.lagging = True
+    for category in (StatusCategory.STARTED, StatusCategory.COMPLETED):
+        moved = await tracker.set_status(IssueKey("ENG-1"), category)
+        read = await tracker.get_issue(IssueKey("ENG-1"))
+        assert read.status.category is category
+        assert read == moved
+    assert linear.operations.count("Issue") == 2
+
+
+async def test_get_issue_reads_its_own_project_move_when_linear_lags(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A move to another project is visible on the next read even when Linear lags."""
+    linear.add_issue("ENG-1", project={"id": "proj-1"})
+    linear.lagging = True
+    await tracker.move_to_project(IssueKey("ENG-1"), "proj-2")
+    read = await tracker.get_issue(IssueKey("ENG-1"))
+    assert read.project_id == "proj-2"
+
+
+async def test_get_issue_prefers_a_read_newer_than_the_trackers_write(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A change made elsewhere after the tracker's write is what the next read answers."""
+    linear.add_issue("ENG-1")
+    linear.states = [
+        {"id": "s-progress", "name": "In Progress", "type": "started", "position": 2.0}
+    ]
+    await tracker.set_status(IssueKey("ENG-1"), StatusCategory.STARTED)
+    issue = linear.issues["ENG-1"]
+    issue["state"] = {"name": "Done", "type": "completed"}
+    issue["updatedAt"] = linear.stamp()
+    read = await tracker.get_issue(IssueKey("ENG-1"))
+    assert read.status.category is StatusCategory.COMPLETED
 
 
 async def test_move_to_project_updates_the_issue_by_uuid(
@@ -987,6 +1180,76 @@ async def test_create_issue_raises_key_error_for_an_unknown_team(
 
     with pytest.raises(KeyError):
         await tracker.create_issue(IssueDraft("NOPE", "Crash"))
+
+
+async def test_create_issue_files_a_sub_issue_under_its_parent(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A draft with a parent sends the parent's UUID and reads back naming its key."""
+    linear.add_team("ENG")
+    linear.add_issue("ENG-1")
+
+    issue = await tracker.create_issue(IssueDraft("ENG", "Part", parent=IssueKey("ENG-1")))
+
+    assert field_object(linear.variables[-1], "input")["parentId"] == "uuid-ENG-1"
+    assert issue.parent == "ENG-1"
+
+
+async def test_create_issue_raises_key_error_for_an_unknown_parent(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A parent Linear lacks is a KeyError, and nothing is created."""
+    linear.add_team("ENG")
+
+    with pytest.raises(KeyError):
+        await tracker.create_issue(IssueDraft("ENG", "Part", parent=IssueKey("ENG-9")))
+
+    assert "IssueCreate" not in linear.operations
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored"),
+    [
+        (RelationKind.BLOCKS, ("uuid-ENG-1", "uuid-ENG-2", "blocks")),
+        (RelationKind.BLOCKED_BY, ("uuid-ENG-2", "uuid-ENG-1", "blocks")),
+        (RelationKind.RELATES_TO, ("uuid-ENG-1", "uuid-ENG-2", "related")),
+    ],
+)
+async def test_relate_issues_stores_the_relation_linear_holds(
+    linear: FakeLinear,
+    tracker: LinearTracker,
+    kind: RelationKind,
+    stored: tuple[str, str, str],
+) -> None:
+    """Each kind is written as Linear's own relation, and a repeat writes nothing."""
+    linear.add_issue("ENG-1")
+    linear.add_issue("ENG-2")
+
+    await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-2"), kind)
+    await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-2"), kind)
+    await tracker.relate_issues(IssueKey("ENG-2"), IssueKey("ENG-1"), kind.inverse)
+
+    assert linear.relations == [stored]
+
+
+async def test_relate_issues_raises_key_error_for_an_unknown_issue(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An issue or target Linear lacks is a KeyError, and nothing is written."""
+    linear.add_issue("ENG-1")
+
+    with pytest.raises(KeyError):
+        await tracker.relate_issues(IssueKey("ENG-9"), IssueKey("ENG-1"), RelationKind.BLOCKS)
+    with pytest.raises(KeyError):
+        await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-9"), RelationKind.BLOCKS)
+
+    assert not linear.relations
+
+
+async def test_relate_issues_refuses_an_issue_related_to_itself(tracker: LinearTracker) -> None:
+    """An issue cannot be related to itself, and nothing is sent."""
+    with pytest.raises(ValueError, match="itself"):
+        await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-1"), RelationKind.BLOCKS)
 
 
 async def test_upload_attachment_puts_the_file_and_attaches_its_asset(

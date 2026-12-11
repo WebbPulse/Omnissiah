@@ -14,3 +14,9 @@ htmlcov/
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+node_modules/
+frontend/coverage/
+frontend/playwright-report/
+frontend/test-results/
+src/omnissiah/local/ui_static/

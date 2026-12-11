@@ -6,6 +6,12 @@ request being merged or closed, with `omnissiah.adapters.github.normalize`, the 
 normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
 Events go to the agents that own the files a pull request changes, as `Router` says.
 
+Given a `discover` callable, the poller also watches every repository the App is installed
+on. On a pull request nobody owns it reads only reviews and conversation comments, and
+routes those that mention the App to a fallback agent, so an `@mention` wakes someone in
+any installed repository. A repository discovered after the first poll starts from what it
+holds then: its first poll records marks and reports nothing, so old mentions wake no one.
+
 Every list and object is fetched with `If-None-Match` and the ETag GitHub returned last
 time. GitHub answers an unchanged resource with 304, which does not count against the rate
 limit. A list that spans more than one page keeps no ETag, because a new item lands on its
@@ -25,7 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -41,8 +47,9 @@ from omnissiah.adapters.github._payload import (
     get_object,
     get_str,
 )
-from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION
+from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION, GitHubAuthError
 from omnissiah.adapters.github.normalize import (
+    ChangeKind,
     GitHubChange,
     change_events,
     check_run_change,
@@ -63,6 +70,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import AgentId, Event
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
+type Discover = Callable[[], Awaitable[Sequence[RepoRef]]]
 type Clock = Callable[[], datetime]
 type _Resource = Literal["pull", "reviews", "comments", "checks"]
 
@@ -190,6 +198,8 @@ class GitHubPoller:
         api_url: str = GITHUB_API_URL,
         clock: Clock = _utc_now,
         policy: PollPolicy | None = None,
+        discover: Discover | None = None,
+        mention_fallback: AgentId | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -202,11 +212,16 @@ class GitHubPoller:
             api_url: The GitHub REST API root, for GitHub Enterprise Server.
             clock: The current time, for backoff.
             policy: Rate limit pacing, or None for the defaults.
+            discover: Lists the repositories the App is installed on, which are watched
+                alongside `repos`, or None to watch only `repos`.
+            mention_fallback: The agent woken by a mention of the App on a pull request
+                nobody owns, or None to read only pull requests that have owners.
         """
         self._repos = tuple(repos)
-        self._auths = {
-            repo.full_name: app.httpx_auth(repo, permissions=READ_PERMISSIONS) for repo in repos
-        }
+        self._app = app
+        self._auths: dict[str, httpx.Auth] = {}
+        self._discover = discover
+        self._mention_fallback = mention_fallback
         self._app_slug = app_slug
         self._router = router
         self._client = client
@@ -241,11 +256,17 @@ class GitHubPoller:
         if self._backing_off():
             return EventPage(events=(), cursor=cursor)
         state = _decode_cursor(cursor)
+        repos = await self._watched()
         events: list[Event] = []
+        baselining: set[str] = set()
         try:
-            for repo in self._repos:
+            for repo in repos:
+                baseline = repo.full_name not in state and repo not in self._repos
+                if baseline:
+                    baselining.add(repo.full_name)
                 repo_state = state.setdefault(repo.full_name, _RepoState())
-                await self._poll_repo(repo, repo_state, events)
+                await self._poll_repo(repo, repo_state, [] if baseline else events)
+                baselining.discard(repo.full_name)
         except _ThrottledError:
             _log.warning("GitHub rate limited the poller until %s", self._resume_at)
         except (httpx.TransportError, GitHubApiError) as error:
@@ -256,10 +277,33 @@ class GitHubPoller:
         else:
             self._failures = 0
         kept = {
-            repo.full_name: state[repo.full_name] for repo in self._repos if repo.full_name in state
+            repo.full_name: state[repo.full_name]
+            for repo in repos
+            if repo.full_name in state and repo.full_name not in baselining
         }
         ordered = tuple(sorted(events, key=lambda event: event.occurred_at))
         return EventPage(events=ordered, cursor=_encode_cursor(kept))
+
+    async def _watched(self) -> tuple[RepoRef, ...]:
+        """List the repositories this poll walks: the configured ones, then the installed ones.
+
+        Returns:
+            The repositories, each once. Only the configured ones when discovery fails.
+        """
+        if self._discover is None:
+            return self._repos
+        try:
+            discovered = await self._discover()
+        except (GitHubAuthError, GitHubApiError, httpx.HTTPError) as error:
+            _log.warning("could not list the App's repositories, polling the manifest's: %s", error)
+            return self._repos
+        seen = {repo.full_name.casefold() for repo in self._repos}
+        extra: list[RepoRef] = []
+        for repo in discovered:
+            if repo.full_name.casefold() not in seen:
+                seen.add(repo.full_name.casefold())
+                extra.append(repo)
+        return (*self._repos, *extra)
 
     async def _poll_repo(self, repo: RepoRef, state: _RepoState, events: list[Event]) -> None:
         """Poll every open pull request of a repository, and those that just closed.
@@ -313,11 +357,12 @@ class GitHubPoller:
             self._note_conflict(repo, pull, pull_state, owners, events)
             _set_etag(pull_state, "pull", fetched.etag)
         owners = await self._owners_of(repo, number, pull_state.head_sha)
-        if not owners:
+        if not owners and self._mention_fallback is None:
             return
         await self._poll_reviews(repo, number, pull_state, owners, events)
         await self._poll_comments(repo, number, pull_state, owners, events)
-        await self._poll_checks(repo, number, pull_state, owners, events)
+        if owners:
+            await self._poll_checks(repo, number, pull_state, owners, events)
 
     def _note_conflict(
         self,
@@ -373,7 +418,7 @@ class GitHubPoller:
             review_id = get_int(review, "id")
             if review_id <= state.review_mark:
                 continue
-            change = review_change(repo, number, review)
+            change = review_change(repo, number, review, app_slug=self._app_slug)
             if change is None:
                 continue
             self._emit(change, owners, events)
@@ -407,7 +452,8 @@ class GitHubPoller:
             comment_id = get_int(comment, "id")
             if comment_id <= state.comment_mark:
                 continue
-            self._emit(issue_comment_change(repo, number, comment), owners, events)
+            change = issue_comment_change(repo, number, comment, app_slug=self._app_slug)
+            self._emit(change, owners, events)
             state.comment_mark = comment_id
         _set_etag(state, "comments", fetched.etag)
 
@@ -482,14 +528,31 @@ class GitHubPoller:
             del self._owners[key]
 
     def _emit(self, change: GitHubChange, owners: frozenset[AgentId], events: list[Event]) -> None:
-        """Append a change's events for its owners.
+        """Append a change's events for its owners, or a mention's for the fallback agent.
 
         Args:
             change: The change.
             owners: The agents that own its pull request.
             events: Where to append the events.
         """
+        if not owners and change.kind is ChangeKind.MENTION and self._mention_fallback:
+            owners = frozenset({self._mention_fallback})
         events.extend(change_events(change, owners, app_slug=self._app_slug))
+
+    def _auth_for(self, repo: RepoRef) -> httpx.Auth:
+        """Return the read-only installation auth for a repository, made on first use.
+
+        Args:
+            repo: The repository.
+
+        Returns:
+            The auth.
+        """
+        auth = self._auths.get(repo.full_name)
+        if auth is None:
+            auth = self._app.httpx_auth(repo, permissions=READ_PERMISSIONS)
+            self._auths[repo.full_name] = auth
+        return auth
 
     async def _fetch_object(self, repo: RepoRef, path: str, etag: str | None) -> _Fetched | None:
         """Fetch a single object conditionally.
@@ -584,7 +647,7 @@ class GitHubPoller:
         if etag is not None:
             headers["If-None-Match"] = etag
         response = await self._client.get(
-            url, params=params, headers=headers, auth=self._auths[repo.full_name]
+            url, params=params, headers=headers, auth=self._auth_for(repo)
         )
         if _is_rate_limited(response):
             self._resume_at = self._limit_ends(response)

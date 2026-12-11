@@ -19,6 +19,7 @@ from omnissiah.adapters.linear.parse import (
     connection_next_cursor,
     connection_nodes,
     field_bool,
+    field_datetime,
     field_float,
     field_id,
     field_object,
@@ -26,6 +27,8 @@ from omnissiah.adapters.linear.parse import (
     field_optional_str,
     field_str,
 )
+from omnissiah.core.directive import directive_from_description, extract_directive
+from omnissiah.core.manifest import TrackerScopeKind
 from omnissiah.core.models import (
     ActivityKind,
     Actor,
@@ -35,6 +38,7 @@ from omnissiah.core.models import (
     Issue,
     IssueKey,
     IssuePriority,
+    RelationKind,
     StatusCategory,
     TrackerCapability,
     check_session_update,
@@ -43,10 +47,13 @@ from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerSc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from datetime import datetime
 
     from omnissiah.adapters.linear.client import LinearClient
+    from omnissiah.core.manifest import TrackerScope
     from omnissiah.core.models import (
         AgentActivity,
+        Directive,
         FileUpload,
         IssueDraft,
         PlanStep,
@@ -54,11 +61,21 @@ if TYPE_CHECKING:
         SessionLink,
     )
 
+DIRECTIVE_QUERIES: Final = {
+    TrackerScopeKind.PROJECT: ("ProjectDirective", queries.PROJECT_DIRECTIVE, "project"),
+    TrackerScopeKind.INITIATIVE: (
+        "InitiativeDirective",
+        queries.INITIATIVE_DIRECTIVE,
+        "initiative",
+    ),
+}
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
 EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
 TRIAGE_STATE_TYPE: Final = "triage"
+BLOCKS_RELATION: Final = "blocks"
+RELATED_RELATION: Final = "related"
 UPLOAD_CACHE_CONTROL: Final = "public, max-age=31536000"
 PRIORITIES: Final = {
     IssuePriority.NONE: 0,
@@ -76,6 +93,13 @@ class LinearTracker:
 
     It acts as whatever the client's token represents. Installed with `actor=app`, that
     is the app user, which receives delegated issues and owns native agent sessions.
+
+    Linear's reads lag its writes: an `issue` query sent right after an `issueUpdate` can
+    still answer the state from before it. The tracker remembers the issue each of its own
+    writes returned, stamped with Linear's `updatedAt`, and `get_issue` answers that
+    instead of a read stamped earlier, so a caller always reads its own writes. Comment
+    edits are remembered the same way, and `list_comments` answers them in place of a
+    listed comment stamped earlier.
     """
 
     def __init__(self, client: LinearClient) -> None:
@@ -88,6 +112,8 @@ class LinearTracker:
         self._me: Actor | None = None
         self._issue_ids: dict[IssueKey, str] = {}
         self._sessions: dict[IssueKey, AgentSessionRef] = {}
+        self._written: dict[IssueKey, tuple[datetime, Issue]] = {}
+        self._edited: dict[str, tuple[datetime, Comment]] = {}
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
@@ -112,7 +138,8 @@ class LinearTracker:
             key: The issue's identifier, such as "ENG-12".
 
         Returns:
-            The issue.
+            The issue, or the one this tracker's last write to it returned if Linear's read
+            is stamped earlier than that write.
 
         Raises:
             KeyError: If Linear has no such issue.
@@ -121,7 +148,11 @@ class LinearTracker:
         node = field_optional_object(data, "issue")
         if node is None:
             raise LinearNotFoundError(key)
-        return self._issue(node)
+        issue = self._issue(node)
+        written = self._written.get(issue.key)
+        if written is not None and field_datetime(node, "updatedAt") < written[0]:
+            return written[1]
+        return issue
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues inside a scope.
@@ -145,7 +176,8 @@ class LinearTracker:
             key: The issue whose comments to list.
 
         Returns:
-            The comments, oldest first.
+            The comments, oldest first, each comment this tracker edited answered as its
+            edit returned it if Linear's read is stamped earlier than that edit.
 
         Raises:
             KeyError: If Linear has no such issue.
@@ -153,7 +185,7 @@ class LinearTracker:
         nodes = await self._paginate(
             "IssueComments", queries.ISSUE_COMMENTS, {"id": key}, _issue_of(key), "comments"
         )
-        comments = [comment_from_node(key, node) for node in nodes]
+        comments = [self._listed_comment(key, node) for node in nodes]
         return sorted(comments, key=lambda comment: comment.created_at)
 
     async def comment(self, key: IssueKey, body: str, *, parent_id: str | None = None) -> Comment:
@@ -178,6 +210,28 @@ class LinearTracker:
         )
         payload = _succeeded("commentCreate", data)
         return comment_from_node(key, field_object(payload, "comment"))
+
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite the body of a comment in place.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text, as Markdown.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If Linear has no such comment.
+        """
+        data = await self._client.execute(
+            "CommentUpdate", queries.COMMENT_UPDATE, {"id": comment_id, "input": {"body": body}}
+        )
+        node = field_object(_succeeded("commentUpdate", data), "comment")
+        comment = comment_from_node(key, node)
+        self._edited[comment.comment_id] = (field_datetime(node, "updatedAt"), comment)
+        return comment
 
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first workflow state in a category.
@@ -216,7 +270,7 @@ class LinearTracker:
             queries.ISSUE_UPDATE,
             {"id": field_id(issue, "id"), "input": {"stateId": field_id(state, "id")}},
         )
-        return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+        return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
     async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
         """Move an issue into another project.
@@ -237,7 +291,7 @@ class LinearTracker:
             queries.ISSUE_UPDATE,
             {"id": await self._issue_id(key), "input": {"projectId": project_id}},
         )
-        return self._issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+        return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link to an issue unless the issue already holds it.
@@ -269,7 +323,8 @@ class LinearTracker:
         """Create an issue, creating any label the team cannot see first.
 
         A triage draft goes to the team's triage state when the team has triage turned
-        on, and to the team's default state otherwise.
+        on, and to the team's default state otherwise. A draft with a parent is filed as
+        that issue's sub-issue.
 
         Args:
             draft: What to create, and where.
@@ -278,7 +333,8 @@ class LinearTracker:
             The created issue.
 
         Raises:
-            KeyError: If Linear has no team with the draft's key.
+            KeyError: If Linear has no team with the draft's key, or no issue with the
+                draft's parent key.
         """
         labels = list(dict.fromkeys(draft.labels))
         data = await self._client.execute(
@@ -308,10 +364,62 @@ class LinearTracker:
                 issue_input["stateId"] = field_id(state, "id")
         if draft.project_id is not None:
             issue_input["projectId"] = draft.project_id
+        if draft.parent is not None:
+            issue_input["parentId"] = await self._issue_id(draft.parent)
         created = await self._client.execute(
             "IssueCreate", queries.ISSUE_CREATE, {"input": issue_input}
         )
-        return self._issue(field_object(_succeeded("issueCreate", created), "issue"))
+        return self._written_issue(field_object(_succeeded("issueCreate", created), "issue"))
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate one issue to another unless Linear already holds the relation.
+
+        Linear stores `blocks` and `related` relations once and shows each from both
+        issues, so `blocked_by` is written as the target blocking the issue.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            KeyError: If Linear has no such issue or target.
+            ValueError: If the issue and the target are the same issue.
+        """
+        if issue == target:
+            msg = f"issue {issue} cannot be related to itself"
+            raise ValueError(msg)
+        data = await self._client.execute("IssueRelations", queries.ISSUE_RELATIONS, {"id": issue})
+        node = field_optional_object(data, "issue")
+        if node is None:
+            raise LinearNotFoundError(issue)
+        issue_id = field_id(node, "id")
+        target_id = await self._issue_id(target)
+        outgoing = {
+            (field_str(relation, "type"), field_id(field_object(relation, "relatedIssue"), "id"))
+            for relation in connection_nodes(node, "relations")
+        }
+        incoming = {
+            (field_str(relation, "type"), field_id(field_object(relation, "issue"), "id"))
+            for relation in connection_nodes(node, "inverseRelations")
+        }
+        if kind is RelationKind.BLOCKS:
+            held = (BLOCKS_RELATION, target_id) in outgoing
+            source, related, relation_type = issue_id, target_id, BLOCKS_RELATION
+        elif kind is RelationKind.BLOCKED_BY:
+            held = (BLOCKS_RELATION, target_id) in incoming
+            source, related, relation_type = target_id, issue_id, BLOCKS_RELATION
+        else:
+            held = (RELATED_RELATION, target_id) in outgoing | incoming
+            source, related, relation_type = issue_id, target_id, RELATED_RELATION
+        if held:
+            return
+        created = await self._client.execute(
+            "IssueRelationCreate",
+            queries.ISSUE_RELATION_CREATE,
+            {"input": {"issueId": source, "relatedIssueId": related, "type": relation_type}},
+        )
+        _succeeded("issueRelationCreate", created)
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Upload a file to Linear's storage and attach it to an issue.
@@ -350,6 +458,97 @@ class LinearTracker:
         )
         _succeeded("attachmentCreate", attached)
         return asset_url
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the directive in a project's or initiative's long-form description.
+
+        Its authors are the actors of the newest entry in the description's content
+        history. They count as human only if that entry is at least as new as the
+        description's last edit and every actor is an active, non-guest user that is not
+        an app; an edit the history does not yet show leaves the author unknown.
+
+        Args:
+            scope: The project or initiative.
+
+        Returns:
+            The directive, or None if the scope is ad hoc or the description has no
+            non-empty `Agent directive` section.
+
+        Raises:
+            KeyError: If Linear has no such project or initiative.
+        """
+        if scope.kind not in DIRECTIVE_QUERIES:
+            return None
+        operation, query, field = DIRECTIVE_QUERIES[scope.kind]
+        data = await self._client.execute(operation, query, {"id": scope.id})
+        node = _child(field, scope.id)(data)
+        content = field_optional_object(node, "documentContent")
+        updated_at = (
+            field_datetime(node, "updatedAt")
+            if content is None
+            else field_datetime(content, "updatedAt")
+        )
+        description = field_optional_str(node, "content")
+        authors: tuple[str, ...] = ()
+        human = False
+        if content is not None and extract_directive(description) is not None:
+            authors = await self._latest_editors(field_id(content, "id"), updated_at)
+            human = bool(authors) and await self._all_human(authors)
+        return directive_from_description(
+            description,
+            updated_at=updated_at,
+            author_ids=authors,
+            author_is_human=human,
+            url=field_str(node, "url"),
+        )
+
+    async def _latest_editors(self, content_id: str, updated_at: datetime) -> tuple[str, ...]:
+        """Name the users whose edits made a description's current content.
+
+        Args:
+            content_id: The description's document content.
+            updated_at: When the description was last edited.
+
+        Returns:
+            The actors of the newest history entry, or empty if the history has none or
+            does not yet include the last edit.
+        """
+        data = await self._client.execute(
+            "DocumentContentHistory", queries.DOCUMENT_CONTENT_HISTORY, {"id": content_id}
+        )
+        history = as_list(
+            _succeeded("documentContentHistory", data).get("history"), "a content history"
+        )
+        if not history:
+            return ()
+        newest = as_object(history[0], "a content history entry")
+        if field_datetime(newest, "contentDataSnapshotAt") < updated_at:
+            return ()
+        return tuple(
+            str(actor) for actor in as_list(newest.get("actorIds"), "a history entry's actors")
+        )
+
+    async def _all_human(self, user_ids: tuple[str, ...]) -> bool:
+        """Check that users are all active, non-guest human members of the workspace.
+
+        Args:
+            user_ids: The users.
+
+        Returns:
+            Whether every one is a user Linear knows that is active, not a guest and not
+            an app.
+        """
+        data = await self._client.execute(
+            "DirectiveAuthors", queries.DIRECTIVE_AUTHORS, {"ids": list(user_ids)}
+        )
+        humans = {
+            field_id(user, "id")
+            for user in connection_nodes(data, "users")
+            if field_bool(user, "active")
+            and not field_bool(user, "app")
+            and not field_bool(user, "guest")
+        }
+        return humans >= set(user_ids)
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List the documents of a project, or of an initiative if no project matches.
@@ -647,6 +846,36 @@ class LinearTracker:
         issue = issue_from_node(node)
         self._issue_ids[issue.key] = field_id(node, "id")
         return issue
+
+    def _written_issue(self, node: Mapping[str, object]) -> Issue:
+        """Convert the issue node a write returned and remember it for later reads.
+
+        Args:
+            node: The issue node, with its `updatedAt`.
+
+        Returns:
+            The issue.
+        """
+        issue = self._issue(node)
+        self._written[issue.key] = (field_datetime(node, "updatedAt"), issue)
+        return issue
+
+    def _listed_comment(self, key: IssueKey, node: Mapping[str, object]) -> Comment:
+        """Convert a listed comment node, preferring this tracker's own later edit of it.
+
+        Args:
+            key: The issue the comment is on.
+            node: The comment node, with its `updatedAt`.
+
+        Returns:
+            The comment as listed, or as this tracker's edit returned it if the listing is
+            stamped earlier than that edit.
+        """
+        comment = comment_from_node(key, node)
+        edited = self._edited.get(comment.comment_id)
+        if edited is not None and field_datetime(node, "updatedAt") < edited[0]:
+            return edited[1]
+        return comment
 
     async def _paginate(  # noqa: PLR0913
         self,

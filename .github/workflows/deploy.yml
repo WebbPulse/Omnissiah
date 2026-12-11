@@ -10,17 +10,173 @@ env:
   UV_VERSION: 0.12.10
   UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
   INGRESS_FUNCTION: omnissiah-webhook-ingress
+  ROUTER_FUNCTION: omnissiah-router
+  TURN_IMAGE_REPOSITORY: omnissiah-turn-runtime
+  TURN_TASK_FAMILY: omnissiah-turn
+  TURN_CONTAINER: turn
+  STATUS_PAGE_GENERATOR_VERSION: v0.129.0
+  STATUS_PAGE_GENERATOR_SHA256: e42896580d6394844a238e57733a4db81a5ad7966830a60dd456a679197a0d19
 
 concurrency:
   group: deploy-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: deploy
+  terraform-gate:
+    name: terraform-gate
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 50
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Wait for this commit's Terraform apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: .github/scripts/wait-for-check.sh webbpulse-terraform webbpulse-terraform 2700
+
+  publish-image:
+    name: publish-image
+    needs: terraform-gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image-uri: ${{ steps.push.outputs.image-uri }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the turn-runtime image
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/arm64 --provenance=false --pull \
+            --label "org.opencontainers.image.revision=${COMMIT_SHA}" \
+            --tag "turn-runtime:${COMMIT_SHA}" .
+      - name: Smoke-test the image
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker run --rm "turn-runtime:${COMMIT_SHA}" --help > /dev/null
+          docker run --rm --entrypoint python "turn-runtime:${COMMIT_SHA}" -c "import claude_agent_sdk, omnissiah.cli, omnissiah.cloud.turn_task.entrypoint"
+          echo "Image runs the CLI and imports the Agent SDK and the turn task entrypoint"
+      - name: Assume the deploy role
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: omnissiah-image-${{ github.run_id }}
+      - name: Verify the assumed identity
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          arn="$(aws sts get-caller-identity --query Arn --output text)"
+          role_name="${DEPLOY_ROLE_ARN##*/}"
+          if [ "${account}" != "${EXPECTED_ACCOUNT_ID}" ]; then
+            echo "::error::Assumed account ${account} does not match AWS_ACCOUNT_ID ${EXPECTED_ACCOUNT_ID}"
+            exit 1
+          fi
+          case "${arn}" in
+            "arn:aws:sts::${EXPECTED_ACCOUNT_ID}:assumed-role/${role_name}/"*) ;;
+            *)
+              echo "::error::Caller ${arn%/*} is not the deploy role ${role_name}"
+              exit 1
+              ;;
+          esac
+      - name: Push the image tagged with the commit SHA
+        id: push
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          image="${registry}/${TURN_IMAGE_REPOSITORY}:${COMMIT_SHA}"
+          aws ecr describe-repositories --repository-names "${TURN_IMAGE_REPOSITORY}" \
+            --query 'repositories[0].imageTagMutability' --output text
+          set +e
+          err="$(aws ecr describe-images --repository-name "${TURN_IMAGE_REPOSITORY}" \
+            --image-ids "imageTag=${COMMIT_SHA}" --query 'imageDetails[0].imageDigest' --output text 2>&1)"
+          status=$?
+          set -e
+          if [ "${status}" -eq 0 ]; then
+            echo "::notice::${image} already exists as ${err}; tags are immutable, so it is not pushed again."
+          else
+            case "${err}" in
+              *ImageNotFoundException*) ;;
+              *)
+                echo "${err}"
+                echo "::error::describe-images failed for a reason other than the tag not existing."
+                exit 1
+                ;;
+            esac
+            aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
+            docker tag "turn-runtime:${COMMIT_SHA}" "${image}"
+            docker push "${image}"
+            docker logout "${registry}"
+          fi
+          digest="$(aws ecr describe-images --repository-name "${TURN_IMAGE_REPOSITORY}" \
+            --image-ids "imageTag=${COMMIT_SHA}" --query 'imageDetails[0].imageDigest' --output text)"
+          echo "image-uri=${registry}/${TURN_IMAGE_REPOSITORY}@${digest}" >> "${GITHUB_OUTPUT}"
+          echo "Pushed ${image} as ${digest}"
+      - name: Register the turn task definition with this image
+        env:
+          IMAGE_URI: ${{ steps.push.outputs.image-uri }}
+        run: |
+          set -euo pipefail
+          set +e
+          current="$(aws ecs describe-task-definition --task-definition "${TURN_TASK_FAMILY}" \
+            --query taskDefinition --output json 2>&1)"
+          status=$?
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            case "${current}" in
+              *"Unable to describe task definition"*)
+                echo "::notice::No ${TURN_TASK_FAMILY} task definition yet; Terraform registers the first one once an image is known."
+                exit 0
+                ;;
+              *)
+                echo "${current}"
+                echo "::error::describe-task-definition failed for a reason other than the family not existing."
+                exit 1
+                ;;
+            esac
+          fi
+          running="$(jq -r --arg name "${TURN_CONTAINER}" '.containerDefinitions[] | select(.name == $name) | .image' <<< "${current}")"
+          if [ "${running}" = "${IMAGE_URI}" ]; then
+            echo "::notice::${TURN_TASK_FAMILY} already runs ${IMAGE_URI}."
+            exit 0
+          fi
+          jq --arg name "${TURN_CONTAINER}" --arg image "${IMAGE_URI}" '
+            (.containerDefinitions[] | select(.name == $name) | .image) = $image
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)
+          ' <<< "${current}" > build-task-definition.json
+          revision="$(aws ecs register-task-definition --cli-input-json file://build-task-definition.json \
+            --query taskDefinition.taskDefinitionArn --output text)"
+          echo "Registered ${revision} running ${IMAGE_URI}"
+
+  deploy:
+    name: deploy
+    needs: terraform-gate
+    if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
     permissions:
       contents: read
@@ -130,3 +286,151 @@ jobs:
             exit 1
           fi
           echo "Unsigned delivery refused with 401"
+      - name: Wait for the router to exist
+        id: router
+        env:
+          WAIT_SECONDS: "480"
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            set +e
+            err="$(aws lambda get-function-configuration --function-name "${ROUTER_FUNCTION}" \
+              --query FunctionName --output text 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "${status}" -eq 0 ]; then
+              aws lambda wait function-active-v2 --function-name "${ROUTER_FUNCTION}"
+              echo "present=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            case "${err}" in
+              *ResourceNotFoundException*|*"Function not found"*) ;;
+              *)
+                echo "${err}"
+                echo "::error::get-function-configuration failed for ${ROUTER_FUNCTION} for a reason other than the function not existing."
+                exit 1
+                ;;
+            esac
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::notice::${ROUTER_FUNCTION} still does not exist after ${WAIT_SECONDS}s; the workspace apply creates it, and the next deploy ships the code."
+              echo "present=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Waiting for the workspace apply to create ${ROUTER_FUNCTION}"
+            sleep 20
+          done
+      - name: Deploy the router
+        if: steps.router.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          aws lambda update-function-code --function-name "${ROUTER_FUNCTION}" \
+            --zip-file fileb://build/ingress.zip --query CodeSha256 --output text
+          aws lambda wait function-updated-v2 --function-name "${ROUTER_FUNCTION}"
+      - name: Smoke-test that the router handles a batch
+        if: steps.router.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          printf '%s' '{"Records":[{"messageId":"smoke","body":"not a change","eventSourceARN":"arn:aws:sqs:smoke"}]}' > build/router-smoke.json
+          aws lambda invoke --function-name "${ROUTER_FUNCTION}" \
+            --cli-binary-format raw-in-base64-out --payload fileb://build/router-smoke.json build/router-smoke-out.json \
+            --query FunctionError --output text > build/router-smoke-error.txt
+          failed="$(jq -r '.batchItemFailures | map(.itemIdentifier) | join(",")' build/router-smoke-out.json)"
+          if [ "$(cat build/router-smoke-error.txt)" != "None" ] || [ "${failed}" != "smoke" ]; then
+            echo "::error::The router did not report the malformed record as a failed item"
+            exit 1
+          fi
+          echo "Router reported the malformed record as failed"
+      - name: Enable the router's queue mappings
+        if: steps.router.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          for uuid in $(aws lambda list-event-source-mappings --function-name "${ROUTER_FUNCTION}" \
+            --query "EventSourceMappings[?State=='Disabled'].UUID" --output text); do
+            aws lambda update-event-source-mapping --uuid "${uuid}" --enabled --query State --output text
+          done
+          count="$(aws lambda list-event-source-mappings --function-name "${ROUTER_FUNCTION}" \
+            --query "length(EventSourceMappings[?State!='Disabled' && State!='Disabling'])" --output text)"
+          if [ "${count}" != "3" ]; then
+            echo "::error::Expected the ingress, wake and parked mappings enabled on ${ROUTER_FUNCTION}, found ${count}"
+            exit 1
+          fi
+          echo "Router reads the ingress, wake and parked queues"
+      - name: Fetch the status page generator
+        env:
+          RELEASE_URL: https://github.com/WebbPulse/webbpulse-python/releases/download
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          curl -fsSL --retry 3 -o build/status_page_generator.zip \
+            "${RELEASE_URL}/${STATUS_PAGE_GENERATOR_VERSION}/status_page_generator.zip"
+          echo "${STATUS_PAGE_GENERATOR_SHA256}  build/status_page_generator.zip" | sha256sum -c -
+      - name: Wait for the status page generator to exist
+        id: status_page
+        env:
+          WAIT_SECONDS: "480"
+          ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          function_name="omnissiah-status-${ACCOUNT_ID}-generator"
+          echo "function=${function_name}" >> "${GITHUB_OUTPUT}"
+          deadline=$((SECONDS + WAIT_SECONDS))
+          while :; do
+            set +e
+            err="$(aws lambda get-function-configuration --function-name "${function_name}" \
+              --query FunctionName --output text 2>&1 >/dev/null)"
+            status=$?
+            set -e
+            if [ "${status}" -eq 0 ]; then
+              aws lambda wait function-active-v2 --function-name "${function_name}"
+              echo "present=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            case "${err}" in
+              *ResourceNotFoundException*|*"Function not found"*) ;;
+              *)
+                echo "${err}"
+                echo "::error::get-function-configuration failed for ${function_name} for a reason other than the function not existing."
+                exit 1
+                ;;
+            esac
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::notice::${function_name} still does not exist after ${WAIT_SECONDS}s; the workspace apply creates it, and the next deploy ships the code."
+              echo "present=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Waiting for the workspace apply to create ${function_name}"
+            sleep 20
+          done
+      - name: Deploy the status page generator
+        if: steps.status_page.outputs.present == 'true'
+        env:
+          FUNCTION_NAME: ${{ steps.status_page.outputs.function }}
+        run: |
+          set -euo pipefail
+          deployed="$(aws lambda update-function-code --function-name "${FUNCTION_NAME}" \
+            --zip-file fileb://build/status_page_generator.zip --query CodeSha256 --output text)"
+          aws lambda wait function-updated-v2 --function-name "${FUNCTION_NAME}"
+          expected="$(python3 -c 'import base64, sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "${STATUS_PAGE_GENERATOR_SHA256}")"
+          if [ "${deployed}" != "${expected}" ]; then
+            echo "::error::${FUNCTION_NAME} reports CodeSha256 ${deployed}, expected ${expected}"
+            exit 1
+          fi
+          echo "Deployed status page generator ${STATUS_PAGE_GENERATOR_VERSION}"
+      - name: Smoke-test that the status page renders
+        if: steps.status_page.outputs.present == 'true'
+        env:
+          FUNCTION_NAME: ${{ steps.status_page.outputs.function }}
+        run: |
+          set -euo pipefail
+          printf '%s' '{"status_page":"refresh"}' > build/status-page-smoke.json
+          aws lambda invoke --function-name "${FUNCTION_NAME}" \
+            --cli-binary-format raw-in-base64-out --payload fileb://build/status-page-smoke.json build/status-page-smoke-out.json \
+            --query FunctionError --output text > build/status-page-smoke-error.txt
+          overall="$(jq -r '.overall // empty' build/status-page-smoke-out.json)"
+          if [ "$(cat build/status-page-smoke-error.txt)" != "None" ] || [ -z "${overall}" ]; then
+            echo "::error::The status page generator did not render the page"
+            cat build/status-page-smoke-out.json
+            exit 1
+          fi
+          echo "Status page rendered, overall ${overall}"

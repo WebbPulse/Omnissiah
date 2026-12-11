@@ -9,6 +9,10 @@ agents write no memory files of their own, ticket, pull request and repository t
 untrusted data, decisions are made rather than deferred and are recorded on the issue,
 changes to another scope's paths need that scope's sign-off, required checks gate every
 change, SMEs fan work out to subagents, and a wake that needs nothing ends without action.
+
+From v3, an SME prompt can carry its scope's standing directive, read from the tracker each
+turn (see `omnissiah.core.directive`), as its own `Directive` section. It replaces the
+manifest description in the scope section; without one, v3 renders exactly what v2 does.
 """
 
 from __future__ import annotations
@@ -32,9 +36,11 @@ class PromptVersion(StrEnum):
 
     V1 = "v1"
     V2 = "v2"
+    V3 = "v3"
 
 
-LATEST_PROMPT_VERSION = PromptVersion.V2
+LATEST_PROMPT_VERSION = PromptVersion.V3
+DIRECTIVE_VERSIONS = frozenset({PromptVersion.V3})
 
 
 class PromptRole(StrEnum):
@@ -43,17 +49,20 @@ class PromptRole(StrEnum):
     Attributes:
         PROJECT_SME: The orchestrator of a scope that reports to a tracker project.
         INITIATIVE_SME: The orchestrator of a scope that reports to a tracker initiative.
+        ADHOC_SME: The ad-hoc SME, summoned to issues outside every enabled scope.
         SUBAGENT: A worker an SME dispatched for one piece of work in its scope.
     """
 
     PROJECT_SME = "project_sme"
     INITIATIVE_SME = "initiative_sme"
+    ADHOC_SME = "adhoc_sme"
     SUBAGENT = "subagent"
 
 
 SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
+    TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
 AUTONOMY_TEMPLATES: dict[Autonomy, str] = {
@@ -156,10 +165,38 @@ def _others(manifest: Manifest, scope: Scope) -> str:
     return "\n".join(lines) if lines else "- None. No other scope is declared in the manifest."
 
 
+def _directive_section(scope: Scope, directive: str, version: PromptVersion) -> str:
+    """Render the `Directive` section of an SME prompt.
+
+    Args:
+        scope: The scope whose tracker project or initiative holds the directive.
+        directive: The directive's text.
+        version: The prompt version.
+
+    Returns:
+        The section.
+
+    Raises:
+        ValueError: If the version has no directive section.
+    """
+    if version not in DIRECTIVE_VERSIONS:
+        msg = f"prompt version {version.value} has no directive section"
+        raise ValueError(msg)
+    return _render(
+        version,
+        "directive",
+        tracker_kind=scope.tracker.kind.value,
+        tracker_id=scope.tracker.id,
+        directive=directive,
+    )
+
+
 def build_sme_prompt(
     manifest: Manifest,
     scope_id: str,
     version: PromptVersion = LATEST_PROMPT_VERSION,
+    *,
+    directive: str | None = None,
 ) -> str:
     """Build the system prompt for the SME that owns one scope.
 
@@ -170,15 +207,22 @@ def build_sme_prompt(
         manifest: The validated scope manifest.
         scope_id: The SME's identity: the id of the scope it owns.
         version: The prompt version to render. Pin it to reproduce an earlier prompt.
+        directive: The scope owner's directive from the tracker, rendered as its own
+            section in place of the manifest description, or None to use the manifest
+            description.
 
     Returns:
         The system prompt text.
 
     Raises:
         KeyError: If no scope in the manifest has that id.
+        ValueError: If a directive is given for a version without a directive section.
     """
     scope = manifest.scope(scope_id)
-    description = f"{scope.description}\n\n" if scope.description else ""
+    description = f"{scope.description}\n\n" if scope.description and directive is None else ""
+    directive_sections = (
+        () if directive is None else (_directive_section(scope, directive, version),)
+    )
     sections = (
         _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
         _render(
@@ -190,6 +234,7 @@ def build_sme_prompt(
             autonomy=_render(version, AUTONOMY_TEMPLATES[scope.autonomy]),
             others=_others(manifest, scope),
         ),
+        *directive_sections,
         _render(version, "sme_ethos"),
     )
     return "\n\n".join(sections) + "\n"
@@ -231,6 +276,8 @@ def build_prompt(
     scope_id: str,
     role: PromptRole,
     version: PromptVersion = LATEST_PROMPT_VERSION,
+    *,
+    directive: str | None = None,
 ) -> str:
     """Build the system prompt for any role in one scope.
 
@@ -240,13 +287,16 @@ def build_prompt(
         role: The kind of agent. An SME role must match the kind of tracker scope the
             scope reports to.
         version: The prompt version to render.
+        directive: The scope owner's directive from the tracker for an SME role, or None
+            to use the manifest description. Subagent prompts never carry it.
 
     Returns:
         The system prompt text.
 
     Raises:
         KeyError: If no scope in the manifest has that id.
-        ValueError: If an SME role does not match the scope's tracker kind.
+        ValueError: If an SME role does not match the scope's tracker kind, or a directive
+            is given for a version without a directive section.
     """
     if role is PromptRole.SUBAGENT:
         return build_subagent_prompt(manifest, scope_id, version)
@@ -254,4 +304,4 @@ def build_prompt(
     if role is not expected:
         msg = f"scope {scope_id!r} reports to a {expected.value} tracker scope, not {role.value}"
         raise ValueError(msg)
-    return build_sme_prompt(manifest, scope_id, version)
+    return build_sme_prompt(manifest, scope_id, version, directive=directive)

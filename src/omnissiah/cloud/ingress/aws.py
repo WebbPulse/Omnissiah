@@ -12,13 +12,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
+from opentelemetry.trace import SpanKind
+
 from omnissiah.cloud.ingress.changes import encode_change
+from omnissiah.cloud.telemetry import change_fields, trace_attributes
+from omnissiah.observability import SpanName, traced
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from omnissiah.cloud.ingress.changes import IngressChange
     from omnissiah.cloud.ingress.signatures import Provider
+    from omnissiah.cloud.telemetry import MessageAttributeValue
+    from omnissiah.observability import Redactor
 
 REPLAY_TTL: Final = timedelta(hours=25)
 SECRET_TTL: Final = timedelta(minutes=5)
@@ -187,6 +193,7 @@ class SqsClient(Protocol):
         MessageBody: str,  # noqa: N803
         MessageGroupId: str,  # noqa: N803
         MessageDeduplicationId: str,  # noqa: N803
+        MessageAttributes: Mapping[str, MessageAttributeValue],  # noqa: N803
     ) -> Mapping[str, object]:
         """Send a message to a FIFO queue.
 
@@ -195,6 +202,7 @@ class SqsClient(Protocol):
             MessageBody: The body.
             MessageGroupId: The ordering group.
             MessageDeduplicationId: The deduplication ID.
+            MessageAttributes: The message attributes, which carry the trace context.
 
         Returns:
             The response.
@@ -215,7 +223,7 @@ class ChangeQueue:
     queue_url: str
 
     def send(self, change: IngressChange) -> None:
-        """Send one change.
+        """Send one change inside a PRODUCER span whose context the message carries.
 
         Args:
             change: The change.
@@ -223,16 +231,18 @@ class ChangeQueue:
         Raises:
             StoreError: If the send fails.
         """
-        try:
-            self.client.send_message(
-                QueueUrl=self.queue_url,
-                MessageBody=encode_change(change),
-                MessageGroupId=group_id(change),
-                MessageDeduplicationId=deduplication_id(change),
-            )
-        except Exception as error:  # noqa: BLE001
-            msg = f"queueing a change failed with {type(error).__name__}"
-            raise StoreError(msg) from None
+        with traced(SpanName.ENQUEUE, kind=SpanKind.PRODUCER, **change_fields(change)):
+            try:
+                self.client.send_message(
+                    QueueUrl=self.queue_url,
+                    MessageBody=encode_change(change),
+                    MessageGroupId=group_id(change),
+                    MessageDeduplicationId=deduplication_id(change),
+                    MessageAttributes=trace_attributes(),
+                )
+            except Exception as error:  # noqa: BLE001
+                msg = f"queueing a change failed with {type(error).__name__}"
+                raise StoreError(msg) from None
 
 
 def group_id(change: IngressChange) -> str:
@@ -258,8 +268,8 @@ def deduplication_id(change: IngressChange) -> str:
         change: The change.
 
     Returns:
-        A SHA-256 hex digest of the org and the event ID, or for an issue change, which
-        has none, of the org, source, issue and update time.
+        A SHA-256 hex digest of the org and the event ID, or for an older ingress's
+        issue change, which has none, of the org, source, issue and update time.
     """
     if change.event_id is not None:
         material = ["event", change.origin.org_id, change.event_id]
@@ -296,19 +306,22 @@ class SsmSecrets:
     """Reads each org's webhook signing secrets from SSM Parameter Store, with a cache.
 
     A secret lives at `<prefix>/<org_id>/<provider>` as a SecureString. A missing
-    parameter reads as no secret, which the handler treats as unsigned.
+    parameter reads as no secret, which the handler treats as unsigned. Each secret read
+    is registered on `redactor`, so no log line can carry it.
 
     Attributes:
         client: An SSM client.
         prefix: The parameter path prefix, such as `/omnissiah/webhooks`.
         clock: The current time, for the cache.
         ttl: How long a read is cached.
+        redactor: Where each secret read is registered for masking, if anywhere.
     """
 
     client: SsmClient
     prefix: str
     clock: Callable[[], datetime]
     ttl: timedelta = SECRET_TTL
+    redactor: Redactor | None = None
     _cache: dict[tuple[str, Provider], tuple[datetime, bytes | None]] = field(
         default_factory=dict[tuple[str, "Provider"], tuple[datetime, bytes | None]]
     )
@@ -340,6 +353,8 @@ class SsmSecrets:
             value = None
         else:
             value = _parameter_value(response)
+            if value is not None and self.redactor is not None:
+                self.redactor.add(value.decode())
         self._cache[org_id, provider] = (now, value)
         return value
 

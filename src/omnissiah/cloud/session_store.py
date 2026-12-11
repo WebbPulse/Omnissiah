@@ -5,20 +5,40 @@ must live off the host. `S3SessionStore` keeps every transcript as a run of writ
 segment objects, one per append, under the org's prefix:
 
 ```
-orgs/<org_id>/sessions/<sme>/<session_id>/main/<seq>.jsonl
-orgs/<org_id>/sessions/<sme>/<session_id>/sub/<quoted subpath>/<seq>.jsonl
+orgs/<org_id>/sessions/<sme>/<session_id>/main/<seq>-<nonce>.jsonl
+orgs/<org_id>/sessions/<sme>/<session_id>/sub/<quoted subpath>/<seq>-<nonce>.jsonl
 ```
 
-`<seq>` is a zero-padded 20-digit counter, so key order is append order. Each key segment
-is percent-quoted, so a `/` in an SME name, session ID or subpath can never move a key out
-of its place.
+`<seq>` is a zero-padded 20-digit counter, so key order is append order, and `<nonce>` is
+random, so two writers racing for the same `<seq>` never write the same key. Each key
+segment is percent-quoted, so a `/` in an SME name, session ID or subpath can never move a
+key out of its place.
 
-Concurrency: a segment is created with `If-None-Match: *`, so S3 refuses to overwrite one
-that already exists. Two hosts racing for the same `<seq>` get exactly one winner; the
-loser reads the segments it missed, drops entries whose `uuid` they already hold, and
-retries at the next `<seq>`. No append is ever lost or applied twice, and nothing needs a
-lock outside S3. Write-once segments also keep a versioned bucket free of a full copy of
-the transcript per append.
+Manifests: an uploaded segment is invisible until it is committed. Each transcript has one
+manifest item in the DynamoDB locks table, in the org's partition `pk = queue#<org_id>`, at
+`sk = session#<sme>/<session_id>/main/` or `.../sub/<quoted subpath>/`. It lists the nonces
+of the transcript's committed segments in order and carries a `version` that every commit
+bumps. Readers follow only the segments a manifest lists. A writer uploads its segment,
+then commits it with a `PutItem` conditioned on the version it read, so two hosts racing
+for the same `<seq>` get exactly one winner. The loser deletes its upload, reads the
+segments it missed, drops entries whose `uuid` they already hold, and retries at the next
+`<seq>`. No append is ever lost or applied twice.
+
+Fencing: an SME's fence is one item in the same partition, `sk = session#<sme>/!fence`,
+holding the largest lease token raised for the SME. `!` is always percent-quoted in a key
+part, so the fence can never be mistaken for a session. A fenced commit is one
+`TransactWriteItems` that puts the fence item on the condition `fence <= token` and the
+manifest on the condition that its version is unchanged. Both hold or neither write lands,
+so a writer whose lease a successor reclaimed can never make a segment visible, however
+late its upload finishes. The transaction uses only `PutItem`, so it needs no permission
+beyond what the turn task already holds on the table.
+
+Deletes write the manifest back empty, as a tombstone that the table's TTL removes after
+`IDLE_RETENTION`, and then delete the segments the manifest listed.
+
+Manifest items carry no `expires_at` while they list segments, so the TTL never drops a
+live transcript. A manifest lists every segment of its transcript in one item, so a
+transcript holds at most about twenty thousand appends before DynamoDB's item size limit.
 
 Sealing: each segment's bytes pass through a `SegmentCodec` before upload and after
 download. The default is the identity, and the org's envelope encryption plugs in there
@@ -29,15 +49,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Final, Protocol, Unpack, cast, runtime_checkable
 from urllib.parse import quote, unquote
 
 from claude_agent_sdk import SessionStore
 
+from omnissiah.cloud.lock_queue import IDLE_RETENTION, QUEUE_PREFIX, LockTableClient
+from omnissiah.core import LeaseLostError
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from claude_agent_sdk import (
         SessionKey,
@@ -45,19 +69,38 @@ if TYPE_CHECKING:
         SessionStoreEntry,
         SessionStoreListEntry,
     )
+    from types_boto3_dynamodb.type_defs import (
+        AttributeValueTypeDef,
+        PutTypeDef,
+        QueryInputTypeDef,
+        TransactWriteItemsInputTypeDef,
+        TransactWriteItemsOutputTypeDef,
+        TransactWriteItemTypeDef,
+    )
 
 ORGS_PREFIX: Final = "orgs"
 SESSIONS_DIR: Final = "sessions"
 MAIN_DIR: Final = "main"
 SUBKEYS_DIR: Final = "sub"
+FENCE_DIR: Final = "!fence"
+MANIFEST_PREFIX: Final = "session#"
 SEGMENT_SUFFIX: Final = ".jsonl"
 SEQ_WIDTH: Final = 20
+NONCE_BYTES: Final = 8
 DEFAULT_MAX_ATTEMPTS: Final = 8
 DEFAULT_READ_CONCURRENCY: Final = 16
 DELETE_BATCH: Final = 1000
+TRANSACTION_LIMIT: Final = 100
 CONFLICT_CODES: Final = frozenset({"PreconditionFailed", "ConditionalRequestConflict"})
+TRANSACTION_CANCELED: Final = "TransactionCanceledException"
+CONDITION_FAILED: Final = "ConditionalCheckFailedException"
+TRANSACTION_CONFLICT: Final = "TransactionConflictException"
+RETRYABLE_REASONS: Final = frozenset({"ConditionalCheckFailed", "TransactionConflict"})
 SEGMENT_CONTENT_TYPE: Final = "application/octet-stream"
 NEWLINE: Final = b"\n"
+_NEW_ITEM: Final = "attribute_not_exists(pk)"
+_SAME_VERSION: Final = "#version = :version"
+_FENCE_HOLDS: Final = "attribute_not_exists(pk) OR #fence <= :token"
 
 
 class InvalidSessionKeyError(ValueError):
@@ -65,11 +108,11 @@ class InvalidSessionKeyError(ValueError):
 
 
 class CorruptTranscriptError(Exception):
-    """A stored segment does not decode to JSON object lines."""
+    """A stored segment or manifest cannot be read back."""
 
 
 class SessionWriteConflictError(Exception):
-    """An append lost the race for its segment on every attempt."""
+    """A write lost the race for its manifest on every attempt."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,19 +223,6 @@ class S3Client(Protocol):
         """
         ...
 
-    def list_objects_v2(self, **kwargs: str) -> Mapping[str, object]:
-        """List one page of keys.
-
-        Args:
-            **kwargs: `Bucket`, `Prefix`, and optionally `Delimiter`, `StartAfter` and
-                `ContinuationToken`.
-
-        Returns:
-            The page, with `Contents`, `CommonPrefixes`, `IsTruncated` and
-            `NextContinuationToken` as S3 returns them.
-        """
-        ...
-
     def delete_objects(
         self,
         *,
@@ -211,6 +241,26 @@ class S3Client(Protocol):
         ...
 
 
+class SessionTableClient(LockTableClient, Protocol):
+    """The slice of a boto3 DynamoDB client the leases and the session manifests use.
+
+    The signatures are the boto3 stubs' own, so `boto3.client("dynamodb")` fits as is.
+    """
+
+    def transact_write_items(
+        self, **kwargs: Unpack[TransactWriteItemsInputTypeDef]
+    ) -> TransactWriteItemsOutputTypeDef:
+        """Write several items atomically, if every condition holds.
+
+        Args:
+            **kwargs: The `TransactWriteItems` request.
+
+        Returns:
+            The response.
+        """
+        ...
+
+
 @runtime_checkable
 class _Readable(Protocol):
     """A response body stream."""
@@ -225,16 +275,18 @@ class _Readable(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class _Listed:
-    """One object from a listing.
+class _Manifest:
+    """A transcript's manifest as read.
 
     Attributes:
-        key: The object key.
-        last_modified: When it was written, if the listing said.
+        version: The item's version, 0 if it does not exist.
+        nonces: The committed segments' nonces, in sequence order.
+        mtime: When it was last committed, in Unix epoch milliseconds.
     """
 
-    key: str
-    last_modified: datetime | None
+    version: int = 0
+    nonces: tuple[str, ...] = ()
+    mtime: int = 0
 
 
 @dataclass(slots=True)
@@ -242,12 +294,23 @@ class _Tail:
     """What a store knows about the end of a transcript it has read or written.
 
     Attributes:
-        next_seq: The sequence number the next segment takes.
-        uuids: Every `uuid` in the segments before `next_seq`.
+        version: The manifest version the tail was read or written at.
+        nonces: The committed segments' nonces, in sequence order.
+        uuids: Every `uuid` in those segments.
     """
 
-    next_seq: int = 0
+    version: int = 0
+    nonces: list[str] = field(default_factory=list[str])
     uuids: set[str] = field(default_factory=set[str])
+
+
+def _system_clock() -> datetime:
+    """Read the current time.
+
+    Returns:
+        The current UTC time.
+    """
+    return datetime.now(UTC)
 
 
 def _quote(part: str, value: str) -> str:
@@ -269,46 +332,17 @@ def _quote(part: str, value: str) -> str:
     return quote(value, safe="")
 
 
-def _segment_name(seq: int) -> str:
-    """Name a segment by its sequence number.
+def _segment_name(seq: int, nonce: str) -> str:
+    """Name a segment by its sequence number and nonce.
 
     Args:
         seq: The sequence number.
+        nonce: The segment's random nonce.
 
     Returns:
-        The zero-padded name, which sorts in sequence order.
+        The name, which sorts in sequence order.
     """
-    return f"{seq:0{SEQ_WIDTH}d}{SEGMENT_SUFFIX}"
-
-
-def _segment_seq(name: str) -> int | None:
-    """Read a segment's sequence number from its name.
-
-    Args:
-        name: The last part of the object key.
-
-    Returns:
-        The sequence number, or None if the name is not a segment name.
-    """
-    digits = name.removesuffix(SEGMENT_SUFFIX)
-    if digits == name or len(digits) != SEQ_WIDTH or not digits.isdigit():
-        return None
-    return int(digits)
-
-
-def _segment_in(key: str, prefix: str) -> int | None:
-    """Read a segment's sequence number when the key sits directly under a prefix.
-
-    Args:
-        key: The object key.
-        prefix: The transcript prefix.
-
-    Returns:
-        The sequence number, or None if the key is not a segment of that transcript.
-    """
-    if not key.startswith(prefix):
-        return None
-    return _segment_seq(key.removeprefix(prefix))
+    return f"{seq:0{SEQ_WIDTH}d}-{nonce}{SEGMENT_SUFFIX}"
 
 
 def _encode(entries: Sequence[SessionStoreEntry]) -> bytes:
@@ -356,7 +390,7 @@ def _decode(data: bytes, key: str) -> list[SessionStoreEntry]:
 
 
 def _error_code(error: Exception) -> str | None:
-    """Read the S3 error code from a boto3 client error without importing botocore.
+    """Read the AWS error code from a boto3 client error without importing botocore.
 
     Args:
         error: The raised error.
@@ -374,58 +408,76 @@ def _error_code(error: Exception) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def _page_objects(page: Mapping[str, object]) -> list[_Listed]:
-    """Read the objects from one listing page.
+def _cancellation_reasons(error: Exception) -> list[str]:
+    """Read why DynamoDB cancelled a transaction, one code per item in request order.
 
     Args:
-        page: The `ListObjectsV2` response.
+        error: The raised `TransactionCanceledException`.
 
     Returns:
-        Each listed object's key and last write time.
+        Each item's code, such as `ConditionalCheckFailed` or `None`.
     """
-    contents = page.get("Contents")
-    if not isinstance(contents, list):
+    response: object = getattr(error, "response", None)
+    if not isinstance(response, dict):
         return []
-    listed: list[_Listed] = []
-    for raw in cast("list[object]", contents):
-        if not isinstance(raw, dict):
-            continue
-        item = cast("dict[str, object]", raw)
-        key = item.get("Key")
-        modified = item.get("LastModified")
-        if isinstance(key, str):
-            listed.append(_Listed(key, modified if isinstance(modified, datetime) else None))
-    return listed
+    reasons = cast("dict[str, object]", response).get("CancellationReasons")
+    if not isinstance(reasons, list):
+        return []
+    codes: list[str] = []
+    for raw in cast("list[object]", reasons):
+        code = cast("dict[str, object]", raw).get("Code") if isinstance(raw, dict) else None
+        codes.append(code if isinstance(code, str) else "")
+    return codes
 
 
-def _page_prefixes(page: Mapping[str, object]) -> list[str]:
-    """Read the common prefixes from one delimited listing page.
+def _number(item: Mapping[str, AttributeValueTypeDef], name: str) -> int:
+    """Read a whole-number attribute from a manifest item.
 
     Args:
-        page: The `ListObjectsV2` response.
+        item: The item.
+        name: The attribute.
 
     Returns:
-        The prefixes.
+        The number, or 0 if the attribute is missing.
+
+    Raises:
+        CorruptTranscriptError: If the attribute is present but not a whole number.
     """
-    prefixes = page.get("CommonPrefixes")
-    if not isinstance(prefixes, list):
-        return []
-    found: list[str] = []
-    for raw in cast("list[object]", prefixes):
-        if isinstance(raw, dict):
-            prefix = cast("dict[str, object]", raw).get("Prefix")
-            if isinstance(prefix, str):
-                found.append(prefix)
-    return found
+    attribute = item.get(name)
+    if attribute is None:
+        return 0
+    number = attribute.get("N")
+    if number is None or not number.isdecimal():
+        msg = f"manifest attribute {name} is not a whole number"
+        raise CorruptTranscriptError(msg)
+    return int(number)
+
+
+def _read_manifest(item: Mapping[str, AttributeValueTypeDef]) -> _Manifest:
+    """Decode a manifest item.
+
+    Args:
+        item: The item.
+
+    Returns:
+        The manifest.
+
+    Raises:
+        CorruptTranscriptError: If an attribute has the wrong type.
+    """
+    segments = item.get("segments", {"S": ""}).get("S")
+    if segments is None:
+        msg = "manifest attribute segments is not a string"
+        raise CorruptTranscriptError(msg)
+    return _Manifest(_number(item, "version"), tuple(segments.split()), _number(item, "mtime"))
 
 
 class S3SessionStore(SessionStore):
-    """Session transcripts for one org as write-once segment objects in an S3 bucket.
+    """Session transcripts for one org as S3 segments committed through DynamoDB manifests.
 
-    Safe across hosts through S3 conditional writes, and within one process appends to one
-    transcript are serialized in call order. Only the agent's lease holder writes or
-    deletes its sessions; a delete racing another host's append may leave that append's
-    segment behind.
+    Safe across hosts through conditional manifest writes, and within one process writes
+    to one transcript are serialized in call order. A fenced write lands only while the
+    SME's fence is at most its token, checked in the same transaction that commits it.
 
     `list_session_summaries` is the protocol's own default, bound unchanged, so the SDK's
     identity check sees it as unimplemented and falls back to `list_sessions` and `load`.
@@ -439,9 +491,12 @@ class S3SessionStore(SessionStore):
         bucket: str,
         org_id: str,
         *,
+        table_client: SessionTableClient,
+        table: str,
         codec: SegmentCodec | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         read_concurrency: int = DEFAULT_READ_CONCURRENCY,
+        clock: Callable[[], datetime] = _system_clock,
     ) -> None:
         """Create a store for one org's sessions.
 
@@ -449,9 +504,12 @@ class S3SessionStore(SessionStore):
             client: An S3 client, such as `boto3.client("s3")`.
             bucket: The sessions bucket.
             org_id: The org whose sessions this store reads and writes.
+            table_client: A DynamoDB client, such as `boto3.client("dynamodb")`.
+            table: The locks table, which holds the manifests and fences.
             codec: How segments are sealed at rest; the identity when omitted.
-            max_attempts: How many times an append races for a segment before it fails.
+            max_attempts: How many times a write races for a manifest before it fails.
             read_concurrency: How many segments a load downloads at once.
+            clock: The current time, stamped on each commit.
 
         Raises:
             InvalidSessionKeyError: If `org_id` is empty.
@@ -463,9 +521,13 @@ class S3SessionStore(SessionStore):
         self.client = client
         self.bucket = bucket
         self.org_id = org_id
+        self.table_client = table_client
+        self.table = table
         self.codec: SegmentCodec = codec if codec is not None else IdentityCodec()
         self.max_attempts = max_attempts
         self.root = f"{ORGS_PREFIX}/{_quote('org_id', org_id)}/{SESSIONS_DIR}/"
+        self.partition = QUEUE_PREFIX + org_id
+        self._clock = clock
         self._reads = asyncio.Semaphore(read_concurrency)
         self._tails: dict[str, _Tail] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -511,6 +573,42 @@ class S3SessionStore(SessionStore):
             return f"{session}{MAIN_DIR}/"
         return f"{session}{SUBKEYS_DIR}/{_quote('subpath', subpath)}/"
 
+    def manifest_key(self, prefix: str) -> str:
+        """Name the manifest item of the transcript or transcripts under an S3 prefix.
+
+        Args:
+            prefix: A prefix under this store's root, such as one `prefix_for` returns.
+
+        Returns:
+            The manifest's sort key, `session#` and the prefix below the org's root.
+        """
+        return MANIFEST_PREFIX + prefix.removeprefix(self.root)
+
+    def fence_key(self, project_key: str) -> str:
+        """Name the item that holds one SME's fence.
+
+        Args:
+            project_key: The SME name.
+
+        Returns:
+            The fence's sort key.
+
+        Raises:
+            InvalidSessionKeyError: If the name is empty.
+        """
+        return self.manifest_key(self._project_prefix(project_key)) + FENCE_DIR
+
+    def _key(self, sort_key: str) -> dict[str, AttributeValueTypeDef]:
+        """Key an item in the org's partition.
+
+        Args:
+            sort_key: The item's sort key.
+
+        Returns:
+            The primary key.
+        """
+        return {"pk": {"S": self.partition}, "sk": {"S": sort_key}}
+
     def _lock(self, prefix: str) -> asyncio.Lock:
         """Get the lock that orders this store's writes to one transcript.
 
@@ -522,45 +620,157 @@ class S3SessionStore(SessionStore):
         """
         return self._locks.setdefault(prefix, asyncio.Lock())
 
-    async def _list(self, prefix: str, **extra: str) -> list[Mapping[str, object]]:
-        """Read every page of a listing.
-
-        Args:
-            prefix: The prefix to list.
-            **extra: Further `ListObjectsV2` arguments, such as `Delimiter`.
-
-        Returns:
-            The pages, in order.
-        """
-        pages: list[Mapping[str, object]] = []
-        arguments = {"Bucket": self.bucket, "Prefix": prefix, **extra}
-        while True:
-            page = await asyncio.to_thread(self.client.list_objects_v2, **arguments)
-            pages.append(page)
-            token = page.get("NextContinuationToken")
-            if page.get("IsTruncated") is not True or not isinstance(token, str):
-                return pages
-            arguments["ContinuationToken"] = token
-
-    async def _segments(self, prefix: str, after: int | None = None) -> list[str]:
-        """List a transcript's segment keys in sequence order.
+    def _segment_keys(self, prefix: str, nonces: Sequence[str], start: int = 0) -> list[str]:
+        """Name the segments a manifest lists.
 
         Args:
             prefix: The transcript prefix.
-            after: Only list segments with a higher sequence number than this.
+            nonces: The nonces, in sequence order.
+            start: The sequence number of the first nonce.
 
         Returns:
-            The segment keys.
+            The segment keys, in sequence order.
         """
-        extra = {} if after is None else {"StartAfter": prefix + _segment_name(after)}
-        pages = await self._list(prefix, **extra)
-        keys = [
-            listed.key
-            for page in pages
-            for listed in _page_objects(page)
-            if _segment_in(listed.key, prefix) is not None
-        ]
-        return sorted(keys)
+        return [prefix + _segment_name(seq, nonce) for seq, nonce in enumerate(nonces, start)]
+
+    async def _manifest(self, prefix: str) -> _Manifest:
+        """Read a transcript's manifest.
+
+        Args:
+            prefix: The transcript prefix.
+
+        Returns:
+            The manifest; an empty one at version 0 if it does not exist.
+        """
+        response = await asyncio.to_thread(
+            self.table_client.get_item,
+            TableName=self.table,
+            Key=self._key(self.manifest_key(prefix)),
+            ConsistentRead=True,
+        )
+        item = response.get("Item")
+        return _Manifest() if item is None else _read_manifest(item)
+
+    async def _manifests(self, prefix: str) -> list[tuple[str, _Manifest]]:
+        """Read every manifest item whose sort key starts with a prefix's.
+
+        Args:
+            prefix: A prefix under this store's root.
+
+        Returns:
+            Each item's sort key below the prefix's, and its manifest, in key order.
+        """
+        start = self.manifest_key(prefix)
+        request: QueryInputTypeDef = {
+            "TableName": self.table,
+            "KeyConditionExpression": "pk = :pk AND begins_with(sk, :prefix)",
+            "ExpressionAttributeValues": {":pk": {"S": self.partition}, ":prefix": {"S": start}},
+            "ConsistentRead": True,
+        }
+        found: list[tuple[str, _Manifest]] = []
+        while True:
+            page = await asyncio.to_thread(self.table_client.query, **request)
+            for item in page.get("Items", []):
+                sort_key = item.get("sk", {}).get("S", "")
+                if not sort_key.endswith(FENCE_DIR):
+                    found.append((sort_key.removeprefix(start), _read_manifest(item)))
+            last = page.get("LastEvaluatedKey")
+            if not last:
+                return found
+            request["ExclusiveStartKey"] = last
+
+    def _manifest_put(
+        self, prefix: str, version: int, nonces: Sequence[str]
+    ) -> TransactWriteItemTypeDef:
+        """Build the conditional put that moves a manifest on from the version read.
+
+        An empty manifest is a tombstone, which the table's TTL removes after
+        `IDLE_RETENTION`.
+
+        Args:
+            prefix: The transcript prefix.
+            version: The version read, 0 if the manifest did not exist.
+            nonces: Every committed segment's nonce after the write.
+
+        Returns:
+            The transaction item.
+        """
+        now = self._clock()
+        item: dict[str, AttributeValueTypeDef] = {
+            **self._key(self.manifest_key(prefix)),
+            "version": {"N": str(version + 1)},
+            "segments": {"S": " ".join(nonces)},
+            "mtime": {"N": str(int(now.timestamp() * 1000))},
+        }
+        if not nonces:
+            item["expires_at"] = {"N": str(int((now + IDLE_RETENTION).timestamp()))}
+        if version == 0:
+            return {
+                "Put": {"TableName": self.table, "Item": item, "ConditionExpression": _NEW_ITEM}
+            }
+        return {
+            "Put": {
+                "TableName": self.table,
+                "Item": item,
+                "ConditionExpression": _SAME_VERSION,
+                "ExpressionAttributeNames": {"#version": "version"},
+                "ExpressionAttributeValues": {":version": {"N": str(version)}},
+            }
+        }
+
+    def _fence_item(self, project_key: str, token: int) -> PutTypeDef:
+        """Build the put that raises an SME's fence to a token, unless it is already larger.
+
+        Args:
+            project_key: The SME name.
+            token: The writer's fencing token.
+
+        Returns:
+            The put.
+        """
+        return {
+            "TableName": self.table,
+            "Item": {**self._key(self.fence_key(project_key)), "fence": {"N": str(token)}},
+            "ConditionExpression": _FENCE_HOLDS,
+            "ExpressionAttributeNames": {"#fence": "fence"},
+            "ExpressionAttributeValues": {":token": {"N": str(token)}},
+        }
+
+    async def _commit(
+        self, project_key: str, token: int | None, puts: Sequence[TransactWriteItemTypeDef]
+    ) -> bool:
+        """Write manifest puts atomically, behind the SME's fence when a token is given.
+
+        Args:
+            project_key: The SME the manifests belong to.
+            token: The writer's fencing token, or None for an unfenced write.
+            puts: The manifest puts.
+
+        Returns:
+            True if every put landed, False if another writer changed a manifest first.
+
+        Raises:
+            LeaseLostError: If the SME's fence is larger than the token. Nothing landed.
+            Exception: Any other client error, unchanged.
+        """
+        fence: list[TransactWriteItemTypeDef] = (
+            [] if token is None else [{"Put": self._fence_item(project_key, token)}]
+        )
+        try:
+            await asyncio.to_thread(
+                self.table_client.transact_write_items, TransactItems=[*fence, *puts]
+            )
+        except Exception as error:
+            if _error_code(error) != TRANSACTION_CANCELED:
+                raise
+            reasons = _cancellation_reasons(error)
+            if token is not None and reasons[:1] == ["ConditionalCheckFailed"]:
+                msg = f"{project_key}: fencing token {token} is superseded"
+                raise LeaseLostError(msg) from None
+            if RETRYABLE_REASONS.intersection(reasons):
+                return False
+            raise
+        return True
 
     async def _read_segment(self, key: str) -> list[SessionStoreEntry]:
         """Download, open and parse one segment.
@@ -597,23 +807,47 @@ class S3SessionStore(SessionStore):
         return [entry for batch in batches for entry in batch]
 
     async def _catch_up(self, prefix: str, tail: _Tail) -> None:
-        """Read the segments written after the cached tail and fold them into it.
+        """Read the segments committed after the cached tail and fold them into it.
+
+        A manifest that no longer extends the tail, because the transcript was deleted
+        and rewritten, replaces the tail whole.
 
         Args:
             prefix: The transcript prefix.
             tail: The cached tail, updated in place.
         """
-        after = tail.next_seq - 1 if tail.next_seq else None
-        keys = await self._segments(prefix, after)
-        if not keys:
-            return
-        for entry in await self._read_segments(keys):
+        manifest = await self._manifest(prefix)
+        known = len(tail.nonces)
+        if list(manifest.nonces[:known]) != tail.nonces:
+            known = 0
+            tail.uuids.clear()
+        missed = manifest.nonces[known:]
+        for entry in await self._read_segments(self._segment_keys(prefix, missed, known)):
             uuid = entry.get("uuid")
             if isinstance(uuid, str):
                 tail.uuids.add(uuid)
-        last = _segment_in(keys[-1], prefix)
-        if last is not None:
-            tail.next_seq = last + 1
+        tail.version = manifest.version
+        tail.nonces = list(manifest.nonces)
+
+    async def _discard(self, keys: Sequence[str]) -> bool:
+        """Delete segment objects.
+
+        Args:
+            keys: The keys.
+
+        Returns:
+            Whether S3 deleted every key.
+        """
+        deleted = True
+        for start in range(0, len(keys), DELETE_BATCH):
+            batch = keys[start : start + DELETE_BATCH]
+            response = await asyncio.to_thread(
+                self.client.delete_objects,
+                Bucket=self.bucket,
+                Delete={"Objects": [{"Key": item} for item in batch], "Quiet": True},
+            )
+            deleted = deleted and not response.get("Errors")
+        return deleted
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
         """Append a batch as one new segment, skipping entries whose `uuid` is stored.
@@ -625,30 +859,113 @@ class S3SessionStore(SessionStore):
         Raises:
             InvalidSessionKeyError: If any part of the key is empty.
             CorruptTranscriptError: If an existing segment cannot be read back.
-            SessionWriteConflictError: If every attempt lost its segment to another writer.
+            SessionWriteConflictError: If every attempt lost its manifest to another writer.
+        """
+        await self._append(key, entries, None)
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append like `append`, committed only while the SME's fence is at most the token.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If any part of the key is empty.
+            CorruptTranscriptError: If an existing segment cannot be read back.
+            SessionWriteConflictError: If every attempt lost its manifest to another writer.
+            LeaseLostError: If the SME's fence is larger than the token. Nothing became
+                visible.
+        """
+        await self._append(key, entries, token)
+
+    async def _append(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int | None
+    ) -> None:
+        """Upload a batch as one segment and commit it to the transcript's manifest.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token, or None for an unfenced append.
+
+        Raises:
+            SessionWriteConflictError: If every attempt lost its manifest to another writer.
+            LeaseLostError: If the SME's fence is larger than the token.
         """
         prefix = self.prefix_for(key)
         if not entries:
             return
+        project_key = key["project_key"]
         async with self._lock(prefix):
             tail = self._tails.get(prefix)
+            current = tail is None
             if tail is None:
                 tail = _Tail()
                 await self._catch_up(prefix, tail)
                 self._tails[prefix] = tail
             for _ in range(self.max_attempts):
                 fresh = self._fresh(tail, entries)
+                if not fresh and not current:
+                    await self._catch_up(prefix, tail)
+                    current = True
+                    fresh = self._fresh(tail, entries)
                 if not fresh:
+                    if token is not None:
+                        await self.fence(project_key, token)
                     return
-                if await self._put_segment(prefix, tail.next_seq, fresh):
-                    tail.uuids.update(
-                        uuid for entry in fresh if isinstance(uuid := entry.get("uuid"), str)
-                    )
-                    tail.next_seq += 1
+                if await self._commit_segment(prefix, project_key, token, tail, fresh):
                     return
                 await self._catch_up(prefix, tail)
-            msg = f"{prefix}: append lost the segment race {self.max_attempts} times"
+                current = True
+            msg = f"{prefix}: append lost the manifest race {self.max_attempts} times"
             raise SessionWriteConflictError(msg)
+
+    async def _commit_segment(
+        self,
+        prefix: str,
+        project_key: str,
+        token: int | None,
+        tail: _Tail,
+        entries: Sequence[SessionStoreEntry],
+    ) -> bool:
+        """Upload one segment and commit it, deleting the upload if the commit fails.
+
+        Args:
+            prefix: The transcript prefix.
+            project_key: The SME the transcript belongs to.
+            token: The writer's fencing token, or None for an unfenced append.
+            tail: The cached tail the segment extends, updated in place on success.
+            entries: The entries the segment holds.
+
+        Returns:
+            True if the segment was committed, False if another writer got there first.
+
+        Raises:
+            LeaseLostError: If the SME's fence is larger than the token.
+        """
+        nonce = secrets.token_hex(NONCE_BYTES)
+        segment = prefix + _segment_name(len(tail.nonces), nonce)
+        if not await self._put_segment(segment, entries):
+            return False
+        nonces = [*tail.nonces, nonce]
+        try:
+            committed = await self._commit(
+                project_key, token, [self._manifest_put(prefix, tail.version, nonces)]
+            )
+        except LeaseLostError:
+            await self._discard([segment])
+            raise
+        if not committed:
+            await self._discard([segment])
+            return False
+        tail.version += 1
+        tail.nonces = nonces
+        tail.uuids.update(uuid for entry in entries if isinstance(uuid := entry.get("uuid"), str))
+        return True
 
     @staticmethod
     def _fresh(tail: _Tail, entries: Sequence[SessionStoreEntry]) -> list[SessionStoreEntry]:
@@ -672,14 +989,11 @@ class S3SessionStore(SessionStore):
             fresh.append(entry)
         return fresh
 
-    async def _put_segment(
-        self, prefix: str, seq: int, entries: Sequence[SessionStoreEntry]
-    ) -> bool:
-        """Create one segment, unless another writer already holds its sequence number.
+    async def _put_segment(self, key: str, entries: Sequence[SessionStoreEntry]) -> bool:
+        """Upload one segment, unless an object already holds its key.
 
         Args:
-            prefix: The transcript prefix.
-            seq: The segment's sequence number.
+            key: The segment key.
             entries: The entries it holds.
 
         Returns:
@@ -688,7 +1002,6 @@ class S3SessionStore(SessionStore):
         Raises:
             Exception: Any client error other than a failed write condition, unchanged.
         """
-        key = prefix + _segment_name(seq)
         body = await self.codec.seal(_encode(entries), SealContext(self.org_id, key))
         try:
             await asyncio.to_thread(
@@ -705,23 +1018,68 @@ class S3SessionStore(SessionStore):
             raise
         return True
 
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise an SME's fence to a lease token.
+
+        Args:
+            project_key: The SME name.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If the name is empty.
+            LeaseLostError: If the fence is already larger than the token.
+            SessionWriteConflictError: If every attempt collided with a transaction.
+        """
+        put = self._fence_item(project_key, token)
+        for _ in range(self.max_attempts):
+            try:
+                await asyncio.to_thread(self.table_client.put_item, **put)
+            except Exception as error:
+                code = _error_code(error)
+                if code == CONDITION_FAILED:
+                    msg = f"{project_key}: fencing token {token} is superseded"
+                    raise LeaseLostError(msg) from None
+                if code != TRANSACTION_CONFLICT:
+                    raise
+                continue
+            return
+        msg = f"{project_key}: raising the fence collided {self.max_attempts} times"
+        raise SessionWriteConflictError(msg)
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete like `delete`, only while the SME's fence is at most the token.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+
+        Raises:
+            InvalidSessionKeyError: If any part of the key is empty.
+            RuntimeError: If S3 reports a key it could not delete.
+            SessionWriteConflictError: If every attempt lost a manifest to another writer.
+            LeaseLostError: If the SME's fence is larger than the token. Nothing was
+                deleted.
+        """
+        await self._delete(key, token)
+
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
-        """Load every entry of a transcript, in append order.
+        """Load every committed entry of a transcript, in append order.
 
         Args:
             key: The transcript to load.
 
         Returns:
-            The entries, or None if the key holds no segments.
+            The entries, or None if the manifest lists no segments.
 
         Raises:
             InvalidSessionKeyError: If any part of the key is empty.
-            CorruptTranscriptError: If a segment cannot be read back.
+            CorruptTranscriptError: If a segment or the manifest cannot be read back.
         """
-        keys = await self._segments(self.prefix_for(key))
-        if not keys:
+        prefix = self.prefix_for(key)
+        manifest = await self._manifest(prefix)
+        if not manifest.nonces:
             return None
-        return await self._read_segments(keys)
+        return await self._read_segments(self._segment_keys(prefix, manifest.nonces))
 
     async def list_sessions(self, project_key: str) -> list[SessionStoreListEntry]:
         """List an SME's main transcripts.
@@ -730,24 +1088,18 @@ class S3SessionStore(SessionStore):
             project_key: The SME name.
 
         Returns:
-            Each session's ID and the write time of its newest main segment in Unix epoch
-            milliseconds, in no particular order. Subkeys are not listed.
+            Each session's ID and its last commit time in Unix epoch milliseconds, in key
+            order. Subkeys and deleted sessions are not listed.
 
         Raises:
             InvalidSessionKeyError: If the name is empty.
         """
-        project = self._project_prefix(project_key)
-        newest: dict[str, int] = {}
-        for page in await self._list(project):
-            for listed in _page_objects(page):
-                parts = listed.key.removeprefix(project).split("/")
-                main_segment = len(parts) == 3 and parts[1] == MAIN_DIR  # noqa: PLR2004
-                if not main_segment or _segment_seq(parts[2]) is None:
-                    continue
-                millis = int(listed.last_modified.timestamp() * 1000) if listed.last_modified else 0
-                session_id = unquote(parts[0])
-                newest[session_id] = max(newest.get(session_id, 0), millis)
-        return [{"session_id": session, "mtime": mtime} for session, mtime in newest.items()]
+        listed: list[SessionStoreListEntry] = []
+        for below, manifest in await self._manifests(self._project_prefix(project_key)):
+            session, _, rest = below.partition("/")
+            if rest == f"{MAIN_DIR}/" and manifest.nonces:
+                listed.append({"session_id": unquote(session), "mtime": manifest.mtime})
+        return listed
 
     async def delete(self, key: SessionKey) -> None:
         """Delete a transcript. Deleting a main transcript also deletes all its subkeys.
@@ -760,23 +1112,55 @@ class S3SessionStore(SessionStore):
         Raises:
             InvalidSessionKeyError: If any part of the key is empty.
             RuntimeError: If S3 reports a key it could not delete.
+            SessionWriteConflictError: If every attempt lost a manifest to another writer.
+        """
+        await self._delete(key, None)
+
+    async def _delete(self, key: SessionKey, token: int | None) -> None:
+        """Tombstone a transcript's manifests, then delete the segments they listed.
+
+        Args:
+            key: The transcript to delete; a main transcript takes its subkeys with it.
+            token: The writer's fencing token, or None for an unfenced delete.
+
+        Raises:
+            RuntimeError: If S3 reports a key it could not delete.
+            SessionWriteConflictError: If every attempt lost a manifest to another writer.
+            LeaseLostError: If the SME's fence is larger than the token.
         """
         prefix = self.prefix_for(key)
         scope = prefix if "subpath" in key else self._session_prefix(key)
+        project_key = key["project_key"]
+        room = TRANSACTION_LIMIT - (token is not None)
         async with self._lock(prefix):
             for stale in [cached for cached in self._tails if cached.startswith(scope)]:
                 del self._tails[stale]
-            keys = [
-                listed.key for page in await self._list(scope) for listed in _page_objects(page)
-            ]
-            for start in range(0, len(keys), DELETE_BATCH):
-                batch = keys[start : start + DELETE_BATCH]
-                response = await asyncio.to_thread(
-                    self.client.delete_objects,
-                    Bucket=self.bucket,
-                    Delete={"Objects": [{"Key": item} for item in batch], "Quiet": True},
-                )
-                if response.get("Errors"):
+            conflicts = 0
+            deleted_any = False
+            while True:
+                live = [
+                    (scope + below, manifest)
+                    for below, manifest in await self._manifests(scope)
+                    if manifest.nonces
+                ][:room]
+                if not live:
+                    if token is not None and not deleted_any:
+                        await self.fence(project_key, token)
+                    return
+                puts = [self._manifest_put(path, found.version, ()) for path, found in live]
+                if not await self._commit(project_key, token, puts):
+                    conflicts += 1
+                    if conflicts >= self.max_attempts:
+                        msg = f"{scope}: delete lost the manifest race {conflicts} times"
+                        raise SessionWriteConflictError(msg)
+                    continue
+                deleted_any = True
+                segments = [
+                    segment
+                    for path, found in live
+                    for segment in self._segment_keys(path, found.nonces)
+                ]
+                if not await self._discard(segments):
                     msg = f"{scope}: S3 could not delete every segment"
                     raise RuntimeError(msg)
 
@@ -787,15 +1171,15 @@ class S3SessionStore(SessionStore):
             key: The session.
 
         Returns:
-            The subpaths, in no particular order. The main transcript is not included.
+            The subpaths, in key order. The main transcript and deleted subkeys are not
+            included.
 
         Raises:
             InvalidSessionKeyError: If any part of the key is empty.
         """
         subkeys = f"{self._session_prefix(key)}{SUBKEYS_DIR}/"
-        pages = await self._list(subkeys, Delimiter="/")
         return [
-            unquote(prefix.removeprefix(subkeys).removesuffix("/"))
-            for page in pages
-            for prefix in _page_prefixes(page)
+            unquote(below.removesuffix("/"))
+            for below, manifest in await self._manifests(subkeys)
+            if manifest.nonces and below.count("/") == 1 and below.endswith("/")
         ]

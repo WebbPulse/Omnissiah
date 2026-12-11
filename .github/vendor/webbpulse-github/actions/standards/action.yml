@@ -1,0 +1,46 @@
+name: Standards
+description: >-
+  Fails when a repository breaks the machine-checkable WebbPulse code standards
+  (PLAT-351). Over the whole tree it bans markdown beyond the standard repository
+  documents, holds ruff, pyright, ESLint, tsconfig and tflint configs to the shared
+  presets, and runs shellcheck over every shell script. On a pull request it also bans
+  new code comments (found with a tokenizer per language), file-wide or rule-less
+  directives, malformed titles and AI attribution in commits or the body. Exceptions
+  come from a TOML file whose entries name a ticket and expire within 90 days. Run it
+  from the repository root after a checkout with full history.
+
+inputs:
+  allowlist:
+    description: >-
+      Path, relative to the repository root, of the TOML standards file: `[[allow]]`
+      exceptions, `[presets] python` and `[license] header`. A missing file means no
+      exceptions and no Python presets.
+    required: false
+    default: ".github/standards.toml"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+
+    - name: Install the checker's dependencies
+      shell: bash
+      env:
+        REQUIREMENTS: ${{ github.action_path }}/requirements.txt
+      run: python -m pip install --disable-pip-version-check --quiet --require-hashes -r "$REQUIREMENTS"
+
+    - name: Check the code standards
+      shell: bash
+      env:
+        STANDARDS_ALLOWLIST: ${{ inputs.allowlist }}
+        STANDARDS_SCRIPT: ${{ github.action_path }}/standards.py
+        STANDARDS_TFLINT_PRESET: ${{ github.action_path }}/../../templates/tflint.hcl
+      run: |
+        set -euo pipefail
+        python "$STANDARDS_SCRIPT" \
+          --repo-root "$GITHUB_WORKSPACE" \
+          --allowlist "$STANDARDS_ALLOWLIST" \
+          --tflint-preset "$STANDARDS_TFLINT_PRESET"

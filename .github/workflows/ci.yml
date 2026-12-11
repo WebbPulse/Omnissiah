@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches: [staging, main]
   push:
     branches: [staging, main]
 
@@ -36,6 +35,25 @@ jobs:
       - run: uv sync --locked --only-group lint
       - run: uv run --no-sync ruff check --output-format=github
       - run: uv run --no-sync ruff format --check
+
+  import-boundary:
+    name: import-boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --no-sync lint-imports --no-cache
 
   typecheck:
     name: pyright
@@ -189,6 +207,55 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - run: tflint --format compact
 
+  checkov:
+    name: checkov
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv venv --python 3.13 "${RUNNER_TEMP}/checkov"
+      - run: >-
+          uv pip install --python "${RUNNER_TEMP}/checkov" --require-hashes
+          --requirement .github/checkov/requirements.txt
+      - run: '"${RUNNER_TEMP}/checkov/bin/checkov" --config-file .checkov.yaml'
+        working-directory: terraform
+
+  standards:
+    name: Standards
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: standards-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: >-
+          python -m pip install --disable-pip-version-check --quiet --require-hashes
+          -r .github/vendor/webbpulse-github/actions/standards/requirements.txt
+      - run: >-
+          python .github/vendor/webbpulse-github/actions/standards/standards.py
+          --repo-root "${GITHUB_WORKSPACE}"
+          --allowlist .github/standards.toml
+          --tflint-preset .github/vendor/webbpulse-github/templates/tflint.hcl
+
   dependency-pins:
     name: dependency-pins
     runs-on: ubuntu-latest
@@ -209,10 +276,172 @@ jobs:
       - run: uv sync --locked --only-group lint
       - run: uv run --no-sync python scripts/dependency_pins.py --repo-root . --allowlist .github/dependency-pins.toml
 
+  image:
+    name: image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the turn-runtime image
+        run: docker build --platform linux/arm64 --provenance=false --pull --tag turn-runtime:ci .
+      - name: Smoke-test the image
+        run: |
+          set -euo pipefail
+          docker run --rm turn-runtime:ci --help > /dev/null
+          docker run --rm --entrypoint python turn-runtime:ci -c "import claude_agent_sdk, omnissiah.cli"
+          test "$(docker run --rm --entrypoint id turn-runtime:ci -u)" = "10001"
+      - name: Prove bwrap confines a check where namespaces are allowed
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          docker run --rm \
+            --security-opt seccomp=unconfined \
+            --security-opt systempaths=unconfined \
+            --security-opt apparmor=unconfined \
+            --entrypoint python turn-runtime:ci -c "$(cat <<'PY'
+          import asyncio, os, sys
+          from omnissiah.verification import SandboxPolicy, default_sandbox
+          sandbox = default_sandbox(SandboxPolicy.from_environment(os.environ))
+          reason = asyncio.run(sandbox.unavailable())
+          print(sandbox.name, reason or "confines")
+          sys.exit(sandbox.name != "bubblewrap" or reason is not None)
+          PY
+          )"
+      - name: Prove the user-switch fallback confines a check under default container rules
+        run: |
+          docker run --rm \
+            --volume "$PWD/scripts/prove_check_sandbox.py:/prove/prove_check_sandbox.py:ro" \
+            --entrypoint python turn-runtime:ci /prove/prove_check_sandbox.py
+
+  core-wheel:
+    name: core-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv build --package omnissiah --wheel --out-dir "${RUNNER_TEMP}/dist"
+      - run: >-
+          uv export --package omnissiah --no-default-groups --frozen --no-emit-project
+          --output-file "${RUNNER_TEMP}/core-requirements.txt"
+      - run: uv sync --locked --only-group lint
+      - run: >-
+          uv run --no-sync python -m scripts.core_wheel_boundary
+          "${RUNNER_TEMP}"/dist/omnissiah-*.whl "${RUNNER_TEMP}/core-requirements.txt"
+
+  saas:
+    name: saas
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: saas
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check --output-format=github
+      - run: uv run --no-sync ruff format --check
+      - run: uv run --no-sync pyright
+        env:
+          PYRIGHT_PYTHON_DEBUG: "1"
+          PYRIGHT_PYTHON_GLOBAL_NODE: "0"
+      - run: uv run --no-sync lint-imports --no-cache
+      - run: uv run --no-sync pytest --cov
+      - run: uv run --no-sync bandit -r src
+
+  frontend:
+    name: frontend
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/typescript-ci.yml@77878952aaf96de29507fee7d431523a917c1d8b # v3.68.0
+    with:
+      node-version: "22"
+      working-directory: frontend
+      package-manager: pnpm
+      lint-command: pnpm run lint
+      format-check-command: pnpm run format:check
+      typecheck-command: pnpm run type-check
+      test-command: pnpm run test
+      build-command: pnpm run build
+      run-playwright: true
+      playwright-command: bash e2e/ci.sh
+      playwright-browsers: chromium
+      audit-level: moderate
+
+  ui-wheel:
+    name: ui-wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build the UI bundle into the Python package
+        working-directory: frontend
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          require-checksums: true
+          enable-cache: false
+      - run: uv build --package omnissiah --wheel --out-dir "${RUNNER_TEMP}/dist"
+      - name: Require the bundle in the wheel
+        run: unzip -l "${RUNNER_TEMP}"/dist/omnissiah-*.whl | grep -E ' omnissiah/local/ui_static/index\.html$'
+
   all-checks-passed:
     name: all-checks-passed
     if: always()
-    needs: [lint, typecheck, test, smoke, bandit, actionlint, zizmor, terraform, dependency-pins]
+    needs:
+      - lint
+      - import-boundary
+      - typecheck
+      - test
+      - smoke
+      - bandit
+      - actionlint
+      - zizmor
+      - terraform
+      - checkov
+      - standards
+      - dependency-pins
+      - image
+      - core-wheel
+      - saas
+      - frontend
+      - ui-wheel
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

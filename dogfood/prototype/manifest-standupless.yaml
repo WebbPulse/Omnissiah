@@ -1,0 +1,11 @@
+version: 1
+scopes:
+  - id: sandbox
+    description: The e2e sandbox repository, worked from tickets in the OMNI "Prototype sandbox" project.
+    tracker: {kind: project, id: 01M9FCKDR2B2VM5YRS94EAS9B8}
+    repos:
+      - repo: WebbPulse/omnissiah-e2e-sandbox
+        paths: ["**"]
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5

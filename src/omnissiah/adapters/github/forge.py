@@ -1,7 +1,14 @@
 """The GitHub `Forge`: one repository's pull requests, reviews and checks over the REST API.
 
-Taking a pull request out of draft has no REST endpoint, so `mark_ready_for_review` alone
-uses the GraphQL API, under the same token.
+Taking a pull request out of draft and working review threads have no REST endpoint, so
+`mark_ready_for_review` and the review thread methods use the GraphQL API, under the same
+token.
+
+A check run's job log is read under a separate token narrowed to `actions: read`, which
+the App may not hold. Without it the report carries the run's output and annotations, read
+under `checks: read`, and no log. GitHub answers a log request with a redirect to a signed
+storage URL, which is fetched without the token and only up to `LOG_BYTE_LIMIT` bytes from
+its end.
 
 Every request carries an installation token scoped to the forge's one repository, minted by
 `GitHubAppAuth`, so the forge acts as the App and can touch nothing else. A pull request
@@ -33,7 +40,9 @@ from omnissiah.core.models import (
     MERGEABLE_STATES,
     Actor,
     ActorKind,
+    CheckAnnotation,
     CheckConclusion,
+    CheckReport,
     CheckRun,
     CheckStatus,
     MergeState,
@@ -41,6 +50,8 @@ from omnissiah.core.models import (
     PullRequestState,
     Review,
     ReviewState,
+    ReviewThread,
+    ThreadComment,
 )
 from omnissiah.observability import SpanName, api_span
 
@@ -61,6 +72,28 @@ FORGE_PERMISSIONS: Mapping[str, PermissionLevel] = {
     "contents": "write",
     "checks": "read",
 }
+
+LOG_PERMISSIONS: Mapping[str, PermissionLevel] = {"actions": "read"}
+
+LOG_BYTE_LIMIT = 4 * 1024 * 1024
+
+ACTIONS_APP = "github-actions"
+
+_THREADS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
+    "name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id "
+    "isResolved isOutdated path line comments(first: 50) { nodes { author { login } body } "
+    "} } } } } }"
+)
+
+_REPLY_MUTATION = (
+    "mutation($id: ID!, $body: String!) { addPullRequestReviewThreadReply(input: "
+    "{pullRequestReviewThreadId: $id, body: $body}) { comment { id } } }"
+)
+
+_RESOLVE_MUTATION = (
+    "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
+)
 
 _MARK_READY_MUTATION = (
     "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
@@ -194,7 +227,77 @@ def _check_run(payload: Mapping[str, object]) -> CheckRun:
     except ValueError:
         msg = f"unknown check conclusion {raw_conclusion!r}"
         raise GitHubApiError(msg) from None
-    return CheckRun(name=get_str(payload, "name"), status=status, conclusion=conclusion)
+    run_id = payload.get("id")
+    return CheckRun(
+        name=get_str(payload, "name"),
+        status=status,
+        conclusion=conclusion,
+        check_id=str(run_id) if isinstance(run_id, int) and not isinstance(run_id, bool) else None,
+    )
+
+
+def _conclusion(payload: Mapping[str, object]) -> CheckConclusion | None:
+    """Read a check run's conclusion, keeping one this code does not know as None.
+
+    Args:
+        payload: The check run object.
+
+    Returns:
+        The conclusion, or None while unfinished or when GitHub sends an unknown one.
+    """
+    raw = get_optional_str(payload, "conclusion")
+    try:
+        return None if raw is None else CheckConclusion(raw)
+    except ValueError:
+        return None
+
+
+def _annotation(payload: Mapping[str, object]) -> CheckAnnotation:
+    """Read a check run annotation.
+
+    Args:
+        payload: The annotation object.
+
+    Returns:
+        The annotation.
+    """
+    line = payload.get("start_line")
+    return CheckAnnotation(
+        path=get_optional_str(payload, "path") or "",
+        line=line if isinstance(line, int) and not isinstance(line, bool) else None,
+        level=get_optional_str(payload, "annotation_level") or "",
+        message=get_optional_str(payload, "message") or "",
+    )
+
+
+def _thread(payload: Mapping[str, object]) -> ReviewThread:
+    """Read a GraphQL review thread node.
+
+    Args:
+        payload: The thread node.
+
+    Returns:
+        The thread.
+    """
+    line = payload.get("line")
+    comments = get_optional_object(payload, "comments") or {}
+    return ReviewThread(
+        thread_id=get_id(payload, "id"),
+        path=get_optional_str(payload, "path") or "",
+        line=line if isinstance(line, int) and not isinstance(line, bool) else None,
+        resolved=get_bool(payload, "isResolved", default=False),
+        outdated=get_bool(payload, "isOutdated", default=False),
+        comments=tuple(
+            ThreadComment(
+                author=get_optional_str(
+                    get_optional_object(as_object(node, "comment"), "author") or {}, "login"
+                )
+                or "",
+                body=get_optional_str(as_object(node, "comment"), "body") or "",
+            )
+            for node in as_list(comments.get("nodes") or [], "comments")
+        ),
+    )
 
 
 class GitHubForge:
@@ -207,6 +310,7 @@ class GitHubForge:
         *,
         client: httpx.AsyncClient,
         api_url: str = GITHUB_API_URL,
+        permissions: Mapping[str, PermissionLevel] = FORGE_PERMISSIONS,
     ) -> None:
         """Bind the forge to a repository.
 
@@ -215,9 +319,12 @@ class GitHubForge:
             app: The App whose installation tokens authenticate every request.
             client: The HTTP client to call GitHub with.
             api_url: The GitHub REST API root, for GitHub Enterprise Server.
+            permissions: What its installation tokens are narrowed to; a read-only caller
+                passes read levels.
         """
         self.repo = repo
-        self._auth = app.httpx_auth(repo, permissions=FORGE_PERMISSIONS)
+        self._auth = app.httpx_auth(repo, permissions=permissions)
+        self._log_auth = app.httpx_auth(repo, permissions=LOG_PERMISSIONS)
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._base = f"{self._api_root}repos/{repo.owner}/{repo.name}"
@@ -402,6 +509,148 @@ class GitHubForge:
             f"/commits/{sha}/check-runs", params={"filter": "latest"}, key="check_runs"
         )
         return tuple(_check_run(as_object(item, "check run")) for item in items)
+
+    async def check_report(self, check_id: str) -> CheckReport:
+        """Read what a check run reported: its output, annotations and, if readable, log.
+
+        Args:
+            check_id: The run's identifier, from `CheckRun.check_id`.
+
+        Returns:
+            The report. Its log is None unless the run is a GitHub Actions job whose log
+            the App may read.
+
+        Raises:
+            KeyError: If the repository has no such check run.
+        """
+        response = await self._request(
+            "GET", f"/check-runs/{check_id}", missing=f"check run {check_id}"
+        )
+        payload = as_object(response.json(), "check run")
+        output = get_optional_object(payload, "output") or {}
+        annotations = await self._request(
+            "GET",
+            f"/check-runs/{check_id}/annotations",
+            params={"per_page": str(PAGE_SIZE)},
+            missing=f"check run {check_id}",
+        )
+        app = get_optional_object(payload, "app") or {}
+        log = (
+            await self._job_log(check_id) if get_optional_str(app, "slug") == ACTIONS_APP else None
+        )
+        return CheckReport(
+            name=get_str(payload, "name"),
+            conclusion=_conclusion(payload),
+            title=get_optional_str(output, "title") or "",
+            summary=get_optional_str(output, "summary") or "",
+            annotations=tuple(
+                _annotation(as_object(item, "annotation"))
+                for item in as_list(annotations.json(), "annotations")
+            ),
+            log=log,
+        )
+
+    async def list_review_threads(self, number: int) -> Sequence[ReviewThread]:
+        """List a pull request's review threads, at most the first hundred.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The threads, oldest first.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+        """
+        data = await self._graphql(
+            _THREADS_QUERY,
+            {"owner": self.repo.owner, "name": self.repo.name, "number": number},
+            f"listing review threads of pull request {number}",
+        )
+        pull = get_optional_object(get_object(data, "repository"), "pullRequest")
+        if pull is None:
+            missing = f"pull request {number}"
+            raise KeyError(missing)
+        threads = get_object(pull, "reviewThreads")
+        return tuple(
+            _thread(as_object(node, "review thread"))
+            for node in as_list(threads.get("nodes") or [], "review threads")
+        )
+
+    async def reply_to_review_thread(self, thread_id: str, body: str) -> None:
+        """Reply in a review thread.
+
+        Args:
+            thread_id: The thread, from `ReviewThread.thread_id`.
+            body: The reply.
+        """
+        await self._graphql(
+            _REPLY_MUTATION, {"id": thread_id, "body": body}, f"replying in thread {thread_id}"
+        )
+
+    async def resolve_review_thread(self, thread_id: str) -> None:
+        """Mark a review thread resolved.
+
+        Args:
+            thread_id: The thread, from `ReviewThread.thread_id`.
+        """
+        await self._graphql(_RESOLVE_MUTATION, {"id": thread_id}, f"resolving thread {thread_id}")
+
+    async def _graphql(
+        self, query: str, variables: Mapping[str, object], what: str
+    ) -> Mapping[str, object]:
+        """Run a GraphQL query or mutation under the repository-scoped token.
+
+        Args:
+            query: The GraphQL document.
+            variables: Its variables.
+            what: The operation, for error messages.
+
+        Returns:
+            The result's `data`.
+        """
+        result = await self._request(
+            "POST", f"{self._api_root}graphql", json={"query": query, "variables": variables}
+        )
+        _raise_for_graphql_errors(result, what)
+        return get_object(as_object(result.json(), "GraphQL result"), "data")
+
+    async def _job_log(self, job_id: str) -> str | None:
+        """Read the end of an Actions job's log, if the App may read it.
+
+        Args:
+            job_id: The job, whose ID is its check run's.
+
+        Returns:
+            The log's last `LOG_BYTE_LIMIT` bytes as text, or None when the token cannot
+            be minted with `actions: read`, GitHub refuses the request, or the storage URL
+            does not answer.
+        """
+        try:
+            with api_span(SpanName.FORGE_API):
+                response = await self._client.get(
+                    f"{self._base}/actions/jobs/{job_id}/logs",
+                    auth=self._log_auth,
+                    follow_redirects=False,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+                    },
+                )
+        except GitHubApiError:
+            return None
+        location = response.headers.get("location")
+        if not response.is_redirect or not location:
+            return None
+        tail = bytearray()
+        async with self._client.stream("GET", location, follow_redirects=False) as stored:
+            if stored.is_error or stored.is_redirect:
+                return None
+            async for chunk in stored.aiter_bytes():
+                tail.extend(chunk)
+                if len(tail) > LOG_BYTE_LIMIT:
+                    del tail[: len(tail) - LOG_BYTE_LIMIT]
+        return tail.decode(errors="replace")
 
     async def request_review(self, number: int, reviewers: Sequence[str]) -> None:
         """Ask people to review a pull request.

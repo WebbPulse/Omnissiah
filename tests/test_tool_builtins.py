@@ -181,6 +181,95 @@ def test_a_symlink_out_of_a_root_is_refused(dirs: tuple[Path, Path], tmp_path: P
     assert policy.refusal("Read", {"file_path": "escape/key"}) is not None
 
 
+HOME_CALLS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("Read", {"file_path": "~/.aws/credentials"}),
+    ("Read", {"file_path": "~"}),
+    ("Read", {"file_path": " ~/.aws/credentials"}),
+    ("Read", {"file_path": "\t﻿~/.ssh/id_ed25519\n"}),
+    ("Read", {"file_path": "~root/.ssh/id_rsa"}),
+    ("Grep", {"pattern": "aws", "path": "~"}),
+    ("Grep", {"pattern": "aws", "path": "~/.config/gh"}),
+    ("Glob", {"pattern": "~/.aws/*"}),
+    ("Glob", {"pattern": "*", "path": "~/.ssh"}),
+    ("Edit", {"file_path": "~/.bashrc", "old_string": "a", "new_string": "b"}),
+    ("Write", {"file_path": "~/.ssh/authorized_keys", "content": "ssh-ed25519 x"}),
+)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), HOME_CALLS)
+def test_subagent_file_tools_refuse_paths_starting_with_tilde(
+    tool: str, arguments: dict[str, str], tmp_path: Path
+) -> None:
+    """A path the CLI reads from the home directory is refused, even with padding."""
+    assert subagent_policy(tmp_path).refusal(tool, arguments) is not None
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"), [c for c in HOME_CALLS if c[0] in {"Read", "Grep", "Glob"}]
+)
+def test_sme_read_tools_refuse_paths_starting_with_tilde(
+    tool: str, arguments: dict[str, str], dirs: tuple[Path, Path]
+) -> None:
+    """An SME's read tools refuse a home-relative path as a subagent's do."""
+    workdir, worktrees = dirs
+    policy = sme_policy(_context(Autonomy.ACT, worktrees), workdir, tool_name(""))
+    assert policy.refusal(tool, arguments) is not None
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"pattern": "*/../../../etc/*"},
+        {"pattern": "**/../../*"},
+        {"pattern": "src/*/../../../.aws/*"},
+        {"pattern": "{a,b}/../../x"},
+        {"pattern": "src/.."},
+        {"pattern": "*\\..\\..\\etc\\*"},
+        {"pattern": "../*", "path": "src"},
+    ],
+)
+def test_glob_refuses_any_parent_component(arguments: dict[str, str], tmp_path: Path) -> None:
+    """A Glob pattern with a `..` component anywhere is refused, not checked by prefix."""
+    assert subagent_policy(tmp_path).refusal("Glob", arguments) is not None
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("Read", {"file_path": "$HOME/.aws/credentials"}),
+        ("Read", {"file_path": "notes/~draft.md"}),
+        ("Glob", {"pattern": "**/notes..md"}),
+        ("Glob", {"pattern": "src/~*"}),
+        ("Grep", {"pattern": "~/", "path": "src"}),
+    ],
+)
+def test_spellings_the_cli_reads_literally_stay_allowed(
+    tool: str, arguments: dict[str, str], tmp_path: Path
+) -> None:
+    """`$HOME`, an inner `~` and a `..` inside a name are literal to the CLI, so allowed."""
+    assert subagent_policy(tmp_path).refusal(tool, arguments) is None
+
+
+def test_padding_cannot_hide_a_symlink_out_of_a_root(tmp_path: Path) -> None:
+    """A padded path is checked as the CLI trims it, so a symlink behind it still counts."""
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    secret = tmp_path / "secret"
+    secret.write_text("key\n")
+    (worktree / "README.md").symlink_to(secret)
+    assert subagent_policy(worktree).refusal("Read", {"file_path": "README.md "}) is not None
+
+
+async def test_guard_audits_a_home_refusal(tmp_path: Path) -> None:
+    """A refused home-relative read is audited as denied."""
+    audit = InMemoryAuditSink()
+    guard = BuiltinGuard(subagent_policy(tmp_path), SME, audit, lambda: EPOCH)
+    assert await guard.check("Read", {"file_path": "~/.aws/credentials"}) is not None
+    assert [(event.tool, event.outcome) for event in audit.events] == [
+        ("Read", AuditOutcome.DENIED)
+    ]
+
+
 GIT_PATHS = (
     ".git",
     ".git/config",

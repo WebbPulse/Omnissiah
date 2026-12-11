@@ -1,0 +1,160 @@
+version: 1
+scopes:
+  - id: foundations
+    description: Repo setup, packaging, CI and anything no other OMNI project claims.
+    tracker: {kind: project, id: 01M9A8YXD780532CDF8GHZ23FH}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["**"]
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: core-runtime
+    description: The environment-agnostic core, the Agent SDK runtime, the SME tools and local verification.
+    tracker: {kind: project, id: 01M9A8Z07VTSN7EB2CATSS87SJ}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/core/**"
+          - "src/omnissiah/runtime/**"
+          - "src/omnissiah/tools/**"
+          - "src/omnissiah/verification/**"
+          - "tests/test_budget.py"
+          - "tests/test_events.py"
+          - "tests/test_manifest*.py"
+          - "tests/test_models.py"
+          - "tests/test_progress.py"
+          - "tests/test_prompt.py"
+          - "tests/test_registry.py"
+          - "tests/test_retry.py"
+          - "tests/test_rewake.py"
+          - "tests/test_runtime_*.py"
+          - "tests/test_scheduling.py"
+          - "tests/test_sessions.py"
+          - "tests/test_smoke.py"
+          - "tests/test_stop.py"
+          - "tests/test_subagents.py"
+          - "tests/test_tool*.py"
+          - "tests/test_traffic.py"
+          - "tests/test_turn*.py"
+          - "tests/test_validation_fuzz.py"
+          - "tests/test_verification*.py"
+          - "tests/test_worktrees.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: tracker-adapters
+    description: The Linear and Standupless trackers and their pollers.
+    tracker: {kind: project, id: 01M9A8Z2QQ9R2SHQ01TRY83X6W}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/adapters/linear/**"
+          - "src/omnissiah/adapters/standupless/**"
+          - "src/omnissiah/adapters/polling.py"
+          - "tests/adapters/test_linear_*.py"
+          - "tests/adapters/test_standupless_*.py"
+          - "tests/adapters/test_polling.py"
+          - "tests/adapters/test_normalizer_fuzz.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: github-forge
+    description: The GitHub App forge, its auth, git plumbing and pull request poller.
+    tracker: {kind: project, id: 01M9A8Z52WT3VPYJMB05279XGK}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/adapters/github/**"
+          - "tests/adapters/test_github_*.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: local-mode
+    description: Local mode, the omnissiah CLI and this dogfood manifest.
+    tracker: {kind: project, id: 01M9A8Z7D8K31KQR02WWFB31SN}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/local/**"
+          - "src/omnissiah/cli/**"
+          - "dogfood/**"
+          - "tests/test_local_*.py"
+          - "tests/test_cli*.py"
+          - "tests/test_dogfood*.py"
+          - "tests/test_up_smoke.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: cloud-infra
+    description: Cloud mode, its Terraform and the deploy workflow.
+    tracker: {kind: project, id: 01M9A8Z9ZED0YTEY0BSFZ2TCWG}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/cloud/**"
+          - "src/omnissiah/adapters/aws/**"
+          - "terraform/**"
+          - ".github/workflows/deploy.yml"
+          - "tests/ingress/**"
+          - "tests/test_cloud_*.py"
+          - "tests/test_terraform_static.py"
+          - "tests/s3_fakes.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: verification-observability
+    description: Observability, evals, the fakes and contract suites, and the e2e workflows.
+    tracker: {kind: project, id: 01M9A90K7P6D6RFCHZ2A5SVZD1}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/observability/**"
+          - "src/omnissiah/evals/**"
+          - "evals/**"
+          - "scripts/evals.py"
+          - "tests/observability/**"
+          - "tests/e2e/**"
+          - "tests/fakes.py"
+          - "tests/*_contract.py"
+          - "tests/test_fakes.py"
+          - "tests/test_e2e_*.py"
+          - "tests/test_evals*.py"
+          - "tests/test_suites.py"
+          - ".github/workflows/e2e.yml"
+          - ".github/workflows/e2e-sweep.yml"
+          - ".github/workflows/evals.yml"
+          - ".github/workflows/scorecard.yml"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: hosted
+    description: Hosted Omnissiah's tenancy layer.
+    tracker: {kind: project, id: 01M9CQW1EHDC2TZ4W559J34D6D}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/tenancy/**"
+          - "scripts/sync_tenancy.py"
+          - "tests/test_tenancy_*.py"
+          - "tests/test_sync_tenancy.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: exploratory-qa
+    description: AI exploratory QA, its charter, QA accounts and findings.
+    tracker: {kind: project, id: 01M9CSMQT3GF954WE12RG91R2P}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths:
+          - "src/omnissiah/core/charter.py"
+          - "src/omnissiah/core/findings.py"
+          - "src/omnissiah/core/qa_accounts.py"
+          - "tests/test_charter.py"
+          - "tests/test_findings.py"
+          - "tests/test_qa_accounts.py"
+          - "tests/qa_account_fakes.py"
+          - "tests/adapters/test_findings_parity.py"
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5

@@ -9,7 +9,8 @@ if TYPE_CHECKING:
     from datetime import datetime, timedelta
     from pathlib import Path
 
-    from omnissiah.core.manifest import Autonomy, VerificationCheck
+    from omnissiah.core.escalation import DecisionAnswer, Escalation, EscalationReceipt
+    from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
     from omnissiah.core.models import (
         Actor,
         AgentActivity,
@@ -17,8 +18,10 @@ if TYPE_CHECKING:
         AgentSessionRef,
         AuditEvent,
         AuthMode,
+        BudgetRefusal,
         CheckRun,
         Comment,
+        Directive,
         Document,
         EventPage,
         FileUpload,
@@ -30,6 +33,7 @@ if TYPE_CHECKING:
         PlanStep,
         PullRequest,
         PullRequestDraft,
+        RelationKind,
         Reservation,
         Review,
         RuntimeStatus,
@@ -158,6 +162,22 @@ class Tracker(Protocol):
         """
         ...
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite the body of a comment Omnissiah posted, in place.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text, as Markdown.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If the tracker has no such issue or comment.
+        """
+        ...
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's default status in a category.
 
@@ -207,7 +227,8 @@ class Tracker(Protocol):
         """Create an issue.
 
         Labels the team lacks are created on the team first. A tracker or team without
-        a triage queue files a triage draft into the team's default status.
+        a triage queue files a triage draft into the team's default status. A draft with
+        a parent is filed as that issue's sub-issue, and reads back with it as `parent`.
 
         Args:
             draft: What to create, and where.
@@ -216,7 +237,26 @@ class Tracker(Protocol):
             The created issue.
 
         Raises:
-            KeyError: If the tracker has no team with the draft's team key.
+            KeyError: If the tracker has no team with the draft's team key, or no issue
+                with the draft's parent key.
+        """
+        ...
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate one issue to another, such as marking that it blocks the other.
+
+        The relation reads back from the target as its inverse: `A blocks B` reads from B
+        as `B blocked_by A`. Adapters skip a relation the tracker already holds, so
+        repeating a call is safe.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            KeyError: If the tracker has no such issue or target.
+            ValueError: If the issue and the target are the same issue.
         """
         ...
 
@@ -243,6 +283,24 @@ class Tracker(Protocol):
 
         Returns:
             The documents, with their content.
+
+        Raises:
+            KeyError: If the tracker has no such project or initiative.
+        """
+        ...
+
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the standing directive of a tracker project or initiative.
+
+        The directive is the `Agent directive` section of its long-form description; see
+        `omnissiah.core.directive`. The author fields name who last edited the
+        description, and are unknown when the tracker cannot say.
+
+        Args:
+            scope: The project or initiative. An ad-hoc scope has no directive.
+
+        Returns:
+            The directive, or None if the description has no non-empty such section.
 
         Raises:
             KeyError: If the tracker has no such project or initiative.
@@ -499,6 +557,61 @@ class SessionStore(Protocol):
         ...
 
 
+class FencedSessionStore(SessionStore, Protocol):
+    """A `SessionStore` that refuses writes from a lease holder that has been superseded.
+
+    Each project key has a fence: the largest fencing token (`lease_fence`) the store has
+    seen for it. A fenced write carries its writer's token. The store refuses it with
+    `LeaseLostError` when the fence is already larger, and raises the fence when the token
+    is larger. A holder whose lease was reclaimed therefore cannot write once its successor
+    has raised the fence, which `TurnFence` does before a turn starts. The unfenced
+    `append` and `delete` stay available for callers that hold no lease.
+    """
+
+    async def fence(self, project_key: str, token: int) -> None:
+        """Raise a project key's fence to a token.
+
+        Raising it to its current value is a no-op.
+
+        Args:
+            project_key: The project key the token guards.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the fence is already larger than the token.
+        """
+        ...
+
+    async def append_fenced(
+        self, key: SessionKey, entries: list[SessionStoreEntry], token: int
+    ) -> None:
+        """Append like `append`, but only while the token is not superseded.
+
+        Args:
+            key: The transcript to append to.
+            entries: The entries, in order.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the key's project fence is larger than the token. Nothing
+                was stored.
+        """
+        ...
+
+    async def delete_fenced(self, key: SessionKey, token: int) -> None:
+        """Delete like `delete`, but only while the token is not superseded.
+
+        Args:
+            key: The transcript to delete.
+            token: The writer's fencing token.
+
+        Raises:
+            LeaseLostError: If the key's project fence is larger than the token. Nothing
+                was deleted.
+        """
+        ...
+
+
 class LockQueue(Protocol):
     """A queue of pending wakes with one exclusive lease per agent.
 
@@ -632,17 +745,28 @@ class Runtime(Protocol):
 
 
 class Budget(Protocol):
-    """A global daily spending budget that agent turns reserve against before they run."""
+    """The daily spending budgets that agent turns reserve against before they run.
 
-    async def reserve(self, agent_id: AgentId, micro_usd: int) -> Reservation | None:
-        """Try to hold an amount against the budget.
+    There is one global daily ceiling, and each manifest scope may have its own daily
+    budget beneath it.
+    """
+
+    async def reserve(
+        self, agent_id: AgentId, micro_usd: int, scope_ids: Sequence[str] = ()
+    ) -> Reservation | BudgetRefusal:
+        """Try to hold an amount against the global ceiling and each scope's budget.
+
+        The amount must fit the global ceiling and the budget of every scope given that
+        has one; otherwise nothing is held.
 
         Args:
             agent_id: The agent the turn is for.
             micro_usd: The amount to hold, in millionths of a US dollar.
+            scope_ids: The manifest scopes the agent serves, or empty for an agent, such
+                as the ad-hoc SME, that charges the global ceiling only.
 
         Returns:
-            The reservation, or None if the amount would exceed what remains.
+            The reservation, or a refusal naming the cap the amount would exceed.
 
         Raises:
             ValueError: If the amount is negative.
@@ -858,5 +982,43 @@ class Verifier(Protocol):
 
         Returns:
             One piece of evidence per check, in the order given.
+        """
+        ...
+
+
+class Notifier(Protocol):
+    """A channel that escalates to the owner and reads their answers back.
+
+    The tracker implementation, `omnissiah.core.escalation.TrackerNotifier`, comments
+    decisions on their issue and files human actions in a configured queue. Other
+    channels, such as Slack, implement the same two calls.
+    """
+
+    async def escalate(self, escalation: Escalation) -> EscalationReceipt:
+        """Deliver an escalation to the owner.
+
+        Args:
+            escalation: A decision to ask or a human action to request.
+
+        Returns:
+            Where it was delivered, to read its answer back from.
+
+        Raises:
+            KeyError: If the channel cannot find the issue or queue it names.
+        """
+        ...
+
+    async def read_answer(self, receipt: EscalationReceipt) -> DecisionAnswer | None:
+        """Read the owner's answer to an escalation this notifier delivered.
+
+        Args:
+            receipt: What `escalate` returned.
+
+        Returns:
+            The answer, or None while there is none or for an escalation that is not
+            answered by a reply.
+
+        Raises:
+            KeyError: If the escalation is no longer where the receipt says.
         """
         ...

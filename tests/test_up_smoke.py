@@ -78,7 +78,13 @@ api_url = "{api_url}"
 ME_PATH: Final = "/api/users/me"
 ME: Final = json.dumps({"id": "user-bot", "display_name": "omnissiah"}).encode()
 EMPTY_PAGE: Final = json.dumps(
-    {"issues": [], "removed_ids": [], "synced_at": NOW.isoformat(), "next_cursor": None}
+    {
+        "issues": [],
+        "notifications": [],
+        "removed_ids": [],
+        "synced_at": NOW.isoformat(),
+        "next_cursor": None,
+    }
 ).encode()
 
 LINEAR_TOKEN: Final = "smoke-linear"  # noqa: S105
@@ -180,7 +186,7 @@ class LoopbackApi(ABC):
 
 
 class StubStanduplessApi(LoopbackApi):
-    """A Standupless workspace with no open issues."""
+    """A Standupless workspace with no open issues and an empty inbox."""
 
     @property
     def paths(self) -> set[str]:
@@ -188,7 +194,7 @@ class StubStanduplessApi(LoopbackApi):
         return {path for path, _, _ in self.requests}
 
     def respond(self, path: str, body: bytes) -> bytes:
-        """Answer with the bot's user or an empty page of issues.
+        """Answer with the bot's user or an empty page of issues or notifications.
 
         Args:
             path: The request path.
@@ -473,7 +479,8 @@ async def test_up_boots_takes_one_turn_and_shuts_down_cleanly(tmp_path: Path) ->
     ((wake, _session),) = runtime.turns
     assert wake.agent_id == CORE
     assert [event.subject for event in wake.events] == ["smoke"]
-    assert api.paths == {ME_PATH, "/api/workspaces/ws-smoke/issues"}
+    polled_paths = {ME_PATH, "/api/workspaces/ws-smoke/issues"}
+    assert polled_paths <= api.paths <= {*polled_paths, "/api/workspaces/ws-smoke/inbox"}
     await _assert_clean_shutdown(config, runtime, before, STANDUPLESS_ENVIRON)
 
 
@@ -660,3 +667,151 @@ async def _logged(config: LocalConfig, message: str) -> bool:
         line.endswith("}") and json.loads(line)["message"] == message
         for line in path.read_text().splitlines()
     )
+
+
+REBUILT: Final = "config reloaded: local mode rebuilt from the changed settings"
+SECOND_SCOPE: Final = """\
+  - id: standupless
+    tracker: {kind: project, id: STUP}
+    repos:
+      - repo: WebbPulse/Standupless
+        paths: ["**"]
+    checks: [pytest]
+    autonomy: observe
+    model: claude-opus-5-5
+    traffic: {debounce_seconds: 0}
+    enabled: false
+"""
+STUP: Final = AgentId("project-STUP")
+
+
+async def _rebuilds(config: LocalConfig) -> int:
+    """Count how many times local mode has rebuilt from changed settings.
+
+    Args:
+        config: The local configuration.
+
+    Returns:
+        The number of complete rebuild lines in the log.
+    """
+    path = log_path(config.data_dir)
+    if not path.exists():
+        return 0
+    return sum(
+        line.endswith("}") and json.loads(line)["message"] == REBUILT
+        for line in path.read_text().splitlines()
+    )
+
+
+async def test_up_applies_an_opt_in_and_an_opt_out_without_a_restart(tmp_path: Path) -> None:
+    """Opting a scope in gives it an SME that takes turns, and opting out removes it, live."""
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    tracker.add_project(TrackerProject(project_id="STUP", name="Standupless"))
+    runtimes: list[ScriptedRuntime] = []
+
+    async def opener(
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    def factory(inputs: RuntimeInputs) -> Runtime:
+        """Run turns on a scripted runtime the test can inspect.
+
+        Args:
+            inputs: What the runtime is built from.
+
+        Returns:
+            The scripted runtime.
+        """
+        runtime = ScriptedRuntime(inputs.config, inputs.credentials)
+        runtimes.append(runtime)
+        return runtime
+
+    async def stup_turn() -> bool:
+        """Check whether the opted-in scope's SME has taken a turn.
+
+        Returns:
+            True once it has.
+        """
+        return any(wake.agent_id == STUP for runtime in runtimes for wake, _ in runtime.turns)
+
+    async with StubStanduplessApi() as api:
+        config = _write_config(tmp_path, STANDUPLESS_TRACKER.format(api_url=api.url))
+        (tmp_path / "manifest.yaml").write_text(MANIFEST + SECOND_SCOPE)
+        config_file = str(tmp_path / "config.toml")
+        scheduling = SupervisorConfig(
+            idle_interval=timedelta(milliseconds=20),
+            shutdown_grace=timedelta(seconds=5),
+            holder="smoke",
+        )
+        with anyio.fail_after(BUDGET_SECONDS):
+            up = asyncio.create_task(
+                run_up(
+                    config,
+                    STANDUPLESS_ENVIRON,
+                    InMemoryKeychain(),
+                    runtime_factory=factory,
+                    tracker_opener=opener,
+                    supervisor_config=scheduling,
+                    echo=None,
+                    reload_interval=timedelta(milliseconds=20),
+                )
+            )
+            try:
+                await _until(lambda: _logged(config, "supervisor started"))
+                assert "unlisted" in await _stup_row(config_file)
+                await _cli("scope", "enable", "standupless", "-c", config_file)
+                await _until(lambda: _until_count(config, 1))
+                await _until(lambda: _logged(config, "supervisor paused for a reload"))
+                assert "unlisted" not in await _stup_row(config_file)
+                await _cli("wake", STUP, "-c", config_file, "-m", "hot")
+                await _until(stup_turn)
+                await _cli("scope", "disable", "standupless", "-c", config_file)
+                await _until(lambda: _until_count(config, 2))
+                assert "unlisted" in await _stup_row(config_file)
+                os.kill(os.getpid(), signal.SIGTERM)
+                await up
+            finally:
+                up.cancel()
+
+    assert len(runtimes) == 3
+    log = log_path(config.data_dir).read_text()
+    lines = [json.loads(line) for line in log.splitlines()]
+    assert [line for line in lines if line["level"] in {"WARNING", "ERROR", "CRITICAL"}] == []
+    assert not (config.data_dir / "reload.json").exists()
+
+
+async def _until_count(config: LocalConfig, count: int) -> bool:
+    """Check whether local mode has rebuilt at least this many times.
+
+    Args:
+        config: The local configuration.
+        count: The rebuilds to wait for.
+
+    Returns:
+        True once it has.
+    """
+    return await _rebuilds(config) >= count
+
+
+async def _stup_row(config_file: str) -> str:
+    """Read the opt-in scope's row from `omnissiah status`.
+
+    Args:
+        config_file: The config file the CLI reads.
+
+    Returns:
+        The status line for its SME.
+    """
+    output = await _cli("status", "-c", config_file)
+    (row,) = [line for line in output.splitlines() if line.startswith(STUP)]
+    return row

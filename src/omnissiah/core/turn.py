@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from omnissiah.core.manifest import Manifest, RepoRule, Scope
+from omnissiah.core.directive import DirectiveSource
+from omnissiah.core.manifest import Manifest, RepoRule, Scope, TrackerScopeKind
 from omnissiah.core.models import (
     SessionRef,
     TurnLimits,
@@ -28,6 +30,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.prompt import LATEST_PROMPT_VERSION, PromptVersion, build_prompt, sme_role
 from omnissiah.core.registry import SmeStatus
+from omnissiah.core.repair import plan_repairs, render_repairs
 from omnissiah.core.sessions import latest_session
 from omnissiah.core.stop import STOPPED_NOTE, after_last_stop
 
@@ -35,6 +38,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from datetime import datetime
 
+    from omnissiah.core.directive import DirectiveResolver, EffectiveDirective
+    from omnissiah.core.fencing import TurnFence
     from omnissiah.core.interfaces import RegistryStore, Runtime, SessionStore, StopSignal
     from omnissiah.core.models import AgentId, AgentSessionRef, Event, Wake
     from omnissiah.core.progress import SessionProgress
@@ -47,6 +52,8 @@ WAKE_PREAMBLE = (
     "your turn. If nothing needs doing, end your turn without acting."
 )
 
+REPAIR_HEADING = "How to handle the pull request events below:"
+
 
 @dataclass(frozen=True, slots=True)
 class TurnProfile:
@@ -56,11 +63,14 @@ class TurnProfile:
         model: The model identifier to run on, as the SDK expects it.
         system_prompt: The SME's system prompt.
         limits: The hard ceilings the runtime stops the turn at.
+        directive_version: The version of the directive the system prompt carries, or
+            `manifest` or `none`.
     """
 
     model: str
     system_prompt: str
     limits: TurnLimits = field(default_factory=TurnLimits)
+    directive_version: str = DirectiveSource.NONE.value
 
 
 type ProfileResolver = Callable[[AgentId], Awaitable[TurnProfile]]
@@ -115,7 +125,9 @@ def render_wake(wake: Wake) -> str:
     """Render a wake as the user message that starts an SME's turn.
 
     The events are serialized as JSON after a fixed preamble, so text an outsider wrote,
-    such as an issue title, can never close a delimiter and pose as instructions.
+    such as an issue title, can never close a delimiter and pose as instructions. A wake
+    whose forge events ask for repairs to pull requests carries Omnissiah's own guidance
+    for each, between the preamble and the events.
 
     Args:
         wake: The wake to render.
@@ -127,7 +139,11 @@ def render_wake(wake: Wake) -> str:
         "agent_id": wake.agent_id,
         "events": [_event_record(event) for event in wake.events],
     }
-    return f"{WAKE_PREAMBLE}\n\n{json.dumps(document, indent=2, ensure_ascii=False)}\n"
+    body = json.dumps(document, indent=2, ensure_ascii=False)
+    guidance = render_repairs(plan_repairs(wake))
+    if guidance:
+        return f"{WAKE_PREAMBLE}\n\n{REPAIR_HEADING}\n\n{guidance}\n\n{body}\n"
+    return f"{WAKE_PREAMBLE}\n\n{body}\n"
 
 
 def sme_scope(sme: Sme, manifest: Manifest) -> Scope:
@@ -167,7 +183,11 @@ def sme_scope(sme: Sme, manifest: Manifest) -> Scope:
 
 
 def sme_system_prompt(
-    sme: Sme, manifest: Manifest, version: PromptVersion = LATEST_PROMPT_VERSION
+    sme: Sme,
+    manifest: Manifest,
+    version: PromptVersion = LATEST_PROMPT_VERSION,
+    *,
+    directive: EffectiveDirective | None = None,
 ) -> str:
     """Build an SME's system prompt from its manifest scopes.
 
@@ -175,6 +195,9 @@ def sme_system_prompt(
         sme: The SME.
         manifest: The scope manifest.
         version: The prompt version to render.
+        directive: The directive this turn runs under. One from the tracker is rendered
+            as the prompt's `Directive` section; otherwise, or with None, the manifest
+            description is used as before.
 
     Returns:
         The system prompt.
@@ -186,32 +209,75 @@ def sme_system_prompt(
     others = tuple(other for other in manifest.scopes if other.id not in sme.scope_ids)
     if scope.id not in sme.scope_ids:
         manifest = Manifest(version=manifest.version, scopes=(*others, scope))
-    return build_prompt(manifest, scope.id, sme_role(scope), version)
+    text = (
+        directive.text
+        if directive is not None and directive.source is DirectiveSource.TRACKER
+        else None
+    )
+    return build_prompt(manifest, scope.id, sme_role(scope), version, directive=text)
 
 
-def sme_profile(sme: Sme, manifest: Manifest, *, model_prefix: str = "") -> TurnProfile:
+def sme_profile(
+    sme: Sme,
+    manifest: Manifest,
+    *,
+    model_prefix: str = "",
+    directive: EffectiveDirective | None = None,
+) -> TurnProfile:
     """Build the profile an SME's turns run with.
 
     Args:
         sme: The SME.
         manifest: The scope manifest.
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
+        directive: The directive this turn runs under, or None to use the manifest
+            description without reading the tracker.
 
     Returns:
-        The SME's model, system prompt, and the strictest turn limits of its scopes.
+        The SME's model, system prompt, and the strictest turn limits of its scopes; for
+        the ad-hoc SME, the turn limits of the manifest's `adhoc` block.
 
     Raises:
         KeyError: If one of the SME's scope ids is not in the manifest.
     """
+    limits = (
+        manifest.adhoc.turn_limits
+        if sme.tracker.kind is TrackerScopeKind.ADHOC
+        else strictest_limits(manifest.scope(i).turn_limits for i in sme.scope_ids)
+    )
     return TurnProfile(
         model=f"{model_prefix}{sme.model.value}",
-        system_prompt=sme_system_prompt(sme, manifest),
-        limits=strictest_limits(manifest.scope(i).turn_limits for i in sme.scope_ids),
+        system_prompt=sme_system_prompt(sme, manifest, directive=directive),
+        limits=limits,
+        directive_version=_directive_version(sme, manifest, directive),
     )
 
 
+def _directive_version(sme: Sme, manifest: Manifest, directive: EffectiveDirective | None) -> str:
+    """Name the directive an SME's prompt carries.
+
+    Args:
+        sme: The SME.
+        manifest: The scope manifest.
+        directive: The directive read for this turn, or None if none was read.
+
+    Returns:
+        The directive's version, or `manifest` when the prompt carries the manifest
+        description, or `none`.
+    """
+    if directive is not None:
+        return directive.version
+    if sme_scope(sme, manifest).description:
+        return DirectiveSource.MANIFEST.value
+    return DirectiveSource.NONE.value
+
+
 def registry_profiles(
-    registry: RegistryStore, manifest: Manifest, *, model_prefix: str = ""
+    registry: RegistryStore,
+    manifest: Manifest,
+    *,
+    model_prefix: str = "",
+    directives: DirectiveResolver | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile from the registry at the start of its turn.
 
@@ -219,6 +285,8 @@ def registry_profiles(
         registry: The SME registry, read on every call so model changes apply at once.
         manifest: The scope manifest.
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
+        directives: Reads each SME's directive from the tracker for every turn, so an
+            edit applies to the next turn, or None to use the manifest descriptions.
 
     Returns:
         A resolver from agent ID to profile.
@@ -233,7 +301,13 @@ def registry_profiles(
         Returns:
             The SME's profile.
         """
-        return sme_profile(await registry.get(agent_id), manifest, model_prefix=model_prefix)
+        sme = await registry.get(agent_id)
+        directive = (
+            None
+            if directives is None
+            else await directives(sme.agent_id, sme.tracker, sme_scope(sme, manifest).description)
+        )
+        return sme_profile(sme, manifest, model_prefix=model_prefix, directive=directive)
 
     return resolve
 
@@ -314,6 +388,7 @@ async def run_sme_turn(  # noqa: PLR0913
     clock: Callable[[], datetime],
     stop: StopSignal | None = None,
     progress: SessionProgress | None = None,
+    fence: TurnFence | None = None,
 ) -> TurnResult:
     """Run one SME turn for a wake.
 
@@ -326,6 +401,10 @@ async def run_sme_turn(  # noqa: PLR0913
     with nothing after its stop runs no model at all. A stop that arrives through `stop`
     while the runtime runs cancels it; what the runtime persisted so far is resumed by
     the next turn.
+
+    With `fence`, the project's fence is raised to the caller's lease before anything else,
+    and every session write during the turn carries its token, so a holder whose lease was
+    reclaimed can no longer write.
 
     With `progress`, a turn on a tracker with native agent sessions opens or reuses the
     session its wake concerns, acknowledges it before the model starts, and closes it
@@ -341,6 +420,8 @@ async def run_sme_turn(  # noqa: PLR0913
         stop: Where stops for a running turn arrive, or None to stop only between turns.
         progress: Reports the turn into the tracker's agent session, or None to report
             nothing.
+        fence: The caller's lease and the fenced store behind `sessions`, to refuse
+            session writes once the lease is lost, or None to write unfenced.
 
     Returns:
         The runtime's result, with a turn that failed at its limits reported as CAPPED.
@@ -348,38 +429,40 @@ async def run_sme_turn(  # noqa: PLR0913
     Raises:
         SmeUnavailableError: If the SME is paused or retired. Nothing was run.
         KeyError: If the registry has no such SME.
+        LeaseLostError: If `fence` was already superseded. Nothing was run.
     """
     agent_id = wake.agent_id
     sme = await registry.get(agent_id)
     if sme.status in UNAVAILABLE_STATUSES:
         raise SmeUnavailableError(sme)
     store_scope = project_key(agent_id)
-    session = await resume_point(agent_id, store_scope, sessions)
-    remaining = after_last_stop(wake)
-    report = None if progress is None else await progress.open(wake)
-    if remaining is None:
-        result = _stopped(agent_id, session)
-        await registry.record_wake(agent_id, clock(), session)
-        await _close(progress, report, agent_id, result, stopped=True)
+    async with nullcontext() if fence is None else fence.held(store_scope):
+        session = await resume_point(agent_id, store_scope, sessions)
+        remaining = after_last_stop(wake)
+        report = None if progress is None else await progress.open(wake)
+        if remaining is None:
+            result = _stopped(agent_id, session)
+            await registry.record_wake(agent_id, clock(), session)
+            await _close(progress, report, agent_id, result, stopped=True)
+            return result
+        if progress is not None and report is not None:
+            await progress.acknowledge(report)
+        await registry.set_status(agent_id, SmeStatus.RUNNING)
+        try:
+            ran = await _run_until_stopped(runtime, remaining, session, stop)
+        except BaseException:
+            await _close(progress, report, agent_id, None)
+            raise
+        finally:
+            await _finish_running(registry, agent_id)
+        if ran is None:
+            result = _stopped(agent_id, await resume_point(agent_id, store_scope, sessions))
+        else:
+            result = ran if remaining is wake else replace(ran, notes=(*ran.notes, STOPPED_NOTE))
+        result = capped(result)
+        await registry.record_wake(agent_id, clock(), result.session)
+        await _close(progress, report, agent_id, result, stopped=ran is None)
         return result
-    if progress is not None and report is not None:
-        await progress.acknowledge(report)
-    await registry.set_status(agent_id, SmeStatus.RUNNING)
-    try:
-        ran = await _run_until_stopped(runtime, remaining, session, stop)
-    except BaseException:
-        await _close(progress, report, agent_id, None)
-        raise
-    finally:
-        await _finish_running(registry, agent_id)
-    if ran is None:
-        result = _stopped(agent_id, await resume_point(agent_id, store_scope, sessions))
-    else:
-        result = ran if remaining is wake else replace(ran, notes=(*ran.notes, STOPPED_NOTE))
-    result = capped(result)
-    await registry.record_wake(agent_id, clock(), result.session)
-    await _close(progress, report, agent_id, result, stopped=ran is None)
-    return result
 
 
 async def _close(

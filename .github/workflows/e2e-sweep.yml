@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      max-age-hours:
+        description: Remove objects of runs older than this many hours
+        type: number
+        default: 24
 
 permissions: {}
 
@@ -20,7 +25,7 @@ jobs:
     name: e2e sweep
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     environment: e2e
     permissions:
       contents: read
@@ -35,8 +40,9 @@ jobs:
           require-checksums: true
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync python -m tests.e2e.sweep
+      - run: uv run --no-sync python -m tests.e2e.sweep --max-age-hours "${MAX_AGE_HOURS}"
         env:
+          MAX_AGE_HOURS: ${{ inputs.max-age-hours || 24 }}
           LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
           LINEAR_E2E_CLIENT_SECRET: ${{ secrets.LINEAR_E2E_CLIENT_SECRET }}
           LINEAR_E2E_TEAM_ID: ${{ vars.LINEAR_E2E_TEAM_ID }}
@@ -44,3 +50,7 @@ jobs:
           STANDUPLESS_E2E_WORKSPACE_ID: ${{ vars.STANDUPLESS_E2E_WORKSPACE_ID }}
           STANDUPLESS_E2E_TEAM_ID: ${{ vars.STANDUPLESS_E2E_TEAM_ID }}
           STANDUPLESS_E2E_API_KEY: ${{ secrets.STANDUPLESS_E2E_API_KEY }}
+          STANDUPLESS_E2E_SWEEP_API_KEY: ${{ secrets.STANDUPLESS_E2E_SWEEP_API_KEY }}
+          OMNISSIAH_E2E_SANDBOX_REPO: ${{ vars.OMNISSIAH_E2E_SANDBOX_REPO }}
+          OMNISSIAH_E2E_GITHUB_APP_ID: ${{ vars.OMNISSIAH_E2E_GITHUB_APP_ID }}
+          OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY: ${{ secrets.OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY }}

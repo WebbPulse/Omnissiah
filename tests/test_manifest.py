@@ -12,7 +12,9 @@ from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
+from omnissiah.core.escalation import EscalationSettings, HumanActionQueue
 from omnissiah.core.manifest import (
+    AdhocSettings,
     Autonomy,
     Manifest,
     ManifestError,
@@ -26,10 +28,11 @@ from omnissiah.core.manifest import (
     matches,
     normalize_path,
     parse_manifest,
+    scope_budget_problems,
     specificity,
     validate,
 )
-from omnissiah.core.models import TurnLimits
+from omnissiah.core.models import IssuePriority, TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 REPO = "WebbPulse/web"
@@ -288,8 +291,9 @@ def test_schema_is_valid_and_matches_enums() -> None:
     assert definitions["model"]["enum"] == [model.value for model in Model]
     assert definitions["autonomy"]["enum"] == [level.value for level in Autonomy]
     assert definitions["tracker"]["properties"]["kind"]["enum"] == [
-        kind.value for kind in TrackerScopeKind
+        kind.value for kind in TrackerScopeKind if kind is not TrackerScopeKind.ADHOC
     ]
+    assert definitions["adhoc"]["properties"]["autonomy"]["default"] == Autonomy.PROPOSE
     assert schema["properties"]["version"]["const"] == 1
 
 
@@ -460,3 +464,151 @@ def test_traffic_rejects_a_debounce_past_the_max_delay() -> None:
     assert _problems(text) == (
         "m.yaml: scopes[0].traffic: debounce_seconds 600 exceeds max_delay_seconds 300",
     )
+
+
+def test_adhoc_block_defaults_to_propose_when_left_out() -> None:
+    """A manifest without `adhoc` gives the ad-hoc SME propose autonomy and default limits."""
+    assert parse_manifest(EXAMPLE).adhoc == AdhocSettings(
+        Autonomy.PROPOSE, Model.OPUS, TurnLimits()
+    )
+
+
+def test_adhoc_block_sets_autonomy_model_and_turn_limits() -> None:
+    """The `adhoc` block configures the ad-hoc SME."""
+    text = EXAMPLE + (
+        "adhoc:\n  autonomy: act\n  model: claude-fable-5-2\n  turn_limits: {max_budget_usd: 0.5}\n"
+    )
+    assert parse_manifest(text).adhoc == AdhocSettings(
+        Autonomy.ACT, Model.FABLE, TurnLimits(max_budget_usd=0.5)
+    )
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["adhoc: {autonomy: everything}\n", "adhoc: {scopes: [web]}\n", "adhoc: {model: gpt}\n"],
+)
+def test_invalid_adhoc_block_is_a_problem(block: str) -> None:
+    """An unknown autonomy, model or key in `adhoc` is reported, not parsed."""
+    assert _problems(EXAMPLE + block)
+
+
+def test_a_scope_cannot_report_to_the_adhoc_kind() -> None:
+    """No manifest scope can own the ad-hoc SME by naming its tracker kind."""
+    text = EXAMPLE.replace("{kind: project, id: DOCS}", "{kind: adhoc, id: summons}")
+    assert _problems(text)
+
+
+def test_escalation_defaults_to_no_human_action_queue() -> None:
+    """Left out, human actions are filed beside their origin with no workspace convention."""
+    assert parse_manifest(EXAMPLE).escalation == EscalationSettings(HumanActionQueue())
+    assert parse_manifest(EXAMPLE).escalation.answerers == frozenset()
+
+
+def test_escalation_block_configures_the_human_action_queue() -> None:
+    """The `escalation` block names the queue human actions are filed in."""
+    text = EXAMPLE + (
+        "escalation:\n  human_action_queue:\n    team: OWN\n    title_prefix: 'Owner: '\n"
+        "    project: p-own\n    labels: [human]\n    priority: high\n"
+        "  answerers: [u-1, u-2]\n"
+    )
+    assert parse_manifest(text).escalation == EscalationSettings(
+        HumanActionQueue("OWN", "Owner: ", "p-own", ("human",), IssuePriority.HIGH),
+        frozenset({"u-1", "u-2"}),
+    )
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "escalation: {human_action_queue: {team: ''}}\n",
+        "escalation: {human_action_queue: {priority: someday}}\n",
+        "escalation: {human_action_queue: {assignee: tyler}}\n",
+        "escalation: {slack: {channel: owners}}\n",
+        "escalation: {answerers: ['']}\n",
+        "escalation: {answerers: [u-1, u-1]}\n",
+        "escalation: {answerers: u-1}\n",
+    ],
+)
+def test_invalid_escalation_block_is_a_problem(block: str) -> None:
+    """A blank team, unknown priority or unknown key in `escalation` is reported."""
+    assert _problems(EXAMPLE + block)
+
+
+def test_scopes_are_opted_in_unless_the_manifest_says_otherwise() -> None:
+    """A manifest without `enabled` loads every scope opted in, exactly as before."""
+    manifest = parse_manifest(EXAMPLE)
+    assert all(scope.enabled for scope in manifest.scopes)
+    assert manifest.opted_in() is manifest
+
+
+def test_enabled_false_opts_a_scope_out_of_the_runtime_view() -> None:
+    """An opted-out scope keeps its definition but leaves the opted-in view."""
+    text = EXAMPLE.replace("  - id: web\n", "  - id: web\n    enabled: false\n", 1)
+    manifest = parse_manifest(text)
+    web = manifest.scope("web")
+    assert web.enabled is False
+    assert web.autonomy is Autonomy.ACT
+    assert [scope.id for scope in manifest.opted_in().scopes] == ["shared-ui", "docs"]
+    assert manifest.owners_of(REPO, "src/app.ts") == {web}
+    assert manifest.opted_in().owners_of(REPO, "src/app.ts") == frozenset()
+
+
+def test_enabled_must_be_a_boolean() -> None:
+    """A non-boolean `enabled` is a schema problem, not a silent opt-out."""
+    text = EXAMPLE.replace("  - id: web\n", "  - id: web\n    enabled: nope\n", 1)
+    assert any("enabled" in problem for problem in _problems(text))
+
+
+def _budgeted(web: str, docs: str, *, docs_enabled: bool = True) -> Manifest:
+    """Parse the example with daily budgets on its `web` and `docs` scopes.
+
+    Args:
+        web: The `web` scope's budget as YAML.
+        docs: The `docs` scope's budget as YAML.
+        docs_enabled: Whether `docs` is opted in.
+
+    Returns:
+        The manifest.
+    """
+    text = EXAMPLE.replace(
+        "    autonomy: act\n", f"    autonomy: act\n    daily_budget_usd: {web}\n"
+    ).replace(
+        "    checks: [vale]\n",
+        f"    checks: [vale]\n    daily_budget_usd: {docs}\n"
+        f"    enabled: {str(docs_enabled).lower()}\n",
+    )
+    return parse_manifest(text, "m.yaml")
+
+
+def test_a_scope_may_set_a_daily_budget() -> None:
+    """`daily_budget_usd` is read per scope, and a scope without one has none."""
+    manifest = _budgeted("12.5", "3")
+    assert manifest.scope("web").daily_budget_usd == 12.5
+    assert manifest.scope("docs").daily_budget_usd == 3
+    assert manifest.scope("shared-ui").daily_budget_usd is None
+
+
+@pytest.mark.parametrize("value", ["0", "-1", '"lots"', "true"])
+def test_rejects_a_scope_budget_that_is_not_a_positive_number(value: str) -> None:
+    """A scope budget must be a positive number."""
+    text = EXAMPLE.replace(
+        "    autonomy: act\n", f"    autonomy: act\n    daily_budget_usd: {value}\n"
+    )
+    assert any("daily_budget_usd" in problem for problem in _problems(text))
+
+
+def test_scope_budgets_over_the_ceiling_are_one_problem() -> None:
+    """Opted-in scope budgets that add up past the ceiling are reported once."""
+    manifest = _budgeted("6", "5")
+    problem = (
+        "scope daily budgets add up to $11.00, more than the global daily ceiling "
+        "daily_budget_usd $10.00"
+    )
+    assert scope_budget_problems(manifest, 10) == [problem]
+    assert scope_budget_problems(manifest, 11) == []
+    assert scope_budget_problems(manifest, None) == []
+
+
+def test_an_opted_out_scope_budget_does_not_count_against_the_ceiling() -> None:
+    """Only opted-in scopes' budgets are summed."""
+    assert scope_budget_problems(_budgeted("6", "5", docs_enabled=False), 10) == []

@@ -46,6 +46,30 @@ definition for its own repository. A required check with no definition anywhere 
 verified on the forge only.
 
 `qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
+
+`enabled` opts a scope in or out (Decision, Tyler, 2026-12-09: an agent goes on a project
+or initiative only when that scope is opted in). It defaults to true, so a manifest that
+leaves it out runs every scope it lists. An opted-out scope keeps its definition, but
+`Manifest.opted_in` leaves it out, so at runtime it gets no SME, owns no code and wakes
+nothing, as if it were not listed.
+
+`adhoc` configures the one ad-hoc SME that a summons wakes when its issue sits outside
+every enabled scope: its autonomy (`propose` unless set), model and turn limits. The block
+is optional, and the ad-hoc SME exists whether or not the manifest names it.
+
+`escalation` configures how SMEs escalate to the owner (see `omnissiah.core.escalation`):
+`human_action_queue` names the team, title prefix, project, labels and priority that
+human-action issues are filed with. Left out, each is filed beside the issue it comes
+from, so no workspace's own queue is built in. `answerers` names the tracker actor ids
+whose replies answer a decision; left out, no reply does, so nobody but a named owner can
+settle what an SME escalates.
+
+`daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
+global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
+several scopes reserves against each one's budget, so the strictest binds. A scope without
+one is bounded by the ceiling only, as is the ad-hoc SME, which has no budget of its own.
+`scope_budget_problems` finds budgets that cannot all be spent under the ceiling, which
+the local config treats as a warning or, if it says so, an error.
 """
 
 from __future__ import annotations
@@ -53,7 +77,7 @@ from __future__ import annotations
 import glob
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import StrEnum
 from functools import cache
@@ -75,7 +99,8 @@ from omnissiah.core.charter import (
     merge_forbidden,
     web_host,
 )
-from omnissiah.core.models import TurnLimits
+from omnissiah.core.escalation import EscalationSettings, HumanActionQueue
+from omnissiah.core.models import IssuePriority, TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 if TYPE_CHECKING:
@@ -116,6 +141,7 @@ class Autonomy(StrEnum):
 
 
 DEFAULT_AUTONOMY = Autonomy.OBSERVE
+DEFAULT_ADHOC_AUTONOMY = Autonomy.PROPOSE
 
 
 class Model(StrEnum):
@@ -126,10 +152,16 @@ class Model(StrEnum):
 
 
 class TrackerScopeKind(StrEnum):
-    """The kinds of tracker scope a manifest scope can report to."""
+    """The kinds of tracker scope an SME stands for.
+
+    A manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc
+    SME that summonses outside every enabled scope wake; the manifest schema does not
+    accept it on a scope.
+    """
 
     PROJECT = "project"
     INITIATIVE = "initiative"
+    ADHOC = "adhoc"
 
 
 class ManifestError(Exception):
@@ -212,6 +244,9 @@ class Scope:
         turn_limits: The hard ceilings on each of the scope's SME turns.
             `DEFAULT_TURN_LIMITS` when the manifest leaves them out.
         qa_charter: The scope's exploratory QA charter, or None if it has none.
+        enabled: Whether the scope is opted in. True when the manifest leaves it out.
+        daily_budget_usd: What the scope's SME may spend in one UTC day, in US dollars,
+            or None to be bounded by the global daily ceiling only.
     """
 
     id: str
@@ -224,6 +259,23 @@ class Scope:
     traffic: TrafficPolicy = DEFAULT_TRAFFIC
     turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
     qa_charter: QaCharter | None = None
+    enabled: bool = True
+    daily_budget_usd: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AdhocSettings:
+    """How the ad-hoc SME runs: the SME a summons outside every enabled scope wakes.
+
+    Attributes:
+        autonomy: How far the ad-hoc SME may act alone.
+        model: The model the ad-hoc SME runs on.
+        turn_limits: The hard ceilings on each of its turns.
+    """
+
+    autonomy: Autonomy = DEFAULT_ADHOC_AUTONOMY
+    model: Model = Model.OPUS
+    turn_limits: TurnLimits = DEFAULT_TURN_LIMITS
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,11 +286,27 @@ class Manifest:
         version: The format version.
         scopes: The scopes, in manifest order.
         verification: The manifest-wide check definitions, in name order.
+        adhoc: How the ad-hoc SME runs. The defaults when the manifest leaves it out.
+        escalation: How SMEs escalate to the owner. The defaults when the manifest
+            leaves it out.
     """
 
     version: int
     scopes: tuple[Scope, ...]
     verification: tuple[VerificationCheck, ...] = ()
+    adhoc: AdhocSettings = AdhocSettings()
+    escalation: EscalationSettings = field(default_factory=EscalationSettings)
+
+    def opted_in(self) -> Manifest:
+        """View the manifest as runtime sees it: only the scopes that are opted in.
+
+        Returns:
+            The manifest without its opted-out scopes, or the manifest itself when every
+            scope is opted in.
+        """
+        if all(scope.enabled for scope in self.scopes):
+            return self
+        return replace(self, scopes=tuple(scope for scope in self.scopes if scope.enabled))
 
     def verification_checks(self, scope: Scope, repo: str) -> tuple[VerificationCheck, ...]:
         """Resolve how to run a scope's required checks locally in one repository.
@@ -823,6 +891,48 @@ def _scope(scope: dict[str, Any]) -> Scope:
         traffic=_traffic(scope.get("traffic", {})),
         turn_limits=limits,
         qa_charter=_charter(scope.get("qa_charter"), limits),
+        enabled=scope.get("enabled", True),
+        daily_budget_usd=(
+            None if scope.get("daily_budget_usd") is None else float(scope["daily_budget_usd"])
+        ),
+    )
+
+
+def _adhoc(settings: dict[str, Any]) -> AdhocSettings:
+    """Build the ad-hoc SME's settings from its validated `adhoc` mapping.
+
+    Args:
+        settings: The mapping, empty if the manifest left it out.
+
+    Returns:
+        The settings, with the defaults for every setting left out.
+    """
+    return AdhocSettings(
+        autonomy=Autonomy(settings.get("autonomy", DEFAULT_ADHOC_AUTONOMY)),
+        model=Model(settings.get("model", Model.OPUS)),
+        turn_limits=_turn_limits(settings.get("turn_limits", {})),
+    )
+
+
+def _escalation(settings: dict[str, Any]) -> EscalationSettings:
+    """Build the escalation settings from their validated `escalation` mapping.
+
+    Args:
+        settings: The mapping, empty if the manifest left it out.
+
+    Returns:
+        The settings, with the defaults for every setting left out.
+    """
+    queue: dict[str, Any] = settings.get("human_action_queue", {})
+    return EscalationSettings(
+        human_action_queue=HumanActionQueue(
+            team_key=queue.get("team"),
+            title_prefix=queue.get("title_prefix", ""),
+            project_id=queue.get("project"),
+            labels=tuple(queue.get("labels", ())),
+            priority=IssuePriority(queue.get("priority", IssuePriority.NONE)),
+        ),
+        answerers=frozenset(settings.get("answerers", ())),
     )
 
 
@@ -839,6 +949,8 @@ def _build(document: dict[str, Any]) -> Manifest:
         version=document["version"],
         scopes=tuple(_scope(scope) for scope in document["scopes"]),
         verification=_verification(document.get("verification")),
+        adhoc=_adhoc(document.get("adhoc", {})),
+        escalation=_escalation(document.get("escalation", {})),
     )
 
 
@@ -864,6 +976,32 @@ def parse_manifest(text: str, source: str = "manifest") -> Manifest:
     if problems:
         raise ManifestError([f"{source}: {problem}" for problem in problems])
     return _build(document)
+
+
+def scope_budget_problems(manifest: Manifest, ceiling_usd: float | None) -> list[str]:
+    """Find opted-in scope budgets that the global daily ceiling cannot cover.
+
+    Args:
+        manifest: The manifest.
+        ceiling_usd: The global daily ceiling, in US dollars, or None for no ceiling.
+
+    Returns:
+        One line if the opted-in scopes' budgets add up to more than the ceiling, which
+        names the total and the ceiling. Empty when they fit or there is no ceiling.
+    """
+    budgets = [
+        scope.daily_budget_usd
+        for scope in manifest.opted_in().scopes
+        if scope.daily_budget_usd is not None
+    ]
+    total = sum(budgets)
+    if ceiling_usd is None or total <= ceiling_usd:
+        return []
+    problem = (
+        f"scope daily budgets add up to ${total:,.2f}, more than the global daily ceiling "
+        f"daily_budget_usd ${ceiling_usd:,.2f}"
+    )
+    return [problem]
 
 
 def load_manifest(path: Path) -> Manifest:

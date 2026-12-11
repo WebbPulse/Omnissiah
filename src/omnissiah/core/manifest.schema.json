@@ -17,9 +17,74 @@
       "minItems": 1,
       "items": { "$ref": "#/$defs/scope" }
     },
-    "verification": { "$ref": "#/$defs/verification" }
+    "verification": { "$ref": "#/$defs/verification" },
+    "adhoc": { "$ref": "#/$defs/adhoc" },
+    "escalation": { "$ref": "#/$defs/escalation" }
   },
   "$defs": {
+    "escalation": {
+      "title": "escalation",
+      "description": "How SMEs escalate to the owner through the tracker. Decisions are asked as comments on their issue; human actions are filed as issues in the human-action queue.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "answerers": {
+          "description": "The tracker actor ids, such as user ids, whose replies answer a decision. Left out or empty, no reply answers, so decisions wait until owners are named.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "human_action_queue": {
+          "description": "Where human-action issues are filed. Left out, each is filed in the team and project of the issue it comes from, with no title prefix.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "team": {
+              "description": "The key of the team to file into, such as OWN.",
+              "type": "string",
+              "minLength": 1
+            },
+            "title_prefix": {
+              "description": "Text put before every human-action title, such as 'Owner: '.",
+              "type": "string"
+            },
+            "project": {
+              "description": "The project to file into.",
+              "type": "string",
+              "minLength": 1
+            },
+            "labels": {
+              "description": "The labels every human-action issue gets.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            },
+            "priority": {
+              "description": "The priority every human-action issue gets. Defaults to none.",
+              "enum": ["none", "urgent", "high", "medium", "low"]
+            }
+          }
+        }
+      }
+    },
+    "adhoc": {
+      "title": "ad-hoc SME",
+      "description": "The one ad-hoc SME a summons wakes when the issue it was delegated, assigned or mentioned on sits outside every enabled scope. It owns no paths, the manifest cannot pause it, and it counts against the global daily ceiling.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autonomy": {
+          "$ref": "#/$defs/autonomy",
+          "description": "How far the ad-hoc SME may act alone. Defaults to propose, so a summons can open a draft pull request.",
+          "default": "propose"
+        },
+        "model": {
+          "$ref": "#/$defs/model",
+          "description": "The Claude model the ad-hoc SME runs on. Defaults to claude-opus-5-5."
+        },
+        "turn_limits": { "$ref": "#/$defs/turnLimits" }
+      }
+    },
     "scope": {
       "title": "scope",
       "type": "object",
@@ -30,6 +95,17 @@
         "description": {
           "description": "A human-readable summary of what the scope covers.",
           "type": "string"
+        },
+        "enabled": {
+          "description": "Whether the scope is opted in. An opted-out scope keeps its settings but gets no SME, owns no code at runtime and wakes nothing; a summons on its issues goes to the ad-hoc SME. Defaults to true.",
+          "type": "boolean",
+          "default": true
+        },
+        "daily_budget_usd": {
+          "description": "What the scope's SME may spend in one UTC day, in US dollars, beneath the global daily ceiling. When it is reached the SME pauses until midnight UTC and comments on the issue it was working. Left out, the scope is bounded by the global ceiling only.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100000
         },
         "tracker": { "$ref": "#/$defs/tracker" },
         "repos": {

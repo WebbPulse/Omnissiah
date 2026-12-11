@@ -1,8 +1,10 @@
 """The `Tracker` for Standupless, over its public HTTP API.
 
-Standupless has no native agent sessions or delegation, so the adapter advertises no
-capabilities: a session is synthetic, and only final activities reach the tracker, as
-comments on the session's issue.
+Standupless has native agent sessions (STUP-903): the adapter advertises
+`TrackerCapability.AGENT_SESSIONS` and records every activity in the issue's session.
+A deployment without the session routes, or a key that may not use them, such as a
+workspace key, withdraws the capability on its first refusal, so the audit mirror falls
+back to its edited comment. Standupless has no delegation.
 
 The credential is a Standupless API key, resolved from a `CredentialProvider` before
 every request so that a rotated key is picked up without a restart. It travels only in
@@ -12,28 +14,37 @@ the request's `Authorization` header and never appears in a log, error or repr.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
 
 from omnissiah.adapters.standupless._http import (
+    DEFAULT_RATE_LIMIT_RETRIES,
     QueryValue,
     StanduplessHttp,
 )
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
     StanduplessAPIError,
+    StanduplessError,
     StanduplessProtocolError,
+    activity_to_wire,
     as_object,
     flag,
     identifier,
     integer,
+    links_to_wire,
     objects,
     optional_identifier,
     optional_string,
+    plan_to_wire,
+    session_from_wire,
     string,
     strings,
     timestamp,
 )
+from omnissiah.core.directive import directive_from_description
+from omnissiah.core.manifest import TrackerScopeKind
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -44,6 +55,7 @@ from omnissiah.core.models import (
     IssueKey,
     Status,
     StatusCategory,
+    TrackerCapability,
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
@@ -52,30 +64,48 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import TracebackType
 
+    import httpx
+
+    from omnissiah.adapters.polling import PollTiming
     from omnissiah.core.interfaces import CredentialProvider
+    from omnissiah.core.manifest import TrackerScope
     from omnissiah.core.models import (
         AgentActivity,
+        Directive,
         FileUpload,
         IssueDraft,
         PlanStep,
+        RelationKind,
         Scope,
         SessionLink,
-        TrackerCapability,
     )
 
 DEFAULT_API_URL = "https://api.standupless.dev"
+DIRECTIVE_COLLECTIONS = {
+    TrackerScopeKind.PROJECT: "projects",
+    TrackerScopeKind.INITIATIVE: "initiatives",
+}
 DEFAULT_WEB_URL = "https://standupless.dev"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 PAGE_LIMIT = 100
 TRIAGE_STATUS_ID = "triage"
 TRIAGE_STATUS_NAME = "Triage"
 SERVICE_SUBJECT_PREFIX = "svc#"
+APP_USER_KIND = "app"
 WORKSPACE_KEY_HAS_NO_USER = "WORKSPACE_KEY_HAS_NO_USER"
-SESSION_PREFIX = "standupless-session:"
+SESSION_REFUSED_STATUSES = frozenset({HTTPStatus.FORBIDDEN})
 CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
 CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
 NEW_LABEL_COLOR = "#8b5cf6"
+
+
+class AgentSessionsUnavailableError(StanduplessError):
+    """Standupless cannot open agent sessions for this key.
+
+    The deployment lacks the session routes, or the key may not use them, such as a
+    workspace key or one without the `agent_sessions` scopes.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,12 +150,23 @@ class StanduplessTracker:
     tracker, or use it as an async context manager, to release its connections.
     """
 
-    def __init__(self, config: StanduplessConfig, credentials: CredentialProvider) -> None:
+    def __init__(
+        self,
+        config: StanduplessConfig,
+        credentials: CredentialProvider,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timing: PollTiming | None = None,
+        rate_limit_retries: int = DEFAULT_RATE_LIMIT_RETRIES,
+    ) -> None:
         """Create a tracker for one workspace.
 
         Args:
             config: Where to reach Standupless.
             credentials: Resolves the Standupless API key before every request.
+            transport: The transport to send requests through, or None for the network.
+            timing: The clock and sleep a rate-limit retry uses, or None for the system's.
+            rate_limit_retries: How many times to resend a request the API answers 429.
         """
         self._config = config
         self._credentials = credentials
@@ -134,6 +175,9 @@ class StanduplessTracker:
             config.workspace_id,
             credentials,
             timeout_seconds=config.timeout_seconds,
+            transport=transport,
+            timing=timing,
+            rate_limit_retries=rate_limit_retries,
         )
         self._workspace_path = self._http.workspace_path
         self._me: Actor | None = None
@@ -142,6 +186,7 @@ class StanduplessTracker:
         self._statuses: dict[str, dict[str, _TeamStatus]] = {}
         self._labels: dict[str, dict[str, str]] = {}
         self._members: dict[str, str] | None = None
+        self._sessions_available = True
 
     async def __aenter__(self) -> Self:
         """Enter the tracker's context.
@@ -177,19 +222,25 @@ class StanduplessTracker:
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
-        """The optional features Standupless supports natively: none."""
+        """The optional features Standupless supports natively.
+
+        Agent sessions, until Standupless refuses to open one for this key.
+        """
+        if self._sessions_available:
+            return frozenset({TrackerCapability.AGENT_SESSIONS})
         return frozenset()
 
     async def whoami(self) -> Actor:
         """Return the actor the API key acts as.
 
-        A personal key acts as the person who minted it. A workspace key acts as the
-        workspace's service principal, `svc#<workspace_id>`, which is what Standupless
-        stamps as the author of everything the key writes.
+        A personal key acts as the person who minted it. An agent key acts as the agent's
+        own user, which `/api/users/me` marks with `kind = "app"`. A workspace key acts
+        as the workspace's service principal, `svc#<workspace_id>`, which is what
+        Standupless stamps as the author of everything the key writes.
 
         Returns:
-            The person for a personal key, or the workspace's app actor for a
-            workspace key.
+            The person for a personal key, or an app actor for an agent or workspace
+            key.
 
         Raises:
             StanduplessAPIError: If the API refuses the request.
@@ -290,6 +341,28 @@ class StanduplessTracker:
         posted = await self._http.request("POST", path, json=payload, missing=key)
         return self.comment_from_wire(key, posted)
 
+    async def update_comment(self, key: IssueKey, comment_id: str, body: str) -> Comment:
+        """Rewrite the body of a comment the API key's actor posted, in place.
+
+        Args:
+            key: The issue the comment is on.
+            comment_id: The comment to rewrite.
+            body: The comment's new text, as Markdown.
+
+        Returns:
+            The comment after the edit.
+
+        Raises:
+            KeyError: If the workspace has no such issue or comment.
+            StanduplessAPIError: If the API refuses the request, such as for a comment
+                another actor wrote.
+        """
+        issue_id = string(await self._read_issue(key), "id")
+        path = f"{self._workspace_path}/comments/{quote(comment_id, safe='')}"
+        payload: JsonObject = {"issue_id": issue_id, "body": body}
+        edited = await self._http.request("PATCH", path, json=payload, missing=comment_id)
+        return self.comment_from_wire(key, edited)
+
     async def set_status(self, key: IssueKey, category: StatusCategory) -> Issue:
         """Move an issue to its team's first visible status in a category.
 
@@ -370,7 +443,8 @@ class StanduplessTracker:
     async def create_issue(self, draft: IssueDraft) -> Issue:
         """Create an issue, creating any label the team lacks first.
 
-        A triage draft goes to the team's triage queue.
+        A triage draft goes to the team's triage queue, and a draft with a parent is
+        filed as that issue's sub-issue.
 
         Args:
             draft: What to create, and where.
@@ -379,10 +453,14 @@ class StanduplessTracker:
             The created issue.
 
         Raises:
-            KeyError: If the workspace has no team with the draft's key prefix.
+            KeyError: If the workspace has no team with the draft's key prefix, or no
+                issue with the draft's parent key.
             StanduplessAPIError: If the API refuses a request.
         """
         team_id = await self._team_id(draft.team_key)
+        parent_id = (
+            None if draft.parent is None else string(await self._read_issue(draft.parent), "id")
+        )
         payload: JsonObject = {
             "team_id": team_id,
             "title": draft.title,
@@ -393,10 +471,40 @@ class StanduplessTracker:
         }
         if draft.project_id is not None:
             payload["project_id"] = draft.project_id
+        if parent_id is not None:
+            payload["parent_id"] = parent_id
         created = await self._http.request(
             "POST", f"{self._workspace_path}/issues", json=payload, missing=draft.team_key
         )
         return await self.issue_from_wire(created)
+
+    async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
+        """Relate one issue to another through the issue's links.
+
+        Standupless stores the inverse on the target itself, and answers a link it already
+        holds with that link, so repeating a call is safe.
+
+        Args:
+            issue: The issue the relation is read from.
+            target: The other issue.
+            kind: How `issue` relates to `target`.
+
+        Raises:
+            KeyError: If the workspace has no such issue or target.
+            ValueError: If the issue and the target are the same issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        if issue == target:
+            msg = f"issue {issue} cannot be related to itself"
+            raise ValueError(msg)
+        issue_id = string(await self._read_issue(issue), "id")
+        target_id = string(await self._read_issue(target), "id")
+        await self._http.request(
+            "POST",
+            f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/links",
+            json={"type": kind.value, "target_issue_id": target_id},
+            missing=issue,
+        )
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Upload a file to the workspace's attachment store and attach it to an issue.
@@ -445,6 +553,36 @@ class StanduplessTracker:
         base = self._config.api_url.rstrip("/")
         return f"{base}{self._workspace_path}/attachments/{attachment_id}/content"
 
+    async def scope_directive(self, scope: TrackerScope) -> Directive | None:
+        """Read the directive in a project's or initiative's description.
+
+        The API does not say who last edited a description, so the directive's author is
+        unknown and it is never trusted as instructions; see STUP-964.
+
+        Args:
+            scope: The project or initiative.
+
+        Returns:
+            The directive, or None if the scope is ad hoc or the description has no
+            non-empty `Agent directive` section.
+
+        Raises:
+            KeyError: If the workspace has no such project or initiative.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        if scope.kind not in DIRECTIVE_COLLECTIONS:
+            return None
+        collection = DIRECTIVE_COLLECTIONS[scope.kind]
+        path = f"{self._workspace_path}/{collection}/{quote(scope.id, safe='')}"
+        row = await self._http.request("GET", path, missing=scope.id)
+        return directive_from_description(
+            optional_string(row, "description"),
+            updated_at=timestamp(row, "updated_at"),
+            author_ids=(),
+            author_is_human=False,
+            url=await self._web_url(collection, scope.id),
+        )
+
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List the documents of a project or initiative, with their content.
 
@@ -474,37 +612,63 @@ class StanduplessTracker:
         return documents
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
-        """Return the synthetic agent session for an issue.
+        """Reuse this agent's open session on an issue, or open one.
 
-        The session id is derived from the issue's stable id, so reopening a session on
-        the same issue returns the same session, even after the issue changes key.
+        Standupless answers the agent's open session on the issue when it has one, so
+        asking again before the session ends reuses it. A refusal that means the key
+        cannot use sessions at all withdraws the `AGENT_SESSIONS` capability for the
+        tracker's lifetime.
 
         Args:
             key: The issue the session is for.
 
         Returns:
-            The synthetic session.
+            The session.
 
         Raises:
             KeyError: If the workspace has no such issue.
-            StanduplessAPIError: If the API refuses the request.
+            AgentSessionsUnavailableError: If the deployment has no session routes, or
+                the key may not open sessions.
+            StanduplessAPIError: If the API refuses the request for another reason, such
+                as a suspended agent or one that cannot see the issue.
         """
-        issue_id = string(await self._read_issue(key), "id")
-        return AgentSessionRef(session_id=f"{SESSION_PREFIX}{issue_id}", issue=key)
+        issue_id = identifier(await self._read_issue(key), "id")
+        path = f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/agent-sessions"
+        try:
+            body = await self._http.request("POST", path, missing=key, json={})
+        except KeyError as error:
+            self._sessions_available = False
+            msg = "this Standupless deployment has no agent session routes"
+            raise AgentSessionsUnavailableError(msg) from error
+        except StanduplessAPIError as error:
+            if error.status_code not in SESSION_REFUSED_STATUSES:
+                raise
+            self._sessions_available = False
+            msg = "this Standupless key may not open agent sessions"
+            raise AgentSessionsUnavailableError(msg) from error
+        return AgentSessionRef(session_id=session_from_wire(body).session_id, issue=key)
 
     async def post_activity(self, session: AgentSessionRef, activity: AgentActivity) -> None:
-        """Post a final activity as a comment on the session's issue; drop the rest.
+        """Record an activity in a native Standupless agent session.
+
+        Every kind is recorded, not only final ones; Standupless derives the session's
+        state from them.
 
         Args:
             session: The session to report into.
             activity: The progress to report.
 
         Raises:
-            KeyError: If the session's issue no longer exists.
-            StanduplessAPIError: If the API refuses the request.
+            KeyError: If Standupless has no such session, or the key cannot see it.
+            StanduplessAPIError: If the API refuses the request, such as for a session
+                another agent owns.
         """
-        if activity.is_final:
-            await self.comment(session.issue, activity.body)
+        await self._http.request(
+            "POST",
+            f"{self._session_path(session)}/activities",
+            missing=session.session_id,
+            json=activity_to_wire(activity),
+        )
 
     async def update_agent_session(
         self,
@@ -514,21 +678,48 @@ class StanduplessTracker:
         plan: Sequence[PlanStep] | None = None,
         summary: str | None = None,
     ) -> None:
-        """Check a session update and drop it: Standupless has no native agent sessions.
+        """Show links or a plan on a native Standupless agent session.
 
-        Pull requests reach a Standupless issue through `attach_link` instead.
+        Sends one `PATCH` with only the fields given, and nothing at all when none are.
+        Standupless replaces a session's links whole, so the session is read first and
+        the links it already shows are kept. Standupless sessions have no summary, so a
+        summary is checked and dropped.
 
         Args:
             session: The session to update.
             external_urls: Links to add to the session.
-            plan: The plan to show, or None to keep it.
+            plan: The plan to show in place of the current one, or None to keep it.
             summary: The session's one-line title, or None to keep it.
 
         Raises:
+            KeyError: If Standupless has no such session, or the key cannot see it.
             ValueError: If `plan` is empty, or `summary` is blank or spans lines.
+            StanduplessAPIError: If the API refuses the request.
         """
-        del session, external_urls
         check_session_update(plan, summary)
+        path = self._session_path(session)
+        update: JsonObject = {}
+        if plan is not None:
+            update["plan"] = plan_to_wire(plan)
+        if external_urls:
+            current = await self._http.request("GET", path, missing=session.session_id)
+            update["external_urls"] = links_to_wire(
+                session_from_wire(current).external_urls, external_urls
+            )
+        if not update:
+            return
+        await self._http.request("PATCH", path, missing=session.session_id, json=update)
+
+    def _session_path(self, session: AgentSessionRef) -> str:
+        """Build the API path of an agent session.
+
+        Args:
+            session: The session.
+
+        Returns:
+            The session's path under the API's base URL.
+        """
+        return f"{self._workspace_path}/agent-sessions/{quote(session.session_id, safe='')}"
 
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List the workspace's projects, archived ones included.
@@ -587,7 +778,8 @@ class StanduplessTracker:
         """Ask the API who the API key acts as.
 
         Returns:
-            The person behind a personal key, or the workspace's app actor.
+            The person behind a personal key, the agent behind an agent key, or the
+            workspace's app actor.
 
         Raises:
             StanduplessAPIError: If the API refuses the request for another reason.
@@ -603,7 +795,32 @@ class StanduplessTracker:
                 name=string(workspace, "name"),
                 kind=ActorKind.APP,
             )
-        return Actor(actor_id=identifier(me, "id"), name=string(me, "display_name"))
+        return Actor(
+            actor_id=identifier(me, "id"), name=string(me, "display_name"), kind=_user_kind(me)
+        )
+
+    async def _parent_key(self, raw: JsonObject) -> str | None:
+        """Find the key of an issue's parent, reading the parent when the issue lacks it.
+
+        Standupless names the parent's key only on its list routes; a single-issue read or
+        a create answer carries the parent's id alone (STUP-966).
+
+        Args:
+            raw: The issue as the API returns it.
+
+        Returns:
+            The parent's key, or None if the issue has no parent or its parent is gone.
+        """
+        parent_key = optional_identifier(raw, "parent_key")
+        parent_id = optional_identifier(raw, "parent_id")
+        if parent_key is not None or parent_id is None:
+            return parent_key
+        path = f"{self._workspace_path}/issues/{quote(parent_id, safe='')}"
+        try:
+            parent = await self._http.request("GET", path, missing=parent_id)
+        except KeyError:
+            return None
+        return identifier(parent, "key")
 
     async def _read_issue(self, key: IssueKey) -> JsonObject:
         """Read an issue's raw representation by key.
@@ -656,7 +873,7 @@ class StanduplessTracker:
         key = identifier(raw, "key")
         team_id = identifier(raw, "team_id")
         assignee_id = optional_identifier(raw, "assignee_id")
-        parent_key = optional_identifier(raw, "parent_key")
+        parent_key = await self._parent_key(raw)
         return Issue(
             key=IssueKey(key),
             title=string(raw, "title"),
@@ -681,7 +898,8 @@ class StanduplessTracker:
         """
         author = as_object(raw.get("author"), "a comment's author")
         author_id = identifier(author, "user_id")
-        kind = ActorKind.APP if author_id.startswith(SERVICE_SUBJECT_PREFIX) else ActorKind.HUMAN
+        app = author_id.startswith(SERVICE_SUBJECT_PREFIX) or _user_kind(author) is ActorKind.APP
+        kind = ActorKind.APP if app else ActorKind.HUMAN
         return Comment(
             comment_id=identifier(raw, "comment_id"),
             issue=key,
@@ -894,11 +1112,23 @@ class StanduplessTracker:
         Returns:
             The issue's URL in the web app.
         """
+        return await self._web_url("issues", key)
+
+    async def _web_url(self, collection: str, entity_id: str) -> str:
+        """Build an entity's web URL from the workspace's slug.
+
+        Args:
+            collection: The entity's collection in the web app, such as "issues".
+            entity_id: The entity's key or ID.
+
+        Returns:
+            The entity's URL in the web app.
+        """
         if self._slug is None:
             workspace = await self._http.request("GET", self._workspace_path, missing="workspace")
             self._slug = string(workspace, "slug")
         base = self._config.web_url.rstrip("/")
-        return f"{base}/w/{quote(self._slug, safe='')}/issues/{quote(key, safe='')}"
+        return f"{base}/w/{quote(self._slug, safe='')}/{collection}/{quote(entity_id, safe='')}"
 
 
 def _project_state(row: JsonObject) -> TrackerScopeState:
@@ -935,3 +1165,16 @@ def _category(raw: str) -> StatusCategory:
     except ValueError as error:
         msg = f"unknown status category {raw!r}"
         raise StanduplessProtocolError(msg) from error
+
+
+def _user_kind(user: JsonObject) -> ActorKind:
+    """Read whether a Standupless user is an agent or a person.
+
+    Args:
+        user: The user, or a comment's author, as the API returns it.
+
+    Returns:
+        An app for a user whose `kind` is "app", and a human otherwise, including when
+        the API does not send the field.
+    """
+    return ActorKind.APP if user.get("kind") == APP_USER_KIND else ActorKind.HUMAN
