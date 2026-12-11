@@ -180,7 +180,7 @@
           ],
           "properties": {
             "file": {
-              "description": "An absolute or home-relative (~/) path on the machine Omnissiah runs on.",
+              "description": "An absolute or home-relative (~/) path on the machine Omnissiah runs on. A path that resolves inside Omnissiah's data directory or workspace directory (clones and worktrees) is refused, since an agent or a pull request can write there.",
               "type": "string",
               "pattern": "^(/|~/)"
             },
@@ -219,7 +219,7 @@
           ],
           "properties": {
             "document": {
-              "description": "The tracker document id.",
+              "description": "The tracker document id. Its editors are trusted like the operator: anyone who can edit the document changes the rules of every SME that reads it, and each changed version is recorded in the audit trail.",
               "type": "string",
               "minLength": 1
             },

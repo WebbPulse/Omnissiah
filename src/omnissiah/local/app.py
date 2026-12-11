@@ -288,6 +288,21 @@ def check_sandbox(
     return default_sandbox(policy, system)
 
 
+def rule_protected_dirs(config: LocalConfig) -> tuple[Path, ...]:
+    """List the directories a rule file may not lie in, because agents or PRs write there.
+
+    Args:
+        config: The local-mode configuration.
+
+    Returns:
+        The data directory, which holds every SME's working directory, and the workspace
+        directory, which holds every clone and worktree, when GitHub is configured.
+    """
+    if config.github is None:
+        return (config.data_dir,)
+    return (config.data_dir, config.github.workspace_dir)
+
+
 def local_workdir(data_dir: Path) -> WorkdirResolver:
     """Place each SME's working directory under the data directory, creating it on demand.
 
@@ -2156,7 +2171,10 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                 overrides,
                 tracker_directives(tracker, clock=system_clock, audit=audit),
                 operating_rules(
-                    ownership.current, LocalRuleReader(tracker, http), clock=system_clock
+                    ownership.current,
+                    LocalRuleReader(tracker, http, rule_protected_dirs(config)),
+                    clock=system_clock,
+                    audit=audit,
                 ),
             ),
             workdir=workdir,

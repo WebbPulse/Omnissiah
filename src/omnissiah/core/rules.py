@@ -12,7 +12,11 @@ is refused, never truncated. A source that cannot be read falls back to the last
 copy read in this process; with none, the turn fails rather than run without its rules.
 
 The rules are trusted as the operator's because only the config's owner or a designated
-writer names their sources, and an SME can never write the config. Nothing in them lifts
+writer names their sources, and an SME can never write the config. A file source under a
+directory an agent can write is refused by the reader. A tracker document's editors are
+trusted like the operator: anyone who can edit it can change every SME's rules, so name
+only documents whose editors the operator trusts. Every time a source's text changes,
+its new version is recorded in the audit trail. Nothing in them lifts
 the rules the prompt sets after them: autonomy, scope paths and required checks bind.
 """
 
@@ -25,10 +29,13 @@ from datetime import timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
+from omnissiah.core.models import AgentId, AuditEvent, AuditOutcome
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from datetime import datetime
 
+    from omnissiah.core.interfaces import AuditSink
     from omnissiah.core.ownership import OwnershipConfig
 
 logger = logging.getLogger(__name__)
@@ -37,6 +44,8 @@ DEFAULT_MAX_BYTES: Final = 32 * 1024
 DEFAULT_CACHE_SECONDS: Final = 30
 VERSION_HASH_LENGTH: Final = 12
 NO_RULES_VERSION: Final = "none"
+RULES_AGENT: Final = AgentId("rules")
+RULES_AUDIT_TOOL: Final = "operating_rules"
 
 
 class RuleSourceKind(StrEnum):
@@ -185,6 +194,40 @@ class RuleReader(Protocol):
 
 
 type RulesResolver = Callable[[Sequence[str]], Awaitable[OperatingRules]]
+type RuleLoadHook = Callable[[RuleSource, str], Awaitable[None]]
+
+
+def text_version(text: str) -> str:
+    """Identify one source's text by a short hash.
+
+    Args:
+        text: The text.
+
+    Returns:
+        The first hex digits of its SHA-256.
+    """
+    return hashlib.sha256(text.encode()).hexdigest()[:VERSION_HASH_LENGTH]
+
+
+def rule_load_audit_event(source: RuleSource, text: str, at: datetime) -> AuditEvent:
+    """Describe a newly loaded version of a source for the audit trail.
+
+    Args:
+        source: The source.
+        text: The text loaded.
+        at: When it was loaded, timezone-aware.
+
+    Returns:
+        A read-only event whose target names the source and whose detail is its version.
+    """
+    return AuditEvent(
+        agent_id=RULES_AGENT,
+        tool=RULES_AUDIT_TOOL,
+        outcome=AuditOutcome.DONE,
+        at=at,
+        target=source.label,
+        detail=f"loaded {source.kind.value} version {text_version(text)}",
+    )
 
 
 def check_size(source: RuleSource, text: str, max_bytes: int) -> str:
@@ -262,11 +305,14 @@ class RuleCache:
     Attributes:
         reader: Reads a source.
         clock: Returns the current, timezone-aware time.
+        on_load: Called with each source and its text when a read finds text that differs
+            from the last good copy, or the first time it is read.
         entries: The last good read of each source.
     """
 
     reader: RuleReader
     clock: Callable[[], datetime]
+    on_load: RuleLoadHook | None = None
     entries: dict[RuleSource, _Cached] = field(default_factory=dict[RuleSource, _Cached])
 
     async def read(self, source: RuleSource, settings: RuleSettings) -> str:
@@ -304,6 +350,8 @@ class RuleCache:
             logger.warning("using the last good copy of %s: %s", source.label, error)
             return check_size(source, cached.text, settings.max_bytes)
         self.entries[source] = _Cached(text, now, settings.max_bytes)
+        if self.on_load is not None and (cached is None or cached.text != text):
+            await self.on_load(source, text)
         return text
 
 
@@ -312,6 +360,7 @@ def operating_rules(
     reader: RuleReader,
     *,
     clock: Callable[[], datetime],
+    audit: AuditSink | None = None,
 ) -> RulesResolver:
     """Resolve each SME's operating rules when its turn starts.
 
@@ -319,11 +368,23 @@ def operating_rules(
         config: Reads the ownership config in force, afresh on every call.
         reader: Reads one rule source.
         clock: Returns the current, timezone-aware time.
+        audit: Where each newly loaded version of a source is recorded, or None.
 
     Returns:
         A resolver from an SME's scope ids to its operating rules.
     """
-    cache = RuleCache(reader, clock)
+
+    async def record(source: RuleSource, text: str) -> None:
+        """Record a newly loaded version of a source.
+
+        Args:
+            source: The source.
+            text: Its text.
+        """
+        if audit is not None:
+            await audit.record(rule_load_audit_event(source, text, clock()))
+
+    cache = RuleCache(reader, clock, record)
 
     async def resolve(scope_ids: Sequence[str]) -> OperatingRules:
         """Read one SME's rules.

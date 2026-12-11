@@ -10,6 +10,8 @@ from omnissiah.core.ownership import OwnershipConfig, OwnershipError, parse_owne
 from omnissiah.core.prompt import PromptRole, PromptVersion, build_prompt, build_sme_prompt
 from omnissiah.core.rules import (
     NO_RULES_VERSION,
+    RULES_AGENT,
+    RULES_AUDIT_TOOL,
     OperatingRules,
     RuleLayer,
     RuleSource,
@@ -19,8 +21,9 @@ from omnissiah.core.rules import (
     RulesResolver,
     operating_rules,
     rule_sources,
+    text_version,
 )
-from tests.fakes import ManualClock
+from tests.fakes import InMemoryAuditSink, ManualClock
 
 pytestmark = [pytest.mark.anyio]
 
@@ -116,7 +119,10 @@ def _config() -> OwnershipConfig:
 
 
 def _resolver(
-    reader: FakeReader, clock: ManualClock, config: OwnershipConfig | None = None
+    reader: FakeReader,
+    clock: ManualClock,
+    config: OwnershipConfig | None = None,
+    audit: InMemoryAuditSink | None = None,
 ) -> RulesResolver:
     """Build a resolver over a fixed config."""
     current = _config() if config is None else config
@@ -125,7 +131,7 @@ def _resolver(
         """Return the config in force."""
         return current
 
-    return operating_rules(load, reader, clock=clock)
+    return operating_rules(load, reader, clock=clock, audit=audit)
 
 
 def test_config_names_workspace_area_and_gotcha_sources() -> None:
@@ -304,3 +310,24 @@ async def test_a_version_before_rules_cannot_drop_them() -> None:
     """A published version without rule sections refuses rules rather than drop them."""
     with pytest.raises(ValueError, match="no operating rules sections"):
         build_sme_prompt(_manifest(), "modules", PromptVersion.V2, rules=await _rules())
+
+
+async def test_each_changed_version_of_a_source_is_audited_once() -> None:
+    """A first load and each change record a version; an unchanged re-read does not."""
+    reader = FakeReader(dict(TEXTS))
+    clock = ManualClock()
+    audit = InMemoryAuditSink()
+    config = parse_ownership(CONFIG.replace("cache_seconds: 30", "cache_seconds: 0"))
+    resolve = _resolver(reader, clock, config, audit)
+    await resolve(["modules"])
+    assert len(audit.events) == len(rule_sources(config, ["modules"]))
+    audit.events.clear()
+    await resolve(["modules"])
+    assert audit.events == []
+    reader.texts["doc-gotchas"] = "The API host now answers."
+    await resolve(["modules"])
+    [event] = audit.events
+    assert event.agent_id == RULES_AGENT
+    assert event.tool == RULES_AUDIT_TOOL
+    assert event.target == "tracker document doc-gotchas in proj-ops"
+    assert event.detail == f"loaded document version {text_version('The API host now answers.')}"
