@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://omnissiah.dev/schemas/ownership.schema.json",
+  "title": "Omnissiah ownership config",
+  "description": "Who owns which tracker teams, repositories and paths, kept in Omnissiah's own config store rather than in any product repository.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "owner"],
+  "properties": {
+    "version": { "const": 1 },
+    "owner": {
+      "description": "The principal that owns this config. Only the owner may change who may write it.",
+      "$ref": "#/$defs/principal"
+    },
+    "writers": {
+      "description": "Principals the owner designates to write this config besides the owner.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/principal" },
+      "uniqueItems": true
+    },
+    "areas": {
+      "description": "The areas: each is one or more tracker teams and the repositories they own, resolved to SME scopes. Area ids must be unique.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/area" }
+    }
+  },
+  "$defs": {
+    "principal": {
+      "title": "principal",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._@+-]*$"
+    },
+    "id": {
+      "title": "id",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "area": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "teams", "scopes", "default_scope"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" },
+        "teams": {
+          "description": "The tracker team keys the area owns, such as OMNI.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "scopes": {
+          "description": "The manifest scope ids whose SMEs work the area, one per project or initiative inside it.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "default_scope": {
+          "description": "The scope whose SME takes the area's tickets that sit in no project, such as triage and the loose backlog. Must be one of scopes.",
+          "type": "string",
+          "minLength": 1
+        },
+        "repos": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repo" }
+        }
+      }
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "paths"],
+      "properties": {
+        "repo": {
+          "title": "repository (owner/name)",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "scope": {
+          "description": "The area scope that owns these paths. The area's default_scope when left out.",
+          "type": "string",
+          "minLength": 1
+        },
+        "shared": {
+          "description": "Whether another area may own overlapping paths in this repository. Both areas must say so.",
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

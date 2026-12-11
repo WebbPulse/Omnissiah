@@ -1,0 +1,575 @@
+"""The ownership config: which SME scopes own which tracker teams, repositories and paths.
+
+The ownership config lives in Omnissiah's own config store, never in a product
+repository, and is edited without code review by its owner or a principal the owner
+designates (Decision, Tyler, 2026-12-10). It is a YAML document validated against
+`ownership.schema.json`, which ships in this package.
+
+Example, with one area that owns a tracker team and several repositories:
+    ```yaml
+    version: 1
+    owner: alice
+    writers: [bob]
+    areas:
+      - id: platform
+        teams: [PLAT]
+        scopes: [platform-modules, platform-python]
+        default_scope: platform-modules
+        repos:
+          - repo: example/terraform-modules
+            paths: ["**"]
+          - repo: example/python-lib
+            paths: ["**"]
+            scope: platform-python
+    ```
+
+An area resolves to the manifest scopes that work it. A ticket in one of those scopes'
+tracker projects goes to that scope; a ticket in one of the area's teams that sits in no
+project, such as triage or the loose backlog, goes to the area's `default_scope`. A path
+goes to the area repository rule whose matching glob is the most specific, as in the
+manifest, and to that rule's `scope`, or the area's default.
+
+Two areas may not hold globs that can match the same path in the same repository unless
+both rules say `shared: true`. Only people may write the config: an SME never can, for its
+own scope or another's, and proposes a change by filing a ticket instead. The forge's own
+rules, such as CODEOWNERS and rulesets, are not read or changed by any of this; they stay
+the hard floor beneath it.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from enum import StrEnum
+from functools import cache
+from importlib import resources
+from typing import TYPE_CHECKING, Any, cast
+
+import yaml
+from jsonschema import Draft202012Validator
+
+from omnissiah.core.manifest import (
+    RECURSIVE,
+    TrackerScopeKind,
+    matches,
+    normalize_path,
+    specificity,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from jsonschema.exceptions import ValidationError
+
+    from omnissiah.core.manifest import Manifest
+
+OWNERSHIP_VERSION = 1
+SCHEMA_RESOURCE = "ownership.schema.json"
+SOURCE = "ownership config"
+SME_WRITE_REFUSED = (
+    "an SME cannot write the ownership config, for its own scope or another's; "
+    "file a ticket to propose the change"
+)
+
+
+class OwnershipError(Exception):
+    """The ownership config could not be parsed or is invalid.
+
+    Attributes:
+        problems: Every problem found, one human-readable line each.
+    """
+
+    def __init__(self, problems: Sequence[str]) -> None:
+        """Create the error from the problems found.
+
+        Args:
+            problems: Every problem found, one human-readable line each.
+        """
+        super().__init__("; ".join(problems))
+        self.problems = tuple(problems)
+
+
+class WriteRefusedError(Exception):
+    """A principal tried to write the ownership config without the right to."""
+
+
+class PrincipalKind(StrEnum):
+    """Whether a principal is a person or an agent."""
+
+    PERSON = "person"
+    AGENT = "agent"
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    """Who is writing the ownership config.
+
+    Attributes:
+        id: The principal's identifier, as named in `owner` and `writers`.
+        kind: Whether it is a person or an agent, such as an SME.
+    """
+
+    id: str
+    kind: PrincipalKind = PrincipalKind.PERSON
+
+
+@dataclass(frozen=True, slots=True)
+class AreaRepo:
+    """The paths an area owns in one repository.
+
+    Attributes:
+        repo: The repository as `owner/name`.
+        paths: The path globs, as written.
+        scope: The area scope that owns the paths.
+        shared: Whether another area may own overlapping paths here.
+    """
+
+    repo: str
+    paths: tuple[str, ...]
+    scope: str
+    shared: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Area:
+    """One area: tracker teams and repositories, worked by one or more SME scopes.
+
+    Attributes:
+        id: The unique area id.
+        teams: The tracker team keys the area owns.
+        scopes: The manifest scope ids whose SMEs work the area.
+        default_scope: The scope that takes the area's tickets that sit in no project.
+        repos: The repositories and paths the area owns.
+        description: A human-readable summary, or an empty string.
+    """
+
+    id: str
+    teams: tuple[str, ...]
+    scopes: tuple[str, ...]
+    default_scope: str
+    repos: tuple[AreaRepo, ...] = ()
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class OwnershipConfig:
+    """A validated ownership config.
+
+    Attributes:
+        version: The format version.
+        owner: The principal that owns the config.
+        writers: The principals the owner designates to write it.
+        areas: The areas, in document order.
+    """
+
+    version: int
+    owner: str
+    writers: tuple[str, ...] = ()
+    areas: tuple[Area, ...] = ()
+
+    def may_write(self, principal: Principal) -> bool:
+        """Tell whether a principal may write this config.
+
+        Args:
+            principal: The writer.
+
+        Returns:
+            True for the owner and the designated writers, when they are people.
+        """
+        if principal.kind is not PrincipalKind.PERSON:
+            return False
+        return principal.id == self.owner or principal.id in self.writers
+
+    def area_of_team(self, team_key: str) -> Area | None:
+        """Find the area that owns a tracker team.
+
+        Args:
+            team_key: The team key, such as `OMNI`, matched case-insensitively.
+
+        Returns:
+            The first area listing the team, or None.
+        """
+        target = team_key.casefold()
+        for area in self.areas:
+            if any(team.casefold() == target for team in area.teams):
+                return area
+        return None
+
+    def route_issue(self, team_key: str, project_id: str | None, manifest: Manifest) -> str | None:
+        """Pick the scope that works a ticket, by its project first and its team second.
+
+        Args:
+            team_key: The ticket's team key.
+            project_id: The tracker project the ticket is in, or None.
+            manifest: The scope manifest, which names each scope's tracker project.
+
+        Returns:
+            The id of the area scope whose tracker project holds the ticket; otherwise
+            the default scope of the area that owns the ticket's team; otherwise None.
+        """
+        if project_id is not None:
+            for area in self.areas:
+                for scope_id in area.scopes:
+                    tracker = _tracker_of(manifest, scope_id)
+                    if tracker == (TrackerScopeKind.PROJECT, project_id):
+                        return scope_id
+        area = self.area_of_team(team_key)
+        return None if area is None else area.default_scope
+
+    def owners_of(self, repo: str, path: str) -> frozenset[str]:
+        """Find the scopes that own one path through an area.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
+            path: The repository-relative path.
+
+        Returns:
+            The scopes of the area rules whose matching glob is the most specific. Several
+            when shared rules tie, and none when no area rule matches.
+        """
+        target = repo.casefold()
+        normalized = normalize_path(path)
+        best: tuple[int, int, int, int] | None = None
+        winners: set[str] = set()
+        for area in self.areas:
+            for rule in area.repos:
+                if rule.repo.casefold() != target:
+                    continue
+                for pattern in rule.paths:
+                    if not matches(pattern, normalized):
+                        continue
+                    rank = specificity(pattern)
+                    if best is None or rank > best:
+                        best, winners = rank, {rule.scope}
+                    elif rank == best:
+                        winners.add(rule.scope)
+        return frozenset(winners)
+
+
+def _tracker_of(manifest: Manifest, scope_id: str) -> tuple[TrackerScopeKind, str] | None:
+    """Look up the tracker scope a manifest scope reports to.
+
+    Args:
+        manifest: The scope manifest.
+        scope_id: The scope id.
+
+    Returns:
+        The tracker scope's kind and id, or None when the manifest has no such scope.
+    """
+    for scope in manifest.scopes:
+        if scope.id == scope_id:
+            return (scope.tracker.kind, scope.tracker.id)
+    return None
+
+
+def authorize_write(
+    current: OwnershipConfig | None, proposed: OwnershipConfig, principal: Principal
+) -> None:
+    """Refuse a write the principal has no right to make.
+
+    An agent never writes. With no config yet, the writer becomes its owner and must name
+    themselves as `owner`. Otherwise the writer must be the owner or a designated writer,
+    and only the owner may change who owns or writes the config.
+
+    Args:
+        current: The config in force, or None if the store is empty.
+        proposed: The config the principal wants in force.
+        principal: Who is writing.
+
+    Raises:
+        WriteRefusedError: If the write is not allowed, saying why.
+    """
+    if principal.kind is not PrincipalKind.PERSON:
+        raise WriteRefusedError(SME_WRITE_REFUSED)
+    if current is None:
+        if proposed.owner != principal.id:
+            msg = f"the first ownership config must name its writer {principal.id!r} as owner"
+            raise WriteRefusedError(msg)
+        return
+    if not current.may_write(principal):
+        msg = (
+            f"{principal.id!r} is neither the owner nor a designated writer of the ownership config"
+        )
+        raise WriteRefusedError(msg)
+    changes_writers = (proposed.owner, set(proposed.writers)) != (
+        current.owner,
+        set(current.writers),
+    )
+    if changes_writers and principal.id != current.owner:
+        msg = "only the owner may change who owns or writes the ownership config"
+        raise WriteRefusedError(msg)
+
+
+@cache
+def schema_text() -> str:
+    """Read the published JSON Schema for the ownership config.
+
+    Returns:
+        The schema document as JSON text.
+    """
+    return resources.files(__package__).joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8")
+
+
+@cache
+def _validator() -> Draft202012Validator:
+    """Build the schema validator once.
+
+    Returns:
+        A validator for the published schema.
+    """
+    return Draft202012Validator(json.loads(schema_text()))
+
+
+def _message(error: ValidationError) -> str:
+    """Render a schema error as one line with its location.
+
+    Args:
+        error: The schema error.
+
+    Returns:
+        A line such as `areas[0].teams: [] should be non-empty`.
+    """
+    location = ""
+    for part in error.absolute_path:
+        location += f"[{part}]" if isinstance(part, int) else f".{part}"
+    location = location.removeprefix(".") or SOURCE
+    if error.validator == "pattern" and isinstance(error.schema, dict):
+        title = error.schema.get("title", "value")
+        return f"{location}: {error.instance!r} is not a valid {title}"
+    return f"{location}: {error.message}"
+
+
+def _build(document: dict[str, Any]) -> OwnershipConfig:
+    """Build a config from a document that has passed the schema.
+
+    Args:
+        document: The validated document.
+
+    Returns:
+        The config.
+    """
+    areas: list[Area] = []
+    for area in document.get("areas", []):
+        default = area["default_scope"]
+        repos = tuple(
+            AreaRepo(
+                repo=rule["repo"],
+                paths=tuple(rule["paths"]),
+                scope=rule.get("scope", default),
+                shared=rule.get("shared", False),
+            )
+            for rule in area.get("repos", [])
+        )
+        areas.append(
+            Area(
+                id=area["id"],
+                teams=tuple(area["teams"]),
+                scopes=tuple(area["scopes"]),
+                default_scope=default,
+                repos=repos,
+                description=area.get("description", ""),
+            )
+        )
+    return OwnershipConfig(
+        version=document["version"],
+        owner=document["owner"],
+        writers=tuple(document.get("writers", [])),
+        areas=tuple(areas),
+    )
+
+
+def _area_problems(config: OwnershipConfig) -> list[str]:
+    """Find what the schema cannot express inside each area and across areas.
+
+    Args:
+        config: The config built from a schema-valid document.
+
+    Returns:
+        One line per duplicate area id, team claimed twice, default or rule scope outside
+        the area's scopes, and overlap between two areas' paths.
+    """
+    problems: list[str] = []
+    seen_ids: set[str] = set()
+    team_owner: dict[str, str] = {}
+    for index, area in enumerate(config.areas):
+        where = f"areas[{index}]"
+        if area.id in seen_ids:
+            problems.append(f"{where}.id: {area.id!r} is already used by another area")
+        seen_ids.add(area.id)
+        for team in area.teams:
+            key = team.casefold()
+            if key in team_owner and team_owner[key] != area.id:
+                problems.append(
+                    f"{where}.teams: team {team!r} is already owned by area {team_owner[key]!r}"
+                )
+            team_owner.setdefault(key, area.id)
+        if area.default_scope not in area.scopes:
+            problems.append(
+                f"{where}.default_scope: {area.default_scope!r} is not one of the area's scopes"
+            )
+        for rule_index, rule in enumerate(area.repos):
+            if rule.scope not in area.scopes:
+                problems.append(
+                    f"{where}.repos[{rule_index}].scope: {rule.scope!r} is not one of the "
+                    "area's scopes"
+                )
+    return [*problems, *overlap_problems(config)]
+
+
+def overlap_problems(config: OwnershipConfig) -> list[str]:
+    """Find paths two areas both claim in one repository without both marking them shared.
+
+    Args:
+        config: The config.
+
+    Returns:
+        One line per pair of overlapping globs, naming both areas and the repository.
+    """
+    problems: list[str] = []
+    claims = [(area, rule) for area in config.areas for rule in area.repos]
+    for first_index, (first_area, first) in enumerate(claims):
+        for second_area, second in claims[first_index + 1 :]:
+            if first_area.id == second_area.id or first.repo.casefold() != second.repo.casefold():
+                continue
+            if first.shared and second.shared:
+                continue
+            problems.extend(
+                f"{first.repo}: areas {first_area.id!r} ({mine!r}) and {second_area.id!r} "
+                f"({theirs!r}) both own paths there; give each area its own paths, or mark "
+                "both repository rules `shared: true`"
+                for mine in first.paths
+                for theirs in second.paths
+                if globs_overlap(mine, theirs)
+            )
+    return problems
+
+
+def globs_overlap(first: str, second: str) -> bool:
+    """Tell whether some path matches both globs.
+
+    Args:
+        first: One glob, in the manifest's syntax.
+        second: The other.
+
+    Returns:
+        True if at least one path matches both.
+    """
+    return _segments_overlap(tuple(first.split("/")), tuple(second.split("/")))
+
+
+@cache
+def _segments_overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    """Tell whether two segment sequences can match the same path.
+
+    A `**` segment matches zero or more whole segments; any other segment matches one.
+
+    Args:
+        first: One glob's segments.
+        second: The other's.
+
+    Returns:
+        True if some path matches both.
+    """
+    if not first and not second:
+        return True
+    if first and first[0] == RECURSIVE:
+        return _segments_overlap(first[1:], second) or (
+            bool(second) and _segments_overlap(first, second[1:])
+        )
+    if second and second[0] == RECURSIVE:
+        return _segments_overlap(first, second[1:]) or (
+            bool(first) and _segments_overlap(first[1:], second)
+        )
+    if not first or not second:
+        return False
+    return _segment_overlap(first[0], second[0]) and _segments_overlap(first[1:], second[1:])
+
+
+@cache
+def _segment_overlap(first: str, second: str) -> bool:
+    """Tell whether two one-segment globs can match the same name.
+
+    Args:
+        first: One segment glob, where `*` matches any run and `?` any one character.
+        second: The other.
+
+    Returns:
+        True if some name matches both.
+    """
+    if not first and not second:
+        return True
+    if first and first[0] == "*":
+        return _segment_overlap(first[1:], second) or (
+            bool(second) and _segment_overlap(first, second[1:])
+        )
+    if second and second[0] == "*":
+        return _segment_overlap(first, second[1:]) or (
+            bool(first) and _segment_overlap(first[1:], second)
+        )
+    if not first or not second:
+        return False
+    compatible = first[0] == second[0] or "?" in {first[0], second[0]}
+    return compatible and _segment_overlap(first[1:], second[1:])
+
+
+def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
+    """Find area scopes the manifest does not define.
+
+    Args:
+        config: The ownership config.
+        manifest: The scope manifest.
+
+    Returns:
+        One line per area scope that names no manifest scope.
+    """
+    known = {scope.id for scope in manifest.scopes}
+    return [
+        f"areas[{index}].scopes: {scope_id!r} is not a scope in the manifest"
+        for index, area in enumerate(config.areas)
+        for scope_id in area.scopes
+        if scope_id not in known
+    ]
+
+
+def validate(document: Any) -> list[str]:  # noqa: ANN401
+    """Check a parsed ownership document against the schema and the cross-area rules.
+
+    Args:
+        document: The parsed YAML document, of any shape.
+
+    Returns:
+        Every problem found, one line each. Empty if valid.
+    """
+    if document is None:
+        return [f"{SOURCE}: the document is empty"]
+    errors: list[ValidationError] = list(_validator().iter_errors(document))  # pyright: ignore[reportUnknownMemberType]
+    if errors:
+        return sorted(_message(error) for error in errors)
+    return _area_problems(_build(cast("dict[str, Any]", document)))
+
+
+def parse_ownership(text: str, manifest: Manifest | None = None) -> OwnershipConfig:
+    """Parse and validate ownership config YAML.
+
+    Args:
+        text: The YAML text.
+        manifest: The scope manifest to check area scopes against, or None to skip that.
+
+    Returns:
+        The validated config.
+
+    Raises:
+        OwnershipError: If the text is not YAML or the config is invalid, with every
+            problem found.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise OwnershipError([f"{SOURCE}: not valid YAML: {error}"]) from None
+    problems = validate(document)
+    if problems:
+        raise OwnershipError(problems)
+    config = _build(cast("dict[str, Any]", document))
+    if manifest is not None and (missing := manifest_problems(config, manifest)):
+        raise OwnershipError(missing)
+    return config

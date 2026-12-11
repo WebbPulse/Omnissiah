@@ -43,7 +43,7 @@ import asyncio
 import logging
 import os
 import sys
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, closing
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
 from functools import partial
@@ -131,7 +131,7 @@ from omnissiah.core.registry import (
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
-from omnissiah.core.summons import route_summons, without_scope_entries
+from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
 from omnissiah.core.traffic import (
     ShapedLockQueue,
     TrafficPolicy,
@@ -156,6 +156,7 @@ from omnissiah.local.config import (
     scope_budget_warnings,
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.ownership_store import SqliteOwnershipStore
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.reload import (
     ConfigWatcher,
@@ -215,6 +216,7 @@ if TYPE_CHECKING:
         SessionRef,
         Wake,
     )
+    from omnissiah.core.ownership import OwnershipConfig
     from omnissiah.core.qa_accounts import SecretRegistrar
     from omnissiah.core.registry import Sme
     from omnissiah.core.rewake import OpenWork
@@ -1251,16 +1253,51 @@ def summons_owners(smes: Sequence[Sme]) -> list[tuple[AgentId, Scope]]:
     )
 
 
-def summons_router(registry: RegistryStore, ledger: SummonsLedger) -> SummonsRouter:
+def area_default_owner(
+    config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme]
+) -> AgentId | None:
+    """Find the SME of the default scope of the area that owns an issue's team.
+
+    Args:
+        config: The ownership config in force, or None if there is none.
+        issue: The issue, which sits in no enabled scope.
+        smes: The registry's SMEs.
+
+    Returns:
+        The enabled SME serving the area's default scope, first by agent ID, or None when
+        no area owns the team or that scope has no enabled SME.
+    """
+    if config is None:
+        return None
+    area = config.area_of_team(issue.team_key)
+    if area is None:
+        return None
+    enabled = {agent_id for agent_id, _ in summons_owners(smes)}
+    serving = sorted(
+        sme.agent_id
+        for sme in smes
+        if sme.agent_id in enabled and area.default_scope in sme.scope_ids
+    )
+    return serving[0] if serving else None
+
+
+def summons_router(
+    registry: RegistryStore,
+    ledger: SummonsLedger,
+    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+) -> SummonsRouter:
     """Route each summons to its scope SME, or to the ad-hoc SME, and remember it.
 
     The registry is read afresh for every summons, so a scope opted in or out applies to
     the next one. The issue is recorded against the SME it wakes, so that SME's tools may
-    act on it and its follow-ups keep reaching it after the issue leaves every scope.
+    act on it and its follow-ups keep reaching it after the issue leaves every scope. An
+    issue in no enabled scope whose team an area owns, such as a triage ticket, wakes the
+    SME of that area's default scope instead of the ad-hoc SME.
 
     Args:
         registry: The SME registry.
         ledger: Where each summoned issue is recorded.
+        areas: Reads the ownership config in force afresh, or None to route without areas.
 
     Returns:
         The router a tracker poller hands each summons to.
@@ -1275,7 +1312,12 @@ def summons_router(registry: RegistryStore, ledger: SummonsLedger) -> SummonsRou
         Returns:
             The event that wakes the SME it was routed to.
         """
-        event = route_summons(summons, summons_owners(await registry.list_smes()))
+        smes = await registry.list_smes()
+        event = route_summons(summons, summons_owners(smes))
+        if event.agent_id == ADHOC_AGENT_ID and areas is not None:
+            owner = area_default_owner(await areas(), summons.issue, smes)
+            if owner is not None:
+                event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
         return event
 
@@ -1418,6 +1460,8 @@ class PollerInputs:
         github_events: Also sees every GitHub event before it is delivered, or None.
         ledger: Where the tracker poller's summons router records each summoned issue,
             and where it reads the out-of-scope issues it keeps watching, or None.
+        areas: Reads the ownership config in force, so a summons on an area team's issue
+            in no scope wakes the area's default SME, or None to route without areas.
     """
 
     config: LocalConfig
@@ -1433,6 +1477,7 @@ class PollerInputs:
     stop: StopBoard | None = None
     github_events: EventSink | None = None
     ledger: SummonsLedger | None = None
+    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None
 
 
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
@@ -1459,7 +1504,10 @@ def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
 
 
 def linear_source(
-    client: LinearClient, registry: RegistryStore, ledger: SummonsLedger | None
+    client: LinearClient,
+    registry: RegistryStore,
+    ledger: SummonsLedger | None,
+    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
 ) -> LinearEventSource:
     """Build the Linear poller, routing its summonses through the ledger when there is one.
 
@@ -1468,6 +1516,7 @@ def linear_source(
         registry: The SME registry, read for routing scopes and summons owners.
         ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
             None to route summonses by scope alone.
+        areas: Reads the ownership config in force, or None to route without areas.
 
     Returns:
         The Linear event source.
@@ -1478,7 +1527,7 @@ def linear_source(
     return LinearEventSource(
         client,
         scopes,
-        summons=summons_router(registry, ledger),
+        summons=summons_router(registry, ledger, areas),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
     )
 
@@ -1488,6 +1537,7 @@ def standupless_source(
     credentials: CredentialProvider,
     registry: RegistryStore,
     ledger: SummonsLedger | None,
+    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
 ) -> StanduplessPoller:
     """Build the Standupless poller, routing its summonses through the ledger when there is one.
 
@@ -1497,6 +1547,7 @@ def standupless_source(
         registry: The SME registry, read for routing scopes and summons owners.
         ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
             None to route summonses by scope alone.
+        areas: Reads the ownership config in force, or None to route without areas.
 
     Returns:
         The Standupless poller.
@@ -1508,7 +1559,7 @@ def standupless_source(
         standupless_config(config),
         credentials,
         scopes,
-        router=summons_router(registry, ledger),
+        router=summons_router(registry, ledger, areas),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
     )
 
@@ -1536,12 +1587,12 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         sink = noticing_sink(sink, inputs.stop)
     pollers: list[Poller] = []
     if inputs.linear is not None:
-        source = linear_source(inputs.linear, inputs.registry, inputs.ledger)
+        source = linear_source(inputs.linear, inputs.registry, inputs.ledger, inputs.areas)
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
         poller = standupless_source(
-            config, inputs.tracker_credentials, inputs.registry, inputs.ledger
+            config, inputs.tracker_credentials, inputs.registry, inputs.ledger, inputs.areas
         )
         stack.push_async_callback(poller.aclose)
         cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
@@ -2061,6 +2112,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         stop=stop,
         github_events=subagents.release_merged,
         ledger=ledger,
+        areas=stack.enter_context(closing(SqliteOwnershipStore(config.data_dir))).current,
     )
     pollers = [
         RegistrySyncPoller(tracker, store, manifest),
