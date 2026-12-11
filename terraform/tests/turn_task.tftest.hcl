@@ -267,6 +267,22 @@ run "the_sessions_bucket_follows_the_sessions_decision" {
     condition     = one(one(aws_s3_bucket_lifecycle_configuration.sessions.rule).noncurrent_version_expiration).noncurrent_days == 30 && one(one(aws_s3_bucket_lifecycle_configuration.sessions.rule).abort_incomplete_multipart_upload).days_after_initiation == 1
     error_message = "Old session versions expire after 30 days and abandoned uploads after a day."
   }
+
+  assert {
+    condition     = aws_s3_bucket_policy.sessions.bucket == "omnissiah-sessions-123456789012"
+    error_message = "The sessions bucket carries the TLS-only policy."
+  }
+
+  assert {
+    condition = anytrue([
+      for statement in data.aws_iam_policy_document.sessions_tls_only.statement :
+      statement.effect == "Deny" && contains(statement.actions, "s3:*") && anytrue([
+        for condition in statement.condition :
+        condition.test == "Bool" && condition.variable == "aws:SecureTransport" && contains(condition.values, "false")
+      ])
+    ])
+    error_message = "Every request to the sessions bucket over plain HTTP is denied."
+  }
 }
 
 run "each_org_gets_a_role_scoped_by_its_tag" {

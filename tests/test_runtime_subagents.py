@@ -21,7 +21,7 @@ from omnissiah.core.models import AgentId, AuditOutcome, AuthMode, RuntimeConfig
 from omnissiah.core.prompt import build_subagent_prompt
 from omnissiah.core.subagents import SubagentLauncher, SubagentReply, SubagentSpec
 from omnissiah.core.worktrees import Worktree
-from omnissiah.runtime.agent_sdk import DEFAULT_MAX_TURNS
+from omnissiah.runtime.agent_sdk import DEFAULT_MAX_TURNS, log_cli_stderr
 from omnissiah.runtime.subagents import (
     AgentSdkSubagentLauncher,
     SdkSubagentSession,
@@ -229,6 +229,7 @@ async def test_launch_pins_the_subagents_tools_to_its_worktree(tmp_path: Path) -
     assert options.cwd == str(worktree.path)
     assert options.system_prompt == build_subagent_prompt(MANIFEST, "omnissiah")
     assert options.tools == ["Read", "Glob", "Grep", "Edit", "Write"]
+    assert options.stderr is log_cli_stderr
     assert "Bash" in options.disallowed_tools
     assert "WebFetch" in options.disallowed_tools
     assert options.allowed_tools == []

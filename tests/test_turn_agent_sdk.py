@@ -1,5 +1,6 @@
 """Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
 
+import logging
 import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
@@ -47,6 +48,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.turn import TurnProfile, render_wake
+from omnissiah.observability.logs import JsonFormatter
 from omnissiah.runtime.agent_sdk import (
     DEFAULT_MAX_TURNS,
     ENV_ALLOWLIST,
@@ -54,6 +56,7 @@ from omnissiah.runtime.agent_sdk import (
     ToolsetFactory,
     TurnInbox,
     default_client,
+    log_cli_stderr,
     mirrored_store,
     sdk_environment,
 )
@@ -339,6 +342,7 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert await harness.store.load(key) == [{"type": "user", "uuid": "u1"}]
     assert options.session_store_flush == "eager"
     assert options.setting_sources == []
+    assert options.stderr is log_cli_stderr
     assert options.betas == []
     assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
     assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
@@ -541,6 +545,7 @@ async def test_preflight_reads_the_applied_threshold() -> None:
     (client,) = harness.clients
     assert client.options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
     assert client.options.setting_sources == []
+    assert client.options.stderr is log_cli_stderr
     assert client.disconnected
 
 
@@ -879,3 +884,14 @@ async def test_a_turn_that_fails_takes_no_more_events() -> None:
     assert result.outcome is TurnOutcome.FAILED
     assert inbox.calls == 0
     assert harness.clients[0].prompts == [render_wake(WAKE)]
+
+
+def test_cli_stderr_is_logged_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    """A token the CLI writes to stderr reaches the log only masked."""
+    token = "ghs_" + "a" * 36
+    with caplog.at_level(logging.WARNING, logger="omnissiah.runtime.cli"):
+        log_cli_stderr(f"push failed with {token}")
+    (record,) = caplog.records
+    line = JsonFormatter().format(record)
+    assert "push failed with" in line
+    assert token not in line
