@@ -70,7 +70,7 @@
     },
     "merge": {
       "title": "merge conventions",
-      "description": "How each repository merges its pull requests, by owner/name. A repository left out merges with a merge commit and keeps its head branches.",
+      "description": "How each repository merges its pull requests, by owner/name. A repository left out merges with a merge commit, keeps its head branches and treats staging as its release branch.",
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/repoName" },
       "additionalProperties": { "$ref": "#/$defs/mergeConventions" }
@@ -85,14 +85,14 @@
           "description": "How a pull request that is not a release merges. Defaults to merge."
         },
         "release_heads": {
-          "description": "The branches a release pull request comes from, such as a staging branch.",
+          "description": "The branches a release pull request comes from. A release always merges with a merge commit and its head branch is never deleted. Defaults to [staging].",
           "type": "array",
           "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         },
         "release_method": {
-          "$ref": "#/$defs/mergeMethod",
-          "description": "How a release pull request merges. Defaults to merge."
+          "description": "How a release pull request merges: only a merge commit, so the branches it joins keep a shared history.",
+          "const": "merge"
         },
         "delete_branch": {
           "description": "Delete a merged pull request's head branch, after retargeting the pull requests stacked on it onto its base. Defaults to false.",

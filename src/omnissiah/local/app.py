@@ -931,6 +931,7 @@ class SmeTools:
         repairs: RepairLedger | None = None,
         repair_policy: RepairPolicy | None = None,
         merges: MergeLedger | None = None,
+        wakes: EventSink | None = None,
     ) -> None:
         """Create the factory.
 
@@ -954,12 +955,15 @@ class SmeTools:
             repair_policy: The repair attempt cap, or None for the default.
             merges: Where deferred merges wait and merge stops are kept, or None to keep
                 neither.
+            wakes: Durably delivers the wakes a merge releases, or None to send them with
+                the turn's requests.
         """
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
         self._ledger = ledger
         self._merges = merges
+        self._wakes = wakes
         self._app_slug = app_slug
         self._tickets: dict[AgentId, tuple[IssueKey, ...]] = {}
         self._repos = repos
@@ -1007,6 +1011,7 @@ class SmeTools:
             exhausted_repairs=limits.exhausted,
             escalated_repairs=limits.escalated,
             merges=self._merges,
+            wakes=self._wakes,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -1714,11 +1719,13 @@ def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
     """Wake the SMEs whose deferred pull requests waited on one a person merged or closed.
 
     The merge tool releases the waits on a merge it makes itself, since the GitHub poller
-    drops the App's own changes; this releases them for every other merge or close.
+    drops the App's own changes; this releases them for every other merge or close. A
+    wait is dropped only after its event is handed to the sink, so a failure in between
+    wakes the SME twice, which the event's stable id lets the queue fold, rather than never.
 
     Args:
         merges: The merge ledger holding the waits.
-        sink: Where each released wait's `pr_mergeable` event is delivered.
+        sink: Where each released wait's `pr_mergeable` event is durably delivered.
 
     Returns:
         A sink for the GitHub poller's events.
@@ -1731,17 +1738,21 @@ def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
         Args:
             events: Events from the GitHub poller.
         """
-        released: list[Event] = []
         for event in events:
             repo = event.source.removeprefix(GITHUB_SOURCE_PREFIX)
             if event.reason not in finished or event.pull_request is None or repo == event.source:
                 continue
-            waits = await merges.release(repo, event.pull_request)
-            released.extend(
-                released_event(wait, event.pull_request, event.occurred_at) for wait in waits
+            waits = await merges.waiting_on(repo, event.pull_request)
+            if not waits:
+                continue
+            closed = event.reason is WakeReason.PR_CLOSED
+            await sink(
+                [
+                    released_event(wait, event.pull_request, event.occurred_at, closed=closed)
+                    for wait in waits
+                ]
             )
-        if released:
-            await sink(released)
+            await merges.forget(waits)
 
     return deliver
 
@@ -2246,6 +2257,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         repairs=open_repairs(config, stack),
         repair_policy=RepairPolicy(max_attempts=config.repair_max_attempts),
         merges=merges,
+        wakes=lock_queue_sink(queue),
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
@@ -2285,7 +2297,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         app,
         stop=stop,
         github_events=tee_sink(
-            subagents.release_merged, merge_release_sink(merges, shaped_sink(shaper))
+            subagents.release_merged, merge_release_sink(merges, lock_queue_sink(queue))
         ),
         ledger=ledger,
         areas=ownership.current,

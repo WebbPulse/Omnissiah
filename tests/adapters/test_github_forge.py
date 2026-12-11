@@ -930,7 +930,7 @@ async def test_delete_branch_surfaces_other_errors(
 async def test_rule_suites_reads_with_an_administration_read_token(
     forge: GitHubForge, router: respx.MockRouter
 ) -> None:
-    """Rule suites are read under a token narrowed to administration read, skipping unknowns."""
+    """Rule suites are read under a token narrowed to administration read; unknowns stay."""
     suites = [
         {"ref": "refs/heads/staging", "after_sha": HEAD, "result": "bypass", "actor_name": "T"},
         {"ref": "refs/heads/staging", "after_sha": MOVED, "result": "pass", "actor_name": None},
@@ -946,6 +946,7 @@ async def test_rule_suites_reads_with_an_administration_read_token(
     assert [(suite.after_sha, suite.result, suite.actor_name) for suite in found] == [
         (HEAD, RuleSuiteResult.BYPASS, "T"),
         (MOVED, RuleSuiteResult.PASS, None),
+        (MOVED, RuleSuiteResult.UNKNOWN, None),
     ]
     params = dict(route.calls.last.request.url.params)
     assert params == {"ref": "refs/heads/staging", "time_period": "day", "per_page": "100"}
@@ -953,6 +954,41 @@ async def test_rule_suites_reads_with_an_administration_read_token(
         "repositories": [REPO.name],
         "permissions": {"administration": "read"},
     }
+
+
+async def test_rule_suites_are_read_across_pages(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A merge's suite on a later page is found, read under the same narrowed token."""
+    rules = "/repos/WebbPulse/omnissiah/rulesets/rule-suites"
+    router.post("/app/installations/42/access_tokens").respond(
+        201, json={"token": "ghs_rules", "expires_at": "2099-01-01T00:00:00Z"}
+    )
+    next_page = f'<{API}{rules}?ref=refs%2Fheads%2Fstaging&page=2>; rel="next"'
+    route = router.get(rules).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=[{"ref": "staging", "after_sha": HEAD, "result": "pass", "actor_name": None}],
+                headers={"Link": next_page},
+            ),
+            httpx.Response(
+                200,
+                json=[
+                    {"ref": "staging", "after_sha": MOVED, "result": "bypass", "actor_name": "T"}
+                ],
+            ),
+        ]
+    )
+
+    found = await forge.rule_suites("staging")
+
+    assert [(suite.after_sha, suite.result) for suite in found] == [
+        (HEAD, RuleSuiteResult.PASS),
+        (MOVED, RuleSuiteResult.BYPASS),
+    ]
+    assert route.call_count == 2
+    assert route.calls.last.request.headers["Authorization"] == "Bearer ghs_rules"
 
 
 @pytest.mark.parametrize("status", [403, 404])

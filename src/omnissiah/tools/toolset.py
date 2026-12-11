@@ -117,6 +117,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.check_logs import filter_log
@@ -133,6 +134,9 @@ from omnissiah.core.events import event_key
 from omnissiah.core.linking import link_issue, open_linked_pull_request
 from omnissiah.core.manifest import Autonomy, TrackerScope, TrackerScopeKind
 from omnissiah.core.merging import (
+    RULE_SUITE_DELAYS_SECONDS,
+    HaltKind,
+    MergeHalt,
     MergeWait,
     RuleSuiteResult,
     await_mergeability,
@@ -206,20 +210,22 @@ from omnissiah.tools.repo_access import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from claude_agent_sdk import McpSdkServerConfig
 
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
-    from omnissiah.core.merging import PullRequestReader
-    from omnissiah.core.models import AgentId, PullRequest, RebaseOutcome
+    from omnissiah.core.merging import PullRequestReader, RuleSuite
+    from omnissiah.core.models import AgentId, MergeMethod, PullRequest, RebaseOutcome
     from omnissiah.core.rewake import Rewake
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
 type MergeabilityWait = Callable[[PullRequestReader, int], Awaitable[PullRequest]]
+type Sleep = Callable[[float], Awaitable[None]]
 type ToolResult = dict[str, Any]
 type _EvidenceKey = tuple[str, str, tuple[VerificationCheck, ...]]
 
@@ -644,6 +650,7 @@ class SmeToolset:
         *,
         clock: Clock = utc_now,
         mergeability: MergeabilityWait = await_mergeability,
+        sleep: Sleep = anyio.sleep,
     ) -> None:
         """Create the toolset.
 
@@ -653,8 +660,11 @@ class SmeToolset:
             clock: The current time, for re-wakes and audit events.
             mergeability: Waits for the forge to compute a pull request's mergeability,
                 raising `TimeoutError` when it does not in time.
+            sleep: Sleeps for a number of seconds, between reads of a merge's rule suites
+                that the forge has not recorded yet.
         """
         self._context = context
+        self._sleep = sleep
         self._audit = audit
         self._clock = clock
         self._mergeability = mergeability
@@ -2683,8 +2693,8 @@ class SmeToolset:
                 or the forge does not report it as mergeable in time.
         """
         repo = text(arguments, "repo")
-        await self._require_merging(repo)
         access, pull_request = await self._pull_request(arguments)
+        await self._require_merging(repo, access)
         pull_request = await self._computed(access, pull_request)
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
@@ -2725,42 +2735,145 @@ class SmeToolset:
         )
         if verified.evidence is not None:
             await access.forge.comment_on_pull_request(pull_request.number, verified.evidence)
-        method = access.merge.method_for(pull_request)
-        await access.forge.merge(
-            pull_request.number, method=method, expected_head_sha=pull_request.head_sha
-        )
-        await self._context.tracker.comment(
-            issue,
-            f"**Merged** {pull_request.url} into `{pull_request.base_ref}` with {method} at "
-            f"`{pull_request.head_sha}`",
-        )
-        merged: dict[str, object] = {
-            "merged": pull_request.number,
-            "sha": pull_request.head_sha,
+        async with self._merge_lock(repo):
+            await self._require_merging(repo, access)
+            method = access.merge.method_for(pull_request)
+            await access.forge.merge(
+                pull_request.number, method=method, expected_head_sha=pull_request.head_sha
+            )
+            return render(await self._after_merge(repo, access, pull_request, issue, method))
+
+    async def _after_merge(
+        self,
+        repo: str,
+        access: RepoAccess,
+        merged: PullRequest,
+        issue: IssueKey,
+        method: MergeMethod,
+    ) -> dict[str, object]:
+        """Do everything a merge sets off, each step whether or not an earlier one failed.
+
+        The rule-suite check runs before the stack is tidied, so a bypass or an unverified
+        merge stops the repository before a later step can fail.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            merged: The pull request as it was merged.
+            issue: The issue the merge was for.
+            method: How it merged.
+
+        Returns:
+            What the merge tool reports: the merge, each step's outcome, and `failed`, each
+            step that raised and why, when any did.
+        """
+        result: dict[str, object] = {
+            "merged": merged.number,
+            "sha": merged.head_sha,
             "method": method,
         }
-        merged.update(await self._tidy_stack(access, pull_request))
-        merged["rules"] = await self._check_rules(repo, access, pull_request, issue)
-        merged["woke"] = await self._release_waits(repo, pull_request.number)
-        released = await self._release_merged_subagent(access, pull_request.head_ref)
-        if released is not None:
-            merged["released"] = released
-        return render(merged)
+        failed: dict[str, str] = {}
 
-    async def _require_merging(self, repo: str) -> None:
-        """Check that merging in a repository has not stopped.
+        async def step[T](name: str, work: Awaitable[T]) -> T | None:
+            """Run one step, recording a failure instead of raising it.
+
+            Args:
+                name: The step, as `failed` names it.
+                work: The step.
+
+            Returns:
+                What the step returned, or None when it raised.
+            """
+            try:
+                return await work
+            except Exception as error:  # noqa: BLE001
+                failed[name] = f"{type(error).__name__}: {error}"
+                return None
+
+        await step(
+            "comment",
+            self._context.tracker.comment(
+                issue,
+                f"**Merged** {merged.url} into `{merged.base_ref}` with {method} at "
+                f"`{merged.head_sha}`",
+            ),
+        )
+        result["rules"] = await step("rules", self._check_rules(repo, access, merged, issue))
+        tidied = await step("tidy", self._tidy_stack(access, merged))
+        if tidied is not None:
+            result.update(tidied)
+        result["woke"] = await step("wake", self._release_waits(repo, merged.number))
+        released = await step("release", self._release_merged_subagent(access, merged.head_ref))
+        if released is not None:
+            result["released"] = released
+        if failed:
+            result["failed"] = failed
+        return result
+
+    def _merge_lock(self, repo: str) -> AbstractAsyncContextManager[None]:
+        """Hold a repository's merge lock, so its merges and their checks run one at a time.
 
         Args:
             repo: The repository as `owner/name`.
 
-        Raises:
-            ToolDeniedError: If a bypass of the forge's rules stopped merging there.
+        Returns:
+            The lock, or a no-op without a merge ledger.
         """
         merges = self._context.merges
-        reason = None if merges is None else await merges.halted(repo)
-        if reason is not None:
-            msg = f"merging in {repo} has stopped until a person clears it: {reason}"
-            raise ToolDeniedError(msg)
+        return contextlib.nullcontext() if merges is None else merges.lock(repo)
+
+    async def _require_merging(self, repo: str, access: RepoAccess) -> None:
+        """Check that merging in a repository has not stopped.
+
+        A stop for an unverified merge lifts once the forge's rule suites show that merge
+        passed, and becomes a bypass stop once they show it bypassed.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+
+        Raises:
+            ToolDeniedError: If a bypass of the forge's rules, or a merge whose rules could
+                not be verified, stopped merging there.
+        """
+        merges = self._context.merges
+        halt = None if merges is None else await merges.halted(repo)
+        if merges is None or halt is None:
+            return
+        if halt.kind is HaltKind.UNVERIFIED:
+            outcome = await self._reverify(repo, access, halt)
+            if outcome is RuleSuiteResult.PASS:
+                await merges.clear(repo)
+                return
+            halt = await merges.halted(repo) or halt
+        msg = f"merging in {repo} has stopped until it is cleared: {halt.reason}"
+        raise ToolDeniedError(msg)
+
+    async def _reverify(
+        self, repo: str, access: RepoAccess, halt: MergeHalt
+    ) -> RuleSuiteResult | None:
+        """Read the rule suites of the merge an unverified stop names once more.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            halt: The unverified stop.
+
+        Returns:
+            `pass` when the merge passed, `bypass` when it bypassed and a bypass stop has
+            replaced the unverified one, or None while it still cannot be verified.
+        """
+        try:
+            merged = await access.forge.get_pull_request(halt.pull_request)
+            sha = halt.merge_sha or merged.merge_commit_sha
+            if sha is None:
+                return None
+            outcome = _judge(await access.forge.rule_suites(halt.base_ref), sha)
+            if outcome is RuleSuiteResult.BYPASS:
+                await self._report_bypass(repo, merged, halt.issue, sha)
+        except Exception:  # noqa: BLE001
+            return None
+        return outcome if outcome in {RuleSuiteResult.PASS, RuleSuiteResult.BYPASS} else None
 
     async def _computed(self, access: RepoAccess, pull_request: PullRequest) -> PullRequest:
         """Wait for the forge to compute a pull request's mergeability, if it has not.
@@ -2828,12 +2941,13 @@ class SmeToolset:
     async def _check_rules(
         self, repo: str, access: RepoAccess, merged: PullRequest, issue: IssueKey
     ) -> str:
-        """Check the forge's rule suites for a merge, and act on a bypass.
+        """Check the forge's rule suites for a merge, and stop merging unless they passed.
 
         A bypass files an urgent issue in the triage of the issue's team and stops every
-        SME merging in the repository. A forge that refuses to show its rule suites is
-        reported on the issue, since no merge in that repository can be checked until it
-        is granted.
+        SME merging in the repository until a person clears it. A merge whose rules cannot
+        be verified, because the forge refuses to show its rule suites, does not report
+        the merge commit, records no suite for it in time or reports a result other than
+        pass, also stops merging there, until a later merge attempt reads a pass for it.
 
         Args:
             repo: The repository as `owner/name`.
@@ -2842,37 +2956,83 @@ class SmeToolset:
             issue: The issue told about the merge.
 
         Returns:
-            `pass`, `fail` or `bypass` as the forge judged the merge, `unrecorded` when no
-            rule suite names the merge commit yet, or `unverified` when the forge refused.
+            `pass` or `bypass` as the forge judged the merge, or `unverified`.
         """
-        after = await access.forge.get_pull_request(merged.number)
-        sha = after.merge_commit_sha
+        sha: str | None = None
         try:
-            suites = await access.forge.rule_suites(merged.base_ref)
+            sha = (await access.forge.get_pull_request(merged.number)).merge_commit_sha
+            if sha is None:
+                why = "the forge did not report the merge commit"
+                return await self._unverified(repo, merged, issue, None, why)
+            outcome = await self._recorded(access, merged.base_ref, sha)
         except Exception as error:  # noqa: BLE001
-            return await self._unverified(issue, merged, f"the forge refused: {error}")
-        found = next((suite for suite in suites if sha and suite.after_sha == sha), None)
-        if found is None:
-            return "unrecorded"
-        if found.result is RuleSuiteResult.BYPASS:
-            await self._report_bypass(repo, merged, issue, sha or "")
-        return found.result.value
+            why = f"the forge refused: {type(error).__name__}: {error}"
+            return await self._unverified(repo, merged, issue, sha, why)
+        if outcome is None:
+            why = f"no rule suite recorded `{sha}` after {sum(RULE_SUITE_DELAYS_SECONDS):g}s"
+            return await self._unverified(repo, merged, issue, sha, why)
+        if outcome is RuleSuiteResult.BYPASS:
+            await self._report_bypass(repo, merged, issue, sha)
+            return outcome.value
+        if outcome is not RuleSuiteResult.PASS:
+            why = f"the forge judged `{sha}` {outcome.value}"
+            return await self._unverified(repo, merged, issue, sha, why)
+        return outcome.value
 
-    async def _unverified(self, issue: IssueKey, merged: PullRequest, why: str) -> str:
-        """Tell the issue that a merge's rule suites could not be checked.
+    async def _recorded(
+        self, access: RepoAccess, base_ref: str, sha: str
+    ) -> RuleSuiteResult | None:
+        """Read a merge's rule-suite outcome, waiting a bounded time for the forge to record it.
 
         Args:
-            issue: The issue told about the merge.
+            access: The repository's access.
+            base_ref: The branch the merge landed on.
+            sha: The merge commit.
+
+        Returns:
+            The outcome, or None when no suite names the merge commit by the last read.
+        """
+        outcome = _judge(await access.forge.rule_suites(base_ref), sha)
+        for delay in RULE_SUITE_DELAYS_SECONDS:
+            if outcome is not None:
+                break
+            await self._sleep(delay)
+            outcome = _judge(await access.forge.rule_suites(base_ref), sha)
+        return outcome
+
+    async def _unverified(
+        self, repo: str, merged: PullRequest, issue: IssueKey, sha: str | None, why: str
+    ) -> str:
+        """Stop merging in a repository whose last merge's rules could not be verified.
+
+        Args:
+            repo: The repository as `owner/name`.
             merged: The merged pull request.
+            issue: The issue told about the merge.
+            sha: The merge commit, or None when the forge did not report it.
             why: Why the check could not be made.
 
         Returns:
             `unverified`.
         """
+        reason = f"Omnissiah could not verify the forge's rules held for {merged.url}: {why}"
+        merges = self._context.merges
+        if merges is not None:
+            await merges.halt(
+                repo,
+                MergeHalt(
+                    kind=HaltKind.UNVERIFIED,
+                    reason=reason,
+                    base_ref=merged.base_ref,
+                    pull_request=merged.number,
+                    issue=issue,
+                    merge_sha=sha,
+                ),
+            )
         await self._context.tracker.comment(
             issue,
-            f"**Unverified merge** of {merged.url}: Omnissiah could not confirm the forge's "
-            f"rules held, because {why}. Check the repository's rule insights.",
+            f"**Unverified merge**: {reason}. Merging in {repo} is stopped until the forge's "
+            "rule suites show it passed. Check the repository's rule insights.",
         )
         return "unverified"
 
@@ -2906,13 +3066,26 @@ class SmeToolset:
         self._created.append(filed.key)
         merges = self._context.merges
         if merges is not None:
-            await merges.halt(repo, f"{reason}; see {filed.key}")
+            await merges.halt(
+                repo,
+                MergeHalt(
+                    kind=HaltKind.BYPASS,
+                    reason=f"{reason}; see {filed.key}",
+                    base_ref=merged.base_ref,
+                    pull_request=merged.number,
+                    issue=issue,
+                    merge_sha=sha,
+                ),
+            )
         await self._context.tracker.comment(
             issue, f"**Merging stopped** in {repo}: {reason}. Filed {filed.key}."
         )
 
     async def _release_waits(self, repo: str, merged: int) -> list[int]:
         """Wake the SMEs whose deferred pull requests waited on one that merged.
+
+        The waits are dropped only once their events are handed on, so a failure in
+        between wakes an SME twice rather than never.
 
         Args:
             repo: The repository as `owner/name`.
@@ -2924,9 +3097,17 @@ class SmeToolset:
         merges = self._context.merges
         if merges is None:
             return []
-        waits = await merges.release(repo, merged)
+        waits = await merges.waiting_on(repo, merged)
+        if not waits:
+            return []
         now = self._clock()
-        self._requests.extend(released_event(wait, merged, now) for wait in waits)
+        events = [released_event(wait, merged, now) for wait in waits]
+        wakes = self._context.wakes
+        if wakes is None:
+            self._requests.extend(events)
+        else:
+            await wakes(events)
+        await merges.forget(waits)
         return [wait.number for wait in waits]
 
     async def _merge_context(self, arguments: Arguments) -> str:
@@ -2949,23 +3130,18 @@ class SmeToolset:
         forge = access.forge
         below = await forge.list_pull_requests(head_ref=pull_request.base_ref)
         above = await forge.list_pull_requests(base_ref=pull_request.head_ref)
-        dependencies: list[dict[str, object]] = []
+        dependencies: list[tuple[str, int, str]] = []
         for dependency in merge_dependencies(pull_request.body, issue_body):
             target = repo if dependency.repo is None else dependency.repo
-            dependencies.append(
-                {
-                    "repo": target,
-                    "number": dependency.number,
-                    "state": await self._state_of(target, dependency.number),
-                }
-            )
+            state = await self._state_of(target, dependency.number)
+            dependencies.append((target, dependency.number, state))
         threads = await forge.unresolved_review_threads(pull_request.number)
         merges = self._context.merges
         halted = None if merges is None else await merges.halted(repo)
         blockers: list[str] = []
         waiting_for: list[int] = []
         if halted is not None:
-            blockers.append(f"merging in {repo} has stopped: {halted}")
+            blockers.append(f"merging in {repo} has stopped: {halted.reason}")
         if pull_request.merge_state is not None and (
             pull_request.merge_state not in MERGEABLE_STATES
         ):
@@ -2973,14 +3149,11 @@ class SmeToolset:
         for base in below:
             blockers.append(f"stacked on #{base.number}, which has not merged")
             waiting_for.append(base.number)
-        for dependency in dependencies:
-            if dependency["state"] != PullRequestState.MERGED:
-                blockers.append(
-                    f"must merge after {dependency['repo']}#{dependency['number']}, which is "
-                    f"{dependency['state']}"
-                )
-                if dependency["repo"] == repo and dependency["state"] == PullRequestState.OPEN:
-                    waiting_for.append(cast("int", dependency["number"]))
+        for target, number, state in dependencies:
+            if state != PullRequestState.MERGED:
+                blockers.append(f"must merge after {target}#{number}, which is {state}")
+                if target == repo and state == PullRequestState.OPEN:
+                    waiting_for.append(number)
         if threads:
             blockers.append(f"{threads} review threads are unresolved")
         conventions = access.merge
@@ -3000,9 +3173,12 @@ class SmeToolset:
                     "above": [child.number for child in above],
                     "base_merged": not below,
                 },
-                "dependencies": dependencies,
+                "dependencies": [
+                    {"repo": target, "number": number, "state": state}
+                    for target, number, state in dependencies
+                ],
                 "unresolved_review_threads": threads,
-                "halted": halted,
+                "halted": None if halted is None else halted.reason,
                 "conventions": {
                     "method": conventions.method_for(pull_request),
                     "release": pull_request.head_ref in conventions.release_heads,
@@ -3581,3 +3757,21 @@ class SmeToolset:
             rewake = replace(rewake, due_at=floor)
         self._rewakes.append(rewake)
         return render({"due_at": rewake.due_at})
+
+
+def _judge(suites: Iterable[RuleSuite], sha: str) -> RuleSuiteResult | None:
+    """Judge a merge from the rule suites the forge recorded for its commit.
+
+    Args:
+        suites: The rule suites of the branch the merge landed on.
+        sha: The merge commit.
+
+    Returns:
+        `bypass` if any suite for the commit bypassed, else `pass` if any passed, else the
+        first other result, or None when no suite names the commit.
+    """
+    results = [suite.result for suite in suites if suite.after_sha == sha]
+    for decisive in (RuleSuiteResult.BYPASS, RuleSuiteResult.PASS):
+        if decisive in results:
+            return decisive
+    return results[0] if results else None

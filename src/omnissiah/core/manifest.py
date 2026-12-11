@@ -76,9 +76,10 @@ one is bounded by the ceiling only, as is the ad-hoc SME, which has no budget of
 the local config treats as a warning or, if it says so, an error.
 
 `merge` sets each repository's merge conventions, by `owner/name`: the merge method, the
-release branches and how they merge, and whether a merged head branch is deleted. Core
-assumes no organization's conventions, so a repository left out merges with a merge commit
-and keeps its branches; `Manifest.merge_conventions` reads them.
+release branches, and whether a merged head branch is deleted. A release pull request
+always merges with a merge commit. A repository left out merges with a merge commit, keeps
+its branches and treats `staging` as its release branch; `Manifest.merge_conventions`
+reads them.
 """
 
 from __future__ import annotations
@@ -1010,8 +1011,7 @@ def _merge(settings: dict[str, Any]) -> tuple[tuple[str, MergeConventions], ...]
     built = {
         repo.lower(): MergeConventions(
             method=MergeMethod(conventions.get("method", defaults.method)),
-            release_heads=frozenset(conventions.get("release_heads", ())),
-            release_method=MergeMethod(conventions.get("release_method", defaults.release_method)),
+            release_heads=frozenset(conventions.get("release_heads", defaults.release_heads)),
             delete_branch=bool(conventions.get("delete_branch", defaults.delete_branch)),
         )
         for repo, conventions in settings.items()

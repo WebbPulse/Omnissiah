@@ -107,6 +107,7 @@ _MARK_READY_MUTATION = (
 )
 
 RULE_SUITE_PERMISSIONS: Mapping[str, PermissionLevel] = {"administration": "read"}
+RULE_SUITE_PAGES = 10
 
 _REVIEW_THREADS_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
@@ -176,19 +177,20 @@ def _pull_request(payload: Mapping[str, object]) -> PullRequest:
     )
 
 
-def _rule_suite(payload: Mapping[str, object]) -> RuleSuite | None:
+def _rule_suite(payload: Mapping[str, object]) -> RuleSuite:
     """Read one rule suite.
 
     Args:
         payload: The rule suite object.
 
     Returns:
-        The rule suite, or None for a result this was written before GitHub added.
+        The rule suite, with `RuleSuiteResult.UNKNOWN` for a result GitHub added after this
+        was written, which never counts as a pass.
     """
     try:
         result = RuleSuiteResult(get_str(payload, "result"))
     except ValueError:
-        return None
+        result = RuleSuiteResult.UNKNOWN
     return RuleSuite(
         ref=get_str(payload, "ref"),
         after_sha=get_str(payload, "after_sha"),
@@ -493,19 +495,49 @@ class GitHubForge:
             branch: The branch's name.
 
         Returns:
-            The evaluations GitHub reports, newest first.
+            The evaluations GitHub reports, newest first, from up to `RULE_SUITE_PAGES`
+            pages.
+
+        Raises:
+            PermissionError: If the installation cannot read rule suites, because it lacks
+                administration read or GitHub refuses the request.
+        """
+        suites: list[RuleSuite] = []
+        next_path: str | None = "/rulesets/rule-suites"
+        params: Mapping[str, str] | None = {
+            "ref": f"refs/heads/{branch}",
+            "time_period": "day",
+            "per_page": str(PAGE_SIZE),
+        }
+        for _ in range(RULE_SUITE_PAGES):
+            if next_path is None:
+                break
+            response = await self._rule_suite_page(next_path, params)
+            _raise_for_status(response, f"reading rule suites of {branch}")
+            suites.extend(
+                _rule_suite(as_object(item, "rule suite"))
+                for item in as_list(response.json(), "rule suites")
+            )
+            next_path = response.links.get("next", {}).get("url")
+            params = None
+        return suites
+
+    async def _rule_suite_page(self, path: str, params: Mapping[str, str] | None) -> httpx.Response:
+        """Read one page of rule suites under the administration read token.
+
+        Args:
+            path: The path under the repository, or the next page's URL.
+            params: Query parameters for the first page, or None for a next page.
+
+        Returns:
+            The response.
 
         Raises:
             PermissionError: If the installation cannot read rule suites, because it lacks
                 administration read or GitHub refuses the request.
         """
         try:
-            response = await self._send(
-                "GET",
-                "/rulesets/rule-suites",
-                params={"ref": f"refs/heads/{branch}", "time_period": "day", "per_page": "100"},
-                auth=self._rules_auth,
-            )
+            response = await self._send("GET", path, params=params, auth=self._rules_auth)
         except GitHubAuthError as error:
             msg = f"cannot read rule suites of {self.repo.full_name}: {error}"
             raise PermissionError(msg) from error
@@ -515,12 +547,7 @@ class GitHubForge:
                 f"({response.status_code})"
             )
             raise PermissionError(msg)
-        _raise_for_status(response, f"reading rule suites of {branch}")
-        suites = (
-            _rule_suite(as_object(item, "rule suite"))
-            for item in as_list(response.json(), "rule suites")
-        )
-        return [suite for suite in suites if suite is not None]
+        return response
 
     async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
         """Open a pull request from a branch of this repository.

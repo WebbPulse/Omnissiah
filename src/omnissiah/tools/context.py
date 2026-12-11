@@ -19,7 +19,7 @@ from omnissiah.observability.redaction import Redactor
 from omnissiah.tools.ownership import caller_scopes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from datetime import timedelta
     from pathlib import Path
 
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
         Actor,
         AgentId,
         CheckReport,
+        Event,
         IssueKey,
         PullRequest,
         RebaseOutcome,
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from omnissiah.core.summons import SummonsLedger
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
+type WakeSink = Callable[[Sequence[Event]], Awaitable[None]]
 
 SHADOW_REACH = Autonomy.PROPOSE
 
@@ -427,6 +429,9 @@ class ToolContext:
         merges: Where deferred merges wait for their blockers and where repositories whose
             merging stopped are recorded. With None, a deferral is only reported and
             nothing stops merging.
+        wakes: Durably hands the SMEs woken by a merge their events, before the waits
+            that asked for them are dropped. With None, they go out with the turn's
+            requests, which a crash before the turn ends loses.
     """
 
     agent_id: AgentId
@@ -448,6 +453,7 @@ class ToolContext:
     )
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
     merges: MergeLedger | None = None
+    wakes: WakeSink | None = None
 
     @property
     def coordinates(self) -> bool:

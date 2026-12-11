@@ -79,7 +79,6 @@ def test_dogfood_manifest_squashes_features_and_merges_releases() -> None:
     assert manifest.merge_conventions(REPO) == MergeConventions(
         method=MergeMethod.SQUASH,
         release_heads=frozenset({"staging"}),
-        release_method=MergeMethod.MERGE,
         delete_branch=True,
     )
 

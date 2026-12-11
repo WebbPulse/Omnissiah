@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import itertools
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+
+import anyio.lowlevel
 
 from omnissiah.core import (
     MERGEABLE_STATES,
@@ -41,6 +44,7 @@ from omnissiah.core import (
 from omnissiah.core.constraints import Constraint, authorize_lift
 from omnissiah.core.directive import directive_from_description
 from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
+from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
@@ -48,7 +52,7 @@ from omnissiah.core.verification import CheckEvidence, CheckStatus, Verification
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from omnissiah.core import (
@@ -83,9 +87,9 @@ if TYPE_CHECKING:
     from omnissiah.core.constraints import Rule
     from omnissiah.core.escalation import DecisionAnswer, Escalation
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
+    from omnissiah.core.merging import MergeHalt, MergeWait
     from omnissiah.core.models import CheckReport, ReviewThread
     from omnissiah.core.ownership import Principal
-    from omnissiah.core.merging import MergeWait, RuleSuite
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -620,7 +624,24 @@ class InMemoryForge:
         self.review_threads: dict[int, int] = {}
         self.suites: dict[str, list[RuleSuite]] = {}
         self.suites_hidden = False
+        self.broken: set[str] = set()
+        self.break_on_merge: set[str] = set()
+        self.suite_on_merge: RuleSuiteResult | None = RuleSuiteResult.PASS
+        self.yield_on_merge = False
         self._numbers = itertools.count(1)
+
+    def _fail_if_broken(self, operation: str) -> None:
+        """Fail an operation a test broke.
+
+        Args:
+            operation: The method's name.
+
+        Raises:
+            ConnectionError: If the operation is in `broken`.
+        """
+        if operation in self.broken:
+            msg = f"{operation} is broken"
+            raise ConnectionError(msg)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
         """Store or replace a pull request, such as one opened by someone else.
@@ -653,6 +674,7 @@ class InMemoryForge:
         Returns:
             The pull request.
         """
+        self._fail_if_broken("get_pull_request")
         return self._pull_request(number)
 
     async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
@@ -792,6 +814,8 @@ class InMemoryForge:
             ValueError: If the head moved, the pull request is not open, or its merge
                 state says the forge would not merge it.
         """
+        if self.yield_on_merge:
+            await anyio.lowlevel.checkpoint()
         pull_request = self._pull_request(number)
         if pull_request.is_fork:
             msg = "refusing to merge a fork pull request"
@@ -807,9 +831,20 @@ class InMemoryForge:
         ):
             msg = f"the forge reports {pull_request.merge_state}"
             raise ValueError(msg)
+        merge_sha = format(number, "040x")
         self.pull_requests[number] = replace(
-            pull_request, state=PullRequestState.MERGED, merge_commit_sha=format(number, "040x")
+            pull_request, state=PullRequestState.MERGED, merge_commit_sha=merge_sha
         )
+        if self.suite_on_merge is not None:
+            self.suites.setdefault(pull_request.base_ref, []).append(
+                RuleSuite(
+                    ref=f"refs/heads/{pull_request.base_ref}",
+                    after_sha=merge_sha,
+                    result=self.suite_on_merge,
+                    actor_name=self.me.name,
+                )
+            )
+        self.broken |= self.break_on_merge
         self.merges.append((number, method))
         self.actions.append(f"merge {number}")
 
@@ -866,6 +901,7 @@ class InMemoryForge:
         Args:
             branch: The branch's name.
         """
+        self._fail_if_broken("delete_branch")
         self.heads.pop(branch, None)
         for number, pull_request in self.pull_requests.items():
             if pull_request.state is PullRequestState.OPEN and pull_request.base_ref == branch:
@@ -2030,13 +2066,18 @@ class InMemoryMergeLedger:
 
     Attributes:
         waits: The deferrals, oldest first.
-        stopped: Why merging stopped, by repository in lower case.
+        stopped: Each stop on merging, by repository in lower case.
+        locked: The repositories whose merge lock is held, in lower case.
+        held_during: For each `halted` call, whether that repository's lock was held.
     """
 
     def __init__(self) -> None:
         """Create an empty ledger."""
         self.waits: list[MergeWait] = []
-        self.stopped: dict[str, str] = {}
+        self.stopped: dict[str, MergeHalt] = {}
+        self.locked: set[str] = set()
+        self.held_during: list[bool] = []
+        self._locks: dict[str, asyncio.Lock] = {}
 
     async def defer(self, wait: MergeWait) -> None:
         """Record a deferral, replacing any earlier one for the same pull request and SME.
@@ -2052,43 +2093,80 @@ class InMemoryMergeLedger:
         ]
         self.waits.append(wait)
 
-    async def release(self, repo: str, merged: int) -> Sequence[MergeWait]:
-        """Remove and return every wait on a pull request that merged or closed.
+    async def waiting_on(self, repo: str, merged: int) -> Sequence[MergeWait]:
+        """Read every wait on a pull request, without dropping any.
 
         Args:
             repo: The repository as `owner/name`.
             merged: The pull request that merged or closed.
 
         Returns:
-            The released waits, oldest first.
+            The waits, oldest first.
         """
-        released = [
+        waiting = [
             wait
             for wait in self.waits
             if wait.repo.lower() == repo.lower() and merged in wait.waiting_for
         ]
-        self.waits = [wait for wait in self.waits if wait not in released]
-        return sorted(released, key=lambda wait: wait.deferred_at)
+        return sorted(waiting, key=lambda wait: wait.deferred_at)
 
-    async def halt(self, repo: str, reason: str) -> None:
+    async def forget(self, waits: Sequence[MergeWait]) -> None:
+        """Drop waits whose wakes were delivered. A wait deferred again since is kept.
+
+        Args:
+            waits: The waits, as `waiting_on` returned them.
+        """
+        self.waits = [wait for wait in self.waits if wait not in waits]
+
+    async def halt(self, repo: str, halt: MergeHalt) -> None:
         """Stop merging in a repository.
 
         Args:
             repo: The repository as `owner/name`.
-            reason: Why merging stopped.
+            halt: Why and after which merge.
         """
-        self.stopped[repo.lower()] = reason
+        self.stopped[repo.lower()] = halt
 
-    async def halted(self, repo: str) -> str | None:
+    async def halted(self, repo: str) -> MergeHalt | None:
         """Tell whether merging in a repository has stopped.
 
         Args:
             repo: The repository as `owner/name`.
 
         Returns:
-            Why it stopped, or None.
+            The stop, or None.
         """
+        self.held_during.append(repo.lower() in self.locked)
         return self.stopped.get(repo.lower())
+
+    async def clear(self, repo: str) -> bool:
+        """Let SMEs merge in a repository again.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            Whether merging there had stopped.
+        """
+        return self.stopped.pop(repo.lower(), None) is not None
+
+    @contextlib.asynccontextmanager
+    async def lock(self, repo: str) -> AsyncGenerator[None]:
+        """Hold a repository's merge lock, recording that it is held.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Yields:
+            Nothing, while the lock is held.
+        """
+        key = repo.lower()
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            self.locked.add(key)
+            try:
+                yield
+            finally:
+                self.locked.discard(key)
 
 
 class InMemorySummonsLedger:

@@ -1,21 +1,23 @@
 """A `MergeLedger` kept in one SQLite database, so deferrals and merge stops outlive the process.
 
 The database lives at `<data_dir>/merges.sqlite3` in WAL mode. `waits` holds one row per
-SME and deferred pull request, with the pull requests it waits on as a JSON array and
-when it was deferred as microseconds since the Unix epoch. `halts` holds one row per
-repository where merging stopped. Repositories are matched case-insensitively, as GitHub
-matches them.
+SME and deferred pull request, with the pull requests it waits on as comma-separated
+numbers and when it was deferred as microseconds since the Unix epoch. `halts` holds one
+row per repository where merging stopped. Repositories are matched case-insensitively, as
+GitHub matches them.
+
+The merge lock is an `asyncio.Lock` per repository, so it serializes merges within this
+process, which in local mode is every SME.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from omnissiah.core.merging import MergeWait
+from omnissiah.core.merging import HaltKind, MergeHalt, MergeWait
 from omnissiah.core.models import AgentId, IssueKey
 from omnissiah.local.sqlite_open import open_database
 
@@ -42,7 +44,12 @@ CREATE TABLE IF NOT EXISTS waits (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS halts (
     repo_key TEXT PRIMARY KEY,
-    reason TEXT NOT NULL
+    kind TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    pull_request INTEGER NOT NULL,
+    issue TEXT NOT NULL,
+    merge_sha TEXT
 ) STRICT;
 """
 UPSERT_WAIT = """
@@ -59,11 +66,38 @@ SELECT_WAITS = """
 SELECT agent_id, repo, number, waiting_for, reason, deferred_at, issue
 FROM waits WHERE repo_key = ? ORDER BY deferred_at, agent_id, number
 """
+DELETE_WAIT = """
+DELETE FROM waits WHERE agent_id = ? AND repo_key = ? AND number = ? AND deferred_at = ?
+"""
+UPSERT_HALT = """
+INSERT INTO halts (repo_key, kind, reason, base_ref, pull_request, issue, merge_sha)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (repo_key) DO UPDATE SET
+    kind = excluded.kind,
+    reason = excluded.reason,
+    base_ref = excluded.base_ref,
+    pull_request = excluded.pull_request,
+    issue = excluded.issue,
+    merge_sha = excluded.merge_sha
+"""
+SELECT_HALT = """
+SELECT kind, reason, base_ref, pull_request, issue, merge_sha FROM halts WHERE repo_key = ?
+"""
 
-type _WaitRow = tuple[str, str, int, str, str, int, str | None]
+
+def _microseconds(at: datetime) -> int:
+    """Count the microseconds from the Unix epoch to a time.
+
+    Args:
+        at: A timezone-aware time.
+
+    Returns:
+        The microseconds since the epoch.
+    """
+    return (at - UNIX_EPOCH) // MICROSECOND
 
 
-def _wait(row: _WaitRow) -> MergeWait:
+def _wait(row: tuple[object, ...]) -> MergeWait:
     """Read a stored deferral.
 
     Args:
@@ -71,18 +105,66 @@ def _wait(row: _WaitRow) -> MergeWait:
 
     Returns:
         The deferral.
+
+    Raises:
+        ValueError: If the row does not hold a deferral.
     """
-    agent_id, repo, number, waiting_for, reason, deferred_at, issue = row
-    numbers = cast("list[int]", json.loads(waiting_for))
-    return MergeWait(
-        agent_id=AgentId(agent_id),
-        repo=repo,
-        number=number,
-        waiting_for=tuple(numbers),
-        reason=reason,
-        deferred_at=UNIX_EPOCH + deferred_at * MICROSECOND,
-        issue=None if issue is None else IssueKey(issue),
-    )
+    match row:
+        case (
+            str(agent_id),
+            str(repo),
+            int(number),
+            str(waiting_for),
+            str(reason),
+            int(deferred_at),
+            str() | None as issue,
+        ):
+            return MergeWait(
+                agent_id=AgentId(agent_id),
+                repo=repo,
+                number=number,
+                waiting_for=tuple(int(blocker) for blocker in waiting_for.split(",") if blocker),
+                reason=reason,
+                deferred_at=UNIX_EPOCH + deferred_at * MICROSECOND,
+                issue=None if issue is None else IssueKey(issue),
+            )
+        case _:
+            msg = f"malformed merge wait row: {row!r}"
+            raise ValueError(msg)
+
+
+def _halt(row: tuple[object, ...]) -> MergeHalt:
+    """Read a stored stop on merging.
+
+    Args:
+        row: The `halts` row, as `SELECT_HALT` orders its columns.
+
+    Returns:
+        The stop.
+
+    Raises:
+        ValueError: If the row does not hold a stop.
+    """
+    match row:
+        case (
+            str(kind),
+            str(reason),
+            str(base_ref),
+            int(pull_request),
+            str(issue),
+            str() | None as sha,
+        ):
+            return MergeHalt(
+                kind=HaltKind(kind),
+                reason=reason,
+                base_ref=base_ref,
+                pull_request=pull_request,
+                issue=IssueKey(issue),
+                merge_sha=sha,
+            )
+        case _:
+            msg = f"malformed merge halt row: {row!r}"
+            raise ValueError(msg)
 
 
 class SqliteMergeLedger:
@@ -97,6 +179,7 @@ class SqliteMergeLedger:
         data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / DATABASE_NAME
         self._lock = threading.Lock()
+        self._merge_locks: dict[str, asyncio.Lock] = {}
         self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
 
@@ -117,6 +200,17 @@ class SqliteMergeLedger:
         with self._lock:
             return operation(self._connection)
 
+    def lock(self, repo: str) -> asyncio.Lock:
+        """Hold a repository's merge lock, so only one merge there runs at a time.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
+
+        Returns:
+            The repository's lock, to use with `async with`.
+        """
+        return self._merge_locks.setdefault(repo.casefold(), asyncio.Lock())
+
     async def defer(self, wait: MergeWait) -> None:
         """Record a deferral, replacing any earlier one for the same pull request and SME.
 
@@ -134,9 +228,9 @@ class SqliteMergeLedger:
             wait.repo.casefold(),
             wait.repo,
             wait.number,
-            json.dumps(list(wait.waiting_for)),
+            ",".join(str(blocker) for blocker in wait.waiting_for),
             wait.reason,
-            (wait.deferred_at - UNIX_EPOCH) // MICROSECOND,
+            _microseconds(wait.deferred_at),
             wait.issue,
         )
 
@@ -150,44 +244,70 @@ class SqliteMergeLedger:
 
         await asyncio.to_thread(self._call, operation)
 
-    async def release(self, repo: str, merged: int) -> Sequence[MergeWait]:
-        """Remove and return every wait on a pull request that merged or closed.
+    async def waiting_on(self, repo: str, merged: int) -> Sequence[MergeWait]:
+        """Read every wait on a pull request, without dropping any.
 
         Args:
             repo: The repository as `owner/name`.
             merged: The pull request that merged or closed.
 
         Returns:
-            The released waits, oldest first.
+            The waits, oldest first.
         """
-        key = repo.casefold()
 
         def operation(connection: sqlite3.Connection) -> list[MergeWait]:
-            """Find and delete the waits, under the ledger's lock.
+            """Read the waits.
 
             Args:
                 connection: The connection.
 
             Returns:
-                The released waits.
+                The waits on the pull request.
             """
-            rows = cast("list[_WaitRow]", connection.execute(SELECT_WAITS, (key,)).fetchall())
-            released = [wait for wait in map(_wait, rows) if merged in wait.waiting_for]
-            connection.executemany(
-                "DELETE FROM waits WHERE agent_id = ? AND repo_key = ? AND number = ?",
-                [(wait.agent_id, key, wait.number) for wait in released],
-            )
-            return released
+            rows: list[tuple[object, ...]] = connection.execute(
+                SELECT_WAITS, (repo.casefold(),)
+            ).fetchall()
+            return [wait for wait in map(_wait, rows) if merged in wait.waiting_for]
 
         return await asyncio.to_thread(self._call, operation)
 
-    async def halt(self, repo: str, reason: str) -> None:
-        """Stop every SME merging in a repository until `clear` is called.
+    async def forget(self, waits: Sequence[MergeWait]) -> None:
+        """Drop waits whose wakes were delivered. A wait deferred again since is kept.
+
+        Args:
+            waits: The waits, as `waiting_on` returned them.
+        """
+        rows = [
+            (wait.agent_id, wait.repo.casefold(), wait.number, _microseconds(wait.deferred_at))
+            for wait in waits
+        ]
+
+        def operation(connection: sqlite3.Connection) -> None:
+            """Delete the rows.
+
+            Args:
+                connection: The connection.
+            """
+            connection.executemany(DELETE_WAIT, rows)
+
+        await asyncio.to_thread(self._call, operation)
+
+    async def halt(self, repo: str, halt: MergeHalt) -> None:
+        """Stop every SME merging in a repository, replacing any earlier stop.
 
         Args:
             repo: The repository as `owner/name`.
-            reason: Why merging stopped.
+            halt: Why and after which merge.
         """
+        values = (
+            repo.casefold(),
+            halt.kind.value,
+            halt.reason,
+            halt.base_ref,
+            halt.pull_request,
+            halt.issue,
+            halt.merge_sha,
+        )
 
         def operation(connection: sqlite3.Connection) -> None:
             """Write the row.
@@ -195,45 +315,38 @@ class SqliteMergeLedger:
             Args:
                 connection: The connection.
             """
-            connection.execute(
-                "INSERT INTO halts (repo_key, reason) VALUES (?, ?) "
-                "ON CONFLICT (repo_key) DO UPDATE SET reason = excluded.reason",
-                (repo.casefold(), reason),
-            )
+            connection.execute(UPSERT_HALT, values)
 
         await asyncio.to_thread(self._call, operation)
 
-    async def halted(self, repo: str) -> str | None:
+    async def halted(self, repo: str) -> MergeHalt | None:
         """Tell whether merging in a repository has stopped.
 
         Args:
             repo: The repository as `owner/name`.
 
         Returns:
-            Why it stopped, or None when merging may go on.
+            The stop, or None when merging may go on.
         """
 
-        def operation(connection: sqlite3.Connection) -> str | None:
+        def operation(connection: sqlite3.Connection) -> MergeHalt | None:
             """Read the row.
 
             Args:
                 connection: The connection.
 
             Returns:
-                The reason, or None.
+                The stop, or None.
             """
-            row = cast(
-                "tuple[str] | None",
-                connection.execute(
-                    "SELECT reason FROM halts WHERE repo_key = ?", (repo.casefold(),)
-                ).fetchone(),
-            )
-            return None if row is None else row[0]
+            row: tuple[object, ...] | None = connection.execute(
+                SELECT_HALT, (repo.casefold(),)
+            ).fetchone()
+            return None if row is None else _halt(row)
 
         return await asyncio.to_thread(self._call, operation)
 
     async def clear(self, repo: str) -> bool:
-        """Let SMEs merge in a repository again, once a person has dealt with the stop.
+        """Let SMEs merge in a repository again.
 
         Args:
             repo: The repository as `owner/name`.

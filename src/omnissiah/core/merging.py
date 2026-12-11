@@ -7,14 +7,18 @@ the floor the SME decides, from what `merge_dependencies` finds in a pull reques
 and from the state of its stack, whether to merge now, defer until a blocker merges, or
 decline.
 
-A deferral is a `MergeWait` kept in a `MergeLedger`. When a pull request merges, every
-wait on it is released as a `pr_mergeable` event from `released_event`, so the waiting SME
-looks again. The ledger also holds the repositories where merging stopped because a
-merge bypassed a ruleset, as `RuleSuite` results revealed.
+A deferral is a `MergeWait` kept in a `MergeLedger`. When a pull request merges or closes,
+every wait on it is read with `waiting_on`, delivered as a `pr_mergeable` event from
+`released_event`, and only then dropped with `forget`, so a crash in between wakes the SME
+twice rather than never. The ledger also holds a `MergeHalt` for each repository where
+merging stopped, because a merge bypassed a ruleset or its `RuleSuite` could not be read,
+and serializes merges in a repository with `lock`.
 
 `MergeConventions` hold a repository's merge method, release branches and branch cleanup.
-Their defaults assume nothing about any organization: a plain merge commit and no branch
-deletion. A deployment sets its own in the manifest.
+A release pull request always merges with a merge commit, since squashing it would leave
+the branches it joins on diverging histories. Otherwise the defaults assume nothing about
+any organization: a plain merge commit and no branch deletion. A deployment sets its own
+in the manifest.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from omnissiah.core.models import Event, MergeMethod, MergeState, WakeReason
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
     from omnissiah.core.models import AgentId, IssueKey, PullRequest
@@ -40,6 +45,8 @@ MERGE_WAIT_SOURCE: Final = "omnissiah:merge-wait"
 MERGEABILITY_TIMEOUT_SECONDS: Final = 60.0
 FIRST_DELAY_SECONDS: Final = 0.5
 MAX_DELAY_SECONDS: Final = 8.0
+RULE_SUITE_DELAYS_SECONDS: Final = (2.0, 4.0, 8.0, 16.0)
+DEFAULT_RELEASE_HEADS: Final = frozenset({"staging"})
 
 _DEPENDENCY = re.compile(
     r"\b(?:merge\s+after|builds\s+on|depends\s+on|blocked\s+by|requires)\s+"
@@ -56,17 +63,16 @@ class MergeConventions:
     Attributes:
         method: How a pull request that is not a release merges.
         release_heads: The branches a release pull request comes from, such as a staging
-            branch merging into the production branch.
-        release_method: How a release pull request merges. A merge commit keeps the
-            branches it joins on a shared history.
+            branch merging into the production branch. A release always merges with a
+            merge commit, which keeps the branches it joins on a shared history, and its
+            head branch is never deleted.
         delete_branch: Whether a merged pull request's head branch is deleted. Open
             pull requests stacked on it are retargeted onto its base first, so deleting
             it never closes them.
     """
 
     method: MergeMethod = MergeMethod.MERGE
-    release_heads: frozenset[str] = frozenset()
-    release_method: MergeMethod = MergeMethod.MERGE
+    release_heads: frozenset[str] = DEFAULT_RELEASE_HEADS
     delete_branch: bool = False
 
     def method_for(self, pull_request: PullRequest) -> MergeMethod:
@@ -76,10 +82,10 @@ class MergeConventions:
             pull_request: The pull request.
 
         Returns:
-            `release_method` for a release pull request, otherwise `method`.
+            A merge commit for a release pull request, otherwise `method`.
         """
         if pull_request.head_ref in self.release_heads:
-            return self.release_method
+            return MergeMethod.MERGE
         return self.method
 
 
@@ -123,6 +129,7 @@ class RuleSuiteResult(StrEnum):
     PASS = "pass"  # noqa: S105  # nosec B105
     FAIL = "fail"
     BYPASS = "bypass"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +172,36 @@ class MergeWait:
     issue: IssueKey | None = None
 
 
+class HaltKind(StrEnum):
+    """Why merging in a repository stopped."""
+
+    BYPASS = "bypass"
+    UNVERIFIED = "unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class MergeHalt:
+    """A stop on merging in a repository.
+
+    Attributes:
+        kind: `bypass` when a merge bypassed the forge's rules, which only a person clears,
+            or `unverified` when a merge's rule suite could not be read, which clears once
+            it is read and passed.
+        reason: Why merging stopped, in words for the issue and the SME.
+        base_ref: The branch the merge landed on, whose rule suites tell.
+        pull_request: The merged pull request.
+        issue: The issue the merge was for, whose team a bypass found later is filed in.
+        merge_sha: The commit the merge made, or None when the forge did not say.
+    """
+
+    kind: HaltKind
+    reason: str
+    base_ref: str
+    pull_request: int
+    issue: IssueKey
+    merge_sha: str | None = None
+
+
 class MergeLedger(Protocol):
     """Durable merge state: deferred pull requests and repositories where merging stopped."""
 
@@ -176,59 +213,88 @@ class MergeLedger(Protocol):
         """
         ...
 
-    async def release(self, repo: str, merged: int) -> Sequence[MergeWait]:
-        """Remove and return every wait on a pull request that merged or closed.
+    async def waiting_on(self, repo: str, merged: int) -> Sequence[MergeWait]:
+        """Read every wait on a pull request, without dropping any.
 
         Args:
             repo: The repository as `owner/name`.
             merged: The pull request that merged or closed.
 
         Returns:
-            The released waits, oldest first.
+            The waits, oldest first.
         """
         ...
 
-    async def halt(self, repo: str, reason: str) -> None:
-        """Stop every SME merging in a repository until a person clears it.
+    async def forget(self, waits: Sequence[MergeWait]) -> None:
+        """Drop waits whose wakes were delivered. A wait deferred again since is kept.
+
+        Args:
+            waits: The waits, as `waiting_on` returned them.
+        """
+        ...
+
+    async def halt(self, repo: str, halt: MergeHalt) -> None:
+        """Stop every SME merging in a repository, replacing any earlier stop.
 
         Args:
             repo: The repository as `owner/name`.
-            reason: Why merging stopped.
+            halt: Why and after which merge.
         """
         ...
 
-    async def halted(self, repo: str) -> str | None:
+    async def halted(self, repo: str) -> MergeHalt | None:
         """Tell whether merging in a repository has stopped.
 
         Args:
             repo: The repository as `owner/name`.
 
         Returns:
-            Why it stopped, or None when merging may go on.
+            The stop, or None when merging may go on.
+        """
+        ...
+
+    async def clear(self, repo: str) -> bool:
+        """Let SMEs merge in a repository again.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            Whether merging there had stopped.
+        """
+        ...
+
+    def lock(self, repo: str) -> AbstractAsyncContextManager[None]:
+        """Hold a repository's merge lock, so only one merge there runs at a time.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
         """
         ...
 
 
-def released_event(wait: MergeWait, merged: int, at: datetime) -> Event:
-    """Build the event that wakes an SME whose deferred pull request's blocker merged.
+def released_event(wait: MergeWait, merged: int, at: datetime, *, closed: bool = False) -> Event:
+    """Build the event that wakes an SME whose deferred pull request's blocker finished.
 
     Args:
         wait: The released wait.
-        merged: The pull request that merged.
-        at: When the blocker merged, or was seen to.
+        merged: The pull request that merged or closed.
+        at: When the blocker finished, or was seen to.
+        closed: Whether the blocker closed without merging.
 
     Returns:
         A `pr_mergeable` event for the waiting SME about the deferred pull request.
     """
     reason = WakeReason.PR_MERGEABLE
+    finished = "closed without merging" if closed else "merged"
     return Event(
         event_id=event_key(reason, MERGE_WAIT_SOURCE, wait.repo, wait.number, merged),
         agent_id=wait.agent_id,
         reason=reason,
         occurred_at=at,
         subject=(
-            f"{wait.repo}#{merged} merged; {wait.repo}#{wait.number} was deferred until it "
-            f"did ({wait.reason})"
+            f"{wait.repo}#{merged} {finished}; {wait.repo}#{wait.number} was deferred until "
+            f"it merged ({wait.reason})"
         ),
         issue=wait.issue,
         pull_request=wait.number,
