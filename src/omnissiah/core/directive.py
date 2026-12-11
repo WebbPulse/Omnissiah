@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 DIRECTIVE_HEADING: Final = "Agent directive"
 DIRECTIVE_AUDIT_TOOL: Final = "scope_directive"
 VERSION_HASH_LENGTH: Final = 12
+UNTRACKED_KINDS: Final = frozenset({TrackerScopeKind.ADHOC, TrackerScopeKind.WORKSPACE})
 UNTRUSTED_AUTHOR: Final = "the directive's last author is not a human member of the workspace"
 
 _ATX_HEADING: Final = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
@@ -236,7 +237,8 @@ async def read_directive(
 ) -> EffectiveDirective:
     """Read a scope's directive from its tracker and choose what a turn runs under.
 
-    The ad-hoc scope has no tracker project or initiative, so it never reads one. A
+    The ad-hoc and workspace scopes have no tracker project or initiative, so they never
+    read one: the workspace hub runs under its manifest description. A
     tracker directive that is not used is logged with the reason.
 
     Args:
@@ -247,9 +249,7 @@ async def read_directive(
     Returns:
         The effective directive.
     """
-    directive = (
-        None if scope.kind is TrackerScopeKind.ADHOC else await tracker.scope_directive(scope)
-    )
+    directive = None if scope.kind in UNTRACKED_KINDS else await tracker.scope_directive(scope)
     effective = resolve_directive(directive, fallback)
     if effective.rejected:
         logger.warning(

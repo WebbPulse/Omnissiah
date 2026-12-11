@@ -1086,10 +1086,11 @@
         "type": "string"
       },
       "TrackerScopeKind": {
-        "description": "The kinds of tracker scope an SME stands for.\n\nA manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc\nSME that summonses outside every enabled scope wake; the manifest schema does not\naccept it on a scope.",
+        "description": "The kinds of tracker scope an SME stands for.\n\nA manifest scope reports to a project, an initiative or the workspace. A `WORKSPACE`\nscope configures the hub SME, which stands above every initiative: it routes work that\nspans areas or that no area owns, and keeps the cross-area constraints. A manifest\nholds at most one. `ADHOC` names the one ad-hoc SME that summonses outside every\nenabled scope wake; the manifest schema does not accept it on a scope.",
         "enum": [
           "project",
           "initiative",
+          "workspace",
           "adhoc"
         ],
         "title": "TrackerScopeKind",

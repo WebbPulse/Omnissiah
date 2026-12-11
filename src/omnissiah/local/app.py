@@ -104,6 +104,7 @@ from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
+from omnissiah.core.hub import HubReason, route_ticket, sme_project_scopes, workspace_sme
 from omnissiah.core.manifest import Model, TrackerScopeKind
 from omnissiah.core.models import (
     Event,
@@ -1303,6 +1304,32 @@ def area_default_owner(
     return serving[0] if serving else None
 
 
+def hub_owner(
+    config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme], routed: AgentId
+) -> AgentId | None:
+    """Find the hub SME a summons goes to instead of the SME it was routed to.
+
+    Args:
+        config: The ownership config in force, or None if there is none.
+        issue: The summoned issue.
+        smes: The registry's SMEs.
+        routed: The SME scope routing picked, or the ad-hoc SME.
+
+    Returns:
+        The workspace hub SME when one is enabled, an ownership config is in force, and
+        the issue is cross-area, or unowned and headed for the ad-hoc SME; otherwise None.
+    """
+    hub = workspace_sme(smes)
+    if hub is None or config is None:
+        return None
+    routing = route_ticket(config, issue, sme_project_scopes(smes))
+    if routing.reason is HubReason.CROSS_AREA:
+        return hub
+    if routing.reason is HubReason.UNOWNED and routed == ADHOC_AGENT_ID:
+        return hub
+    return None
+
+
 def summons_router(
     registry: RegistryStore,
     ledger: SummonsLedger,
@@ -1314,7 +1341,9 @@ def summons_router(
     the next one. The issue is recorded against the SME it wakes, so that SME's tools may
     act on it and its follow-ups keep reaching it after the issue leaves every scope. An
     issue in no enabled scope whose team an area owns, such as a triage ticket, wakes the
-    SME of that area's default scope instead of the ad-hoc SME.
+    SME of that area's default scope instead of the ad-hoc SME. When the manifest
+    configures a workspace hub SME and an ownership config is in force, an issue that
+    spans areas, or that no area owns, wakes the hub instead (`hub_owner`).
 
     Args:
         registry: The SME registry.
@@ -1336,8 +1365,12 @@ def summons_router(
         """
         smes = await registry.list_smes()
         event = route_summons(summons, summons_owners(smes))
-        if event.agent_id == ADHOC_AGENT_ID and areas is not None:
-            owner = area_default_owner(await areas(), summons.issue, smes)
+        config = None if areas is None else await areas()
+        hub = hub_owner(config, summons.issue, smes, event.agent_id)
+        if hub is not None:
+            event = summons_event(summons, hub)
+        elif event.agent_id == ADHOC_AGENT_ID:
+            owner = area_default_owner(config, summons.issue, smes)
             if owner is not None:
                 event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)

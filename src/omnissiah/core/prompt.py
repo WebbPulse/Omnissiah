@@ -49,12 +49,14 @@ class PromptRole(StrEnum):
     Attributes:
         PROJECT_SME: The orchestrator of a scope that reports to a tracker project.
         INITIATIVE_SME: The orchestrator of a scope that reports to a tracker initiative.
+        WORKSPACE_SME: The hub SME of a scope that reports to the workspace.
         ADHOC_SME: The ad-hoc SME, summoned to issues outside every enabled scope.
         SUBAGENT: A worker an SME dispatched for one piece of work in its scope.
     """
 
     PROJECT_SME = "project_sme"
     INITIATIVE_SME = "initiative_sme"
+    WORKSPACE_SME = "workspace_sme"
     ADHOC_SME = "adhoc_sme"
     SUBAGENT = "subagent"
 
@@ -62,6 +64,7 @@ class PromptRole(StrEnum):
 SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
+    TrackerScopeKind.WORKSPACE: PromptRole.WORKSPACE_SME,
     TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
@@ -116,7 +119,7 @@ def sme_role(scope: Scope) -> PromptRole:
         scope: The scope.
 
     Returns:
-        The project or initiative SME role.
+        The project, initiative or workspace SME role.
     """
     return SME_ROLES[scope.tracker.kind]
 

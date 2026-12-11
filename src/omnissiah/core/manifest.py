@@ -34,6 +34,10 @@ Every scope maps to exactly one tracker project or initiative, so code that belo
 project, such as a shared package, is still owned through a tracker scope. Several scopes
 may share one tracker scope.
 
+One scope may instead report to the workspace, `tracker: {kind: workspace, id: <name>}`.
+It configures the hub SME (`omnissiah.core.hub`): its description is the hub's standing
+directive, and it may own no code at all, so its `repos` may be empty.
+
 Ownership of a path is decided by the matching glob with the highest `specificity`, across
 every scope that lists the repository. If several scopes hold matching globs of equal
 specificity, the path is co-owned and every one of those scopes is an owner. Resolution
@@ -154,13 +158,16 @@ class Model(StrEnum):
 class TrackerScopeKind(StrEnum):
     """The kinds of tracker scope an SME stands for.
 
-    A manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc
-    SME that summonses outside every enabled scope wake; the manifest schema does not
-    accept it on a scope.
+    A manifest scope reports to a project, an initiative or the workspace. A `WORKSPACE`
+    scope configures the hub SME, which stands above every initiative: it routes work that
+    spans areas or that no area owns, and keeps the cross-area constraints. A manifest
+    holds at most one. `ADHOC` names the one ad-hoc SME that summonses outside every
+    enabled scope wake; the manifest schema does not accept it on a scope.
     """
 
     PROJECT = "project"
     INITIATIVE = "initiative"
+    WORKSPACE = "workspace"
     ADHOC = "adhoc"
 
 
@@ -591,6 +598,35 @@ def _duplicate_problems(document: object) -> list[str]:
     return problems
 
 
+def _workspace_problems(document: object) -> list[str]:
+    """Find every workspace scope after the first, since a workspace has one hub SME.
+
+    Args:
+        document: The parsed document, of any shape.
+
+    Returns:
+        One line per extra workspace scope.
+    """
+    root = _mapping(document)
+    if root is None:
+        return []
+    first: int | None = None
+    problems: list[str] = []
+    for index, item in enumerate(_items(root.get("scopes"))):
+        scope = _mapping(item)
+        tracker = _mapping(scope.get("tracker")) if scope is not None else None
+        if tracker is None or tracker.get("kind") != TrackerScopeKind.WORKSPACE.value:
+            continue
+        if first is None:
+            first = index
+        else:
+            problems.append(
+                f"scopes[{index}].tracker: the workspace is already configured by "
+                f"scopes[{first}]; a manifest holds one workspace scope"
+            )
+    return problems
+
+
 def _sort_key(error: ValidationError) -> tuple[tuple[str, ...], str]:
     """Order schema errors by where they are in the document, then by message.
 
@@ -623,6 +659,7 @@ def validate(document: Any) -> list[str]:  # noqa: ANN401
         *_duplicate_problems(document),
         *_traffic_problems(document),
         *_charter_problems(document),
+        *_workspace_problems(document),
     ]
 
 

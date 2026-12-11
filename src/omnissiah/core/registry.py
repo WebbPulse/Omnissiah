@@ -9,6 +9,10 @@ scope that is opted out (`enabled: false`) attaches to nothing, exactly as if it
 listed: its tracker scope's SME is paused by the manifest unless another, opted-in scope
 reports to it, so a summons on its issues goes to the ad-hoc SME.
 
+An opted-in manifest scope that reports to the workspace gets the hub SME,
+`workspace-<id>`, which the tracker never lists: the manifest alone opens it, and dropping
+or opting out the scope retires it.
+
 Every registry also holds one ad-hoc SME, `ADHOC_AGENT_ID`, which a summons wakes when its
 issue sits outside every enabled scope. It stands for no tracker scope, so no manifest
 scope attaches to it, the manifest never pauses it and a sync never retires it; its
@@ -304,6 +308,7 @@ def sme_id(tracker: TrackerScope) -> AgentId:
 ADHOC_TRACKER = TrackerScope(TrackerScopeKind.ADHOC, "summons")
 ADHOC_AGENT_ID = sme_id(ADHOC_TRACKER)
 ADHOC_NAME = "Ad-hoc summons"
+WORKSPACE_NAME = "Workspace hub"
 
 
 def adhoc_sme(settings: AdhocSettings) -> Sme:
@@ -424,6 +429,25 @@ def _open_scopes(
     return names, children
 
 
+def _workspace_scopes(manifest: Manifest) -> dict[TrackerScope, str]:
+    """Collect the workspace tracker scope an opted-in workspace scope configures.
+
+    The workspace is never listed by the tracker, so the manifest alone opens it.
+
+    Args:
+        manifest: The scope manifest.
+
+    Returns:
+        The hub SME's display name by its tracker scope, or nothing when no opted-in
+        manifest scope reports to the workspace.
+    """
+    return {
+        scope.tracker: WORKSPACE_NAME
+        for scope in manifest.opted_in().scopes
+        if scope.tracker.kind is TrackerScopeKind.WORKSPACE
+    }
+
+
 def _desired(
     tracker: TrackerScope,
     name: str,
@@ -524,6 +548,7 @@ def plan_sync(
         that attach to no SME.
     """
     names, children = _open_scopes(projects, initiatives)
+    names.update(_workspace_scopes(manifest))
     attached: dict[TrackerScope, list[Scope]] = {}
     orphaned: list[str] = []
     for scope in manifest.opted_in().scopes:
