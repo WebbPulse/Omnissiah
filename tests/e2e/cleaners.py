@@ -12,6 +12,7 @@ test's teardown reads only its own run's objects however many other runs left be
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
@@ -43,6 +44,20 @@ PAGE_LIMIT: Final = 100
 STANDUPLESS: Final = "standupless"
 LINEAR: Final = "linear"
 GITHUB: Final = "github"
+
+
+class ProjectRemoval(Enum):
+    """How a Standupless cleaner removes a tagged project.
+
+    Deleting a project needs an administrator of its team, which the workspace key
+    is not, so a cleaner without a key allowed to delete archives instead. An
+    archived project drops out of the live listing every run teardown reads, and a
+    later sweep with the delete key still finds and deletes it.
+    """
+
+    DELETE = "delete"
+    ARCHIVE = "archive"
+
 
 LINEAR_ISSUES: Final = """
 query E2eIssues($team: ID!, $tag: String!, $after: String) {
@@ -136,7 +151,10 @@ def _json(response: httpx.Response) -> object:
 
 
 class StanduplessCleaner:
-    """Archives tagged issues, and deletes tagged projects, labels, documents and initiatives."""
+    """Archives tagged issues and projects, and deletes tagged labels, documents and initiatives.
+
+    Projects are deleted instead of archived when the cleaner holds a key allowed to.
+    """
 
     def __init__(  # noqa: PLR0913
         self,
@@ -145,7 +163,7 @@ class StanduplessCleaner:
         team_id: str,
         project_http: httpx.AsyncClient | None = None,
         *,
-        delete_projects: bool = True,
+        projects: ProjectRemoval = ProjectRemoval.DELETE,
         run: RunNamespace | None = None,
     ) -> None:
         """Create a cleaner.
@@ -156,16 +174,17 @@ class StanduplessCleaner:
             team_id: The e2e team, the only one the cleaner lists issues and labels in.
             project_http: A client that deletes projects with a key allowed to, or
                 None to delete them through `http`.
-            delete_projects: Whether to delete projects at all; when False each
-                tagged project is kept.
-            run: The one run to list, or None for every run. A run's own projects
-                are deleted, never archived, so its listing leaves archived ones out.
+            projects: Whether tagged projects are deleted or archived. An archiving
+                cleaner keeps a project that is archived already.
+            run: The one run to list, or None for every run. A run's listing leaves
+                archived projects out, because a project the run archived is done with.
         """
         self._http = http
         self._tag = _listing_tag(run)
         self._include_archived = run is None
         self._project_http = http if project_http is None else project_http
-        self._delete_projects = delete_projects
+        self._projects = projects
+        self._archived_projects: set[str] = set()
         self._team_id = team_id
         self._base = f"/api/workspaces/{quote(workspace_id, safe='')}"
 
@@ -200,8 +219,8 @@ class StanduplessCleaner:
     async def leftovers(self) -> list[Leftover]:
         """List the tagged issues, projects, labels, documents and initiatives.
 
-        For every run, projects are listed archived ones included, so the projects
-        earlier runs archived are found and deleted too.
+        For every run, projects are listed archived ones included, so a deleting
+        cleaner finds and deletes the projects earlier runs archived too.
 
         Returns:
             The tagged objects.
@@ -214,6 +233,11 @@ class StanduplessCleaner:
             {"include_archived": "true"} if self._include_archived else {}
         )
         projects = await self._pages("/projects", "projects", project_query)
+        self._archived_projects = {
+            field_str(row, "project_id")
+            for row in projects
+            if field_optional_str(row, "archived_at") is not None
+        }
         documents = await self._pages("/documents", "documents", {})
         initiatives = await self._pages(
             "/initiatives", "initiatives", {"team_id": self._team_id, "limit": limit}
@@ -270,19 +294,19 @@ class StanduplessCleaner:
         return [leftover for leftover in found if leftover is not None]
 
     async def remove(self, leftover: Leftover) -> None:
-        """Archive a tagged issue, or delete a tagged project, label, document or initiative.
+        """Archive a tagged issue or project, or delete a tagged label, document or initiative.
 
         An issue is archived because deleting one needs its creator or a team
-        administrator. A project is deleted rather than archived, because the
-        server reads a bounded number of project rows, archived ones included, so
-        archived projects would crowd new ones out of every listing; deleting one
-        needs an administrator of its team and leaves its issues in place.
+        administrator. A project is deleted when the cleaner holds a key allowed to,
+        an administrator of its team, which leaves its issues in place; otherwise it
+        is archived, which the workspace key may do.
 
         Args:
             leftover: The object.
 
         Raises:
-            LeftoverKeptError: If it is a project and this cleaner deletes none.
+            LeftoverKeptError: If it is a project this archiving cleaner found
+                archived already.
         """
         ident = quote(leftover.ident, safe="")
         if leftover.kind is LeftoverKind.LABEL:
@@ -293,14 +317,31 @@ class StanduplessCleaner:
         elif leftover.kind is LeftoverKind.INITIATIVE:
             response = await self._http.delete(f"{self._base}/initiatives/{ident}")
         elif leftover.kind is LeftoverKind.PROJECT:
-            if not self._delete_projects:
-                msg = "project deletes are skipped"
-                raise LeftoverKeptError(msg)
-            response = await self._project_http.delete(f"{self._base}/projects/{ident}")
+            response = await self._remove_project(leftover.ident)
         else:
             response = await self._http.post(f"{self._base}/issues/{ident}/archive")
         if response.status_code != 404:
             response.raise_for_status()
+
+    async def _remove_project(self, project_id: str) -> httpx.Response:
+        """Delete or archive one tagged project.
+
+        Args:
+            project_id: The project.
+
+        Returns:
+            The server's answer.
+
+        Raises:
+            LeftoverKeptError: If this cleaner archives and the project is archived.
+        """
+        path = f"{self._base}/projects/{quote(project_id, safe='')}"
+        if self._projects is ProjectRemoval.DELETE:
+            return await self._project_http.delete(path)
+        if project_id in self._archived_projects:
+            msg = "project is archived already"
+            raise LeftoverKeptError(msg)
+        return await self._http.post(f"{path}/archive")
 
 
 class LinearCleaner:

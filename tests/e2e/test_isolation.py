@@ -10,7 +10,7 @@ import pytest
 
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.linear.parse import as_object, field_object, field_str
-from tests.e2e.cleaners import LinearCleaner, StanduplessCleaner
+from tests.e2e.cleaners import LinearCleaner, ProjectRemoval, StanduplessCleaner
 from tests.e2e.isolation import LeftoverKind, RunNamespace, only, sweep
 from tests.e2e.live import linear_tenant
 
@@ -72,7 +72,7 @@ async def _labels(cleaner: Cleaner, run: RunNamespace) -> set[tuple[LeftoverKind
 async def test_standupless_teardown_removes_only_its_runs_objects(
     standupless: StanduplessTenant, e2e_run: E2eRun
 ) -> None:
-    """Tagged issues and projects of this run go; a concurrent run's issue stays."""
+    """Tagged issues and projects of this run are archived; a concurrent run's issue stays."""
     other = RunNamespace.new()
     async with standupless.client() as http:
         base = f"/api/workspaces/{standupless.workspace_id}"
@@ -88,20 +88,24 @@ async def test_standupless_teardown_removes_only_its_runs_objects(
             f"{base}/projects", json={"team_id": standupless.team_id, "name": project}
         )
         made.raise_for_status()
-        cleaner = StanduplessCleaner(http, standupless.workspace_id, standupless.team_id)
+        workspace, team = standupless.workspace_id, standupless.team_id
+        archive = ProjectRemoval.ARCHIVE
+        cleaner = StanduplessCleaner(http, workspace, team, projects=archive)
+        listing = StanduplessCleaner(http, workspace, team, run=e2e_run.namespace)
+        theirs_only = StanduplessCleaner(http, workspace, team, projects=archive, run=other)
         try:
             created = {(LeftoverKind.ISSUE, mine), (LeftoverKind.PROJECT, project)}
-            assert await _settled(cleaner, e2e_run.namespace, created) == created
+            assert await _settled(listing, e2e_run.namespace, created) == created
 
             report = await sweep([cleaner], only(e2e_run.namespace))
 
             assert report.ok, report.summary()
-            assert await _settled(cleaner, e2e_run.namespace, set()) == set()
+            assert await _settled(listing, e2e_run.namespace, set()) == set()
             spared = {(LeftoverKind.ISSUE, theirs)}
-            assert await _settled(cleaner, other, spared) == spared
+            assert await _settled(theirs_only, other, spared) == spared
         finally:
-            await sweep([cleaner], only(other))
-        assert await _settled(cleaner, other, set()) == set()
+            await sweep([theirs_only], only(other))
+        assert await _settled(theirs_only, other, set()) == set()
         assert e2e_run.cleaners
 
 

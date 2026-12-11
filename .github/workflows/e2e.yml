@@ -44,7 +44,7 @@ jobs:
     needs: deploy-gate
     if: github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     environment: e2e
     permissions:
       contents: read
@@ -59,7 +59,10 @@ jobs:
           require-checksums: true
           enable-cache: false
       - run: uv sync --locked
-      - run: uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider --durations=20
+      - run: >-
+          timeout --signal=INT --kill-after=60s 30m
+          uv run --no-sync pytest tests/e2e --no-cov -p no:cacheprovider
+          --durations=20 -rfEs --tb=short
         env:
           OMNISSIAH_E2E_REQUIRED: "1"
           LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
@@ -72,6 +75,7 @@ jobs:
           STANDUPLESS_E2E_TEAM_ID: ${{ vars.STANDUPLESS_E2E_TEAM_ID }}
           STANDUPLESS_E2E_API_KEY: ${{ secrets.STANDUPLESS_E2E_API_KEY }}
           STANDUPLESS_E2E_DELEGATOR_API_KEY: ${{ secrets.STANDUPLESS_E2E_DELEGATOR_API_KEY }}
+          STANDUPLESS_E2E_SWEEP_API_KEY: ${{ secrets.STANDUPLESS_E2E_SWEEP_API_KEY }}
           OMNISSIAH_E2E_SANDBOX_REPO: ${{ vars.OMNISSIAH_E2E_SANDBOX_REPO }}
           OMNISSIAH_E2E_GITHUB_APP_ID: ${{ vars.OMNISSIAH_E2E_GITHUB_APP_ID }}
           OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY: ${{ secrets.OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY }}

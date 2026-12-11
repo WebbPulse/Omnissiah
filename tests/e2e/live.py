@@ -19,7 +19,7 @@ from omnissiah.adapters.github.auth import GITHUB_API_URL, GitHubAppAuth, RepoRe
 from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.linear.app_token import APP_ACTOR_SCOPES, mint_app_token
 from omnissiah.core.models import Secret
-from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, StanduplessCleaner
+from tests.e2e.cleaners import GitHubCleaner, LinearCleaner, ProjectRemoval, StanduplessCleaner
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -38,7 +38,8 @@ STANDUPLESS_API_KEY: Final = "STANDUPLESS_E2E_API_KEY"
 STANDUPLESS_DELEGATOR_API_KEY: Final = "STANDUPLESS_E2E_DELEGATOR_API_KEY"
 STANDUPLESS_SWEEP_API_KEY: Final = "STANDUPLESS_E2E_SWEEP_API_KEY"
 STANDUPLESS_SWEEP_KEY_MISSING: Final = (
-    f"skipping standupless project deletes: {STANDUPLESS_SWEEP_API_KEY} is not set"
+    f"archiving standupless projects instead of deleting them: {STANDUPLESS_SWEEP_API_KEY} "
+    "is not set"
 )
 STANDUPLESS_API_URL: Final = "STANDUPLESS_E2E_API_URL"
 STANDUPLESS_WORKSPACE_ID: Final = "STANDUPLESS_E2E_WORKSPACE_ID"
@@ -417,9 +418,10 @@ async def _standupless_cleaner(
 ) -> StanduplessCleaner:
     """Open the Standupless cleaner.
 
-    A run's own teardown deletes projects with the workspace key. The orphan sweep
-    deletes them only with `STANDUPLESS_E2E_SWEEP_API_KEY`, and skips them, saying
-    so once, when it is not set.
+    Projects are deleted only with `STANDUPLESS_E2E_SWEEP_API_KEY`, because deleting
+    one needs an administrator of its team and the workspace key is not one. Without
+    that key the cleaner archives them with the workspace key instead, and the
+    orphan sweep says so once.
 
     Args:
         stack: Closes the clients the cleaner uses.
@@ -432,13 +434,12 @@ async def _standupless_cleaner(
         The cleaner.
     """
     http = await stack.enter_async_context(tenant.client())
-    if not sweep:
-        return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, run=run)
     key = standupless_sweep_key(environ)
     if key is None:
-        sys.stdout.write(STANDUPLESS_SWEEP_KEY_MISSING + "\n")
+        if sweep:
+            sys.stdout.write(STANDUPLESS_SWEEP_KEY_MISSING + "\n")
         return StanduplessCleaner(
-            http, tenant.workspace_id, tenant.team_id, delete_projects=False, run=run
+            http, tenant.workspace_id, tenant.team_id, projects=ProjectRemoval.ARCHIVE, run=run
         )
     project_http = await stack.enter_async_context(tenant.client(key))
     return StanduplessCleaner(http, tenant.workspace_id, tenant.team_id, project_http, run=run)
