@@ -132,3 +132,41 @@ resource "aws_iam_role_policy" "github_actions_deploy" {
   role   = aws_iam_role.github_actions_deploy.id
   policy = data.aws_iam_policy_document.github_actions_deploy.json
 }
+
+locals {
+  deploy_smoke_enabled       = var.environment == "staging"
+  deploy_smoke_org_prefix    = "omnissiah-smoke-"
+  deploy_smoke_parameter_arn = "arn:${local.partition}:ssm:${var.aws_region}:${local.account_id}:parameter${local.ingress_secret_prefix}/${local.deploy_smoke_org_prefix}*"
+}
+
+data "aws_iam_policy_document" "github_actions_deploy_smoke" {
+  statement {
+    sid = "SmokeSigningSecret"
+    actions = [
+      "ssm:DeleteParameter",
+      "ssm:GetParameter",
+      "ssm:PutParameter",
+    ]
+    resources = [local.deploy_smoke_parameter_arn]
+  }
+
+  statement {
+    sid       = "SmokeReplayRecord"
+    actions   = ["dynamodb:GetItem"]
+    resources = [aws_dynamodb_table.ingress_replay.arn]
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["${local.deploy_smoke_org_prefix}*"]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "github_actions_deploy_smoke" {
+  count = local.deploy_smoke_enabled ? 1 : 0
+
+  name   = "deploy-smoke"
+  role   = aws_iam_role.github_actions_deploy.id
+  policy = data.aws_iam_policy_document.github_actions_deploy_smoke.json
+}
