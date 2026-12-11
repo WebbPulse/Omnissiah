@@ -4,3 +4,15 @@ path = "**"
 ticket = "OMNI-220"
 expires = 2027-03-09
 
+
+[[allow]]
+rule = "comment"
+path = "src/omnissiah/local/headless_keychain.py"
+ticket = "PLAT-503"
+expires = 2027-03-09
+
+[[allow]]
+rule = "comment"
+path = "src/omnissiah/cli/service.py"
+ticket = "PLAT-503"
+expires = 2027-03-09

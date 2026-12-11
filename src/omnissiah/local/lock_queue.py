@@ -564,6 +564,43 @@ class SqliteLockQueue:
 
         await self._run(operation)
 
+    async def release_stale(self, is_stale: Callable[[str], bool]) -> list[AgentId]:
+        """Return the wakes of live leases whose holder is gone, without waiting for expiry.
+
+        Each lease `is_stale` accepts is requeued as an expired one is: its events merge
+        back into the agent's pending wake, claimable now, and the next claim issues a
+        larger fence, so the gone holder can no longer write.
+
+        Args:
+            is_stale: Told each live lease's holder; True releases that lease.
+
+        Returns:
+            The agents whose leases were released, sorted.
+        """
+
+        def operation(connection: sqlite3.Connection, now: int) -> list[AgentId]:
+            """Requeue every live lease held by a stale holder.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                The released agents.
+            """
+            self._reap_expired(connection, now)
+            rows = connection.execute(
+                "SELECT agent_id, holder FROM agents WHERE fence IS NOT NULL ORDER BY agent_id"
+            ).fetchall()
+            released: list[AgentId] = []
+            for agent_id, holder in cast("list[tuple[str, str | None]]", rows):
+                if holder is not None and is_stale(holder):
+                    self._requeue(connection, agent_id, now)
+                    released.append(AgentId(agent_id))
+            return released
+
+        return await self._run(operation)
+
     async def snapshot(self) -> list[QueueEntry]:
         """Read every agent's pending wake and live lease without changing anything.
 
