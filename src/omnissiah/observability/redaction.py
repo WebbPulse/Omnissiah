@@ -179,3 +179,35 @@ def redact(value: object, *, name: str = "", known: Redactor | None = None) -> o
         elements = cast("list[object] | tuple[object, ...]", value)
         return [redact(element, name=name, known=known) for element in elements]
     return value
+
+
+def redact_tokens_deep(
+    value: object, known: Redactor | None = None, keep: frozenset[str] = frozenset()
+) -> object:
+    """Apply `redact_tokens` to every string inside a value, keeping its shape.
+
+    Use it on structured records that people and agents read back, such as transcript
+    entries, where prose that merely mentions a password must survive but a token must not.
+
+    Args:
+        value: The value. Mappings and lists or tuples are walked; strings are scanned.
+        known: Exact secret values to mask as well.
+        keep: Mapping keys whose values are left exactly as they are, such as opaque
+            signatures that must round-trip.
+
+    Returns:
+        A cleaned copy. Mappings come back as `dict` with their keys unchanged and
+        sequences as `list`; anything else is returned as is.
+    """
+    if isinstance(value, str):
+        return redact_tokens(value, known)
+    if isinstance(value, Mapping):
+        items = cast("Mapping[object, object]", value)
+        return {
+            key: item if key in keep else redact_tokens_deep(item, known, keep)
+            for key, item in items.items()
+        }
+    if isinstance(value, list | tuple):
+        elements = cast("list[object] | tuple[object, ...]", value)
+        return [redact_tokens_deep(element, known, keep) for element in elements]
+    return value

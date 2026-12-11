@@ -62,6 +62,15 @@ from omnissiah.core.rules import (
     RuleSource,
     RuleSourceKind,
 )
+from omnissiah.core.tool_profiles import (
+    CredentialRef,
+    CredentialRefKind,
+    McpServerGrant,
+    ToolProfile,
+    ToolSettings,
+    reserved_env,
+)
+from omnissiah.observability.redaction import is_sensitive_name
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -170,6 +179,7 @@ class OwnershipConfig:
         writers: The principals the owner designates to write it.
         areas: The areas, in document order.
         rules: The workspace operating rule sources and the limits on reading them.
+        tools: The tool and credential profiles, and which scope uses which.
     """
 
     version: int
@@ -177,6 +187,7 @@ class OwnershipConfig:
     writers: tuple[str, ...] = ()
     areas: tuple[Area, ...] = ()
     rules: RuleSettings = field(default_factory=RuleSettings)
+    tools: ToolSettings = field(default_factory=ToolSettings)
 
     def may_write(self, principal: Principal) -> bool:
         """Tell whether a principal may write this config.
@@ -394,7 +405,85 @@ def _build(document: dict[str, Any]) -> OwnershipConfig:
             max_bytes=settings.get("max_bytes", DEFAULT_MAX_BYTES),
             cache_seconds=settings.get("cache_seconds", DEFAULT_CACHE_SECONDS),
         ),
+        tools=_tools(document.get("tools", {})),
     )
+
+
+def _tools(document: dict[str, Any]) -> ToolSettings:
+    """Build the tool settings from a validated `tools` block.
+
+    Args:
+        document: The block, or an empty mapping when the config has none.
+
+    Returns:
+        The profiles and the scope each one serves.
+    """
+    profiles = {
+        name: ToolProfile(
+            name=name,
+            binaries=frozenset(entry.get("binaries", [])),
+            mcp_servers=tuple(
+                McpServerGrant(server, tuple(spec["command"]))
+                for server, spec in sorted(entry.get("mcp_servers", {}).items())
+            ),
+            env=dict(entry.get("env", {})),
+            secrets={
+                variable: _credential(ref) for variable, ref in entry.get("secrets", {}).items()
+            },
+        )
+        for name, entry in document.get("profiles", {}).items()
+    }
+    return ToolSettings(profiles=profiles, scopes=dict(document.get("scopes", {})))
+
+
+def _credential(entry: dict[str, Any]) -> CredentialRef:
+    """Build a credential reference from a validated entry.
+
+    Args:
+        entry: Either `{env: NAME}` or `{command: [argv...]}`.
+
+    Returns:
+        The reference.
+    """
+    if "env" in entry:
+        return CredentialRef(CredentialRefKind.ENV, (entry["env"],))
+    return CredentialRef(CredentialRefKind.COMMAND, tuple(entry["command"]))
+
+
+def tool_problems(tools: ToolSettings) -> list[str]:
+    """Find what the schema cannot express about the tool profiles.
+
+    Args:
+        tools: The tool settings.
+
+    Returns:
+        One line per scope naming an unknown profile, per variable Omnissiah manages,
+        and per literal variable whose name marks it as a credential, which belongs
+        under `secrets` as a reference instead.
+    """
+    problems = [
+        f"tools.scopes.{scope}: profile {name!r} is not defined"
+        for scope, name in sorted(tools.scopes.items())
+        if name not in tools.profiles
+    ]
+    for name, profile in sorted(tools.profiles.items()):
+        where = f"tools.profiles.{name}"
+        problems.extend(
+            f"{where}: variable {variable!r} is managed by Omnissiah and cannot be granted"
+            for variable in sorted({*profile.env, *profile.secrets})
+            if reserved_env(variable)
+        )
+        problems.extend(
+            f"{where}.env.{variable}: a credential's value never goes in the config; "
+            "name it under secrets as an env or command reference"
+            for variable in sorted(profile.env)
+            if is_sensitive_name(variable)
+        )
+        problems.extend(
+            f"{where}: variable {variable!r} is under both env and secrets"
+            for variable in sorted(profile.env.keys() & profile.secrets.keys())
+        )
+    return problems
 
 
 def _sources(entries: list[dict[str, str]]) -> tuple[RuleSource, ...]:
@@ -457,7 +546,7 @@ def _area_problems(config: OwnershipConfig) -> list[str]:
                     f"{where}.repos[{rule_index}].scope: {rule.scope!r} is not one of the "
                     "area's scopes"
                 )
-    return [*problems, *overlap_problems(config)]
+    return [*problems, *overlap_problems(config), *tool_problems(config.tools)]
 
 
 def overlap_problems(config: OwnershipConfig) -> list[str]:
@@ -564,14 +653,22 @@ def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
         manifest: The scope manifest.
 
     Returns:
-        One line per area scope that names no manifest scope.
+        One line per area scope, and per scope given a tool profile, that names no
+        manifest scope.
     """
     known = {scope.id for scope in manifest.scopes}
     return [
-        f"areas[{index}].scopes: {scope_id!r} is not a scope in the manifest"
-        for index, area in enumerate(config.areas)
-        for scope_id in area.scopes
-        if scope_id not in known
+        *(
+            f"areas[{index}].scopes: {scope_id!r} is not a scope in the manifest"
+            for index, area in enumerate(config.areas)
+            for scope_id in area.scopes
+            if scope_id not in known
+        ),
+        *(
+            f"tools.scopes.{scope_id}: {scope_id!r} is not a scope in the manifest"
+            for scope_id in sorted(config.tools.scopes)
+            if scope_id not in known
+        ),
     ]
 
 

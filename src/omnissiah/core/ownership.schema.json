@@ -35,6 +35,10 @@
     "rules": {
       "description": "Workspace operating rules every SME reads at each wake, layered ahead of its scope directive, and the limits on reading them.",
       "$ref": "#/$defs/workspaceRules"
+    },
+    "tools": {
+      "description": "Named tool and credential profiles, and the profile each scope's SME runs with. A scope not listed gets the minimal environment.",
+      "$ref": "#/$defs/tools"
     }
   },
   "$defs": {
@@ -232,6 +236,127 @@
               "description": "A heading for the source's text in the prompt.",
               "type": "string",
               "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "tools": {
+      "title": "tools",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profiles": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/toolProfile"
+          }
+        },
+        "scopes": {
+          "type": "object",
+          "description": "Scope id to profile name.",
+          "additionalProperties": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      }
+    },
+    "envName": {
+      "title": "envName",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "toolProfile": {
+      "title": "toolProfile",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "binaries": {
+          "description": "Programs the SME may run with the shell tool, by bare name.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
+          }
+        },
+        "mcp_servers": {
+          "description": "Extra MCP servers, such as a browser, by name.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "$ref": "#/$defs/argv"
+              }
+            }
+          }
+        },
+        "env": {
+          "description": "Variables set to literal, non-secret values.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "secrets": {
+          "description": "Variables filled from a credential reference, never a value.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/credentialRef"
+          }
+        }
+      }
+    },
+    "argv": {
+      "title": "argv",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "credentialRef": {
+      "title": "credentialRef",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "env"
+          ],
+          "properties": {
+            "env": {
+              "$ref": "#/$defs/envName"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "command"
+          ],
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/argv"
             }
           }
         }

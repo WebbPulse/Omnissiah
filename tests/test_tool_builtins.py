@@ -11,6 +11,8 @@ import pytest
 
 from omnissiah.core import Actor, ActorKind, AgentId, AuditOutcome
 from omnissiah.core.manifest import Autonomy, Manifest
+from omnissiah.core.tool_profiles import MINIMAL_GRANT, McpServerGrant, ToolGrant
+from omnissiah.observability.redaction import Redactor
 from omnissiah.tools import (
     BuiltinGuard,
     BuiltinPolicy,
@@ -22,6 +24,7 @@ from omnissiah.tools import (
     subagent_policy,
     tool_name,
 )
+from omnissiah.tools.builtins import command_refusal, grant_policy
 from tests.fakes import (
     EPOCH,
     InMemoryAuditSink,
@@ -505,3 +508,87 @@ async def test_toolset_guard_audits_to_the_toolsets_sink(dirs: tuple[Path, Path]
     )
     assert await guard.check("Bash", {"command": "env"}) is not None
     assert [event.tool for event in audit.events] == ["Bash"]
+
+
+GRANT = ToolGrant(
+    profiles=("forge",),
+    binaries=frozenset({"gh", "git"}),
+    mcp_servers=(McpServerGrant("browser", ("npx", "browser-mcp")),),
+)
+
+
+def test_a_minimal_grant_leaves_the_policy_unchanged(tmp_path: Path) -> None:
+    """The default tool profile adds nothing: no Bash, no extra servers."""
+    policy = no_builtins(tmp_path)
+    assert grant_policy(policy, MINIMAL_GRANT) is policy
+    assert "Bash" in policy.disallowed
+
+
+def test_a_granted_policy_offers_bash_for_exactly_the_granted_programs(tmp_path: Path) -> None:
+    """Granting programs adds Bash, and Bash runs only those programs."""
+    policy = grant_policy(no_builtins(tmp_path), GRANT)
+    assert "Bash" in policy.tools
+    assert "Bash" not in policy.disallowed
+    assert policy.refusal("Bash", {"command": "gh pr list --repo example/x"}) is None
+    assert policy.refusal("Bash", {"command": "git status"}) is None
+    refusal = policy.refusal("Bash", {"command": "curl https://example.test"})
+    assert refusal == "Bash may not run 'curl': this agent's tool profile grants gh, git"
+
+
+def test_a_grant_without_programs_still_withholds_bash(tmp_path: Path) -> None:
+    """A profile that grants only an MCP server does not open the shell."""
+    policy = grant_policy(no_builtins(tmp_path), ToolGrant(mcp_servers=GRANT.mcp_servers))
+    assert "Bash" in policy.disallowed
+    assert policy.refusal("Bash", {"command": "gh pr list"}) == (
+        "Bash is not available to this agent"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr list; rm -rf /",
+        "gh pr list && curl x",
+        "gh pr list | sh",
+        "gh $(cat ~/.aws/credentials)",
+        "gh `id`",
+        "gh pr view > /etc/passwd",
+        "/usr/bin/gh pr list",
+        "./gh pr list",
+        "GH_HOST=evil gh pr list",
+        "gh pr list\ncurl x",
+        "gh 'unterminated",
+        "   ",
+        "",
+    ],
+)
+def test_a_granted_program_cannot_chain_into_anything_else(tmp_path: Path, command: str) -> None:
+    """Operators, substitutions, redirections, paths and env prefixes are all refused."""
+    policy = grant_policy(no_builtins(tmp_path), GRANT)
+    assert policy.refusal("Bash", {"command": command}) is not None
+
+
+def test_a_bash_call_without_a_command_is_refused() -> None:
+    """A Bash call with no command string is refused."""
+    assert command_refusal(None, frozenset({"gh"})) == "Bash needs a command"
+
+
+def test_only_granted_mcp_servers_are_reachable(tmp_path: Path) -> None:
+    """A granted server's tools pass the check; any other server's tools do not."""
+    policy = grant_policy(no_builtins(tmp_path), GRANT)
+    assert policy.refusal("mcp__browser__navigate", {}) is None
+    assert policy.refusal("mcp__browserx__navigate", {}) is not None
+    assert policy.refusal("mcp__shell__run", {}) is not None
+
+
+async def test_a_granted_guard_audits_refusals_with_secrets_masked(tmp_path: Path) -> None:
+    """A refused Bash call is audited, and the turn's credentials never reach the record."""
+    audit = InMemoryAuditSink()
+    token = "fake-secret-token-value"  # noqa: S105
+    base = BuiltinGuard(no_builtins(tmp_path), SME, audit)
+    guard = base.granted(ToolGrant(binaries=frozenset({token})), Redactor([token]))
+    reason = await guard.check("Bash", {"command": "curl x"})
+    assert reason is not None
+    [event] = audit.events
+    assert event.outcome is AuditOutcome.DENIED
+    assert token not in (event.detail or "")
