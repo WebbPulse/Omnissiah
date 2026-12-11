@@ -253,3 +253,22 @@ async def test_queue_opens_while_another_connection_creates_the_database(tmp_pat
         other.close()
     assert await queue.snapshot() == []
     queue.close()
+
+
+async def test_release_stale_requeues_only_the_holders_it_is_told_are_stale(
+    tmp_path: Path,
+) -> None:
+    """Leases whose holder is stale go back to pending at once; the rest stay leased."""
+    clock = ManualClock()
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "e1"))
+    await queue.enqueue(wake(clock, "b", "e2"))
+    first = await must_claim(queue, "dead")
+    await must_claim(queue, "live")
+    assert await queue.release_stale(lambda holder: holder == "dead") == [first.wake.agent_id]
+    again = await must_claim(queue, "w1")
+    assert again.wake.agent_id == first.wake.agent_id
+    assert int(again.token) > int(first.token)
+    assert await queue.claim("w1", TTL) is None
+    assert await queue.release_stale(lambda _holder: False) == []
+    queue.close()

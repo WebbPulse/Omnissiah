@@ -22,6 +22,7 @@ from omnissiah.cli.manifest import manifest_app
 from omnissiah.cli.mcp import MCP_HELP, mcp_command
 from omnissiah.cli.ownership import OWNERSHIP_HELP, ownership_app
 from omnissiah.cli.routing import ROUTING_TABLE_HELP, routing_table_command
+from omnissiah.cli.service import SERVICE_HELP, service_app
 from omnissiah.cli.ui import UI_HELP, ui_command
 from omnissiah.cli.validate import VALIDATE_HELP, validate_command
 from omnissiah.core.manifest import Autonomy, ManifestError
@@ -43,11 +44,13 @@ from omnissiah.local.config_service import (
     LocalConfigService,
     ScopeView,
 )
+from omnissiah.local.headless_keychain import headless_keychain
 from omnissiah.local.plan import UpPlan, run_plan
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.reload import reload_lines
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.supervisor import CloudRuntimeError
+from omnissiah.local.watchdog import Watchdog, watched
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
@@ -58,6 +61,7 @@ app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
 app.add_typer(ownership_app, help=OWNERSHIP_HELP)
+app.add_typer(service_app, help=SERVICE_HELP)
 app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)
 app.command(name="ui", help=UI_HELP)(ui_command)
@@ -71,6 +75,11 @@ ScopeArgument = Annotated[str, typer.Argument(help="The manifest scope id.")]
 UP_HELP = (
     "Run the supervisor, pollers and SME turns in the foreground until Ctrl-C. "
     "Run `plan` first to see which SMEs it will run."
+)
+UNATTENDED_HELP = (
+    "Run as a service: read secrets without ever waiting on a keychain prompt, failing fast "
+    "with how to grant access instead, and exit for a restart if the process hangs. "
+    "`omnissiah service install` runs `up` this way."
 )
 PLAN_HELP = (
     "Rehearse `up` without running anything: check the config, read the tracker's projects "
@@ -226,24 +235,30 @@ def _call[T](call: Coroutine[None, None, T]) -> T:
 
 
 @app.command(help=UP_HELP)
-def up(config: ConfigOption = None) -> None:
+def up(
+    config: ConfigOption = None,
+    *,
+    unattended: Annotated[bool, typer.Option("--unattended", help=UNATTENDED_HELP)] = False,
+) -> None:
     """Run local mode in the foreground until interrupted.
 
     Args:
         config: The config file, if not the default.
+        unattended: Read secrets without prompts and watch for hangs, as a service does.
 
     Raises:
         typer.Exit: With exit code 1 if the config, manifest or credentials are not ready.
     """
     loaded = _load(config)
-    keychain = SystemKeychain()
+    keychain = headless_keychain() if unattended else SystemKeychain()
     problems = check(loaded, os.environ, _credentials(loaded, keychain))
     for problem in problems:
         typer.echo(f"error: {problem}", err=True)
     if problems:
         raise typer.Exit(code=1)
+    running = run_up(loaded, os.environ, keychain)
     try:
-        asyncio.run(run_up(loaded, os.environ, keychain))
+        asyncio.run(watched(running, Watchdog()) if unattended else running)
     except (UpError, CloudRuntimeError) as error:
         _fail(str(error))
 

@@ -157,6 +157,7 @@ from omnissiah.local.config import (
 )
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.ownership_store import SqliteOwnershipStore
+from omnissiah.local.recovery import recover_after_restart
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.reload import (
     ConfigWatcher,
@@ -2354,6 +2355,7 @@ async def run_up(  # noqa: PLR0913
     handlers = start_logging(config.data_dir, redactor, echo)
     configure_tracing(LOCAL_SERVICE_NAME, exporter)
     try:
+        await recover_after_restart(config.data_dir)
         while True:
             rebuild = await serve_until_reload(inputs, settings, watching)
             if rebuild is None:
