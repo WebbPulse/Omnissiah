@@ -6,8 +6,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from click.testing import Result
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from omnissiah.cli import chat as chat_cli
 from omnissiah.cli.app import app
