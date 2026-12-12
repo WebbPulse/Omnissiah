@@ -445,6 +445,66 @@ class IssueDraft:
             raise ValueError(msg)
 
 
+class ProjectStatus(StrEnum):
+    """Where a project is in its life, in the stages both Linear and Standupless share."""
+
+    BACKLOG = "backlog"
+    PLANNED = "planned"
+    STARTED = "started"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectDraft:
+    """A project to create in a tracker.
+
+    Attributes:
+        name: The project's name.
+        team_keys: The key prefixes of the teams the project spans, at least one.
+        description: The project's description, as Markdown.
+        status: The stage the project starts in.
+        initiative_id: The initiative to put it in, or None.
+    """
+
+    name: str
+    team_keys: tuple[str, ...]
+    description: str = ""
+    status: ProjectStatus = ProjectStatus.BACKLOG
+    initiative_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the draft.
+
+        Raises:
+            ValueError: If the name is blank, or there is no team key or a blank one.
+        """
+        if not self.name.strip():
+            msg = "a project draft needs a name"
+            raise ValueError(msg)
+        if not self.team_keys or any(not key.strip() for key in self.team_keys):
+            msg = "a project draft needs at least one team key, none of them blank"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class IssueSummary:
+    """An issue as a search lists it, enough to tell whether it duplicates another.
+
+    Attributes:
+        key: The issue's tracker key, such as "OMNI-12".
+        title: The issue's title.
+        status: The issue's workflow status.
+        url: The issue's web URL, or an empty string.
+    """
+
+    key: IssueKey
+    title: str
+    status: Status
+    url: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class FileUpload:
     """A file to attach to an issue.

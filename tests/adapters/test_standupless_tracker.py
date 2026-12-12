@@ -36,6 +36,8 @@ from omnissiah.core import (
     IssuePriority,
     PlanStep,
     PlanStepStatus,
+    ProjectDraft,
+    ProjectStatus,
     RelationKind,
     Scope,
     Secret,
@@ -1325,3 +1327,278 @@ async def test_relate_issues_refuses_an_issue_related_to_itself(
     """An issue cannot be related to itself, and nothing is sent."""
     with pytest.raises(ValueError, match="itself"):
         await tracker.relate_issues(IssueKey("OMNI-1"), IssueKey("OMNI-1"), RelationKind.BLOCKS)
+
+
+async def test_move_to_project_sends_the_milestone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A milestone move patches the project and the milestone together."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/issues/id-OMNI-1").respond(json=issue_json(project_id="p-docs"))
+
+    await tracker.move_to_project(IssueKey("OMNI-1"), "p-docs", milestone_id="m-1")
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "project_id": "p-docs",
+        "project_milestone_id": "m-1",
+    }
+
+
+async def test_update_issue_patches_only_the_given_fields(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An edit sends the named fields, with labels resolved to the team's ids."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/issues/id-OMNI-1").respond(
+        json=issue_json(title="New", label_ids=["lb-ui", "lb-bug"])
+    )
+
+    edited = await tracker.update_issue(
+        IssueKey("OMNI-1"),
+        title="New",
+        priority=IssuePriority.HIGH,
+        labels=["ui", "bug"],
+        estimate="M",
+    )
+
+    assert edited.title == "New"
+    assert edited.labels == ("ui", "bug")
+    assert json.loads(route.calls.last.request.read()) == {
+        "title": "New",
+        "priority": "high",
+        "label_ids": ["lb-ui", "lb-bug"],
+        "estimate": "M",
+    }
+
+
+async def test_update_issue_with_no_fields_sends_nothing(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An edit naming no field returns the issue without patching it."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.patch(f"{BASE}/issues/id-OMNI-1")
+
+    issue = await tracker.update_issue(IssueKey("OMNI-1"))
+
+    assert issue.key == "OMNI-1"
+    assert not route.called
+
+
+async def test_update_issue_raises_key_error_for_a_missing_issue(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Editing an unknown issue is a KeyError."""
+    api.get(f"{BASE}/issues/by-key/OMNI-9").respond(404, json={"detail": "not found"})
+
+    with pytest.raises(KeyError):
+        await tracker.update_issue(IssueKey("OMNI-9"), title="New")
+
+
+async def test_search_issues_queries_one_team(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Search sends the trimmed query and team, and maps each result."""
+    route = api.get(f"{BASE}/search").respond(
+        json={
+            "results": [
+                {
+                    "key": "OMNI-4",
+                    "title": "Project search",
+                    "team_id": "team-omni",
+                    "status_id": "st-progress",
+                },
+                {
+                    "key": "OMNI-7",
+                    "title": "Search dedupe",
+                    "team_id": "team-omni",
+                    "status_id": "st-done",
+                },
+            ]
+        }
+    )
+
+    found = await tracker.search_issues("OMNI", "  project search ")
+
+    params = route.calls.last.request.url.params
+    assert params["q"] == "project search"
+    assert params["team_id"] == "team-omni"
+    assert params["type"] == "issues"
+    assert params["limit"] == "50"
+    assert [summary.key for summary in found] == ["OMNI-4", "OMNI-7"]
+    assert found[0].status == Status("In Progress", StatusCategory.STARTED)
+    assert found[1].url == f"{WEB}/w/acme/issues/OMNI-7"
+
+
+async def test_search_issues_skips_a_short_query(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A query under two characters finds nothing without searching."""
+    route = api.get(f"{BASE}/search")
+
+    assert list(await tracker.search_issues("OMNI", " x ")) == []
+    assert not route.called
+
+
+async def test_search_issues_raises_key_error_for_an_unknown_team(
+    tracker: StanduplessTracker,
+) -> None:
+    """Searching a team the workspace lacks is a KeyError."""
+    with pytest.raises(KeyError):
+        await tracker.search_issues("NOPE", "search")
+
+
+@pytest.mark.parametrize("action", ["archive", "unarchive"])
+async def test_archive_and_unarchive_issue_post_the_action(
+    api: respx.MockRouter, tracker: StanduplessTracker, action: str
+) -> None:
+    """Archiving and restoring an issue post to its action endpoint by id."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    route = api.post(f"{BASE}/issues/id-OMNI-1/{action}").respond(json=issue_json())
+
+    if action == "archive":
+        await tracker.archive_issue(IssueKey("OMNI-1"))
+    else:
+        await tracker.unarchive_issue(IssueKey("OMNI-1"))
+
+    assert route.called
+
+
+async def test_archive_issue_raises_key_error_for_a_missing_issue(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Archiving an unknown issue is a KeyError."""
+    api.get(f"{BASE}/issues/by-key/OMNI-9").respond(404, json={"detail": "not found"})
+
+    with pytest.raises(KeyError):
+        await tracker.archive_issue(IssueKey("OMNI-9"))
+
+
+async def test_create_project_posts_teams_status_and_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A project is created with team ids, the API's status name and its initiative."""
+    route = api.post(f"{BASE}/projects").respond(
+        201, json={"project_id": "p9", "name": "Roadmap", "status": "in_progress"}
+    )
+
+    project = await tracker.create_project(
+        ProjectDraft(
+            "Roadmap",
+            ("OMNI", "CAR", "OMNI"),
+            description="The plan",
+            status=ProjectStatus.STARTED,
+            initiative_id="i1",
+        )
+    )
+
+    assert project == TrackerProject("p9", "Roadmap", TrackerScopeState.OPEN)
+    assert json.loads(route.calls.last.request.read()) == {
+        "team_ids": ["team-omni", "team-car"],
+        "name": "Roadmap",
+        "description": "The plan",
+        "status": "in_progress",
+        "initiative_ids": ["i1"],
+    }
+
+
+async def test_update_project_adds_an_initiative_to_the_held_set(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Adding an initiative patches the project's whole initiative set with the fields."""
+    api.get(f"{BASE}/projects/p1").respond(
+        json={"project_id": "p1", "name": "Old", "status": "planned", "initiative_ids": ["i0"]}
+    )
+    route = api.patch(f"{BASE}/projects/p1").respond(
+        json={"project_id": "p1", "name": "New", "status": "canceled"}
+    )
+
+    project = await tracker.update_project(
+        "p1", name="New", status=ProjectStatus.CANCELLED, initiative_id="i1"
+    )
+
+    assert project == TrackerProject("p1", "New", TrackerScopeState.CLOSED)
+    assert json.loads(route.calls.last.request.read()) == {
+        "name": "New",
+        "status": "canceled",
+        "initiative_ids": ["i0", "i1"],
+    }
+
+
+async def test_update_project_skips_a_held_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An initiative the project is in already, with no other field, sends no patch."""
+    api.get(f"{BASE}/projects/p1").respond(
+        json={"project_id": "p1", "name": "Old", "status": "planned", "initiative_ids": ["i1"]}
+    )
+    route = api.patch(f"{BASE}/projects/p1")
+
+    project = await tracker.update_project("p1", initiative_id="i1")
+
+    assert project == TrackerProject("p1", "Old", TrackerScopeState.OPEN)
+    assert not route.called
+
+
+async def test_update_project_patches_the_description(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A description edit patches only the description, without reading first."""
+    read = api.get(f"{BASE}/projects/p1")
+    route = api.patch(f"{BASE}/projects/p1").respond(
+        json={"project_id": "p1", "name": "Old", "status": "planned"}
+    )
+
+    await tracker.update_project("p1", description="New body")
+
+    assert not read.called
+    assert json.loads(route.calls.last.request.read()) == {"description": "New body"}
+
+
+@pytest.mark.parametrize("action", ["archive", "unarchive"])
+async def test_archive_and_unarchive_project_post_the_action(
+    api: respx.MockRouter, tracker: StanduplessTracker, action: str
+) -> None:
+    """Archiving and restoring a project post to its action endpoint."""
+    route = api.post(f"{BASE}/projects/p1/{action}").respond(
+        json={"project_id": "p1", "name": "Old", "status": "planned"}
+    )
+
+    if action == "archive":
+        await tracker.archive_project("p1")
+    else:
+        await tracker.unarchive_project("p1")
+
+    assert route.called
+
+
+async def test_archive_project_raises_key_error_for_a_missing_project(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Archiving an unknown project is a KeyError."""
+    api.post(f"{BASE}/projects/p9/archive").respond(404, json={"detail": "not found"})
+
+    with pytest.raises(KeyError):
+        await tracker.archive_project("p9")
+
+
+async def test_create_initiative_posts_name_and_description(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An initiative is created with its name and description."""
+    route = api.post(f"{BASE}/initiatives").respond(
+        201, json={"initiative_id": "i9", "name": "Growth", "status": "planned"}
+    )
+
+    initiative = await tracker.create_initiative("Growth", description="More users")
+
+    assert initiative == TrackerInitiative("i9", "Growth", TrackerScopeState.OPEN)
+    assert json.loads(route.calls.last.request.read()) == {
+        "name": "Growth",
+        "description": "More users",
+    }
+
+
+async def test_create_initiative_refuses_a_blank_name(tracker: StanduplessTracker) -> None:
+    """A blank initiative name fails before any request."""
+    with pytest.raises(ValueError, match="name"):
+        await tracker.create_initiative(" ")
