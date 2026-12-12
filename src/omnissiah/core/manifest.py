@@ -49,14 +49,27 @@ work in a worktree before it opens a pull request. A repository rule may overrid
 definition for its own repository. A required check with no definition anywhere is
 verified on the forge only.
 
-One scope may report to a tracker team, `tracker: {kind: team, id: <TEAM KEY>}`
-(Decision, Tyler, 2026-12-11). It opts the whole team in: the team hub SME takes the
-team's issues that belong to no project, and every project of the team gets its own SME
-through a scope derived from this one (`omnissiah.core.team_scopes`), whatever its status,
-unless the project is canceled, archived or labelled `omni:off`. A completed project keeps
-its SME as a consultant for the code it shipped. The derived scopes co-own the team scope's
-repositories and count as one owner with it, so they never need each other's sign-off.
-A manifest holds at most one team scope.
+A scope may report to a tracker team, `tracker: {kind: team, id: <TEAM KEY>}`
+(Decision, Tyler, 2026-12-11). It opts the whole team in: the team's own hub SME,
+`team-<KEY>`, takes the team's issues that belong to no project, and every project of the
+team gets its own SME through a scope derived from this one (`omnissiah.core.team_scopes`),
+whatever its status, unless the project is canceled, archived or labelled `omni:off`. A
+completed project keeps its SME as a consultant for the code it shipped. The derived scopes
+co-own the team scope's repositories and count as one owner with it, so they never need
+each other's sign-off. A manifest may opt in several teams with one team scope each, for
+example:
+
+    scopes:
+      - id: omni
+        tracker: {kind: team, id: OMNI}
+        repos: [{repo: acme/omni, paths: ["**"]}]
+      - id: car
+        tracker: {kind: team, id: CAR}
+        repos: [{repo: acme/car, paths: ["**"]}]
+
+Two scopes on the same team, its key matched case-insensitively, are rejected. Each team
+scope derives its own hub and project SMEs; an issue in a team no scope opts in goes to the
+workspace hub or the ad-hoc SME. The workspace hub's prompt lists every team hub.
 
 `qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
 
@@ -179,8 +192,8 @@ class TrackerScopeKind(StrEnum):
     routes work that spans areas or that no area owns, and keeps the cross-area
     constraints. A manifest holds at most one. A `TEAM` scope opts a tracker team in, so
     each of its projects that is not canceled, archived or opted out gets an SME, and
-    configures the team hub SME for the
-    team's issues outside every project; a manifest holds at most one. `ADHOC` names the
+    configures the team hub SME for the team's issues outside every project; a manifest
+    holds at most one per team, and any number of teams. `ADHOC` names the
     one ad-hoc SME that summonses outside every enabled scope wake; the manifest schema
     does not accept it on a scope.
     """
@@ -649,36 +662,62 @@ def _duplicate_problems(document: object) -> list[str]:
 
 
 def _workspace_problems(document: object) -> list[str]:
-    """Find every workspace or team scope after the first of its kind.
+    """Find every workspace scope after the first, and every team scope on a team taken.
 
-    A workspace has one hub SME, and one team scope is all local mode runs.
+    A workspace has one hub SME, and a team has one team hub SME.
 
     Args:
         document: The parsed document, of any shape.
 
     Returns:
-        One line per extra workspace or team scope.
+        One line per extra workspace scope or repeated team scope.
     """
     root = _mapping(document)
     if root is None:
         return []
-    first: dict[str, int] = {}
+    first: dict[tuple[str, str], int] = {}
     problems: list[str] = []
-    singletons = {TrackerScopeKind.WORKSPACE.value, TrackerScopeKind.TEAM.value}
     for index, item in enumerate(_items(root.get("scopes"))):
-        scope = _mapping(item)
-        tracker = _mapping(scope.get("tracker")) if scope is not None else None
-        kind = None if tracker is None else tracker.get("kind")
-        if not isinstance(kind, str) or kind not in singletons:
+        tracker = _tracker_of(item)
+        if tracker is None:
             continue
-        if kind not in first:
-            first[kind] = index
+        kind, key = tracker
+        if (kind, key) not in first:
+            first[kind, key] = index
+        elif kind == TrackerScopeKind.WORKSPACE.value:
+            problems.append(
+                f"scopes[{index}].tracker: the workspace is already configured by "
+                f"scopes[{first[kind, key]}]; a manifest holds one workspace scope"
+            )
         else:
             problems.append(
-                f"scopes[{index}].tracker: the {kind} is already configured by "
-                f"scopes[{first[kind]}]; a manifest holds one {kind} scope"
+                f"scopes[{index}].tracker: team {key!r} is already opted in by "
+                f"scopes[{first[kind, key]}]; a manifest holds one team scope per team"
             )
     return problems
+
+
+def _tracker_of(item: object) -> tuple[str, str] | None:
+    """Read the singleton key of a workspace or team scope in a parsed document.
+
+    Args:
+        item: One parsed entry of `scopes`, of any shape.
+
+    Returns:
+        `("workspace", "")` for a workspace scope, `("team", <casefolded key>)` for a team
+        scope with a string id, and None for anything else.
+    """
+    scope = _mapping(item)
+    tracker = _mapping(scope.get("tracker")) if scope is not None else None
+    if tracker is None:
+        return None
+    kind = tracker.get("kind")
+    if kind == TrackerScopeKind.WORKSPACE.value:
+        return (TrackerScopeKind.WORKSPACE.value, "")
+    team = tracker.get("id")
+    if kind == TrackerScopeKind.TEAM.value and isinstance(team, str):
+        return (TrackerScopeKind.TEAM.value, team.casefold())
+    return None
 
 
 def _sort_key(error: ValidationError) -> tuple[tuple[str, ...], str]:

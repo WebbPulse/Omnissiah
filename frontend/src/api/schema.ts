@@ -995,8 +995,8 @@ export interface components {
          *     routes work that spans areas or that no area owns, and keeps the cross-area
          *     constraints. A manifest holds at most one. A `TEAM` scope opts a tracker team in, so
          *     each of its projects that is not canceled, archived or opted out gets an SME, and
-         *     configures the team hub SME for the
-         *     team's issues outside every project; a manifest holds at most one. `ADHOC` names the
+         *     configures the team hub SME for the team's issues outside every project; a manifest
+         *     holds at most one per team, and any number of teams. `ADHOC` names the
          *     one ad-hoc SME that summonses outside every enabled scope wake; the manifest schema
          *     does not accept it on a scope.
          * @enum {string}

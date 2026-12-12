@@ -23,6 +23,10 @@ From v3, the SME of a scope derived for a completed tracker project (see
 telling it to act as a consultant rather than start new build work. Every other scope
 renders as before; earlier versions leave the section out.
 
+From v3, the workspace hub SME's prompt also gets a `Team hubs` section listing the team
+hub SME of every opted-in team scope, so it can delegate to or consult them. Without team
+scopes it renders as before; earlier versions leave the section out.
+
 A scope's tool profile can grant an SME programs it runs with the shell tool and extra MCP
 servers. `describe_grant` rewrites the prompt's no-shell sentence to name exactly what was
 granted and that every other program is refused; with nothing granted the prompt is
@@ -38,6 +42,7 @@ from string import Template
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
+from omnissiah.core.registry import sme_id
 from omnissiah.core.rules import RuleLayer
 from omnissiah.core.tool_profiles import runs_programs
 
@@ -62,6 +67,7 @@ LATEST_PROMPT_VERSION = PromptVersion.V3
 DIRECTIVE_VERSIONS = frozenset({PromptVersion.V3})
 RULES_VERSIONS = frozenset({PromptVersion.V3})
 COMPLETED_VERSIONS = frozenset({PromptVersion.V3})
+TEAM_HUB_VERSIONS = frozenset({PromptVersion.V3})
 RULE_LAYER_TEXT: dict[RuleLayer, tuple[str, str, str]] = {
     RuleLayer.WORKSPACE: ("Workspace operating rules", "workspace", "every SME"),
     RuleLayer.AREA: ("Area operating rules", "area", "the SMEs of your area"),
@@ -272,6 +278,37 @@ def _completed_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]
     return (_render(version, "project_completed", tracker_id=scope.tracker.id),)
 
 
+def _team_hub_sections(manifest: Manifest, scope: Scope, version: PromptVersion) -> tuple[str, ...]:
+    """Render the team hubs section for the workspace hub SME.
+
+    Args:
+        manifest: The manifest.
+        scope: The scope whose SME the prompt is for.
+        version: The prompt version.
+
+    Returns:
+        The section listing each opted-in team scope's hub SME, or nothing when the scope
+        is not the workspace's, no team is opted in, or the version has no such section.
+    """
+    if scope.tracker.kind is not TrackerScopeKind.WORKSPACE or version not in TEAM_HUB_VERSIONS:
+        return ()
+    teams = sorted(
+        (
+            other
+            for other in manifest.opted_in().scopes
+            if other.tracker.kind is TrackerScopeKind.TEAM
+        ),
+        key=lambda other: other.tracker.id.casefold(),
+    )
+    if not teams:
+        return ()
+    hubs = "\n".join(
+        f"- {sme_id(team.tracker)}: team {team.tracker.id}, configured by scope {team.id}"
+        for team in teams
+    )
+    return (_render(version, "team_hubs", hubs=hubs),)
+
+
 def build_sme_prompt(
     manifest: Manifest,
     scope_id: str,
@@ -310,6 +347,7 @@ def build_sme_prompt(
     sections = (
         _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
         *_completed_sections(scope, version),
+        *_team_hub_sections(manifest, scope, version),
         _render(
             version,
             "scope",
