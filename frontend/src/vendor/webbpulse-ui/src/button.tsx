@@ -3,6 +3,7 @@ import { Slot } from '@radix-ui/react-slot';
 import { cva, type VariantProps } from 'class-variance-authority';
 
 import { cn } from './cn';
+import { Spinner } from './spinner';
 
 /**
  * The class names for a button, by variant and size. Tailwind consumers can
@@ -16,6 +17,8 @@ export const buttonVariants = cva('wp-button', {
       outline: 'wp-button--outline',
       ghost: 'wp-button--ghost',
       destructive: 'wp-button--destructive',
+      'destructive-outline': 'wp-button--destructive-outline',
+      inverse: 'wp-button--inverse',
       link: 'wp-button--link',
     },
     size: {
@@ -41,7 +44,7 @@ export type ButtonSize = NonNullable<
   VariantProps<typeof buttonVariants>['size']
 >;
 
-/** Props for Button: native button attributes plus variant, size, asChild and loading. */
+/** Props for Button: native button attributes plus variant, size, asChild, loading and busyLabel. */
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   /** The button's look. Defaults to `primary`. */
   variant?: ButtonVariant | undefined;
@@ -57,6 +60,12 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
    * Ignored with `asChild`, whose child owns its own content.
    */
   loading?: boolean;
+  /**
+   * While `loading`, announce the spinner as a polite status with this label
+   * instead of drawing it silently. The label joins the button's accessible
+   * name while it shows.
+   */
+  busyLabel?: string | undefined;
   /** A ref to the button element. */
   ref?: React.Ref<HTMLButtonElement>;
 }
@@ -65,7 +74,7 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
  * A button styled by variant and size, typed `button` unless told otherwise so
  * it never submits a form by accident.
  *
- * @param props - The button's variant, size, asChild, loading and attributes.
+ * @param props - The button's variant, size, asChild, loading, busyLabel and attributes.
  * @returns The button, or the slotted child when `asChild` is set.
  */
 export function Button({
@@ -73,6 +82,7 @@ export function Button({
   size,
   asChild = false,
   loading = false,
+  busyLabel,
   className,
   disabled,
   type = 'button',
@@ -97,9 +107,14 @@ export function Button({
       aria-busy={loading || undefined}
       {...props}
     >
-      {loading && (
-        <span aria-hidden="true" className="wp-spinner wp-spinner--sm" />
-      )}
+      {loading &&
+        (busyLabel === undefined ? (
+          <span aria-hidden="true" className="wp-spinner wp-spinner--sm" />
+        ) : (
+          <>
+            <Spinner size="sm" label={busyLabel} />{' '}
+          </>
+        ))}
       {children}
     </button>
   );

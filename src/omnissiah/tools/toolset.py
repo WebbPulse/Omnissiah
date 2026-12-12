@@ -2216,7 +2216,9 @@ class SmeToolset:
                 "instead for a question that can wait and belongs on an issue.",
                 _schema(
                     {
-                        "target": _string("The scope id or agent ID of the SME to ask"),
+                        "target": _string(
+                            "The SME to ask: its id, or a team or project key or name"
+                        ),
                         "request": _string("What you need done or answered, in full"),
                     },
                     "target",

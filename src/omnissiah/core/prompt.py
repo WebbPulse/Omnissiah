@@ -342,6 +342,22 @@ def _team_hub_sections(
     return (_render(version, "team_hubs", hubs=hubs),)
 
 
+def _hub_routing_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]:
+    """Render the routing section for a team hub SME.
+
+    Args:
+        scope: The scope whose SME the prompt is for.
+        version: The prompt version.
+
+    Returns:
+        The section, or nothing when the scope is not a team's or the version has no such
+        section.
+    """
+    if scope.tracker.kind is not TrackerScopeKind.TEAM or version not in TEAM_HUB_VERSIONS:
+        return ()
+    return (_render(version, "team_hub"),)
+
+
 def _takes_work(scope: Scope, delegates: DelegationDirectory | None) -> bool:
     """Report whether a scope's SME may be offered as a delegation target.
 
@@ -477,6 +493,7 @@ def build_sme_prompt(  # noqa: PLR0913
         _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
         *_completed_sections(scope, version),
         *_team_hub_sections(manifest, scope, version, delegates),
+        *_hub_routing_sections(scope, version),
         *_root_sections(scope, version, delegates),
         _render(
             version,
