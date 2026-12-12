@@ -27,7 +27,7 @@ from typing import Annotated, Final, Literal
 from pydantic import Field, TypeAdapter
 
 from omnissiah.local.config_service import View
-from omnissiah.local.sqlite_open import open_database
+from omnissiah.local.sqlite_open import open_database, open_reader
 
 DATABASE_NAME: Final = "chat.sqlite3"
 EVENT_RETENTION: Final = timedelta(days=7)
@@ -583,6 +583,7 @@ class SqliteChatStore:
         *,
         retention: timedelta = EVENT_RETENTION,
         clock: Callable[[], datetime] = _now,
+        read_only: bool = False,
     ) -> None:
         """Open or create the database and drop logged events past the retention window.
 
@@ -590,11 +591,18 @@ class SqliteChatStore:
             data_dir: The local-mode data directory. It is created if it does not exist.
             retention: How long a logged event is kept for resuming streams.
             clock: Returns the current time.
+            read_only: Open the database read-only instead, creating, migrating and pruning
+                nothing; every write then raises `sqlite3.OperationalError`, and a database
+                that does not exist yet reads as empty.
         """
-        data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / DATABASE_NAME
         self._clock = clock
         self._lock = threading.Lock()
+        if read_only:
+            self._connection = open_reader(self.path, SCHEMA)
+            self._connection.row_factory = sqlite3.Row
+            return
+        data_dir.mkdir(parents=True, exist_ok=True)
         self._connection = open_database(self.path)
         self._connection.row_factory = sqlite3.Row
         self._connection.executescript(SCHEMA)

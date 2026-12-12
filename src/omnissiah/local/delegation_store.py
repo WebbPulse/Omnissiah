@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from omnissiah.core.delegation import DelegationAnswer, DelegationChain, DelegationKind
 from omnissiah.core.models import AgentId
-from omnissiah.local.sqlite_open import open_database
+from omnissiah.local.sqlite_open import open_database, open_reader
 
 if TYPE_CHECKING:
     import sqlite3
@@ -217,15 +217,21 @@ def _entry(row: tuple[object, ...]) -> DelegationEntry:
 class SqliteDelegationStore:
     """Delegations backed by a SQLite database in the local data directory."""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, *, read_only: bool = False) -> None:
         """Open or create the store's database under a data directory.
 
         Args:
             data_dir: The local-mode data directory. It is created if it does not exist.
+            read_only: Open the database read-only instead, creating and migrating
+                nothing; every write then raises `sqlite3.OperationalError`, and a database
+                that does not exist yet reads as empty.
         """
-        data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / DATABASE_NAME
         self._lock = threading.Lock()
+        if read_only:
+            self._connection = open_reader(self.path, SCHEMA)
+            return
+        data_dir.mkdir(parents=True, exist_ok=True)
         self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
 
