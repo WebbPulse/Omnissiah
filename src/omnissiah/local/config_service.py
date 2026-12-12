@@ -329,6 +329,11 @@ class LocalConfigService:
         self._clock = clock
 
     @property
+    def clock(self) -> Callable[[], datetime]:
+        """Returns the current time, as every write the service makes is stamped."""
+        return self._clock
+
+    @property
     def config_path(self) -> Path:
         """The config file the service reads and writes, resolved."""
         return (self._config or default_config_path(self._environ)).expanduser().absolute()

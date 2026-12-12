@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from pathlib import Path
 
+    from omnissiah.core.constraints import ConstraintStore
     from omnissiah.core.delegation import Delegation
     from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
@@ -439,6 +440,9 @@ class ToolContext:
         wakes: Durably hands the SMEs woken by a merge their events, before the waits
             that asked for them are dropped. With None, they go out with the turn's
             requests, which a crash before the turn ends loses.
+        constraints: The cross-area constraints a merge is judged against, which the
+            workspace hub SME records and lifts. With None, no constraint holds and the hub
+            gets no constraint tools.
         watches: Where the SME keeps its interest watches. With None, it gets no watch
             tools and is consulted on nothing.
         delegation: What `delegate` hands requests to other SMEs through and waits for
@@ -466,6 +470,7 @@ class ToolContext:
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
     merges: MergeLedger | None = None
     wakes: WakeSink | None = None
+    constraints: ConstraintStore | None = None
     watches: WatchStore | None = None
     delegation: Delegation | None = None
 

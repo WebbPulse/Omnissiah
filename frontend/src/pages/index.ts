@@ -14,4 +14,5 @@ export const SECTION_PAGES: Readonly<Record<SectionId, RecoverableLazy<PageProps
   budgets: lazyWithRecovery(() => import('./BudgetsPage')),
   agents: lazyWithRecovery(() => import('./AgentsPage')),
   audit: lazyWithRecovery(() => import('./AuditPage')),
+  constraints: lazyWithRecovery(() => import('./ConstraintsPage')),
 };

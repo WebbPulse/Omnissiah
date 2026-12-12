@@ -132,6 +132,7 @@ import anyio
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.check_logs import filter_log
+from omnissiah.core.constraints import LiftRefusedError
 from omnissiah.core.delegation import (
     DELEGATE_TOOL,
     MAX_DELEGATION_DEPTH,
@@ -179,6 +180,7 @@ from omnissiah.core.models import (
     WakeReason,
     combine_checks,
 )
+from omnissiah.core.ownership import Principal, PrincipalKind
 from omnissiah.core.registry import sme_id, sme_tracker
 from omnissiah.core.rewake import wake_me_in
 from omnissiah.core.subagents import (
@@ -210,6 +212,14 @@ from omnissiah.tools.arguments import (
     text,
 )
 from omnissiah.tools.builtins import BuiltinGuard, sme_policy
+from omnissiah.tools.constraints import (
+    CONSTRAINT_TOOLS,
+    RULE_KINDS,
+    denial,
+    merge_blocks,
+    render_constraint,
+    rule_from_arguments,
+)
 from omnissiah.tools.ownership import (
     SIGNOFF_TAG,
     Ownership,
@@ -234,6 +244,7 @@ if TYPE_CHECKING:
 
     from claude_agent_sdk import McpSdkServerConfig
 
+    from omnissiah.core.constraints import ConstraintStore
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.merging import PullRequestReader, RuleSuite
@@ -254,7 +265,16 @@ SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
 ADVICE_GIVEN_SOURCE = "omnissiah:advice-given"
-TARGET_KEYS = ("repo", "number", "issue", "target", "branch", "scope", "project_id")
+TARGET_KEYS = (
+    "repo",
+    "number",
+    "issue",
+    "target",
+    "branch",
+    "scope",
+    "project_id",
+    "constraint",
+)
 SHADOW_DETAIL_LIMIT = 4000
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
@@ -722,6 +742,7 @@ class SmeToolset:
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
         self._created: list[IssueKey] = []
+        self._notes: list[str] = []
         self._tools = self._define()
 
     @property
@@ -873,11 +894,13 @@ class SmeToolset:
                 "autonomy, so nothing reaches the tracker, forge or repository."
             )
         created = len(self._created)
+        noted = len(self._notes)
         try:
             output = await spec.run(arguments)
         except Exception as error:  # noqa: BLE001
             return await self._failure(spec, arguments, error)
         notes = [f"created {key}" for key in self._created[created:]]
+        notes.extend(self._notes[noted:])
         if redactions:
             notes.append(f"redacted {redactions} secret(s) from the arguments")
         await self._record(spec, AuditOutcome.DONE, arguments, "; ".join(notes))
@@ -919,8 +942,9 @@ class SmeToolset:
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
             when the SME coordinates no projects, for a watch tool when no watch store
-            is wired, and for `delegate` when the turn has nothing to delegate through;
-            otherwise True.
+            is wired, for a constraint tool unless the SME is the workspace hub with a
+            constraint store, and for `delegate` when the turn has nothing to delegate
+            through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
@@ -928,6 +952,8 @@ class SmeToolset:
             return self._context.watches is not None
         if name in COORDINATION_TOOLS:
             return self._context.coordinates
+        if name in CONSTRAINT_TOOLS:
+            return self._context.hub and self._context.constraints is not None
         if name == DELEGATE_TOOL:
             return self._context.delegation is not None
         return True
@@ -1500,7 +1526,10 @@ class SmeToolset:
                 "it must merge after is still open, or review threads are unresolved. The "
                 "evidence is attached to the pull request, the repository's merge "
                 "conventions pick the method, stacked pull requests are retargeted before "
-                "its branch is deleted, and the merge is posted on the issue.",
+                "its branch is deleted, and the merge is posted on the issue. An active hub "
+                "constraint, such as a freeze of its base branch, refuses the merge with its "
+                "reason: comment that reason on the issue and defer, and escalate_decision "
+                "when the freeze has no end.",
                 _schema(
                     {"repo": REPO, "number": NUMBER, "issue": ISSUE},
                     "repo",
@@ -1612,6 +1641,62 @@ class SmeToolset:
                 ),
                 observe,
                 self._request_advice,
+            ),
+            _Tool(
+                "add_constraint",
+                "Record a cross-area constraint every area SME's merges are judged against, "
+                "with the reason it holds. A release_freeze stops merges into one branch of "
+                "a repository, or every branch when none is named, until it is lifted or "
+                "its until passes. A same_release ties pull requests, named owner/name#N, "
+                "so they ship in one release.",
+                _schema(
+                    {
+                        "kind": _enum("What the constraint does", list(RULE_KINDS)),
+                        "reason": _string("Why it holds, shown to every SME it blocks"),
+                        "repo": _string("For a release_freeze, the repository as owner/name"),
+                        "branch": _string(
+                            "For a release_freeze, the frozen branch; omit to freeze every one"
+                        ),
+                        "until": _string(
+                            "For a release_freeze, when it ends on its own, as ISO 8601 with "
+                            "an offset such as 2026-12-24T17:00:00Z; omit to hold until lifted"
+                        ),
+                        "members": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 2,
+                            "description": "For a same_release, the pull requests as owner/name#N",
+                        },
+                    },
+                    "kind",
+                    "reason",
+                ),
+                propose,
+                self._add_constraint,
+            ),
+            _Tool(
+                "lift_constraint",
+                "Lift a constraint you recorded, so it no longer blocks merges. Only a "
+                "person may lift one another principal recorded.",
+                _schema({"constraint": _string("The constraint's id")}, "constraint"),
+                propose,
+                self._lift_constraint,
+            ),
+            _Tool(
+                "list_constraints",
+                "List the recorded constraints, oldest first, with whether each still holds. "
+                "Lifted and expired ones are left out unless include_inactive is true.",
+                _schema(
+                    {
+                        "include_inactive": {
+                            "type": "boolean",
+                            "description": "True to list lifted and expired constraints too",
+                        }
+                    }
+                ),
+                observe,
+                self._list_constraints,
+                writes=False,
             ),
             _Tool(
                 "send_advice",
@@ -2828,6 +2913,7 @@ class SmeToolset:
         repo = text(arguments, "repo")
         access, pull_request = await self._pull_request(arguments)
         await self._require_merging(repo, access)
+        await self._require_unconstrained(repo, access, pull_request)
         pull_request = await self._computed(access, pull_request)
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
@@ -2870,6 +2956,7 @@ class SmeToolset:
             await access.forge.comment_on_pull_request(pull_request.number, verified.evidence)
         async with self._merge_lock(repo):
             await self._require_merging(repo, access)
+            await self._require_unconstrained(repo, access, pull_request)
             method = access.merge.method_for(pull_request)
             await access.forge.merge(
                 pull_request.number, method=method, expected_head_sha=pull_request.head_sha
@@ -2981,6 +3068,125 @@ class SmeToolset:
             halt = await merges.halted(repo) or halt
         msg = f"merging in {repo} has stopped until it is cleared: {halt.reason}"
         raise ToolDeniedError(msg)
+
+    async def _require_unconstrained(
+        self, repo: str, access: RepoAccess, pull_request: PullRequest
+    ) -> None:
+        """Check that no active hub constraint forbids merging a pull request.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access, for its release branches.
+            pull_request: The pull request about to merge.
+
+        Raises:
+            ToolDeniedError: If a constraint blocks the merge, or the constraint store
+                cannot be read, so the merge fails closed.
+        """
+        store = self._context.constraints
+        if store is None:
+            return
+        try:
+            found = await merge_blocks(
+                self._context, self._clock, repo, pull_request, access.merge.release_heads
+            )
+            recorded = {} if not found else {item.id: item for item in await store.constraints()}
+        except Exception as error:
+            msg = (
+                f"the hub's constraints cannot be read ({type(error).__name__}: {error}), so "
+                "no merge goes ahead until they can. Comment this on the issue and defer."
+            )
+            raise ToolDeniedError(msg) from error
+        if found:
+            raise ToolDeniedError(denial(found, recorded))
+
+    async def _add_constraint(self, arguments: Arguments) -> str:
+        """Record a cross-area constraint as the hub.
+
+        Args:
+            arguments: `kind`, `reason`, and the rule's fields.
+
+        Returns:
+            The recorded constraint.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub.
+            ValueError: If the rule's fields are missing or malformed, or the reason is blank.
+        """
+        store = self._hub_constraints()
+        rule = rule_from_arguments(arguments)
+        reason = text(arguments, "reason")
+        added = await store.add(rule, reason, self._principal())
+        self._notes.append(f"recorded constraint {added.id}: {reason}")
+        return render(render_constraint(added, self._clock()))
+
+    async def _lift_constraint(self, arguments: Arguments) -> str:
+        """Lift a constraint as the hub.
+
+        Args:
+            arguments: `constraint`, the constraint's id.
+
+        Returns:
+            The lifted constraint.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub, or may not lift it.
+            KeyError: If there is no such constraint.
+        """
+        store = self._hub_constraints()
+        constraint_id = text(arguments, "constraint")
+        try:
+            lifted = await store.lift(constraint_id, self._principal())
+        except LiftRefusedError as error:
+            raise ToolDeniedError(str(error)) from error
+        self._notes.append(f"lifted constraint {lifted.id}: {lifted.reason}")
+        return render(render_constraint(lifted, self._clock()))
+
+    async def _list_constraints(self, arguments: Arguments) -> str:
+        """List the recorded constraints as the hub.
+
+        Args:
+            arguments: `include_inactive`, optionally.
+
+        Returns:
+            The constraints, oldest first.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub.
+        """
+        store = self._hub_constraints()
+        everything = flag(arguments, "include_inactive", default=False)
+        now = self._clock()
+        return render(
+            [
+                render_constraint(item, now)
+                for item in await store.constraints()
+                if everything or item.active(now)
+            ]
+        )
+
+    def _hub_constraints(self) -> ConstraintStore:
+        """Return the constraint store, for the workspace hub SME only.
+
+        Returns:
+            The store.
+
+        Raises:
+            ToolDeniedError: If the SME is not the hub, or no store is configured.
+        """
+        store = self._context.constraints
+        if not self._context.hub or store is None:
+            msg = "only the workspace hub SME records, lists and lifts constraints"
+            raise ToolDeniedError(msg)
+        return store
+
+    def _principal(self) -> Principal:
+        """Name the SME as the principal its constraint writes are recorded under.
+
+        Returns:
+            The SME, as an agent.
+        """
+        return Principal(self._context.agent_id, PrincipalKind.AGENT)
 
     async def _reverify(
         self, repo: str, access: RepoAccess, halt: MergeHalt
@@ -3275,6 +3481,16 @@ class SmeToolset:
         waiting_for: list[int] = []
         if halted is not None:
             blockers.append(f"merging in {repo} has stopped: {halted.reason}")
+        try:
+            constrained = await merge_blocks(
+                self._context, self._clock, repo, pull_request, access.merge.release_heads
+            )
+        except Exception as error:  # noqa: BLE001
+            blockers.append(f"the hub's constraints cannot be read: {type(error).__name__}")
+        else:
+            blockers.extend(
+                f"constraint {block.constraint_id}: {block.reason}" for block in constrained
+            )
         if pull_request.merge_state is not None and (
             pull_request.merge_state not in MERGEABLE_STATES
         ):

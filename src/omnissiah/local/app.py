@@ -172,6 +172,7 @@ from omnissiah.local.config import (
     lookup_secret,
     scope_budget_warnings,
 )
+from omnissiah.local.constraint_store import SqliteConstraintStore
 from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.delegate import (
     LocalDelegations,
@@ -238,6 +239,7 @@ if TYPE_CHECKING:
         TurnResult,
     )
     from omnissiah.core.ask import TurnObservers
+    from omnissiah.core.constraints import ConstraintStore
     from omnissiah.core.delegation import Delegation
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.footprints import FootprintStore
@@ -962,6 +964,7 @@ class SmeTools:
         merges: MergeLedger | None = None,
         wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+        constraints: ConstraintStore | None = None,
         watches: WatchStore | None = None,
         delegations: Callable[[Wake | None], Awaitable[Delegation]] | None = None,
     ) -> None:
@@ -991,6 +994,8 @@ class SmeTools:
                 the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
+            constraints: The hub's cross-area constraints, which every merge is judged
+                against and the hub SME edits, or None for none.
             watches: Where each SME keeps its interest watches, or None to offer no
                 watch tools.
             delegations: Gives each turn what its `delegate` tool hands requests to other
@@ -998,6 +1003,7 @@ class SmeTools:
         """
         self._delegations = delegations
         self._areas = areas
+        self._constraints = constraints
         self._watches = watches
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
@@ -1063,6 +1069,7 @@ class SmeTools:
             escalated_repairs=limits.escalated,
             merges=self._merges,
             wakes=self._wake_sink,
+            constraints=self._constraints,
             watches=self._watches,
             delegation=None if self._delegations is None else await self._delegations(wake),
         )
@@ -2601,6 +2608,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         merges=merges,
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
+        constraints=_closing(stack, SqliteConstraintStore(config.data_dir)),
         watches=watches,
         delegations=LocalDelegations(delegator, TreeDirectory(manifest, tracker), observers),
     )
