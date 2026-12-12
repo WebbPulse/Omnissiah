@@ -1363,7 +1363,9 @@ async def test_get_issue_reads_no_parent_when_the_parent_is_gone(
     assert issue.parent is None
 
 
-@pytest.mark.parametrize("kind", list(RelationKind))
+@pytest.mark.parametrize(
+    "kind", [kind for kind in RelationKind if kind is not RelationKind.DUPLICATED_BY]
+)
 async def test_relate_issues_posts_a_link_by_id(
     api: respx.MockRouter, tracker: StanduplessTracker, kind: RelationKind
 ) -> None:
@@ -1378,6 +1380,24 @@ async def test_relate_issues_posts_a_link_by_id(
         "type": kind.value,
         "target_issue_id": "id-OMNI-2",
     }
+
+
+async def test_relate_issues_posts_duplicated_by_from_the_target_as_duplicate_of(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A `duplicated_by` relation is posted from the target as `duplicate_of` the issue."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    api.get(f"{BASE}/issues/by-key/OMNI-2").respond(json=issue_json("OMNI-2"))
+    own = api.post(f"{BASE}/issues/id-OMNI-1/links")
+    link = api.post(f"{BASE}/issues/id-OMNI-2/links").respond(201, json={"link_id": "l1"})
+
+    await tracker.relate_issues(IssueKey("OMNI-1"), IssueKey("OMNI-2"), RelationKind.DUPLICATED_BY)
+
+    assert json.loads(link.calls.last.request.content) == {
+        "type": "duplicate_of",
+        "target_issue_id": "id-OMNI-1",
+    }
+    assert not own.called
 
 
 async def test_relate_issues_raises_key_error_for_an_unknown_target(

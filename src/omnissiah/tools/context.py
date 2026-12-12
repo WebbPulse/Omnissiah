@@ -13,6 +13,7 @@ from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.merging import MergeConventions
 from omnissiah.core.models import Scope
+from omnissiah.core.planning import PlanningPolicy
 from omnissiah.core.registry import AUTONOMY_ORDER, sme_tracker
 from omnissiah.core.traffic import combined_policy
 from omnissiah.observability.redaction import Redactor
@@ -447,6 +448,9 @@ class ToolContext:
             tools and is consulted on nothing.
         delegation: What `delegate` hands requests to other SMEs through and waits for
             their answers by. With None, the SME gets no `delegate` tool.
+        planning: Where the planning tools may search, move, file, create and edit. With
+            None, the teams the manifest's opted-in team scopes name, with no project
+            marked `omni:off`. With no team opted in, the SME gets no planning tools.
     """
 
     agent_id: AgentId
@@ -473,6 +477,14 @@ class ToolContext:
     constraints: ConstraintStore | None = None
     watches: WatchStore | None = None
     delegation: Delegation | None = None
+    planning: PlanningPolicy | None = None
+
+    @property
+    def planning_policy(self) -> PlanningPolicy:
+        """The planning policy the planning tools are gated by."""
+        if self.planning is not None:
+            return self.planning
+        return PlanningPolicy.for_manifest(self.manifest)
 
     @property
     def coordinates(self) -> bool:

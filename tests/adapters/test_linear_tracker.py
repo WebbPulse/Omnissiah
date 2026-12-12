@@ -1321,6 +1321,8 @@ async def test_create_issue_raises_key_error_for_an_unknown_parent(
         (RelationKind.BLOCKS, ("uuid-ENG-1", "uuid-ENG-2", "blocks")),
         (RelationKind.BLOCKED_BY, ("uuid-ENG-2", "uuid-ENG-1", "blocks")),
         (RelationKind.RELATES_TO, ("uuid-ENG-1", "uuid-ENG-2", "related")),
+        (RelationKind.DUPLICATE_OF, ("uuid-ENG-1", "uuid-ENG-2", "duplicate")),
+        (RelationKind.DUPLICATED_BY, ("uuid-ENG-2", "uuid-ENG-1", "duplicate")),
     ],
 )
 async def test_relate_issues_stores_the_relation_linear_holds(
@@ -1346,6 +1348,8 @@ async def test_relate_issues_stores_the_relation_linear_holds(
         (RelationKind.BLOCKS, ("uuid-ENG-1", "uuid-ENG-2", "blocks")),
         (RelationKind.BLOCKED_BY, ("uuid-ENG-2", "uuid-ENG-1", "blocks")),
         (RelationKind.RELATES_TO, ("uuid-ENG-1", "uuid-ENG-2", "related")),
+        (RelationKind.DUPLICATE_OF, ("uuid-ENG-1", "uuid-ENG-2", "duplicate")),
+        (RelationKind.DUPLICATED_BY, ("uuid-ENG-2", "uuid-ENG-1", "duplicate")),
     ],
 )
 async def test_relate_issues_skips_its_own_relation_when_linear_lags(
