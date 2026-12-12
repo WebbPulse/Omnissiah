@@ -447,3 +447,22 @@ describe('loadAppConfig apiBaseUrlAliases and assumeHttps', () => {
     ).toThrow(ConfigError);
   });
 });
+
+describe('loadAppConfig apiPathPrefix trailing slashes', () => {
+  it('ignores trailing slashes on the prefix', () => {
+    const config = loadAppConfig(
+      { MODE: 'production', VITE_API_BASE_URL: 'https://api.carmodpicker.com' },
+      { apiPathPrefix: '/api///' }
+    );
+    expect(config.apiBaseUrl).toBe('https://api.carmodpicker.com/api');
+  });
+
+  it('returns quickly on a prefix with a long run of slashes not at its end', () => {
+    const prefix = `${'/'.repeat(200_000)}x`;
+    const config = loadAppConfig(
+      { MODE: 'production', VITE_API_BASE_URL: 'https://api.carmodpicker.com' },
+      { apiPathPrefix: prefix }
+    );
+    expect(config.apiBaseUrl).toBe(`https://api.carmodpicker.com${prefix}`);
+  });
+});

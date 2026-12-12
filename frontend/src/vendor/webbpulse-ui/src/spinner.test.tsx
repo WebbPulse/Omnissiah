@@ -51,4 +51,19 @@ describe('Spinner', () => {
     expect(status.className).toBe('wp-spinner-status extra');
     expect(ref.current).toBe(status);
   });
+  it('renders the ring alone, hidden and without a status, when decorative', () => {
+    const { container } = render(
+      <Spinner decorative size="xs" className="extra" data-testid="ring" />
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+    const ring = screen.getByTestId('ring');
+    expect(ring.getAttribute('aria-hidden')).toBe('true');
+    expect(ring.className).toBe('wp-spinner wp-spinner--xs extra');
+    expect(container.textContent).toBe('');
+  });
+
+  it('comes in xs and xl sizes', () => {
+    expect(spinnerVariants({ size: 'xs' })).toBe('wp-spinner wp-spinner--xs');
+    expect(spinnerVariants({ size: 'xl' })).toBe('wp-spinner wp-spinner--xl');
+  });
 });

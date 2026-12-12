@@ -1,17 +1,21 @@
 /**
- * Browser entry point: validates the configuration, installs stale-chunk
- * recovery and mounts the shell into the root element.
+ * Browser entry point: validates the configuration, applies the stored
+ * display preferences, installs stale-chunk recovery and mounts the router
+ * under the API provider.
  */
 
-import { installChunkRecovery } from './vendor/webbpulse-app-shell/src';
+import '@fontsource-variable/inter';
+import '@fontsource-variable/jetbrains-mono';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { RouterProvider } from 'react-router-dom';
 
-import { App } from './App';
-import { loadOmnissiahConfig } from './config';
-import { themeStore } from './theme';
-import './vendor/webbpulse-ui/src/styles.css';
-import './styles.css';
+import { applyStoredPreferences } from './app/preferences';
+import { createAppRouter } from './app/router';
+import { createApis, defaultAppConfig } from './data/apis';
+import { ApiProvider } from './data/ApiProvider';
+import { installChunkRecovery } from './vendor/webbpulse-app-shell/src';
+import './styles/index.css';
 
 const container = document.getElementById('root');
 if (container === null) {
@@ -19,11 +23,15 @@ if (container === null) {
 }
 
 installChunkRecovery();
-themeStore.apply();
-const config = loadOmnissiahConfig(import.meta.env);
+applyStoredPreferences();
+const config = defaultAppConfig();
+const apis = createApis(config.apiBaseUrl);
+const router = createAppRouter(config.mode);
 
 createRoot(container).render(
   <StrictMode>
-    <App config={config} pathname={window.location.pathname} />
+    <ApiProvider apis={apis} config={config}>
+      <RouterProvider router={router} />
+    </ApiProvider>
   </StrictMode>,
 );

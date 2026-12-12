@@ -1,0 +1,122 @@
+:root {
+  color-scheme: light;
+
+  --om-app: #f3f4f3;
+  --om-bg: #ffffff;
+  --om-surface: #f6f7f6;
+  --om-raised: #eceeed;
+  --om-overlay: #ffffff;
+  --om-line: #e2e5e4;
+  --om-line-strong: #cbd0ce;
+  --om-text: #16191a;
+  --om-text-muted: #58615f;
+  --om-text-faint: #646d6b;
+  --om-accent: #0e7c68;
+  --om-accent-strong: #0a6153;
+  --om-accent-soft: color-mix(in srgb, var(--om-accent) 12%, transparent);
+  --om-on-accent: #ffffff;
+  --om-danger: #c42b33;
+  --om-warning: #8f5600;
+  --om-success: #177648;
+  --om-info: #1f5fbf;
+  --om-focus: #0e7c68;
+  --om-hover: color-mix(in srgb, var(--om-text) 6%, transparent);
+  --om-press: color-mix(in srgb, var(--om-text) 10%, transparent);
+  --om-scrim: rgb(10 12 13 / 0.4);
+  --om-shadow-overlay: 0 12px 32px rgb(10 12 13 / 0.14), 0 2px 6px rgb(10 12 13 / 0.08);
+
+  --om-autonomy-shadow: var(--om-text-faint);
+  --om-autonomy-observe: var(--om-info);
+  --om-autonomy-propose: var(--om-warning);
+  --om-autonomy-act: var(--om-accent);
+
+  --layout-sidebar: 232px;
+  --layout-rail: 48px;
+  --layout-topbar: 40px;
+  --layout-row: 36px;
+  --layout-inspector: 360px;
+  --layout-measure: 68ch;
+
+  --motion-fast: 120ms;
+  --motion-overlay: 160ms;
+  --motion-pulse: 2s;
+  --motion-ease: cubic-bezier(0.2, 0, 0, 1);
+
+  --wp-font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --wp-color-background: var(--om-bg);
+  --wp-color-foreground: var(--om-text);
+  --wp-color-muted: var(--om-raised);
+  --wp-color-muted-foreground: var(--om-text-muted);
+  --wp-color-border: var(--om-line);
+  --wp-color-input: var(--om-line-strong);
+  --wp-color-ring: var(--om-focus);
+  --wp-color-primary: var(--om-accent);
+  --wp-color-primary-foreground: var(--om-on-accent);
+  --wp-color-primary-hover: var(--om-accent-strong);
+  --wp-color-primary-soft: var(--om-accent-soft);
+  --wp-color-secondary: var(--om-raised);
+  --wp-color-secondary-foreground: var(--om-text);
+  --wp-color-secondary-hover: var(--om-line);
+  --wp-color-accent: var(--om-hover);
+  --wp-color-accent-foreground: var(--om-text);
+  --wp-color-destructive: var(--om-danger);
+  --wp-color-destructive-foreground: #ffffff;
+  --wp-color-destructive-hover: color-mix(in srgb, var(--om-danger) 85%, black);
+  --wp-color-destructive-soft: color-mix(in srgb, var(--om-danger) 12%, transparent);
+  --wp-color-destructive-border: color-mix(in srgb, var(--om-danger) 45%, transparent);
+  --wp-color-success: var(--om-success);
+  --wp-color-success-soft: color-mix(in srgb, var(--om-success) 14%, transparent);
+  --wp-color-warning: var(--om-warning);
+  --wp-color-warning-soft: color-mix(in srgb, var(--om-warning) 14%, transparent);
+  --wp-color-info: var(--om-info);
+  --wp-color-info-soft: color-mix(in srgb, var(--om-info) 14%, transparent);
+  --wp-color-overlay: var(--om-scrim);
+  --wp-color-surface: var(--om-overlay);
+  --wp-color-inverse-foreground: var(--om-bg);
+  --wp-color-inverse-muted-foreground: var(--om-line-strong);
+  --wp-color-inverse-hover: color-mix(in srgb, var(--om-bg) 12%, transparent);
+  --wp-shadow-overlay: var(--om-shadow-overlay);
+  --wp-transition-duration: var(--motion-fast);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --om-app: #0b0d0e;
+  --om-bg: #111415;
+  --om-surface: #171b1c;
+  --om-raised: #1e2324;
+  --om-overlay: #22282a;
+  --om-line: #262c2e;
+  --om-line-strong: #363e40;
+  --om-text: #e6e9e8;
+  --om-text-muted: #9aa3a1;
+  --om-text-faint: #7d8785;
+  --om-accent: #45c4a8;
+  --om-accent-strong: #6fd6bf;
+  --om-accent-soft: color-mix(in srgb, var(--om-accent) 16%, transparent);
+  --om-on-accent: #06201a;
+  --om-danger: #f0616a;
+  --om-warning: #e9b44c;
+  --om-success: #4cc38a;
+  --om-info: #6aa9f4;
+  --om-focus: #45c4a8;
+  --om-hover: color-mix(in srgb, var(--om-text) 6%, transparent);
+  --om-press: color-mix(in srgb, var(--om-text) 10%, transparent);
+  --om-scrim: rgb(0 0 0 / 0.55);
+  --om-shadow-overlay: 0 16px 40px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.35);
+
+  --wp-color-destructive-foreground: #1a0507;
+}
+
+:root[data-density='compact'] {
+  --layout-row: 32px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-overlay: 0ms;
+    --wp-transition-duration: 0ms;
+  }
+}

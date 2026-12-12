@@ -21,7 +21,7 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   await expect(row).toContainText('fake-runtime');
   await expect(row).toContainText('$1.25');
   await expect(row).toContainText('open_pull_request');
-  await expect(page.getByRole('navigation').getByRole('link', { name: 'Audit' })).toBeVisible();
+  await expect(page.getByRole('navigation').getByRole('link', { name: 'Activity' })).toBeVisible();
   await expect(page.getByRole('row', { name: /project-WEB/ })).toContainText('Dormant');
 
   const spend = page.getByRole('region', { name: /Spend today/ });

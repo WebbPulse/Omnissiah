@@ -1,0 +1,147 @@
+@layer theme, base, wp, components, utilities;
+@import 'tailwindcss';
+@import './tokens.css';
+@import '../vendor/webbpulse-ui/src/styles.css' layer(wp);
+@import './legacy.css' layer(components);
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+@theme inline {
+  --color-app: var(--om-app);
+  --color-bg: var(--om-bg);
+  --color-surface: var(--om-surface);
+  --color-raised: var(--om-raised);
+  --color-overlay: var(--om-overlay);
+  --color-line: var(--om-line);
+  --color-line-strong: var(--om-line-strong);
+  --color-text: var(--om-text);
+  --color-text-muted: var(--om-text-muted);
+  --color-text-faint: var(--om-text-faint);
+  --color-accent: var(--om-accent);
+  --color-accent-strong: var(--om-accent-strong);
+  --color-accent-soft: var(--om-accent-soft);
+  --color-on-accent: var(--om-on-accent);
+  --color-danger: var(--om-danger);
+  --color-warning: var(--om-warning);
+  --color-success: var(--om-success);
+  --color-info: var(--om-info);
+  --color-focus: var(--om-focus);
+  --color-hover: var(--om-hover);
+  --color-press: var(--om-press);
+  --color-scrim: var(--om-scrim);
+  --color-autonomy-shadow: var(--om-autonomy-shadow);
+  --color-autonomy-observe: var(--om-autonomy-observe);
+  --color-autonomy-propose: var(--om-autonomy-propose);
+  --color-autonomy-act: var(--om-autonomy-act);
+
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --text-2xs: 11px;
+  --text-2xs--line-height: 16px;
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 13px;
+  --text-sm--line-height: 20px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-lg: 15px;
+  --text-lg--line-height: 22px;
+  --text-xl: 18px;
+  --text-xl--line-height: 24px;
+  --text-2xl: 22px;
+  --text-2xl--line-height: 28px;
+
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+
+  --shadow-overlay: var(--om-shadow-overlay);
+
+  --animate-om-pulse: om-pulse var(--motion-pulse) ease-in-out infinite;
+  --animate-om-rise: om-rise var(--motion-overlay) var(--motion-ease) both;
+  --animate-om-fade: om-fade var(--motion-overlay) var(--motion-ease) both;
+
+  @keyframes om-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  @keyframes om-rise {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes om-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--om-app);
+    color: var(--om-text);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: 'cv11', 'ss01';
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--om-focus);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--om-accent) 30%, transparent);
+  }
+
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--om-line-strong) transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
