@@ -1146,6 +1146,7 @@ class SmeToolset:
         self._mergeability = mergeability
         self._rewakes: list[Rewake] = []
         self._requests: list[Event] = []
+        self._spawned: list[tuple[str, str]] = []
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
@@ -1176,6 +1177,11 @@ class SmeToolset:
     def requests(self) -> tuple[Event, ...]:
         """The sign-off and advice requests the SME sent, as events for their targets."""
         return tuple(self._requests)
+
+    @property
+    def spawned(self) -> tuple[tuple[str, str], ...]:
+        """The subagents the SME spawned during the turn, as repository and name, in order."""
+        return tuple(self._spawned)
 
     @property
     def tools(self) -> tuple[SdkMcpTool[Any], ...]:
@@ -6364,6 +6370,7 @@ class SmeToolset:
             report = pool.spawn(spec)
         except ValueError as error:
             raise ToolDeniedError(str(error)) from error
+        self._spawned.append((repo, spec.name))
         fields: dict[str, object] = json.loads(render(report))
         fields["note"] = SPAWNED_NOTE
         return json.dumps(fields, ensure_ascii=False)

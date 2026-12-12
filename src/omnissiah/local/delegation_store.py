@@ -3,7 +3,8 @@
 The database lives at `<data_dir>/delegations.sqlite3` in WAL mode. Each delegation an SME
 sends is a row keyed by its ID, the event ID of the ask that carries it, holding who sent
 it to whom, what it asks, the chain the target runs under, the delegations upstream of the
-caller's turn, and whether it is still open or answered, with the reply once there is one.
+caller's turn, the events that woke that turn, and whether it is still open or answered,
+with the reply once there is one.
 Each reply event delivered to a caller is a row of its own pointing at its delegation, so
 the caller's turn that handles the reply can find it again.
 """
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS delegations (
     request TEXT NOT NULL,
     chain TEXT NOT NULL,
     parents TEXT NOT NULL,
+    cause TEXT NOT NULL,
     status TEXT NOT NULL,
     sent_at INTEGER NOT NULL,
     answered_at INTEGER,
@@ -52,13 +54,13 @@ CREATE TABLE IF NOT EXISTS replies (
 ) STRICT;
 """
 SELECT_ONE = """
-SELECT delegation_id, caller, target, kind, request, chain, parents, status, sent_at,
-    answered_at, ok, reply
+SELECT delegation_id, caller, target, kind, request, chain, parents, cause, status,
+    sent_at, answered_at, ok, reply
 FROM delegations WHERE delegation_id = ?
 """
 SELECT_REPLIED = """
-SELECT delegation_id, caller, target, kind, request, chain, parents, status, sent_at,
-    answered_at, ok, reply
+SELECT delegation_id, caller, target, kind, request, chain, parents, cause, status,
+    sent_at, answered_at, ok, reply
 FROM delegations WHERE delegation_id IN (
     SELECT delegation_id FROM replies WHERE event_id IN (SELECT value FROM json_each(?))
 )
@@ -90,6 +92,7 @@ class DelegationEntry:
         chain: The chain the target's turn runs under, the caller included.
         parents: The delegations the caller's turn was handling when it sent this one,
             whose callers hear what came of it.
+        cause: The IDs of the events that woke the caller's turn.
         sent_at: When it was sent.
         status: Whether its reply has come back.
         answer: The reply once it has, or None while it is open.
@@ -104,6 +107,7 @@ class DelegationEntry:
     chain: DelegationChain
     sent_at: datetime
     parents: tuple[str, ...] = ()
+    cause: tuple[str, ...] = ()
     status: DelegationStatus = DelegationStatus.OPEN
     answer: DelegationAnswer | None = None
     answered_at: datetime | None = None
@@ -156,6 +160,7 @@ def _entry(row: tuple[object, ...]) -> DelegationEntry:
         request,
         chain,
         parents,
+        cause,
         status,
         sent_at,
         answered_at,
@@ -164,6 +169,7 @@ def _entry(row: tuple[object, ...]) -> DelegationEntry:
     ) = row
     waiting: list[str] = json.loads(str(chain))
     upstream: list[str] = json.loads(str(parents))
+    woken: list[str] = json.loads(str(cause))
     answer = None
     if ok is not None:
         answer = DelegationAnswer(ok=bool(ok), text=str(reply or ""))
@@ -176,6 +182,7 @@ def _entry(row: tuple[object, ...]) -> DelegationEntry:
         chain=DelegationChain(tuple(AgentId(item) for item in waiting)),
         sent_at=_time(int(str(sent_at))),
         parents=tuple(upstream),
+        cause=tuple(woken),
         status=DelegationStatus(str(status)),
         answer=answer,
         answered_at=None if answered_at is None else _time(int(str(answered_at))),
@@ -228,6 +235,7 @@ class SqliteDelegationStore:
             entry.request,
             json.dumps(list(entry.chain.waiting)),
             json.dumps(list(entry.parents)),
+            json.dumps(list(entry.cause)),
             entry.status.value,
             _micros(entry.sent_at),
         )
@@ -240,7 +248,8 @@ class SqliteDelegationStore:
             """
             connection.execute(
                 "INSERT OR IGNORE INTO delegations (delegation_id, caller, target, kind,"
-                " request, chain, parents, status, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " request, chain, parents, cause, status, sent_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 values,
             )
 

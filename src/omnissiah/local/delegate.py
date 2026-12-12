@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
@@ -64,6 +65,21 @@ def _now() -> datetime:
         The current time in UTC.
     """
     return datetime.now(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedReply:
+    """A reply queued back to a delegation's caller as a `delegation_replied` wake.
+
+    Attributes:
+        entry: The delegation, answered.
+        event_id: The ID of the wake's event.
+        further: Whether it passes on more after the delegation's first reply.
+    """
+
+    entry: DelegationEntry
+    event_id: str
+    further: bool
 
 
 class LocalDelegator:
@@ -137,6 +153,7 @@ class LocalDelegator:
         kind: DelegationKind,
         *,
         parents: Sequence[str] = (),
+        cause: Sequence[str] = (),
     ) -> str:
         """Record a request, keep it open, and queue it as an ask from the caller.
 
@@ -148,6 +165,7 @@ class LocalDelegator:
             kind: What it asks of the target.
             parents: The delegations the caller's turn was handling, whose callers hear
                 what came of this one.
+            cause: The IDs of the events that woke the caller's turn.
 
         Returns:
             The ask's event ID, which is the delegation's ID.
@@ -165,6 +183,7 @@ class LocalDelegator:
             chain=chain,
             sent_at=now,
             parents=tuple(parents),
+            cause=tuple(cause),
         )
         await self._store.open(entry)
         thread = f"{THREAD_PREFIX}{caller}"
@@ -207,29 +226,33 @@ class LocalDelegator:
             if self._waiting is not None:
                 self._waiting.leave()
 
-    async def settle(self, wake: Wake, result: TurnResult | None) -> tuple[DelegationEntry, ...]:
+    async def settle(
+        self, wake: Wake, result: TurnResult | None, upstream: Sequence[str] = ()
+    ) -> tuple[QueuedReply, ...]:
         """Give the reply of a finished turn to every delegation it was answering.
 
         Each delegated ask the turn took is answered with its final message: handed to a
         caller still waiting for it, otherwise queued back to the caller as a
         `delegation_replied` wake. When the turn handled replies to delegations it had
-        sent while passing on another SME's request, its final message also goes to that
-        SME as a further reply.
+        sent while passing on another SME's request, or other work started while handling
+        one, its final message also goes to that SME as a further reply.
 
         Args:
             wake: The wake the turn started from.
             result: The turn's result, or None if the turn raised.
+            upstream: Further delegations the turn's work was started for, such as those
+                a finished subagent's launching turn was handling.
 
         Returns:
-            The delegations this turn answered whose replies were queued back as wakes,
-            because no caller was waiting for them.
+            The replies queued back as wakes: to the delegations this turn answered whose
+            callers were not waiting for them, then the further replies.
         """
         taken = wake if result is None else with_absorbed(wake, result)
         outcome, text = reply_of(result)
         answer = DelegationAnswer(ok=outcome is AuditOutcome.DONE, text=text)
         now = self._clock()
         done: set[str] = set()
-        queued: list[DelegationEntry] = []
+        queued: list[QueuedReply] = []
         for event in taken.events:
             if delegating_sme(event) is None:
                 continue
@@ -241,23 +264,24 @@ class LocalDelegator:
             if waiter is not None and not waiter.done():
                 waiter.set_result(answer)
                 continue
-            await self._reply(entry, answer, now, further=False)
-            queued.append(entry)
+            event_id = await self._reply(entry, answer, now, further=False)
+            queued.append(QueuedReply(entry, event_id, further=False))
         replied = await self._store.replied(event.event_id for event in taken.events)
-        upstream = dict.fromkeys(parent for entry in replied for parent in entry.parents)
-        for parent_id in upstream:
+        parents = dict.fromkeys((*(p for entry in replied for p in entry.parents), *upstream))
+        for parent_id in parents:
             if parent_id in done:
                 continue
             parent = await self._store.get(parent_id)
             if parent is None or parent.target != wake.agent_id:
                 continue
             if parent.status is DelegationStatus.ANSWERED:
-                await self._reply(parent, answer, now, further=True)
+                event_id = await self._reply(parent, answer, now, further=True)
+                queued.append(QueuedReply(parent, event_id, further=True))
         return tuple(queued)
 
     async def _reply(
         self, entry: DelegationEntry, answer: DelegationAnswer, at: datetime, *, further: bool
-    ) -> None:
+    ) -> str:
         """Queue a delegation's reply back to its caller as a wake.
 
         Args:
@@ -265,6 +289,9 @@ class LocalDelegator:
             answer: The reply.
             at: When it was given.
             further: Whether it passes on more after the delegation's first reply.
+
+        Returns:
+            The ID of the wake's event.
         """
         event = reply_event(
             caller=entry.caller,
@@ -277,6 +304,7 @@ class LocalDelegator:
         )
         await self._store.link_reply(event.event_id, entry.delegation_id)
         await self._queue.enqueue(Wake(agent_id=entry.caller, events=(event,)), not_before=at)
+        return event.event_id
 
     async def chain_for(self, wake: Wake) -> DelegationChain:
         """Find the chain a turn runs under from the delegations its wake carries.
@@ -319,15 +347,19 @@ class LocalDelegator:
 class _TurnDelegator:
     """A `Delegator` for one turn, which ties what the turn sends to what it was handling."""
 
-    def __init__(self, delegator: LocalDelegator, parents: Sequence[str]) -> None:
+    def __init__(
+        self, delegator: LocalDelegator, parents: Sequence[str], cause: Sequence[str] = ()
+    ) -> None:
         """Bind the turn's delegator.
 
         Args:
             delegator: The process's delegator.
             parents: The delegations the turn is handling.
+            cause: The IDs of the events that woke the turn.
         """
         self._delegator = delegator
         self._parents = tuple(parents)
+        self._cause = tuple(cause)
 
     async def send(
         self,
@@ -350,7 +382,7 @@ class _TurnDelegator:
             The delegation's ID.
         """
         return await self._delegator.send(
-            caller, target, request, chain, kind, parents=self._parents
+            caller, target, request, chain, kind, parents=self._parents, cause=self._cause
         )
 
     async def answer(
@@ -474,9 +506,11 @@ class LocalDelegations:
         """
         chain = DelegationChain()
         parents: tuple[str, ...] = ()
+        cause: tuple[str, ...] = ()
         if wake is not None:
             chain = await self._delegator.chain_for(wake)
             parents = await self._delegator.parents_for(wake)
+            cause = tuple(event.event_id for event in wake.events)
         observer = None
         if wake is not None and self._observers is not None:
             try:
@@ -484,7 +518,7 @@ class LocalDelegations:
             except Exception:
                 logger.exception("opening a turn observer for delegation failed")
         return Delegation(
-            delegator=_TurnDelegator(self._delegator, parents),
+            delegator=_TurnDelegator(self._delegator, parents, cause),
             directory=self._directory,
             chain=chain,
             observer=observer,

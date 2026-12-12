@@ -106,7 +106,7 @@ from omnissiah.adapters.standupless import (
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
-from omnissiah.core.ask import OperatorReplyRuntime
+from omnissiah.core.ask import OperatorReplyRuntime, with_absorbed
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.delegation import WaitingTurns
 from omnissiah.core.directive import tracker_directives
@@ -130,7 +130,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
-from omnissiah.core.progress import LiveSessions, SessionProgress
+from omnissiah.core.progress import LiveSessions, SessionProgress, wake_session
 from omnissiah.core.pull_wakes import FinishedPullQueue, FinishedPulls, owner_narrower
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
@@ -202,6 +202,7 @@ from omnissiah.local.reload import (
 from omnissiah.local.repair_store import SqliteRepairLedger
 from omnissiah.local.rule_sources import LocalRuleReader
 from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.subagent_launches import SubagentLaunch, SubagentLaunches
 from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, ShutdownSignals, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
@@ -734,16 +735,19 @@ class LocalSubagents:
 
     A pool's worktrees live under the SME's own worktree directory, in `.subagents`, which
     no branch name can produce, so the SME can read them. A finished subagent wakes its
-    SME, and a subagent's worktree is released once its pull request merges.
+    SME, naming the issue its launching turn worked on, and a subagent's worktree is
+    released once its pull request merges.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         launchers: LauncherFactory,
         inputs: LauncherInputs,
         verifier: Verifier,
         sink: EventSink,
         clock: Callable[[], datetime] = system_clock,
+        *,
+        launches: SubagentLaunches | None = None,
     ) -> None:
         """Configure the pools.
 
@@ -753,13 +757,21 @@ class LocalSubagents:
             verifier: Runs each subagent's verification checks.
             sink: Where each subagent's finished wake is delivered.
             clock: The current time, for each finished wake's key.
+            launches: What each subagent's launching turn was working on, or None to
+                remember nothing.
         """
         self._launchers = launchers
         self._inputs = inputs
         self._verifier = verifier
         self._sink = sink
         self._clock = clock
+        self._launches = launches
         self._pools: dict[tuple[AgentId, str], tuple[SubagentPool, GitHubForge]] = {}
+
+    @property
+    def launches(self) -> SubagentLaunches | None:
+        """What each subagent's launching turn was working on, or None if not remembered."""
+        return self._launches
 
     async def pool(
         self,
@@ -830,20 +842,27 @@ class LocalSubagents:
                 report: The finished subagent's report.
             """
             moment = self._clock().astimezone(UTC)
+            event_id = event_key(
+                WakeReason.SUBAGENT_FINISHED,
+                SUBAGENT_SOURCE,
+                agent_id,
+                repo.full_name,
+                report.name,
+                moment.isoformat(),
+            )
+            launch = (
+                SubagentLaunch()
+                if self._launches is None
+                else self._launches.finished(agent_id, repo.full_name, report.name, event_id)
+            )
             event = Event(
-                event_id=event_key(
-                    WakeReason.SUBAGENT_FINISHED,
-                    SUBAGENT_SOURCE,
-                    agent_id,
-                    repo.full_name,
-                    report.name,
-                    moment.isoformat(),
-                ),
+                event_id=event_id,
                 agent_id=agent_id,
                 reason=WakeReason.SUBAGENT_FINISHED,
                 occurred_at=moment,
                 subject=f"Subagent {report.name} in {repo.full_name} is {report.status}",
                 source=SUBAGENT_SOURCE,
+                issue=launch.issue,
             )
             logger.info(
                 "subagent %s of %s in %s finished: %s",
@@ -1366,10 +1385,13 @@ class FollowUpRuntime:
     advice requests are enqueued as wakes for their targets. Given a delegator, the turn's
     final message goes back as the reply to each delegation it answered. Given chat
     follow-ups, a re-wake asked for while answering a chat message reports back into that
-    chat thread, and a delegation reply is recorded in the chat thread that sent it.
+    chat thread, and a delegation reply is recorded in the chat thread that sent it, whose
+    caller's next turn reports there what came of it. Given launches, each subagent the
+    turn spawned remembers the turn's issue, chat threads and delegations, so the turn its
+    finished wake starts reports to the same places.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         inner: Runtime,
         tools: SmeTools,
@@ -1377,6 +1399,7 @@ class FollowUpRuntime:
         *,
         chat: ChatFollowUps | None = None,
         delegator: LocalDelegator | None = None,
+        launches: SubagentLaunches | None = None,
     ) -> None:
         """Wrap a runtime.
 
@@ -1387,6 +1410,8 @@ class FollowUpRuntime:
             chat: Ties re-wakes to the chat threads they follow up on, or None for none.
             delegator: Sends each finished turn's reply back to the delegations it
                 answered, or None for none.
+            launches: What each subagent's launching turn was working on, or None to
+                remember nothing.
         """
         self._inner = inner
         self._tools = tools
@@ -1394,6 +1419,7 @@ class FollowUpRuntime:
         self._deliver = lock_queue_sink(queue)
         self._chat = chat
         self._delegator = delegator
+        self._launches = launches
 
     async def preflight(self) -> RuntimeStatus:
         """Check the inner runtime.
@@ -1425,35 +1451,52 @@ class FollowUpRuntime:
                 await schedule_rewake(self._queue, rewake)
             if toolset is not None and toolset.requests:
                 await self._deliver(toolset.requests)
-            await self._reply(wake, result)
-            await self._follow_up(wake, result, rewakes)
+            taken = wake if result is None else with_absorbed(wake, result)
+            launches = (
+                ()
+                if self._launches is None
+                else self._launches.take(event.event_id for event in taken.events)
+            )
+            await self._reply(wake, result, launches)
+            await self._follow_up(wake, result, rewakes, launches)
+            if toolset is not None and toolset.spawned:
+                await self._launched(wake, result, toolset.spawned, launches)
 
-    async def _reply(self, wake: Wake, result: TurnResult | None) -> None:
+    async def _reply(
+        self, wake: Wake, result: TurnResult | None, launches: Sequence[SubagentLaunch]
+    ) -> None:
         """Send a turn's final message back to the delegations it answered.
 
         Args:
             wake: The wake the turn started from.
             result: The turn's result, or None if the turn raised.
+            launches: The launches of the finished subagents that woke it.
         """
         if self._delegator is None:
             return
+        upstream = tuple(dict.fromkeys(p for launch in launches for p in launch.parents))
         try:
-            queued = await self._delegator.settle(wake, result)
+            queued = await self._delegator.settle(wake, result, upstream)
         except sqlite3.Error:
             logger.exception("cannot send %s's reply back to its delegations", wake.agent_id)
             return
         if self._chat is None:
             return
-        for entry in queued:
-            if entry.answer is None:
-                continue
+        for reply in queued:
+            entry = reply.entry
             try:
-                await self._chat.answered(entry.delegation_id, entry.answer)
+                if not reply.further and entry.answer is not None:
+                    await self._chat.answered(entry.delegation_id, entry.answer)
+                await self._chat.replied(reply.event_id, entry)
             except sqlite3.Error:
                 logger.exception("cannot record delegation %s's reply", entry.delegation_id)
 
     async def _follow_up(
-        self, wake: Wake, result: TurnResult | None, rewakes: Sequence[Rewake]
+        self,
+        wake: Wake,
+        result: TurnResult | None,
+        rewakes: Sequence[Rewake],
+        launches: Sequence[SubagentLaunch],
     ) -> None:
         """Carry a turn's chat threads to its re-wakes and post a follow-up's reply.
 
@@ -1461,13 +1504,57 @@ class FollowUpRuntime:
             wake: The wake the turn started from.
             result: The turn's result, or None if the turn raised.
             rewakes: The re-wakes the turn asked for.
+            launches: The launches of the finished subagents that woke it.
         """
         if self._chat is None:
             return
+        inherited = tuple(dict.fromkeys(o for launch in launches for o in launch.origins))
         try:
-            await self._chat.settle(wake, result, rewakes)
+            await self._chat.settle(wake, result, rewakes, inherited)
         except sqlite3.Error:
             logger.exception("cannot post %s's follow-up into its chat thread", wake.agent_id)
+
+    async def _launched(
+        self,
+        wake: Wake,
+        result: TurnResult | None,
+        spawned: Sequence[tuple[str, str]],
+        launches: Sequence[SubagentLaunch],
+    ) -> None:
+        """Remember what a turn was working on for each subagent it spawned.
+
+        A subagent spawned while handling another SME's delegation reports through that
+        delegation's caller, so it carries no chat threads of its own.
+
+        Args:
+            wake: The wake the turn started from.
+            result: The turn's result, or None if the turn raised.
+            spawned: The subagents, as repository and name.
+            launches: The launches of the finished subagents that woke the turn.
+        """
+        if self._launches is None:
+            return
+        taken = wake if result is None else with_absorbed(wake, result)
+        session, issue = wake_session(taken)
+        inherited_parents = (p for launch in launches for p in launch.parents)
+        inherited_origins = tuple(o for launch in launches for o in launch.origins)
+        parents: tuple[str, ...] = ()
+        origins: tuple[str, ...] = ()
+        try:
+            if self._delegator is not None:
+                parents = await self._delegator.parents_for(taken)
+            parents = tuple(dict.fromkeys((*parents, *inherited_parents)))
+            if self._chat is not None and not parents:
+                origins = await self._chat.origins(wake, result, inherited_origins)
+        except sqlite3.Error:
+            logger.exception("cannot read what %s's turn was working on", wake.agent_id)
+        launch = SubagentLaunch(
+            issue=session.issue if session is not None else issue,
+            origins=origins,
+            parents=parents,
+        )
+        for repo, name in spawned:
+            self._launches.launched(wake.agent_id, repo, name, launch)
 
 
 def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> Manifest:
@@ -3044,6 +3131,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         LauncherInputs(runtime_config, inputs.claude, manifest, audit),
         verifier,
         shaped_sink(shaper),
+        launches=SubagentLaunches(),
     )
     stack.push_async_callback(subagents.close)
     repos = (
@@ -3161,7 +3249,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
 
     budget, notices = budgets(config, manifest)
     chat = ChatFollowUps(_closing(stack, SqliteChatStore(config.data_dir)), system_clock)
-    follow_ups = FollowUpRuntime(inner, tools, shaped, chat=chat, delegator=delegator)
+    follow_ups = FollowUpRuntime(
+        inner, tools, shaped, chat=chat, delegator=delegator, launches=subagents.launches
+    )
     supervisor = Supervisor(
         queue=shaped,
         registry=store,

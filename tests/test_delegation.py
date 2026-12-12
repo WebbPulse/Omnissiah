@@ -1065,11 +1065,13 @@ async def test_a_reply_nobody_waits_for_comes_back_as_a_wake(tmp_path: Path) -> 
         wake = (await _claim_all(queue))[MODULES]
         result = await _ended(wake, "the modules team")
         (settled,) = await delegator.settle(wake, result)
-        assert settled.delegation_id == ask_id
-        assert settled.status is DelegationStatus.ANSWERED
+        assert settled.entry.delegation_id == ask_id
+        assert settled.entry.status is DelegationStatus.ANSWERED
+        assert not settled.further
         reply = (await _claim_all(queue))[ROOT]
         assert is_delegation_reply(reply)
         (event,) = reply.events
+        assert event.event_id == settled.event_id
         assert event.reason is WakeReason.DELEGATION_REPLIED
         assert event.source == DELEGATION_SOURCE
         assert f"replied to question {ask_id}" in event.subject
@@ -1111,6 +1113,7 @@ async def test_a_passed_on_request_s_outcome_reaches_the_original_caller(tmp_pat
         stored = await delegations.get(second)
         assert stored is not None
         assert stored.parents == (first,)
+        assert stored.cause == (first,)
         await delegator.settle(team_wake, await _ended(team_wake, "asked modules"))
         woken = await _claim_all(queue)
         assert set(woken) == {ROOT, MODULES}
@@ -1119,11 +1122,50 @@ async def test_a_passed_on_request_s_outcome_reaches_the_original_caller(tmp_pat
         reply = (await _claim_all(queue))[TEAM]
         assert await delegator.chain_for(reply) == DelegationChain((ROOT,))
         assert await delegator.parents_for(reply) == (first,)
-        assert await delegator.settle(reply, await _ended(reply, "modules shipped v2")) == ()
+        (passed,) = await delegator.settle(reply, await _ended(reply, "modules shipped v2"))
+        assert passed.further
+        assert passed.entry.delegation_id == first
         further = (await _claim_all(queue))[ROOT]
         (event,) = further.events
+        assert event.event_id == passed.event_id
         assert f"sent more on delegation {first}" in event.subject
         assert "modules shipped v2" in event.subject
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
+
+
+async def test_work_started_for_a_delegation_reports_back_to_its_caller(tmp_path: Path) -> None:
+    """A turn woken by work a delegation started passes its reply on to that caller."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry, agent_id=TEAM)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+        )
+        first = await delegator.send(
+            ROOT, TEAM, "ship v2", DelegationChain((ROOT,)), DelegationKind.DELEGATE
+        )
+        team_wake = (await _claim_all(queue))[TEAM]
+        await delegator.settle(team_wake, await _ended(team_wake, "a subagent is on it"))
+        assert set(await _claim_all(queue)) == {ROOT}
+        finished = Wake(agent_id=TEAM, events=(ask_event(TEAM, NOW, "subagent finished"),))
+        result = await _ended(finished, "v2 is merged")
+        assert await delegator.settle(finished, result) == ()
+        (passed,) = await delegator.settle(finished, result, (first,))
+        assert passed.further
+        assert passed.entry.delegation_id == first
+        (event,) = (await _claim_all(queue))[ROOT].events
+        assert "v2 is merged" in event.subject
     finally:
         registry.close()
         queue.close()

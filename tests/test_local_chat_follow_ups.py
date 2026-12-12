@@ -8,10 +8,15 @@ from typing import TYPE_CHECKING, Final
 import pytest
 
 from omnissiah.core.ask import ask_event
-from omnissiah.core.delegation import DelegationAnswer
-from omnissiah.core.models import AgentId, TurnOutcome, TurnResult, Wake
+from omnissiah.core.delegation import (
+    DelegationAnswer,
+    DelegationChain,
+    DelegationKind,
+    reply_event,
+)
+from omnissiah.core.models import AgentId, Event, TurnOutcome, TurnResult, Wake, WakeReason
 from omnissiah.core.rewake import Rewake
-from omnissiah.local.chat_follow_ups import ChatFollowUps
+from omnissiah.local.chat_follow_ups import HEADING_LENGTH, ChatFollowUps
 from omnissiah.local.chat_store import (
     ChatTurn,
     DelegationRecord,
@@ -20,11 +25,10 @@ from omnissiah.local.chat_store import (
     ToolKey,
     TurnState,
 )
+from omnissiah.local.delegation_store import DelegationEntry
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from omnissiah.core.models import Event
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -203,4 +207,113 @@ async def test_an_open_delegation_is_marked_answered_when_its_reply_arrives(
     assert [event.event.type for event in events] == ["delegation.completed"]
     await follow_ups.answered(delegated.event_id, DelegationAnswer(ok=True, text="again"))
     assert await store.events(thread_id, after=seq) == events
+    store.close()
+
+
+async def _delegated(
+    store: SqliteChatStore, parents: tuple[str, ...] = ()
+) -> tuple[str, DelegationEntry]:
+    """Start a chat thread whose ask the root delegates to a project SME.
+
+    Args:
+        store: The chat store.
+        parents: The delegations the root's turn was handling.
+
+    Returns:
+        The thread's ID and the delegation.
+    """
+    thread_id, ask = await _asked(store, "ask OMNI to ship v2", NOW)
+    delegated = ask_event(PROJECT, NOW + timedelta(seconds=1), "ship v2")
+    record = DelegationRecord(
+        delegation_id=delegated.event_id,
+        sme=SmeRef(id=PROJECT, name="Omnissiah", kind="project"),
+        task="ship v2",
+        status="open",
+    )
+    await store.record_delegation(
+        ToolKey(thread_id=thread_id, turn_id=ask.event_id, call_id=delegated.event_id),
+        lambda _: record,
+    )
+    entry = DelegationEntry(
+        delegation_id=delegated.event_id,
+        caller=ROOT,
+        target=PROJECT,
+        kind=DelegationKind.DELEGATE,
+        request="ship v2",
+        chain=DelegationChain((ROOT,)),
+        sent_at=NOW,
+        parents=parents,
+        cause=(ask.event_id,),
+    )
+    return thread_id, entry
+
+
+async def test_the_turn_a_delegation_reply_wakes_reports_into_the_asking_thread(
+    tmp_path: Path,
+) -> None:
+    """The root's turn on a delegation's reply posts what came of it into the chat thread."""
+    store = SqliteChatStore(tmp_path)
+    follow_ups = ChatFollowUps(store, lambda: NOW)
+    thread_id, entry = await _delegated(store)
+    answer = DelegationAnswer(ok=True, text="v2 is merged. " * 40)
+    reply = reply_event(
+        caller=ROOT,
+        target=PROJECT,
+        handle=entry.delegation_id,
+        kind=entry.kind,
+        answer=answer,
+        at=NOW + timedelta(minutes=5),
+    )
+    await follow_ups.replied(reply.event_id, entry)
+    await follow_ups.settle(Wake(ROOT, (reply,)), _completed(ROOT, "OMNI merged v2"), ())
+    (posted,) = await _replies(store, thread_id)
+    heading, body = posted.split("\n\n", 1)
+    assert heading.startswith(f"Follow-up from {ROOT}: {PROJECT} replied to")
+    assert heading.endswith("…")
+    assert len(heading) == len(f"Follow-up from {ROOT}: ") + HEADING_LENGTH
+    assert body == "OMNI merged v2"
+    store.close()
+
+
+async def test_a_reply_to_a_turn_handling_another_delegation_is_not_posted(
+    tmp_path: Path,
+) -> None:
+    """A reply whose caller was handling another SME's delegation is reported upstream instead."""
+    store = SqliteChatStore(tmp_path)
+    follow_ups = ChatFollowUps(store, lambda: NOW)
+    thread_id, entry = await _delegated(store, parents=("upstream",))
+    reply = reply_event(
+        caller=ROOT,
+        target=PROJECT,
+        handle=entry.delegation_id,
+        kind=entry.kind,
+        answer=DelegationAnswer(ok=True, text="done"),
+        at=NOW + timedelta(minutes=5),
+    )
+    await follow_ups.replied(reply.event_id, entry)
+    await follow_ups.settle(Wake(ROOT, (reply,)), _completed(ROOT, "passing it on"), ())
+    assert await _replies(store, thread_id) == []
+    store.close()
+
+
+async def test_a_subagent_s_finished_turn_reports_into_its_launching_thread(
+    tmp_path: Path,
+) -> None:
+    """Asks inherited from a subagent's launching turn route its finished turn's reply."""
+    store = SqliteChatStore(tmp_path)
+    follow_ups = ChatFollowUps(store, lambda: NOW)
+    thread_id, ask = await _asked(store, "fix the flaky test", NOW)
+    launched = await follow_ups.origins(Wake(ROOT, (ask,)), _completed(ROOT, "spawned"))
+    assert launched == (ask.event_id,)
+    finished = Event(
+        event_id="subagent-finished-fix",
+        agent_id=ROOT,
+        reason=WakeReason.SUBAGENT_FINISHED,
+        occurred_at=NOW + timedelta(minutes=9),
+        subject="Subagent fix is done",
+    )
+    await follow_ups.settle(Wake(ROOT, (finished,)), _completed(ROOT, "PR #7 opened"), (), launched)
+    assert await _replies(store, thread_id) == [
+        f"Follow-up from {ROOT}: Subagent fix is done\n\nPR #7 opened"
+    ]
     store.close()
