@@ -237,6 +237,18 @@ async def test_renew_and_release_pass_through() -> None:
     assert PROJECT_SME in inner.pending
 
 
+async def test_defer_passes_through() -> None:
+    """Deferring a failed lease backs its events off on the inner queue."""
+    clock = ManualClock(NOW)
+    inner = InMemoryLockQueue(clock)
+    queue = FinishedPullQueue(inner, FinishedPulls())
+    await queue.enqueue(Wake(PROJECT_SME, (_event(),)))
+    lease = await queue.claim("worker", TTL)
+    assert lease is not None
+    await queue.defer(lease, retry_at=NOW + TTL)
+    assert inner.deferred[PROJECT_SME].not_before == NOW + TTL
+
+
 async def test_the_finished_sink_forwards_only_live_events() -> None:
     """Incoming events about finished pull requests never reach the queue."""
     batches: list[list[Event]] = []

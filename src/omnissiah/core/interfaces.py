@@ -885,6 +885,24 @@ class LockQueue(Protocol):
         """
         ...
 
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off only its own events.
+
+        This is how a worker retries a failed turn: unlike `release`, the backoff holds
+        back the lease's events alone, so events enqueued for the agent before or after
+        stay claimable on their own time and a new request is not kept waiting behind a
+        failing one. A backend that cannot park events one by one may park the agent's
+        whole pending wake instead, as `release` does.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        ...
+
 
 class CredentialProvider(Protocol):
     """Resolves the runtime's credential, from a keychain, the environment or elsewhere."""

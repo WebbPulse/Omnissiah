@@ -1840,7 +1840,14 @@ class _Pending:
 
 
 class InMemoryLockQueue:
-    """A lock queue held in dictionaries, driven by a manual clock."""
+    """A lock queue held in dictionaries, driven by a manual clock.
+
+    Attributes:
+        clock: The clock that decides claimability and lease expiry.
+        pending: Each agent's pending wake.
+        deferred: Each agent's events that `defer` backed off, claimable at their own time.
+        leases: Each leased agent's live lease.
+    """
 
     def __init__(self, clock: ManualClock) -> None:
         """Create an empty queue.
@@ -1850,6 +1857,7 @@ class InMemoryLockQueue:
         """
         self.clock = clock
         self.pending: dict[AgentId, _Pending] = {}
+        self.deferred: dict[AgentId, _Pending] = {}
         self.leases: dict[AgentId, Lease] = {}
         self._tokens = itertools.count(1)
 
@@ -1915,18 +1923,25 @@ class InMemoryLockQueue:
         """
         self._reap_expired()
         now = self.clock()
-        ready = [
-            pending
-            for agent_id, pending in self.pending.items()
-            if agent_id not in self.leases and pending.not_before <= now
-        ]
+        ready: dict[AgentId, Wake] = {}
+        for queue in (self.pending, self.deferred):
+            for agent_id, waiting in queue.items():
+                if agent_id in self.leases or waiting.not_before > now:
+                    continue
+                current = ready.get(agent_id)
+                ready[agent_id] = (
+                    waiting.wake if current is None else merge_wakes(current, waiting.wake)
+                )
         if not ready:
             return None
-        chosen = min(ready, key=lambda p: (p.wake.earliest, p.wake.agent_id))
-        del self.pending[chosen.wake.agent_id]
+        chosen = min(ready.values(), key=lambda wake: (wake.earliest, wake.agent_id))
+        for queue in (self.pending, self.deferred):
+            waiting = queue.get(chosen.agent_id)
+            if waiting is not None and waiting.not_before <= now:
+                del queue[chosen.agent_id]
         lease = Lease(
-            agent_id=chosen.wake.agent_id,
-            wake=chosen.wake,
+            agent_id=chosen.agent_id,
+            wake=chosen,
             token=str(next(self._tokens)),
             holder=holder,
             expires_at=now + ttl,
@@ -1968,6 +1983,22 @@ class InMemoryLockQueue:
         self._live(lease)
         del self.leases[lease.agent_id]
         self._requeue(lease.wake, retry_at or self.clock())
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off only its own events.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+        """
+        self._live(lease)
+        del self.leases[lease.agent_id]
+        current = self.deferred.get(lease.agent_id)
+        if current is None:
+            self.deferred[lease.agent_id] = _Pending(lease.wake, retry_at)
+        else:
+            current.wake = merge_wakes(current.wake, lease.wake)
+            current.not_before = max(current.not_before, retry_at)
 
 
 @dataclass(slots=True)

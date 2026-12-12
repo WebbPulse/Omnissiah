@@ -101,3 +101,16 @@ class TracedLockQueue:
         await self._inner.release(lease, retry_at=retry_at)
         if lease.trace_context:
             self._pending[lease.agent_id] = dict(lease.trace_context)
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """Back off a failed lease's events.
+
+        The backed-off events are claimed apart from whatever arrives meanwhile, so
+        their headers are not kept: the retry starts a trace of its own rather than
+        taking over the trace of a newer wake.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+        """
+        await self._inner.defer(lease, retry_at=retry_at)

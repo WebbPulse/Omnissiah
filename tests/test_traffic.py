@@ -534,6 +534,16 @@ async def test_the_shaped_queue_releases_and_renews_through_the_inner_queue() ->
     assert AGENT in shaped.inner.pending
 
 
+async def test_the_shaped_queue_defers_through_the_inner_queue() -> None:
+    """Deferring a failed lease backs its events off on the inner queue."""
+    shaped = Shaped(TrafficPolicy(debounce=timedelta(0)))
+    await shaped.shaper.admit(_event(0))
+    lease = await shaped.queue.claim("worker", TTL)
+    assert lease is not None
+    await shaped.queue.defer(lease, retry_at=shaped.clock() + TTL)
+    assert shaped.inner.deferred[AGENT].not_before == shaped.clock() + TTL
+
+
 def test_combined_policy_takes_the_strictest_settings() -> None:
     """Several scopes' policies combine to the longest waits and the lowest cap."""
     loose = TrafficPolicy(timedelta(seconds=10), timedelta(minutes=10), None, frozenset({"a"}))

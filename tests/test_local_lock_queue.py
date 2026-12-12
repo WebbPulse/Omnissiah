@@ -29,7 +29,7 @@ from omnissiah.core import (
 )
 from omnissiah.local.lock_queue import DATABASE_NAME, SqliteLockQueue
 from tests.fakes import InMemoryLockQueue, ManualClock
-from tests.lock_queue_contract import TTL, LockQueueContract, must_claim, wake
+from tests.lock_queue_contract import TTL, LockQueueContract, must_claim, rewake, wake
 
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
-    from omnissiah.core import LockQueue
+    from omnissiah.core import Lease, LockQueue
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -271,4 +271,123 @@ async def test_release_stale_requeues_only_the_holders_it_is_told_are_stale(
     assert int(again.token) > int(first.token)
     assert await queue.claim("w1", TTL) is None
     assert await queue.release_stale(lambda _holder: False) == []
+    queue.close()
+
+
+def event_ids(lease: Lease) -> list[str]:
+    """List the event IDs of a lease's wake.
+
+    Args:
+        lease: The lease.
+
+    Returns:
+        The event IDs, in the wake's order.
+    """
+    return [event.event_id for event in lease.wake.events]
+
+
+async def test_a_deferred_wake_does_not_hold_back_a_new_event(
+    tmp_path: Path, clock: ManualClock
+) -> None:
+    """A new event for a deferred agent is claimable at once, apart from the failed one."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "1"))
+    failed = await must_claim(queue)
+    await queue.defer(failed, retry_at=clock() + TTL)
+    await queue.enqueue(wake(clock, "a", "2"))
+    fresh = await must_claim(queue, "w2")
+    assert event_ids(fresh) == ["2"]
+    await queue.complete(fresh)
+    assert await queue.claim("w2", TTL) is None
+    clock.advance(TTL)
+    assert event_ids(await must_claim(queue, "w2")) == ["1"]
+    queue.close()
+
+
+async def test_events_enqueued_during_a_failed_turn_stay_claimable(
+    tmp_path: Path, clock: ManualClock
+) -> None:
+    """Only the failed lease's own events back off; ones that arrived meanwhile do not."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "1"))
+    failed = await must_claim(queue)
+    await queue.enqueue(wake(clock, "a", "2"))
+    await queue.defer(failed, retry_at=clock() + TTL)
+    assert event_ids(await must_claim(queue, "w2")) == ["2"]
+    queue.close()
+
+
+async def test_a_pending_duplicate_of_a_failed_event_backs_off_with_it(
+    tmp_path: Path, clock: ManualClock
+) -> None:
+    """The same event arriving again during the failed turn waits out the backoff too."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "1"))
+    failed = await must_claim(queue)
+    await queue.enqueue(wake(clock, "a", "1"))
+    await queue.defer(failed, retry_at=clock() + TTL)
+    assert await queue.claim("w2", TTL) is None
+    clock.advance(TTL)
+    assert event_ids(await must_claim(queue, "w2")) == ["1"]
+    queue.close()
+
+
+async def test_a_due_deferred_event_joins_the_next_claim(
+    tmp_path: Path, clock: ManualClock
+) -> None:
+    """Once its backoff passes, a deferred event is claimed together with new events."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "1"))
+    failed = await must_claim(queue)
+    await queue.defer(failed, retry_at=clock() + TTL)
+    clock.advance(TTL)
+    await queue.enqueue(wake(clock, "a", "2"))
+    assert sorted(event_ids(await must_claim(queue, "w2"))) == ["1", "2"]
+    queue.close()
+
+
+async def test_absorb_leaves_deferred_events_to_their_backoff(
+    tmp_path: Path, clock: ManualClock
+) -> None:
+    """A running turn absorbs new events but not ones still backing off."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "1"))
+    failed = await must_claim(queue)
+    await queue.defer(failed, retry_at=clock() + TTL)
+    await queue.enqueue(wake(clock, "a", "2"))
+    running = await must_claim(queue, "w2")
+    await queue.enqueue(wake(clock, "a", "3"))
+    absorbed = await queue.absorb(running)
+    assert absorbed is not None
+    assert [event.event_id for event in absorbed.events] == ["3"]
+    await queue.complete(running)
+    clock.advance(TTL)
+    assert event_ids(await must_claim(queue, "w3")) == ["1"]
+    queue.close()
+
+
+async def test_a_stale_failure_backoff_moves_onto_its_events_on_open(
+    tmp_path: Path, clock: ManualClock
+) -> None:
+    """Opening a database from before per-event backoff frees the agent for new events."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    retry_at = clock() + TTL
+    await queue.enqueue(wake(clock, "a", "1"), not_before=retry_at)
+    await queue.enqueue(rewake(clock, "b", "r"), not_before=retry_at)
+    queue.close()
+    old = sqlite3.connect(tmp_path / DATABASE_NAME)
+    old.execute("ALTER TABLE events DROP COLUMN retry_at")
+    old.commit()
+    old.close()
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "2"))
+    fresh = await must_claim(queue)
+    assert event_ids(fresh) == ["2"]
+    await queue.complete(fresh)
+    assert await queue.claim("w1", TTL) is None
+    clock.advance(TTL)
+    first = await must_claim(queue)
+    second = await must_claim(queue)
+    assert (first.agent_id, event_ids(first)) == (AgentId("a"), ["1"])
+    assert (second.agent_id, event_ids(second)) == (AgentId("b"), ["r"])
     queue.close()
