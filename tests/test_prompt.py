@@ -10,12 +10,17 @@ from omnissiah.core.prompt import (
     GRANTED_SECTION_HEADING,
     LATEST_PROMPT_VERSION,
     NO_SHELL_SENTENCE,
+    REPO_CONVENTIONS_HEADING,
+    REPO_CONVENTIONS_TRUNCATED,
+    ConventionsFile,
     PromptRole,
     PromptVersion,
     build_prompt,
     build_sme_prompt,
     build_subagent_prompt,
     describe_grant,
+    repo_conventions_section,
+    with_repo_conventions,
 )
 
 MANIFEST = """\
@@ -397,3 +402,66 @@ def test_a_granted_git_or_gh_is_told_where_it_may_write(manifest: Manifest) -> N
     prompt = build_sme_prompt(manifest, "omnissiah")
     assert CONFINED_TEXT in describe_grant(prompt, ("gh", "jq"), ())
     assert CONFINED_TEXT not in describe_grant(prompt, ("jq",), ())
+
+
+def test_no_conventions_leave_the_prompt_unchanged() -> None:
+    """Without CLAUDE.md text the prompt is returned as it was."""
+    prompt = build_subagent_prompt(parse_manifest(MANIFEST), "omnissiah")
+
+    assert with_repo_conventions(prompt, []) is prompt
+    assert with_repo_conventions(prompt, [ConventionsFile("CLAUDE.md", " \n", 2)]) is prompt
+
+
+def test_conventions_follow_omnissiahs_rules_which_win_on_conflict() -> None:
+    """Each CLAUDE.md is appended in order, after the rules, under its own heading."""
+    prompt = build_subagent_prompt(parse_manifest(MANIFEST), "omnissiah")
+    files = [
+        ConventionsFile("CLAUDE.md", "Use uv.\n", 8),
+        ConventionsFile(".claude/CLAUDE.md", "No comments.\n", 13),
+    ]
+
+    result = with_repo_conventions(prompt, files)
+
+    head, section = result.split(f"\n\n{REPO_CONVENTIONS_HEADING}\n\n", 1)
+    assert head == prompt.rstrip()
+    assert "Omnissiah's rules above win on any conflict" in section
+    first = section.index('<claude-md path="CLAUDE.md">\nUse uv.\n</claude-md>')
+    second = section.index('<claude-md path=".claude/CLAUDE.md">\nNo comments.\n</claude-md>')
+    assert first < second
+    assert result.endswith("</claude-md>\n")
+
+
+def test_conventions_over_the_limit_are_cut_and_marked() -> None:
+    """Text past the limit is dropped, across files, and a notice says so."""
+    files = [
+        ConventionsFile("CLAUDE.md", "a" * 8, 8),
+        ConventionsFile(".claude/CLAUDE.md", "b" * 8, 8),
+    ]
+
+    section = repo_conventions_section(files, limit=10)
+
+    assert "a" * 8 + "\n</claude-md>" in section
+    assert "b" * 2 + "\n</claude-md>" in section
+    assert "b" * 3 not in section
+    assert section.endswith(REPO_CONVENTIONS_TRUNCATED.format(limit=10))
+
+
+def test_conventions_within_the_limit_carry_no_notice() -> None:
+    """A file exactly at the limit is kept whole and unmarked."""
+    section = repo_conventions_section([ConventionsFile("CLAUDE.md", "a" * 10, 10)], limit=10)
+
+    assert section.endswith("a" * 10 + "\n</claude-md>")
+
+
+def test_a_file_past_a_spent_limit_is_dropped_and_marked() -> None:
+    """Once the limit is spent, a later file is left out and the notice is added."""
+    files = [
+        ConventionsFile("CLAUDE.md", "a" * 10, 10),
+        ConventionsFile(".claude/CLAUDE.md", "b", 1),
+    ]
+
+    section = repo_conventions_section(files, limit=10)
+
+    assert ".claude/CLAUDE.md" not in section
+    assert section.endswith(REPO_CONVENTIONS_TRUNCATED.format(limit=10))
+
