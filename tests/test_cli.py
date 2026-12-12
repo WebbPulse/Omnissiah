@@ -11,8 +11,10 @@ from omnissiah.cli import app
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, SessionRef
 from omnissiah.core.registry import ChangeKind, PauseOrigin, Sme, SmeChange, SmeStatus
+from omnissiah.core.subagents import SubagentReport, SubagentStatus
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.subagent_store import SqliteSubagentStore
 
 pytestmark = pytest.mark.component
 
@@ -103,6 +105,22 @@ def test_wake_pause_status_resume(tmp_path: Path) -> None:
     code, _ = _invoke("resume", CORE, "-c", config)
     assert code == 0
     assert "paused" not in _invoke("status", "-c", config)[1]
+
+
+def test_status_counts_the_swarm(tmp_path: Path) -> None:
+    """`status` ends with the swarm: SMEs plus the subagents each spawned, by state."""
+    config = str(_setup(tmp_path))
+    store = SqliteSubagentStore(tmp_path / "data")
+    report = SubagentReport("fix-login", SubagentStatus.RUNNING)
+    asyncio.run(store.changed(CORE, "WebbPulse/Omnissiah", report))
+    store.close()
+    code, output = _invoke("status", "-c", config)
+    assert code == 0
+    assert (
+        "Swarm: 2 agents, 1 SMEs and 1 subagents (0 queued, 1 running, 0 finished, 0 failed)"
+        in output
+    )
+    assert f"  {CORE}: 1 subagents (0 queued, 1 running, 0 finished, 0 failed)" in output
 
 
 def test_wake_unknown_sme_fails(tmp_path: Path) -> None:

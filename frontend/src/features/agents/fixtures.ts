@@ -3,7 +3,15 @@
  */
 
 import type { AuditEntry } from '../../api/audit';
-import type { Agent, AgentAction, AgentList, AgentsApi, SpendSummary } from '../../api/agents';
+import type {
+  Agent,
+  AgentAction,
+  AgentList,
+  AgentsApi,
+  SpendSummary,
+  Subagent,
+  Swarm,
+} from '../../api/agents';
 import { AgentsApiError } from '../../api/agents';
 
 /** The server time every fixture is relative to. */
@@ -32,7 +40,56 @@ export function agent(overrides: Partial<Agent> = {}): Agent {
     lease_expires_at: null,
     last_capped: null,
     spent_today_usd: 1.5,
+    subagents: [],
     ...overrides,
+  };
+}
+
+/**
+ * Builds a subagent with sensible defaults.
+ *
+ * @param overrides - Fields to change.
+ * @returns The subagent.
+ */
+export function subagent(overrides: Partial<Subagent> = {}): Subagent {
+  return {
+    name: 'fix-login',
+    repo: 'WebbPulse/Omnissiah',
+    status: 'running',
+    state: 'running',
+    branch: 'omni-7-fix-login',
+    issue: 'OMNI-7',
+    pull_request: null,
+    pull_request_url: null,
+    error: null,
+    started_at: '2026-12-10T11:50:00Z',
+    updated_at: '2026-12-10T11:55:00Z',
+    finished_at: null,
+    delegations: [],
+    chats: [],
+    ...overrides,
+  };
+}
+
+/**
+ * Counts the swarm the agents make up, as the API does.
+ *
+ * @param agents - The SMEs, with their subagents.
+ * @returns The counts.
+ */
+export function swarmOf(agents: readonly Agent[]): Swarm {
+  const spawned = agents.flatMap((entry) => entry.subagents);
+  const smes = agents.filter((entry) => entry.status !== 'retired').length;
+  const count = (state: Subagent['state']): number =>
+    spawned.filter((entry) => entry.state === state).length;
+  return {
+    smes,
+    subagents: spawned.length,
+    queued: count('queued'),
+    running: count('running'),
+    finished: count('finished'),
+    failed: count('failed'),
+    total: smes + spawned.length,
   };
 }
 
@@ -79,7 +136,7 @@ export interface FakeApi extends AgentsApi {
  */
 export function fakeApi(agents: Agent[] = [agent()]): FakeApi {
   const fake: FakeApi = {
-    list: { as_of: AS_OF, kill_switch: null, agents },
+    list: { as_of: AS_OF, kill_switch: null, agents, swarm: swarmOf(agents) },
     actions: [],
     failReads: null,
     failActions: null,

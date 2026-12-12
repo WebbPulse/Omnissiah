@@ -1,10 +1,11 @@
 """A read-only view of a local install's running agents and today's spend, for the local UI.
 
 `StatusService` answers what `omnissiah status` shows, every SME with its queue, lease and
-caps, plus each SME's settled spend today from the budget store. It reads the same
-`registry.sqlite3`, `lock_queue.sqlite3`, `traffic.sqlite3` and `budget.sqlite3` the
-runtime writes, but opens each one read-only (`mode=ro`) and runs only plain `SELECT`s, so
-polling it never takes a write lock and never blocks a running `omnissiah up`. A store that
+caps and the subagents it spawned, plus each SME's settled spend today from the budget
+store. It reads the same `registry.sqlite3`, `lock_queue.sqlite3`, `traffic.sqlite3`,
+`subagents.sqlite3`, `chat.sqlite3` and `budget.sqlite3` the runtime writes, but opens each
+one read-only (`mode=ro`) and runs only plain `SELECT`s, so polling it never takes a write
+lock and never blocks a running `omnissiah up`. A store that
 does not exist yet reads as empty.
 
 Spend is what the runtime recorded when it settled each turn's reservation from the SDK's
@@ -24,13 +25,22 @@ from omnissiah.core.budget import budget_day, next_budget_reset
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.models import AgentId
 from omnissiah.core.registry import KillSwitchState, PauseOrigin, Sme, SmeStatus
+from omnissiah.core.subagents import SubagentStatus
 from omnissiah.core.traffic import TrafficState
-from omnissiah.local import budget_store, lock_queue, registry_store, traffic_store
+from omnissiah.local import (
+    budget_store,
+    chat_store,
+    lock_queue,
+    registry_store,
+    subagent_store,
+    traffic_store,
+)
 from omnissiah.local.config_service import GlobalCap, LocalConfigService, View
 from omnissiah.local.control import status_rows
 from omnissiah.local.lock_queue import QueueEntry
 from omnissiah.local.registry_store import decode_sme
 from omnissiah.local.sqlite_open import BUSY_TIMEOUT
+from omnissiah.local.subagent_store import StoredSubagent, SwarmCounts, SwarmState
 
 MICRO_USD_PER_USD = 1_000_000
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -39,6 +49,88 @@ SELECT agent_id, COALESCE(SUM(spent), 0),
     COALESCE(SUM(CASE WHEN spent IS NULL THEN reserved END), 0)
 FROM reservations WHERE day = ? GROUP BY agent_id ORDER BY agent_id
 """
+DELEGATION_CALL = "delegation:"
+ASK_THREADS = """
+SELECT turn_id, thread_id FROM turns WHERE turn_id IN (SELECT value FROM json_each(?))
+"""
+DELEGATION_THREADS = """
+SELECT call_id, thread_id, turn_id FROM messages
+WHERE call_id IN (SELECT value FROM json_each(?)) ORDER BY seq
+"""
+
+
+class ChatLinkView(View):
+    """A chat thread a subagent's launching turn reported to.
+
+    Attributes:
+        thread_id: The chat thread.
+        turn_id: The turn in it to highlight: the ask the launching turn answered, or the
+            turn that sent the delegation.
+        delegation_id: The delegation the launching turn was handling, or None when it
+            answered a chat ask directly.
+    """
+
+    thread_id: str
+    turn_id: str
+    delegation_id: str | None = None
+
+
+class SubagentView(View):
+    """One subagent an SME spawned, as the Agents screens show it.
+
+    Attributes:
+        name: Its name, unique per SME and repository.
+        repo: Its repository, as `owner/name`.
+        status: Where it is in its life.
+        state: Its status folded into queued, running, finished or failed.
+        branch: Its worktree's branch, or None until it leases one.
+        issue: The issue its launching turn worked on, or None.
+        pull_request: The number of the pull request its branch was opened as, or None.
+        pull_request_url: That pull request's web address, or None.
+        error: Why it failed, or None.
+        started_at: When it was spawned.
+        updated_at: When it last changed.
+        finished_at: When it finished, or None while queued or running.
+        delegations: The delegations its launching turn was handling.
+        chats: The chat threads its launching turn reported to, where any were found.
+    """
+
+    name: str
+    repo: str
+    status: SubagentStatus
+    state: SwarmState
+    branch: str | None
+    issue: str | None
+    pull_request: int | None
+    pull_request_url: str | None
+    error: str | None
+    started_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+    delegations: tuple[str, ...]
+    chats: tuple[ChatLinkView, ...]
+
+
+class SwarmView(View):
+    """How large the swarm is: the SMEs and every subagent they spawned.
+
+    Attributes:
+        smes: SMEs that are not retired.
+        subagents: Subagents kept, finished ones included.
+        queued: Subagents waiting for a slot.
+        running: Subagents working or verifying.
+        finished: Subagents done or stopped.
+        failed: Subagents that crashed, errored or stayed unverified.
+        total: SMEs and subagents together.
+    """
+
+    smes: int
+    subagents: int
+    queued: int
+    running: int
+    finished: int
+    failed: int
+    total: int
 
 
 class KillSwitchView(View):
@@ -72,6 +164,7 @@ class AgentView(View):
         lease_expires_at: When the current lease lapses unless renewed, or None.
         last_capped: When a turn of its last stopped at a per-turn limit, or None.
         spent_today_usd: Its settled spend in today's budget day, in US dollars.
+        subagents: The subagents it spawned, oldest first, finished ones included.
     """
 
     agent_id: str
@@ -89,20 +182,23 @@ class AgentView(View):
     lease_expires_at: datetime | None
     last_capped: datetime | None
     spent_today_usd: float
+    subagents: tuple[SubagentView, ...] = ()
 
 
 class AgentList(View):
-    """Every SME and the kill switch, as of one moment.
+    """Every SME, the swarm's size and the kill switch, as of one moment.
 
     Attributes:
         as_of: When the stores were read, for relative times.
         kill_switch: The kill switch's state if it is engaged, or None.
         agents: One entry per SME, retired ones included, sorted by agent ID.
+        swarm: How many SMEs and subagents there are, subagents by state.
     """
 
     as_of: datetime
     kill_switch: KillSwitchView | None
     agents: tuple[AgentView, ...]
+    swarm: SwarmView
 
 
 class AgentSpend(View):
@@ -366,6 +462,129 @@ def _read_spend(path: Path, day: date) -> dict[str, _Spend]:
     }
 
 
+def _read_subagents(data_dir: Path) -> list[StoredSubagent]:
+    """Read every subagent kept.
+
+    Args:
+        data_dir: The local-mode data directory.
+
+    Returns:
+        The subagents, oldest spawn first.
+    """
+    path = data_dir / subagent_store.DATABASE_NAME
+    return [subagent_store.decode(row) for row in _select(path, subagent_store.SELECT_ALL)]
+
+
+def _read_chat_links(
+    data_dir: Path, origins: set[str], delegations: set[str]
+) -> dict[str, ChatLinkView]:
+    """Find the chat threads of chat asks and delegations.
+
+    Args:
+        data_dir: The local-mode data directory.
+        origins: Chat asks, by the ID of the turn that asked.
+        delegations: Delegation IDs.
+
+    Returns:
+        The links found, by ask turn ID or delegation ID.
+    """
+    path = data_dir / chat_store.DATABASE_NAME
+    links: dict[str, ChatLinkView] = {}
+    if origins:
+        asks = json.dumps(sorted(origins))
+        for turn_id, thread_id in _select(path, ASK_THREADS, (asks,)):
+            links[str(turn_id)] = ChatLinkView(thread_id=str(thread_id), turn_id=str(turn_id))
+    if delegations:
+        calls = json.dumps([f"{DELEGATION_CALL}{delegation}" for delegation in sorted(delegations)])
+        for call_id, thread_id, turn_id in _select(path, DELEGATION_THREADS, (calls,)):
+            delegation = str(call_id).removeprefix(DELEGATION_CALL)
+            links.setdefault(
+                delegation,
+                ChatLinkView(
+                    thread_id=str(thread_id), turn_id=str(turn_id), delegation_id=delegation
+                ),
+            )
+    return links
+
+
+def _subagent_view(subagent: StoredSubagent, links: dict[str, ChatLinkView]) -> SubagentView:
+    """Describe one subagent with the chat threads its launching turn reported to.
+
+    Args:
+        subagent: The subagent as kept.
+        links: Chat links by ask turn ID or delegation ID.
+
+    Returns:
+        The view.
+    """
+    chats = [links[key] for key in (*subagent.origins, *subagent.parents) if key in links]
+    return SubagentView(
+        name=subagent.name,
+        repo=subagent.repo,
+        status=subagent.status,
+        state=subagent.state,
+        branch=subagent.branch,
+        issue=subagent.issue,
+        pull_request=subagent.pull_request,
+        pull_request_url=subagent.pull_request_url,
+        error=subagent.error,
+        started_at=subagent.spawned_at,
+        updated_at=subagent.updated_at,
+        finished_at=subagent.finished_at,
+        delegations=subagent.parents,
+        chats=tuple(dict.fromkeys(chats)),
+    )
+
+
+def _read_swarm(data_dir: Path) -> dict[str, list[SubagentView]]:
+    """Read every subagent with its chat links, grouped by the SME that spawned it.
+
+    Args:
+        data_dir: The local-mode data directory.
+
+    Returns:
+        The subagents by agent ID, oldest spawn first.
+    """
+    subagents = _read_subagents(data_dir)
+    links = _read_chat_links(
+        data_dir,
+        {origin for subagent in subagents for origin in subagent.origins},
+        {parent for subagent in subagents for parent in subagent.parents},
+    )
+    grouped: dict[str, list[SubagentView]] = {}
+    for subagent in subagents:
+        grouped.setdefault(subagent.agent_id, []).append(_subagent_view(subagent, links))
+    return grouped
+
+
+def _swarm_view(smes: int, subagents: list[SubagentView]) -> SwarmView:
+    """Count the swarm.
+
+    Args:
+        smes: SMEs that are not retired.
+        subagents: Every subagent kept.
+
+    Returns:
+        The counts.
+    """
+    states = [subagent.state for subagent in subagents]
+    counts = SwarmCounts(
+        queued=states.count(SwarmState.QUEUED),
+        running=states.count(SwarmState.RUNNING),
+        finished=states.count(SwarmState.FINISHED),
+        failed=states.count(SwarmState.FAILED),
+    )
+    return SwarmView(
+        smes=smes,
+        subagents=counts.total,
+        queued=counts.queued,
+        running=counts.running,
+        finished=counts.finished,
+        failed=counts.failed,
+        total=smes + counts.total,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _Listed:
     """SMEs already read, handed to `status_rows` so the registry is read once.
@@ -447,6 +666,7 @@ class StatusService:
         )
         killed = await registry.kill_switch()
         spend = await self._spend_today(config.data_dir, now)
+        swarm = await asyncio.to_thread(_read_swarm, config.data_dir)
         agents: list[AgentView] = []
         for row in rows:
             sme = smes[row.agent_id]
@@ -468,14 +688,19 @@ class StatusService:
                     lease_expires_at=row.lease_expires_at,
                     last_capped=row.last_capped,
                     spent_today_usd=0.0 if spent is None else _usd(spent.spent),
+                    subagents=tuple(swarm.get(row.agent_id, ())),
                 )
             )
+        smes_active = sum(1 for agent in agents if agent.status is not SmeStatus.RETIRED)
         return AgentList(
             as_of=now,
             kill_switch=None
             if killed is None
             else KillSwitchView(engaged_at=killed.engaged_at, reason=killed.reason),
             agents=tuple(agents),
+            swarm=_swarm_view(
+                smes_active, [subagent for group in swarm.values() for subagent in group]
+            ),
         )
 
     async def spend(self) -> SpendSummary:

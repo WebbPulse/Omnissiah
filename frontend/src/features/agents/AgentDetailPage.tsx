@@ -130,6 +130,9 @@ export default function AgentDetailPage(): ReactElement {
             <Mono>{agent.agent_id}</Mono>
             <span>{kindLabel(agent.kind)}</span>
             <AgentStatusBadge status={agent.status} />
+            <span>
+              {agent.subagents.length} {agent.subagents.length === 1 ? 'subagent' : 'subagents'}
+            </span>
           </span>
         }
         actions={

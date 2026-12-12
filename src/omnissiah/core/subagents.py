@@ -18,7 +18,9 @@ Subagents have no shell, so the pool commits their work: before each verificatio
 commit the gates then run against.
 
 The pool does no model or git I/O itself: a `SubagentLauncher` runs each subagent and a
-`WorktreeSnapshots` commits each worktree, both outside core.
+`WorktreeSnapshots` commits each worktree, both outside core. A `SubagentObserver` hears of
+every status change and every pull request a subagent's branch opens, so the swarm can be
+shown outside the process that runs it.
 """
 
 from __future__ import annotations
@@ -216,6 +218,28 @@ class WorktreeSnapshots(Protocol):
         ...
 
 
+class SubagentObserver(Protocol):
+    """Hears of every change to a pool's subagents, such as to show the swarm elsewhere."""
+
+    async def changed(self, report: SubagentReport) -> None:
+        """Note a subagent's new state: queued, leased a worktree, or a new status.
+
+        Args:
+            report: Its report after the change.
+        """
+        ...
+
+    async def linked(self, name: str, number: int, url: str) -> None:
+        """Note the pull request a subagent's branch was opened as.
+
+        Args:
+            name: The subagent's name.
+            number: The pull request's number.
+            url: The pull request's web address.
+        """
+        ...
+
+
 type FinishedCallback = Callable[[SubagentReport], Awaitable[None]]
 
 
@@ -298,6 +322,7 @@ class SubagentPool:
         limit: int = DEFAULT_SUBAGENT_LIMIT,
         verify_attempts: int = DEFAULT_VERIFY_ATTEMPTS,
         on_finished: FinishedCallback | None = None,
+        observer: SubagentObserver | None = None,
     ) -> None:
         """Configure the pool.
 
@@ -312,6 +337,8 @@ class SubagentPool:
                 fix before it is reported unverified.
             on_finished: Called with each subagent's report once it finishes, such as to
                 wake the SME. It must not raise.
+            observer: Told of every subagent's state changes and pull requests. What it
+                raises is logged, never passed on.
 
         Raises:
             ValueError: If `limit` is below 1, `verify_attempts` is negative, or only one
@@ -333,6 +360,7 @@ class SubagentPool:
         self._limit = limit
         self._verify_attempts = verify_attempts
         self._on_finished = on_finished
+        self._observer = observer
         self._slots = asyncio.Semaphore(limit)
         self._subagents: dict[str, _Subagent] = {}
 
@@ -503,6 +531,26 @@ class SubagentPool:
                 return name
         return None
 
+    async def link_pull_request(self, branch: str, number: int, url: str) -> str | None:
+        """Tell the observer which pull request a subagent's branch was opened as.
+
+        Args:
+            branch: The pull request's head branch.
+            number: The pull request's number.
+            url: The pull request's web address.
+
+        Returns:
+            The subagent's name, or None when no subagent the pool holds has the branch.
+        """
+        name = self.find_branch(branch)
+        if name is None or self._observer is None:
+            return name
+        try:
+            await self._observer.linked(name, number, url)
+        except Exception:
+            logger.exception("cannot record pull request #%s of subagent %s", number, name)
+        return name
+
     async def close(self) -> None:
         """Stop every subagent that has not finished."""
         for name in list(self._subagents):
@@ -525,6 +573,31 @@ class SubagentPool:
         except KeyError:
             raise UnknownSubagentError(name) from None
 
+    async def _notify(self, subagent: _Subagent) -> None:
+        """Tell the observer, if any, of a subagent's current state.
+
+        Args:
+            subagent: The subagent's record.
+        """
+        if self._observer is None:
+            return
+        try:
+            await self._observer.changed(subagent.report())
+        except Exception:
+            logger.exception("cannot record the state of subagent %s", subagent.spec.name)
+
+    async def _set_status(self, subagent: _Subagent, status: SubagentStatus) -> None:
+        """Move a subagent to a status, telling the observer if it changed.
+
+        Args:
+            subagent: The subagent's record.
+            status: Its new status.
+        """
+        if subagent.status is status:
+            return
+        subagent.status = status
+        await self._notify(subagent)
+
     async def _run(self, subagent: _Subagent) -> None:
         """Run a subagent from its slot to its final status, then report it.
 
@@ -535,6 +608,7 @@ class SubagentPool:
             asyncio.CancelledError: When the subagent is stopped, after recording it.
         """
         try:
+            await self._notify(subagent)
             async with self._slots:
                 await self._work(subagent)
         except asyncio.CancelledError:
@@ -546,6 +620,7 @@ class SubagentPool:
         finally:
             subagent.session = None
             subagent.finished.set()
+            await self._notify(subagent)
             if self._on_finished is not None:
                 await self._on_finished(subagent.report())
 
@@ -559,6 +634,7 @@ class SubagentPool:
         subagent.status = SubagentStatus.RUNNING
         async with self._manager.lease(spec.name, base=spec.base) as worktree:
             subagent.worktree = worktree
+            await self._notify(subagent)
             session = await self._launcher.launch(spec, worktree)
             subagent.session = session
             logger.info("subagent %s started in %s", spec.name, worktree.path)
@@ -585,7 +661,7 @@ class SubagentPool:
         """
         attempts = 0
         while True:
-            subagent.status = SubagentStatus.RUNNING
+            await self._set_status(subagent, SubagentStatus.RUNNING)
             for message in subagent.pending:
                 await session.send(message)
             subagent.pending.clear()
@@ -593,7 +669,7 @@ class SubagentPool:
             if subagent.reply.failed:
                 subagent.error = "the subagent's last turn ended in an error"
                 return SubagentStatus.FAILED
-            subagent.status = SubagentStatus.VERIFYING
+            await self._set_status(subagent, SubagentStatus.VERIFYING)
             decision = await self._verify(subagent, worktree)
             if subagent.pending:
                 continue

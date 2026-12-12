@@ -7,7 +7,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
 import { paths } from '../../app/paths';
-import type { Agent, AgentList, SpendSummary } from '../../api/agents';
+import type { Agent, AgentList, SpendSummary, Swarm } from '../../api/agents';
 import type { AuditEntry } from '../../api/audit';
 import type { ConstraintView } from '../../api/constraints';
 import { describeError } from '../../data/apiQuery';
@@ -145,13 +145,15 @@ function SpendPanel({ spend }: { spend: SpendSummary | null }): ReactElement {
 }
 
 /**
- * Renders the fleet's size, the agents running now and the events waiting.
+ * Renders the fleet's size, the swarm with its subagents, the agents running now and the
+ * events waiting.
  *
- * @param props - Every agent.
+ * @param props - Every agent and the swarm's counts.
  * @param props.agents - The agents.
+ * @param props.swarm - How many SMEs and subagents there are, subagents by state.
  * @returns The panel.
  */
-function AgentsPanel({ agents }: { agents: readonly Agent[] }): ReactElement {
+function AgentsPanel({ agents, swarm }: { agents: readonly Agent[]; swarm: Swarm }): ReactElement {
   const running = agents.filter((agent) => agent.status === 'running');
   const pending = agents.reduce((total, agent) => total + agent.pending_events, 0);
   return (
@@ -167,6 +169,12 @@ function AgentsPanel({ agents }: { agents: readonly Agent[] }): ReactElement {
             <dl className="flex flex-col gap-1.5 text-sm">
               <Fact label="Agents">{agents.length}</Fact>
               <Fact label="Running now">{running.length}</Fact>
+              <Fact label="Subagents">
+                <span title={`${swarm.queued} queued, ${swarm.finished} finished`}>
+                  {swarm.subagents} ({swarm.running} running, {swarm.failed} failed)
+                </span>
+              </Fact>
+              <Fact label="Swarm">{swarm.total}</Fact>
               <Fact label="Pending events">{pending}</Fact>
             </dl>
             {running.length > 0 && (
@@ -367,7 +375,7 @@ export default function OverviewPage(): ReactElement {
       <div className="flex flex-col gap-4 px-6 pb-6">
         <KillSwitch killSwitch={agents.data.kill_switch} />
         <div className="grid gap-4 md:grid-cols-2">
-          <AgentsPanel agents={agents.data.agents} />
+          <AgentsPanel agents={agents.data.agents} swarm={agents.data.swarm} />
           <SpendPanel spend={spend.data} />
           <LatestPanel entries={latest.data?.entries ?? null} />
           <ConstraintsPanel constraints={constraints.data?.constraints ?? null} />

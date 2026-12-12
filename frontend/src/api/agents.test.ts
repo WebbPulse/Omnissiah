@@ -7,7 +7,7 @@ import {
   parseSpend,
   type FetchLike,
 } from './agents';
-import { AS_OF, agent, spend } from '../features/agents/fixtures';
+import { AS_OF, agent, spend, subagent, swarmOf } from '../features/agents/fixtures';
 
 interface Call {
   input: string;
@@ -37,7 +37,8 @@ function fakeFetch(body: unknown, status = 200): { fetch: FetchLike; calls: Call
 
 describe('createAgentsApi', () => {
   it('reads the agent list with same-origin credentials', async () => {
-    const body = { as_of: AS_OF, kill_switch: null, agents: [agent()] };
+    const agents = [agent()];
+    const body = { as_of: AS_OF, kill_switch: null, agents, swarm: swarmOf(agents) };
     const { fetch, calls } = fakeFetch(body);
 
     await expect(createAgentsApi({ baseUrl: '/api/', fetch }).listAgents()).resolves.toEqual(body);
@@ -104,6 +105,7 @@ describe('parseAgentList', () => {
       as_of: AS_OF,
       kill_switch: { engaged_at: AS_OF, reason: 'runaway' },
       agents: [],
+      swarm: swarmOf([]),
     };
 
     expect(parseAgentList(body)).toEqual(body);
@@ -112,19 +114,96 @@ describe('parseAgentList', () => {
   it.each(['project', 'initiative', 'team', 'workspace', 'adhoc'] as const)(
     'accepts a %s agent',
     (kind) => {
-      const body = { as_of: AS_OF, kill_switch: null, agents: [{ ...agent(), kind }] };
+      const agents = [{ ...agent(), kind }];
+      const body = { as_of: AS_OF, kill_switch: null, agents, swarm: swarmOf(agents) };
 
       expect(parseAgentList(body).agents[0]?.kind).toBe(kind);
     },
   );
 
+  it('accepts subagents with their chats and counts the swarm', () => {
+    const agents = [
+      agent({
+        subagents: [
+          subagent(),
+          subagent({
+            name: 'docs',
+            status: 'done',
+            state: 'finished',
+            pull_request: 12,
+            pull_request_url: 'https://github.com/WebbPulse/Omnissiah/pull/12',
+            finished_at: '2026-12-10T11:59:00Z',
+            delegations: ['d-1'],
+            chats: [{ thread_id: 't-1', turn_id: 'turn-1', delegation_id: 'd-1' }],
+          }),
+        ],
+      }),
+    ];
+    const body = { as_of: AS_OF, kill_switch: null, agents, swarm: swarmOf(agents) };
+
+    const parsed = parseAgentList(body);
+
+    expect(parsed).toEqual(body);
+    expect(parsed.swarm).toEqual({
+      smes: 1,
+      subagents: 2,
+      queued: 0,
+      running: 1,
+      finished: 1,
+      failed: 0,
+      total: 3,
+    });
+  });
+
+  it('reads an agent without subagents as having none', () => {
+    const { subagents: _omitted, ...bare } = agent();
+    const body = { as_of: AS_OF, kill_switch: null, agents: [bare], swarm: swarmOf([]) };
+
+    expect(parseAgentList(body).agents[0]?.subagents).toEqual([]);
+  });
+
+  it('reads a chat link without a delegation as a direct ask', () => {
+    const agents = [agent({ subagents: [subagent()] })];
+    const raw = {
+      as_of: AS_OF,
+      kill_switch: null,
+      agents: [
+        {
+          ...agent(),
+          subagents: [{ ...subagent(), chats: [{ thread_id: 't-1', turn_id: 'turn-1' }] }],
+        },
+      ],
+      swarm: swarmOf(agents),
+    };
+
+    expect(parseAgentList(raw).agents[0]?.subagents[0]?.chats).toEqual([
+      { thread_id: 't-1', turn_id: 'turn-1', delegation_id: null },
+    ]);
+  });
+
   it.each([
     ['an unknown status', { ...agent(), status: 'sleeping' }, 'agents[0].status'],
     ['a missing name', { ...agent(), name: undefined }, 'agents[0].name'],
     ['a string spend', { ...agent(), spent_today_usd: '1' }, 'agents[0].spent_today_usd'],
+    [
+      'an unknown subagent status',
+      { ...agent(), subagents: [{ ...subagent(), status: 'napping' }] },
+      'agents[0].subagents[0].status',
+    ],
+    [
+      'an unknown subagent state',
+      { ...agent(), subagents: [{ ...subagent(), state: 'lost' }] },
+      'agents[0].subagents[0].state',
+    ],
   ])('rejects %s', (_label, entry, where) => {
-    expect(() => parseAgentList({ as_of: AS_OF, kill_switch: null, agents: [entry] })).toThrow(
-      where,
+    expect(() =>
+      parseAgentList({ as_of: AS_OF, kill_switch: null, agents: [entry], swarm: swarmOf([]) }),
+    ).toThrow(where);
+  });
+
+  it('rejects a missing swarm', () => {
+    expect(() => parseAgentList({ as_of: AS_OF, kill_switch: null, agents: [] })).toThrow(
+      'swarm: expected an object',
     );
   });
 });

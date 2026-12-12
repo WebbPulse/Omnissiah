@@ -34,6 +34,7 @@ import { AgentsTable } from './AgentsTable';
 import { agentFromHash, kindLabel, statusLabel } from './format';
 import { SmeTree } from './SmeTree';
 import { StaleNotice } from './StaleNotice';
+import { SwarmSummary } from './Subagents';
 import { buildTreeRows, isFiltering, matchesFilters, type AgentFilters } from './tree';
 import { canPause, canWake, useAgentActions } from './useAgentActions';
 import { useAgentCommands } from './useAgentCommands';
@@ -289,7 +290,12 @@ function AgentsScreen(): ReactElement {
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
         title="Agents"
-        description="Every SME, what it is doing and what it has spent today."
+        description={
+          <span className="flex flex-col gap-1.5">
+            <span>Every SME, the subagents it spawned, and what it has spent today.</span>
+            {query.data !== null && <SwarmSummary swarm={query.data.swarm} />}
+          </span>
+        }
         actions={
           <Tabs
             listOnly

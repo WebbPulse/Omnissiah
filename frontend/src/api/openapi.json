@@ -17,7 +17,7 @@
       },
       "AgentList": {
         "additionalProperties": false,
-        "description": "Every SME and the kill switch, as of one moment.\n\nAttributes:\n    as_of: When the stores were read, for relative times.\n    kill_switch: The kill switch's state if it is engaged, or None.\n    agents: One entry per SME, retired ones included, sorted by agent ID.",
+        "description": "Every SME, the swarm's size and the kill switch, as of one moment.\n\nAttributes:\n    as_of: When the stores were read, for relative times.\n    kill_switch: The kill switch's state if it is engaged, or None.\n    agents: One entry per SME, retired ones included, sorted by agent ID.\n    swarm: How many SMEs and subagents there are, subagents by state.",
         "properties": {
           "agents": {
             "items": {
@@ -40,12 +40,16 @@
                 "type": "null"
               }
             ]
+          },
+          "swarm": {
+            "$ref": "#/components/schemas/SwarmView"
           }
         },
         "required": [
           "as_of",
           "kill_switch",
-          "agents"
+          "agents",
+          "swarm"
         ],
         "title": "AgentList",
         "type": "object"
@@ -77,7 +81,7 @@
       },
       "AgentView": {
         "additionalProperties": false,
-        "description": "One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.\n\nAttributes:\n    agent_id: The SME.\n    name: The tracker project or initiative it owns, or the ad-hoc SME's name.\n    kind: Whether it stands for a project, an initiative or the ad-hoc SME.\n    scope_ids: The manifest scopes attached to it; empty for an unlisted SME.\n    status: Dormant, running, paused or retired.\n    paused_by: Why it is paused, or None unless it is.\n    autonomy: The autonomy its turns run at, override included.\n    overridden: Whether an operator overrode its autonomy.\n    last_wake: When it last woke, or None if never.\n    pending_events: Events waiting for its next wake.\n    not_before: When its next wake may run, or None if nothing is pending.\n    lease_holder: Who is running it now, or None.\n    lease_expires_at: When the current lease lapses unless renewed, or None.\n    last_capped: When a turn of its last stopped at a per-turn limit, or None.\n    spent_today_usd: Its settled spend in today's budget day, in US dollars.",
+        "description": "One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.\n\nAttributes:\n    agent_id: The SME.\n    name: The tracker project or initiative it owns, or the ad-hoc SME's name.\n    kind: Whether it stands for a project, an initiative or the ad-hoc SME.\n    scope_ids: The manifest scopes attached to it; empty for an unlisted SME.\n    status: Dormant, running, paused or retired.\n    paused_by: Why it is paused, or None unless it is.\n    autonomy: The autonomy its turns run at, override included.\n    overridden: Whether an operator overrode its autonomy.\n    last_wake: When it last woke, or None if never.\n    pending_events: Events waiting for its next wake.\n    not_before: When its next wake may run, or None if nothing is pending.\n    lease_holder: Who is running it now, or None.\n    lease_expires_at: When the current lease lapses unless renewed, or None.\n    last_capped: When a turn of its last stopped at a per-turn limit, or None.\n    spent_today_usd: Its settled spend in today's budget day, in US dollars.\n    subagents: The subagents it spawned, oldest first, finished ones included.",
         "properties": {
           "agent_id": {
             "title": "Agent Id",
@@ -183,6 +187,14 @@
           },
           "status": {
             "$ref": "#/components/schemas/SmeStatus"
+          },
+          "subagents": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SubagentView"
+            },
+            "title": "Subagents",
+            "type": "array"
           }
         },
         "required": [
@@ -480,6 +492,37 @@
           "unset"
         ],
         "type": "string"
+      },
+      "ChatLinkView": {
+        "additionalProperties": false,
+        "description": "A chat thread a subagent's launching turn reported to.\n\nAttributes:\n    thread_id: The chat thread.\n    turn_id: The turn in it to highlight: the ask the launching turn answered, or the\n        turn that sent the delegation.\n    delegation_id: The delegation the launching turn was handling, or None when it\n        answered a chat ask directly.",
+        "properties": {
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegation Id"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id",
+          "turn_id"
+        ],
+        "title": "ChatLinkView",
+        "type": "object"
       },
       "ChatMessage": {
         "additionalProperties": false,
@@ -1767,6 +1810,205 @@
           "turn_id"
         ],
         "title": "StopResult",
+        "type": "object"
+      },
+      "SubagentStatus": {
+        "description": "Where a subagent is in its life.\n\nAttributes:\n    QUEUED: Waiting for a slot under the pool's limit.\n    RUNNING: Working in its worktree.\n    VERIFYING: Its verification gates are running.\n    DONE: Finished with every gate passed. Its worktree waits for the merge.\n    UNVERIFIED: Finished, but the gates stayed closed. Its worktree was abandoned.\n    FAILED: Crashed or reported an error. Its worktree was abandoned.\n    STOPPED: Stopped by the SME. Its worktree was abandoned.",
+        "enum": [
+          "queued",
+          "running",
+          "verifying",
+          "done",
+          "unverified",
+          "failed",
+          "stopped"
+        ],
+        "title": "SubagentStatus",
+        "type": "string"
+      },
+      "SubagentView": {
+        "additionalProperties": false,
+        "description": "One subagent an SME spawned, as the Agents screens show it.\n\nAttributes:\n    name: Its name, unique per SME and repository.\n    repo: Its repository, as `owner/name`.\n    status: Where it is in its life.\n    state: Its status folded into queued, running, finished or failed.\n    branch: Its worktree's branch, or None until it leases one.\n    issue: The issue its launching turn worked on, or None.\n    pull_request: The number of the pull request its branch was opened as, or None.\n    pull_request_url: That pull request's web address, or None.\n    error: Why it failed, or None.\n    started_at: When it was spawned.\n    updated_at: When it last changed.\n    finished_at: When it finished, or None while queued or running.\n    delegations: The delegations its launching turn was handling.\n    chats: The chat threads its launching turn reported to, where any were found.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "chats": {
+            "items": {
+              "$ref": "#/components/schemas/ChatLinkView"
+            },
+            "title": "Chats",
+            "type": "array"
+          },
+          "delegations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Delegations",
+            "type": "array"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "issue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "pull_request": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pull Request"
+          },
+          "pull_request_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pull Request Url"
+          },
+          "repo": {
+            "title": "Repo",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SwarmState"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SubagentStatus"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "repo",
+          "status",
+          "state",
+          "branch",
+          "issue",
+          "pull_request",
+          "pull_request_url",
+          "error",
+          "started_at",
+          "updated_at",
+          "finished_at",
+          "delegations",
+          "chats"
+        ],
+        "title": "SubagentView",
+        "type": "object"
+      },
+      "SwarmState": {
+        "description": "A subagent's status, folded into the four states the swarm is counted by.\n\nAttributes:\n    QUEUED: Waiting for a slot.\n    RUNNING: Working or verifying.\n    FINISHED: Done, or stopped by its SME.\n    FAILED: Crashed, errored, or left unverified.",
+        "enum": [
+          "queued",
+          "running",
+          "finished",
+          "failed"
+        ],
+        "title": "SwarmState",
+        "type": "string"
+      },
+      "SwarmView": {
+        "additionalProperties": false,
+        "description": "How large the swarm is: the SMEs and every subagent they spawned.\n\nAttributes:\n    smes: SMEs that are not retired.\n    subagents: Subagents kept, finished ones included.\n    queued: Subagents waiting for a slot.\n    running: Subagents working or verifying.\n    finished: Subagents done or stopped.\n    failed: Subagents that crashed, errored or stayed unverified.\n    total: SMEs and subagents together.",
+        "properties": {
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "finished": {
+            "title": "Finished",
+            "type": "integer"
+          },
+          "queued": {
+            "title": "Queued",
+            "type": "integer"
+          },
+          "running": {
+            "title": "Running",
+            "type": "integer"
+          },
+          "smes": {
+            "title": "Smes",
+            "type": "integer"
+          },
+          "subagents": {
+            "title": "Subagents",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "smes",
+          "subagents",
+          "queued",
+          "running",
+          "finished",
+          "failed",
+          "total"
+        ],
+        "title": "SwarmView",
         "type": "object"
       },
       "ThreadList": {
