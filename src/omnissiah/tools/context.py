@@ -438,6 +438,9 @@ class ToolContext:
         summoned: The issues the SME was summoned to by delegation, assignment or
             @mention, or asked to sign off or advise on this turn. Its tracker tools may
             touch them as well as its tracker scope.
+        readable: The issues the SME may read and comment on this turn but not otherwise
+            change, such as the one named by a delegation it is answering. Its scope,
+            summons or another grant may still let it change them.
         area_projects: The tracker projects the workspace hub SME may route an issue
             into: those of the project scopes working each area's teams. With None, every
             project a manifest scope reports to. Unused by any other SME.
@@ -484,6 +487,7 @@ class ToolContext:
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    readable: frozenset[IssueKey] = frozenset()
     area_projects: frozenset[str] | None = None
     tickets: tuple[IssueKey, ...] = ()
     app_slug: str | None = None

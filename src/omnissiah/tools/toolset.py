@@ -100,9 +100,11 @@ advice requests post on the issue under discussion, which must be in scope, and 
 other SME only through its wake. The SME woken that way may read and comment on that
 issue during the turn, as `consulted_issues` gives them, and on no other issue outside
 its scope; a request that reaches a turn already running opens its issue through
-`SmeToolset.open_issues`. The one exception is a sign-off verdict, which may also
-be posted on an issue the pull request names in its title or head branch, since the issue
-asking for it belongs to the requesting SME.
+`SmeToolset.open_issues`. An SME answering a delegation that names an issue may read and
+comment on that issue while it answers, as `delegated_issues` gives them, but no other
+tool may change it unless its scope or a summons already lets it. The one exception is a
+sign-off verdict, which may also be posted on an issue the pull request names in its title
+or head branch, since the issue asking for it belongs to the requesting SME.
 
 The planning tools, `PLANNING_TOOLS`, are gated by `ToolContext.planning_policy` instead,
 as `omnissiah.core.planning` describes: `search_issues` reads any opted-in team, and
@@ -186,6 +188,7 @@ from omnissiah.core.delegation import (
     DelegationKind,
     DelegationRefusedError,
     delegate,
+    delegating_sme,
 )
 from omnissiah.core.escalation import (
     TRACKER_CHANNEL,
@@ -1116,6 +1119,25 @@ CONSULTING_ROUTES = frozenset(
 )
 
 
+def delegated_issues(wake: Wake | None) -> frozenset[IssueKey]:
+    """Find the issues named by the delegations a wake asks its SME to answer.
+
+    Args:
+        wake: The wake the SME's turn handles, or None.
+
+    Returns:
+        The issues named by its delegated asks from other SMEs, which the SME may read and
+        comment on until it answers them.
+    """
+    if wake is None:
+        return frozenset()
+    return frozenset(
+        event.issue
+        for event in wake.events
+        if event.issue is not None and delegating_sme(event) is not None
+    )
+
+
 def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
     """Find the issues a wake asks its SME to sign off or advise on.
 
@@ -1219,6 +1241,7 @@ class SmeToolset:
         self._missing: set[tuple[IssueKey, str]] = set()
         self._created: list[IssueKey] = []
         self._opened: set[IssueKey] = set()
+        self._readable: set[IssueKey] = set()
         self._notes: list[str] = []
         self._tools = self._define()
 
@@ -1227,13 +1250,15 @@ class SmeToolset:
         """The SME, its autonomy, and what its tools act on this turn."""
         return self._context
 
-    def open_issues(self, issues: Iterable[IssueKey]) -> None:
+    def open_issues(self, issues: Iterable[IssueKey], *, read_only: bool = False) -> None:
         """Let the tracker tools touch more issues for the rest of the turn.
 
         Args:
             issues: The issues, such as those a request that reached the running turn names.
+            read_only: Whether the tools may only read and comment on them, as for the
+                issues a delegation names.
         """
-        self._opened.update(issues)
+        (self._readable if read_only else self._opened).update(issues)
 
     @property
     def rewakes(self) -> tuple[Rewake, ...]:
@@ -2362,14 +2387,20 @@ class SmeToolset:
                 "with other work. Write a self-contained request; it cannot ask you "
                 f"follow-up questions. A chain of at most {MAX_DELEGATION_DEPTH} "
                 "delegations is allowed, and an SME already upstream of you cannot be "
-                "asked. Use ask instead for a question that needs no work done, and "
-                "request_advice for one that can wait and belongs on an issue.",
+                "asked. Name the issue the work is for, and the target may read it and "
+                "comment on it until it answers, even outside its own scope. Use ask "
+                "instead for a question that needs no work done, and request_advice for "
+                "one that can wait and belongs on an issue.",
                 _schema(
                     {
                         "target": _string(
                             "The SME to ask: its id, or a team or project key or name"
                         ),
                         "request": _string("What you need done, in full"),
+                        "issue": _string(
+                            "The issue the work is for, such as OMNI-12, if any; you must "
+                            "be able to read it"
+                        ),
                         "wait_seconds": _wait_seconds(),
                     },
                     "target",
@@ -2762,11 +2793,13 @@ class SmeToolset:
             ),
         )
 
-    async def _issue(self, key: IssueKey) -> Issue:
+    async def _issue(self, key: IssueKey, *, read_only: bool = False) -> Issue:
         """Fetch an issue the SME may touch.
 
         Args:
             key: The issue's key.
+            read_only: Whether the call only reads the issue or comments on it, which
+                the issues a delegation names also allow.
 
         Returns:
             The issue.
@@ -2774,32 +2807,44 @@ class SmeToolset:
         Raises:
             IssueNotFoundError: If the tracker has no issue with that key.
             ToolDeniedError: If the issue is outside the SME's tracker scope and the SME
-                was not summoned to it, nor created it or had it opened this turn.
+                was not summoned to it, nor created it or had it opened this turn, or it
+                is open to the SME only to read and comment on and the call does more.
         """
         try:
             issue = await self._context.tracker.get_issue(key)
         except KeyError:
             msg = f"issue {key} does not exist in the tracker"
             raise IssueNotFoundError(msg) from None
-        touchable = (self._context.summoned, self._created, self._opened)
         named = {key.casefold(), issue.key.casefold()}
+        touchable = (self._context.summoned, self._created, self._opened)
         if any(not named.isdisjoint(k.casefold() for k in keys) for keys in touchable):
             return issue
-        if not self._context.reaches_issue(issue):
-            msg = f"issue {key} is outside this SME's tracker scope"
+        if self._context.reaches_issue(issue):
+            return issue
+        readable = (self._context.readable, self._readable)
+        if any(not named.isdisjoint(k.casefold() for k in keys) for keys in readable):
+            if read_only:
+                return issue
+            msg = (
+                f"issue {key} is outside this SME's tracker scope; the delegation you are "
+                "answering lets you read it and comment on it only"
+            )
             raise ToolDeniedError(msg)
-        return issue
+        msg = f"issue {key} is outside this SME's tracker scope"
+        raise ToolDeniedError(msg)
 
-    async def _issue_key(self, arguments: Arguments) -> IssueKey:
+    async def _issue_key(self, arguments: Arguments, *, read_only: bool = False) -> IssueKey:
         """Read the `issue` argument and check the SME may touch it.
 
         Args:
             arguments: The call's arguments, with `issue`.
+            read_only: Whether the call only reads the issue or comments on it.
 
         Returns:
             The issue's key, as the tracker spells it.
         """
-        return (await self._issue(IssueKey(text(arguments, "issue")))).key
+        key = IssueKey(text(arguments, "issue"))
+        return (await self._issue(key, read_only=read_only)).key
 
     async def _get_issue(self, arguments: Arguments) -> str:
         """Read an issue.
@@ -2810,7 +2855,7 @@ class SmeToolset:
         Returns:
             The issue.
         """
-        return render(await self._issue(IssueKey(text(arguments, "issue"))))
+        return render(await self._issue(IssueKey(text(arguments, "issue")), read_only=True))
 
     async def _list_comments(self, arguments: Arguments) -> str:
         """Read an issue's comments.
@@ -2821,7 +2866,7 @@ class SmeToolset:
         Returns:
             The comments, oldest first.
         """
-        key = await self._issue_key(arguments)
+        key = await self._issue_key(arguments, read_only=True)
         return render(await self._context.tracker.list_comments(key))
 
     async def _comment_on_issue(self, arguments: Arguments) -> str:
@@ -2833,7 +2878,7 @@ class SmeToolset:
         Returns:
             The posted comment.
         """
-        key = await self._issue_key(arguments)
+        key = await self._issue_key(arguments, read_only=True)
         parent_id = optional_text(arguments, "parent_id")
         if parent_id is not None:
             parent_id = await self._thread_root(key, parent_id)
@@ -6520,7 +6565,7 @@ class SmeToolset:
         """Hand a request to another SME without waiting for its answer, unless asked to.
 
         Args:
-            arguments: `target`, `request` and optionally `wait_seconds`.
+            arguments: `target`, `request` and optionally `issue` and `wait_seconds`.
 
         Returns:
             The delegation's handle, or the target's answer when it came within the wait.
@@ -6542,8 +6587,8 @@ class SmeToolset:
         """Send a delegation of either kind to another SME.
 
         Args:
-            arguments: `target`, the field holding what is asked, and optionally
-                `wait_seconds`.
+            arguments: `target`, the field holding what is asked, and optionally `issue`
+                and `wait_seconds`.
             field: The argument holding what is asked.
             kind: What it asks of the target.
 
@@ -6551,9 +6596,9 @@ class SmeToolset:
             The delegation's handle, or the target's answer when it came within the wait.
 
         Raises:
-            ToolDeniedError: If the turn has nothing to delegate through, a guardrail
-                refuses the target, the target cannot take a turn now, or its turn ended
-                without an answer within the wait.
+            ToolDeniedError: If the turn has nothing to delegate through, the SME may not
+                read the issue it names, a guardrail refuses the target, the target cannot
+                take a turn now, or its turn ended without an answer within the wait.
         """
         delegation = self._context.delegation
         if delegation is None:
@@ -6562,9 +6607,19 @@ class SmeToolset:
         request = redact_text(text(arguments, field), self._context.redactor)
         wait = timedelta(seconds=_seconds(arguments, "wait_seconds"))
         target = text(arguments, "target")
+        named = optional_text(arguments, "issue")
+        issue: IssueKey | None = None
+        if named is not None:
+            issue = (await self._issue(IssueKey(named), read_only=True)).key
         try:
             result = await delegate(
-                delegation, self._context.agent_id, target, request, kind=kind, wait=wait
+                delegation,
+                self._context.agent_id,
+                target,
+                request,
+                kind=kind,
+                wait=wait,
+                issue=issue,
             )
         except (DelegationRefusedError, DelegationFailedError) as error:
             raise ToolDeniedError(str(error)) from error
