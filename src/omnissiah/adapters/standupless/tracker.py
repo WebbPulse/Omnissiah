@@ -783,7 +783,8 @@ class StanduplessTracker:
         each initiative's SME sees only its own projects.
 
         Returns:
-            The initiatives, completed ones as closed.
+            The initiatives, completed ones as closed, each with its lead team's key, or None
+            for a workspace level initiative.
 
         Raises:
             StanduplessAPIError: If the API refuses a request.
@@ -791,6 +792,11 @@ class StanduplessTracker:
         rows = await self._http.pages(
             f"{self._workspace_path}/initiatives", "initiatives", {"limit": PAGE_LIMIT}
         )
+        team_keys: dict[str, str] = {}
+        if any(optional_identifier(row, "team_id") for row in rows):
+            team_keys = {
+                team_id: key for key, team_id in (await self._team_ids_by_key_map()).items()
+            }
         return [
             TrackerInitiative(
                 initiative_id=identifier(row, "initiative_id"),
@@ -801,6 +807,7 @@ class StanduplessTracker:
                     else TrackerScopeState.OPEN
                 ),
                 project_ids=frozenset(strings(row, "project_ids")),
+                lead_team_key=team_keys.get(optional_identifier(row, "team_id") or ""),
             )
             for row in rows
         ]
