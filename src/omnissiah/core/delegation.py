@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.ask import TurnObserver
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import Wake
+    from omnissiah.core.models import IssueKey, Wake
     from omnissiah.core.registry import Sme
     from omnissiah.core.sme_tree import SmeNode, SmeTree
 
@@ -714,13 +714,15 @@ class DelegationResult:
 class Delegator(Protocol):
     """Sends a delegated request to an SME and lets the caller wait briefly for its answer."""
 
-    async def send(
+    async def send(  # noqa: PLR0913
         self,
         caller: AgentId,
         target: AgentId,
         request: str,
         chain: DelegationChain,
         kind: DelegationKind,
+        *,
+        issue: IssueKey | None = None,
     ) -> str:
         """Queue a request as an ask from the caller for the target's next turn.
 
@@ -730,6 +732,8 @@ class Delegator(Protocol):
             request: What it is asked, already redacted.
             chain: The chain the target's turn runs under, the caller included.
             kind: What it asks of the target.
+            issue: The tracker issue the request is about, carried on the ask so the
+                target may read and comment on it while it answers, or None.
 
         Returns:
             The ask's event ID.
@@ -858,6 +862,7 @@ async def delegate(  # noqa: PLR0913
     *,
     kind: DelegationKind = DelegationKind.DELEGATE,
     wait: timedelta = timedelta(0),
+    issue: IssueKey | None = None,
 ) -> DelegationResult:
     """Hand a request or a question to another SME, waiting for its answer at most briefly.
 
@@ -869,6 +874,8 @@ async def delegate(  # noqa: PLR0913
         kind: Whether it hands over work or asks a question only.
         wait: How long to wait for the answer within the caller's turn, capped at the
             delegation's `max_wait`. Zero sends it and returns at once.
+        issue: The tracker issue the request is about, which the target may read and
+            comment on while it answers, or None.
 
     Returns:
         The handle, with the target's answer when it completed within the wait.
@@ -896,7 +903,9 @@ async def delegate(  # noqa: PLR0913
     chain = delegation.chain.extend(caller)
     sent = request if kind is DelegationKind.DELEGATE else f"{QUESTION_PREFIX}{request}"
     try:
-        ask_id = await delegation.delegator.send(caller, chosen.agent_id, sent, chain, kind)
+        ask_id = await delegation.delegator.send(
+            caller, chosen.agent_id, sent, chain, kind, issue=issue
+        )
     except DelegationRefusedError as error:
         await emit_safely(delegation.observer, started_event(caller, chosen, "", sent))
         await complete("", DelegationOutcome.REFUSED, str(error))

@@ -230,7 +230,13 @@ from omnissiah.observability import (
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.runtime.conventions import read_repo_conventions
 from omnissiah.runtime.subagents import AgentSdkSubagentLauncher
-from omnissiah.tools import RepoAccess, SmeToolset, ToolContext, consulted_issues
+from omnissiah.tools import (
+    RepoAccess,
+    SmeToolset,
+    ToolContext,
+    consulted_issues,
+    delegated_issues,
+)
 from omnissiah.tools.ownership import caller_scopes
 from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
@@ -1324,7 +1330,8 @@ class SmeTools:
         pull request past the cap is closed to further pushes and rebases, whatever woke
         the turn. The issues `opened_issues` finds in the wake are open to its tracker
         tools for the turn, and the hub SME may route into every area project. The
-        planning tools reach what `planning_reach` gives the SME.
+        planning tools reach what `planning_reach` gives the SME. The issues its delegated
+        asks name are open to it to read and comment on.
 
         Args:
             agent_id: The SME.
@@ -1354,6 +1361,7 @@ class SmeTools:
             tracker_scope=scopes.get(agent_id),
             redactor=self._redactor,
             summoned=summoned | opened_issues(wake, hub=hub),
+            readable=delegated_issues(wake),
             area_projects=routable,
             tickets=self._tickets.pop(agent_id, ()),
             app_slug=self._app_slug,
@@ -1410,6 +1418,7 @@ class SmeTools:
         toolset = self._open.get(wake.agent_id)
         if toolset is not None:
             toolset.open_issues(opened_issues(wake, hub=toolset.context.hub))
+            toolset.open_issues(delegated_issues(wake), read_only=True)
 
     def take(self, agent_id: AgentId) -> SmeToolset | None:
         """Hand over and forget the toolset an SME's last turn used.

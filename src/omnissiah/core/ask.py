@@ -38,7 +38,14 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from omnissiah.core.interfaces import AuditSink, Runtime
-    from omnissiah.core.models import AgentId, RuntimeStatus, SessionRef, TurnResult, Wake
+    from omnissiah.core.models import (
+        AgentId,
+        IssueKey,
+        RuntimeStatus,
+        SessionRef,
+        TurnResult,
+        Wake,
+    )
     from omnissiah.observability.redaction import Redactor
 
 logger = logging.getLogger(__name__)
@@ -129,7 +136,13 @@ async def emit_safely(observer: TurnObserver | None, event: TurnEvent) -> None:
         logger.exception("a turn observer failed to take an event")
 
 
-def ask_event(agent_id: AgentId, at: datetime, message: str, operator: Actor = OPERATOR) -> Event:
+def ask_event(
+    agent_id: AgentId,
+    at: datetime,
+    message: str,
+    operator: Actor = OPERATOR,
+    issue: IssueKey | None = None,
+) -> Event:
     """Build the event that carries an operator's message to an SME.
 
     Args:
@@ -137,6 +150,7 @@ def ask_event(agent_id: AgentId, at: datetime, message: str, operator: Actor = O
         at: When the operator asked. Must be timezone-aware.
         message: What the operator wrote.
         operator: Who asked.
+        issue: The tracker issue the message is about, or None.
 
     Returns:
         A manual event from the operator, keyed by agent and time.
@@ -149,6 +163,7 @@ def ask_event(agent_id: AgentId, at: datetime, message: str, operator: Actor = O
         occurred_at=moment,
         subject=message,
         actor=operator,
+        issue=issue,
         source=ASK_SOURCE,
     )
 

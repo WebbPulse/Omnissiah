@@ -23,6 +23,7 @@ from omnissiah.tools.toolset import (
     SmeToolset,
     ToolDeniedError,
     consulted_issues,
+    delegated_issues,
     tool_name,
     worktree_path,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "ToolContext",
     "ToolDeniedError",
     "consulted_issues",
+    "delegated_issues",
     "no_builtins",
     "parse_duration",
     "sme_policy",
