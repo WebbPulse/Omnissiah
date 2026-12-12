@@ -2415,6 +2415,36 @@ async def _open_up_tracker(
     return tracker, linear, await tracker.list_projects()
 
 
+def _local_sessions(data_dir: Path) -> tuple[LocalSessionStore, LeaseFencedSessionStore]:
+    """Open the stored agent sessions, and the view of them fenced by each turn's lease.
+
+    Args:
+        data_dir: The data directory that holds the sessions.
+
+    Returns:
+        The stored sessions, and the lease-fenced store over them.
+    """
+    stored = LocalSessionStore(data_dir)
+    return stored, LeaseFencedSessionStore(stored, system_clock)
+
+
+async def _open_up_http(
+    inputs: UpInputs, stack: AsyncExitStack
+) -> tuple[httpx.AsyncClient, GitHubAppAuth | None]:
+    """Open the shared HTTP client, and the GitHub App local mode acts as if one is configured.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The HTTP client, and the GitHub App or None.
+    """
+    http = await stack.enter_async_context(httpx.AsyncClient())
+    github = inputs.config.github
+    return http, None if github is None else github_app(github, http, inputs.redactor)
+
+
 def _local_delegator(
     data_dir: Path,
     store: SqliteRegistryStore,
@@ -2472,8 +2502,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     constraints = _closing(stack, SqliteConstraintStore(config.data_dir))
     footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
-    stored_sessions = LocalSessionStore(config.data_dir)
-    sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
+    stored_sessions, sessions = _local_sessions(config.data_dir)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
     inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
     manifest = inputs.manifest
@@ -2483,8 +2512,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
     )
-    http = await stack.enter_async_context(httpx.AsyncClient())
-    app = None if config.github is None else github_app(config.github, http, inputs.redactor)
+    http, app = await _open_up_http(inputs, stack)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
     audit = open_audit(config, stack)
     ownership = open_ownership(config, stack, audit)
