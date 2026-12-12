@@ -114,7 +114,10 @@ export function ProgressBar({ value, max, label, className }: ProgressBarProps):
       aria-valuenow={Math.round(ratio * 100)}
       className={cn('h-1.5 w-full overflow-hidden rounded-full bg-line', className)}
     >
-      <div className={cn('h-full rounded-full', tone)} style={{ width: `${String(ratio * 100)}%` }} />
+      <div
+        className={cn('h-full rounded-full', tone)}
+        style={{ width: `${String(ratio * 100)}%` }}
+      />
     </div>
   );
 }

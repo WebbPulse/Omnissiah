@@ -5,11 +5,7 @@
  */
 
 import type { ComponentType } from 'react';
-import {
-  createBrowserRouter,
-  redirect,
-  type RouteObject,
-} from 'react-router-dom';
+import { createBrowserRouter, redirect, type RouteObject } from 'react-router-dom';
 
 import type { UiMode } from '../config';
 import { AppShell } from '../shell/AppShell';
@@ -62,9 +58,7 @@ const SECTION_ROUTES: Readonly<Record<SectionId, readonly RouteObject[]>> = {
       ],
     },
   ],
-  overview: [
-    { path: 'overview', lazy: page(() => import('../features/overview/OverviewPage')) },
-  ],
+  overview: [{ path: 'overview', lazy: page(() => import('../features/overview/OverviewPage')) }],
   agents: [
     {
       Component: LegacyPage,
@@ -101,9 +95,7 @@ const SECTION_ROUTES: Readonly<Record<SectionId, readonly RouteObject[]>> = {
       ],
     },
   ],
-  settings: [
-    { path: 'settings', lazy: page(() => import('../features/settings/SettingsPage')) },
-  ],
+  settings: [{ path: 'settings', lazy: page(() => import('../features/settings/SettingsPage')) }],
 };
 
 /**

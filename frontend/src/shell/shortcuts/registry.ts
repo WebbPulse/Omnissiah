@@ -151,10 +151,7 @@ export function hasModifier(steps: readonly KeyStep[]): boolean {
 }
 
 /** What one key press did to a sequence matcher. */
-export type MatchResult<T> =
-  | { kind: 'match'; binding: T }
-  | { kind: 'pending' }
-  | { kind: 'none' };
+export type MatchResult<T> = { kind: 'match'; binding: T } | { kind: 'pending' } | { kind: 'none' };
 
 /** Matches key presses against shortcuts, holding a partial sequence between presses. */
 export interface KeyMatcher {

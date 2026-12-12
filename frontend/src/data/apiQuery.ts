@@ -4,10 +4,7 @@
  * value passes through a box the parser unwraps instead of being parsed twice.
  */
 
-import {
-  usePolledQuery,
-  type PolledQueryResult,
-} from '../vendor/webbpulse-api-client/src/react';
+import { usePolledQuery, type PolledQueryResult } from '../vendor/webbpulse-api-client/src/react';
 
 /** The result of a shared query: the vendored polled query result. */
 export type ApiQueryResult<T> = PolledQueryResult<T>;

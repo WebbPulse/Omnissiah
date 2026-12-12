@@ -141,18 +141,16 @@ export function useGlobalCommands({
           setHelpOpen(true);
         },
       },
-      ...items.map(
-        (item): PaletteCommand => ({
-          id: `go:${item.id}`,
-          label: `Go to ${item.label}`,
-          section: 'Navigation',
-          icon: item.icon,
-          ...(item.goKey === null ? {} : { shortcut: `g ${item.goKey}` }),
-          run: () => {
-            void navigate(item.path);
-          },
-        }),
-      ),
+      ...items.map((item): PaletteCommand => ({
+        id: `go:${item.id}`,
+        label: `Go to ${item.label}`,
+        section: 'Navigation',
+        icon: item.icon,
+        ...(item.goKey === null ? {} : { shortcut: `g ${item.goKey}` }),
+        run: () => {
+          void navigate(item.path);
+        },
+      })),
     ],
     [items, navigate, toggleSidebar, setHelpOpen],
   );

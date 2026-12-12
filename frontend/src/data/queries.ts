@@ -163,9 +163,7 @@ export function useHealthQuery(options: SharedQueryOptions = {}): ApiQueryResult
  * @param options - Whether the query runs.
  * @returns The polled result.
  */
-export function useLatestAuditQuery(
-  options: SharedQueryOptions = {},
-): ApiQueryResult<AuditLatest> {
+export function useLatestAuditQuery(options: SharedQueryOptions = {}): ApiQueryResult<AuditLatest> {
   const { audit } = useApis();
   return useApiQuery(() => audit.latestAudit(), {
     key: queryKeys.latestAudit,

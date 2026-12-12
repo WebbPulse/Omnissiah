@@ -211,9 +211,7 @@ describe('ConstraintsPage', () => {
   });
 
   it('offers no writes to a person who may not change constraints', async () => {
-    render(
-      <ConstraintsPage api={new FakeConstraintsApi(view({ may_write: false }))} />,
-    );
+    render(<ConstraintsPage api={new FakeConstraintsApi(view({ may_write: false }))} />);
 
     expect(await screen.findByText(/You are alice\./)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Lift c1' })).toBeNull();

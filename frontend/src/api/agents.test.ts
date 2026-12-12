@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { AgentsApiError, createAgentsApi, parseAgentList, parseSpend, type FetchLike } from './agents';
+import {
+  AgentsApiError,
+  createAgentsApi,
+  parseAgentList,
+  parseSpend,
+  type FetchLike,
+} from './agents';
 import { AS_OF, agent, spend } from '../features/agents/fixtures';
 
 interface Call {

@@ -105,10 +105,7 @@ function Conversations({ collapsed }: ConversationsProps): ReactElement | null {
       <ul className="flex min-h-0 flex-col gap-px overflow-y-auto">
         {recent.map((thread) => (
           <li key={thread.id}>
-            <NavLink
-              to={paths.chat(thread.id)}
-              className={rowClass(thread.id === threadId, false)}
-            >
+            <NavLink to={paths.chat(thread.id)} className={rowClass(thread.id === threadId, false)}>
               <span className="truncate">
                 {thread.title === '' ? 'Untitled conversation' : thread.title}
               </span>
@@ -161,7 +158,11 @@ function SidebarFooter({
             </span>
           </div>
           {cap !== null && (
-            <ProgressBar value={spend.data.spent_usd} max={cap} label="Spend against the daily cap" />
+            <ProgressBar
+              value={spend.data.spent_usd}
+              max={cap}
+              label="Spend against the daily cap"
+            />
           )}
         </div>
       )}

@@ -39,9 +39,7 @@ export function PageHeader({
     <header className={cn('flex items-start justify-between gap-4 px-6 pt-5 pb-4', className)}>
       <div className="min-w-0">
         <Heading className="text-xl font-semibold tracking-tight text-text">{title}</Heading>
-        {description !== undefined && (
-          <p className="mt-1 text-sm text-text-muted">{description}</p>
-        )}
+        {description !== undefined && <p className="mt-1 text-sm text-text-muted">{description}</p>}
       </div>
       {actions !== undefined && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
     </header>

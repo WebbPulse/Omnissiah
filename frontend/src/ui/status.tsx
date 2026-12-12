@@ -82,13 +82,12 @@ export function AgentStatusBadge({ status }: AgentStatusBadgeProps): ReactElemen
   return <Badge variant={variant}>{label}</Badge>;
 }
 
-const OUTCOME_BADGES: Readonly<Record<AuditOutcome, { label: string; variant: BadgeVariant }>> =
-  {
-    done: { label: 'Done', variant: 'success' },
-    denied: { label: 'Denied', variant: 'warning' },
-    failed: { label: 'Failed', variant: 'destructive' },
-    shadowed: { label: 'Shadowed', variant: 'info' },
-  };
+const OUTCOME_BADGES: Readonly<Record<AuditOutcome, { label: string; variant: BadgeVariant }>> = {
+  done: { label: 'Done', variant: 'success' },
+  denied: { label: 'Denied', variant: 'warning' },
+  failed: { label: 'Failed', variant: 'destructive' },
+  shadowed: { label: 'Shadowed', variant: 'info' },
+};
 
 /** Props for {@link OutcomeBadge}. */
 export interface OutcomeBadgeProps {
