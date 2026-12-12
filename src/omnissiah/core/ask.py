@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
@@ -214,6 +214,21 @@ def asked_record(event: Event) -> AuditEvent:
     )
 
 
+def with_absorbed(wake: Wake, result: TurnResult) -> Wake:
+    """Extend a turn's wake with the events delivered into the turn while it ran.
+
+    Args:
+        wake: The wake the turn started from.
+        result: The turn's result.
+
+    Returns:
+        The wake with the absorbed events after its own, so a reply names them as cause.
+    """
+    if not result.absorbed:
+        return wake
+    return replace(wake, events=(*wake.events, *result.absorbed))
+
+
 def _asker(wake: Wake) -> Actor:
     """Name who asked the first ask a wake carries.
 
@@ -243,7 +258,8 @@ class OperatorReplyRuntime:
 
     A turn whose wake carries an ask records the model's final message, or why the turn
     ended without one, under `REPLY_TOOL`, caused by the wake's events, so whoever asked
-    can find the reply by the ask's event ID.
+    can find the reply by the ask's event ID. An ask delivered into a running turn is
+    answered by that turn's reply in the same way.
     """
 
     def __init__(
@@ -276,7 +292,7 @@ class OperatorReplyRuntime:
         return await self._inner.preflight()
 
     async def run_turn(self, wake: Wake, session: SessionRef | None) -> TurnResult:
-        """Run a turn, then record its reply if the wake carries an ask.
+        """Run a turn, then record its reply if the wake or the turn's absorbed events ask.
 
         Args:
             wake: The wake to handle.
@@ -286,7 +302,10 @@ class OperatorReplyRuntime:
             The inner runtime's result.
         """
         if not ask_ids(wake):
-            return await self._inner.run_turn(wake, session)
+            result = await self._inner.run_turn(wake, session)
+            if any(is_ask(event) for event in result.absorbed):
+                await self._reply(with_absorbed(wake, result), result)
+            return result
         try:
             result = await self._inner.run_turn(wake, session)
         except asyncio.CancelledError:
@@ -295,7 +314,7 @@ class OperatorReplyRuntime:
         except BaseException:
             await self._reply(wake, None)
             raise
-        await self._reply(wake, result)
+        await self._reply(with_absorbed(wake, result), result)
         return result
 
     async def _reply(

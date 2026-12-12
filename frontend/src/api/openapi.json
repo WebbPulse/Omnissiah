@@ -660,6 +660,156 @@
         "title": "ChatThread",
         "type": "object"
       },
+      "ConstraintView": {
+        "additionalProperties": false,
+        "description": "One recorded constraint, as people read it.\n\nAttributes:\n    id: The constraint's id.\n    kind: `release_freeze`, `same_release`, or `unreadable` for a row that no longer parses.\n    repo: The frozen repository, for a freeze.\n    branch: The frozen branch, or None for every branch or another kind.\n    until: When a freeze ends on its own, or None.\n    members: The pull requests a same-release constraint ties, as `owner/name#N`.\n    detail: Why an unreadable constraint cannot be read, or None.\n    reason: Why the constraint holds.\n    created_by: Who recorded it.\n    created_at: When it was recorded.\n    lifted_by: Who lifted it, or None while it stands.\n    lifted_at: When it was lifted, or None.\n    active: Whether it blocks merges now.",
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "title": "Created By",
+            "type": "string"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "release_freeze",
+              "same_release",
+              "unreadable"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "lifted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lifted At"
+          },
+          "lifted_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lifted By"
+          },
+          "members": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "repo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "reason",
+          "created_by",
+          "created_at",
+          "active"
+        ],
+        "title": "ConstraintView",
+        "type": "object"
+      },
+      "ConstraintsView": {
+        "additionalProperties": false,
+        "description": "Every recorded constraint and whether the person asking may change them.\n\nAttributes:\n    constraints: The constraints, oldest first, lifted ones included.\n    principal: The person the service acts as.\n    may_write: Whether that person may add and lift constraints.",
+        "properties": {
+          "constraints": {
+            "items": {
+              "$ref": "#/components/schemas/ConstraintView"
+            },
+            "title": "Constraints",
+            "type": "array"
+          },
+          "may_write": {
+            "title": "May Write",
+            "type": "boolean"
+          },
+          "principal": {
+            "title": "Principal",
+            "type": "string"
+          }
+        },
+        "required": [
+          "constraints",
+          "principal",
+          "may_write"
+        ],
+        "title": "ConstraintsView",
+        "type": "object"
+      },
       "Decision": {
         "enum": [
           "allowed",
@@ -958,6 +1108,73 @@
           "messages"
         ],
         "title": "MessageList",
+        "type": "object"
+      },
+      "NewConstraint": {
+        "additionalProperties": false,
+        "description": "A constraint to record.\n\nAttributes:\n    kind: `release_freeze` or `same_release`.\n    reason: Why it holds, shown to every SME it blocks.\n    repo: For a freeze, the repository as `owner/name`.\n    branch: For a freeze, the frozen branch, or None for every branch.\n    until: For a freeze, when it ends on its own, with its offset; None to hold until lifted.\n    members: For a same-release tie, at least two pull requests as `owner/name#N`.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "kind": {
+            "enum": [
+              "release_freeze",
+              "same_release"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "members": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "reason": {
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "repo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          }
+        },
+        "required": [
+          "kind",
+          "reason"
+        ],
+        "title": "NewConstraint",
         "type": "object"
       },
       "NewMessage": {
@@ -2557,6 +2774,132 @@
           }
         },
         "summary": "Stop Turn"
+      }
+    },
+    "/api/constraints": {
+      "get": {
+        "description": "Read every constraint, lifted ones included, and whether you may change them.",
+        "operationId": "listConstraints",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConstraintsView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Constraints"
+      },
+      "post": {
+        "description": "Record a release freeze or a same-release tie, as the owner or a writer.",
+        "operationId": "addConstraint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewConstraint"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConstraintView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Add Constraint"
+      }
+    },
+    "/api/constraints/{constraint_id}/lift": {
+      "post": {
+        "description": "Lift a standing constraint, as the owner or a writer.",
+        "operationId": "liftConstraint",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "constraint_id",
+            "required": true,
+            "schema": {
+              "title": "Constraint Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConstraintView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Lift Constraint"
       }
     },
     "/api/global-cap": {
