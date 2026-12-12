@@ -245,6 +245,10 @@ class Issue:
         labels: The names of the issue's labels.
         project_id: The project the issue belongs to, if any.
         parent: The issue's parent, if any.
+        project_name: The name of the project the issue belongs to, if the tracker read it.
+        milestone_id: The project milestone the issue sits in, if any.
+        milestone_name: The name of that milestone, if the tracker read it.
+        estimate: The issue's estimate, such as "M" or "3", or None when it has none.
     """
 
     key: IssueKey
@@ -257,6 +261,10 @@ class Issue:
     labels: tuple[str, ...] = ()
     project_id: str | None = None
     parent: IssueKey | None = None
+    project_name: str | None = None
+    milestone_id: str | None = None
+    milestone_name: str | None = None
+    estimate: str | None = None
 
     @property
     def team_key(self) -> str:
