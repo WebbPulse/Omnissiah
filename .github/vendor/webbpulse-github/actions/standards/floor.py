@@ -26,9 +26,10 @@ from pathlib import Path, PurePosixPath
 
 from comments import javascript_comments
 
+PRESET_SOURCE_DIRECTORY = PurePosixPath("src/webbpulse/presets")
 PYTHON_PRESET_URL = (
     "https://raw.githubusercontent.com/WebbPulse/webbpulse-python/v{version}/"
-    "src/webbpulse/presets/{name}"
+    f"{PRESET_SOURCE_DIRECTORY}/{{name}}"
 )
 VENDOR_DIRECTORY = ".webbpulse"
 RUFF_PRESET = "ruff.toml"
@@ -419,6 +420,22 @@ def pyright_findings(
         )
 
 
+def is_preset_source(path: PurePosixPath) -> bool:
+    """Tell whether a file is one of the Python presets webbpulse-python publishes.
+
+    Args:
+        path: A file path relative to the repository root.
+
+    Returns:
+        True for the ruff and pyright presets at their published source path.
+
+    """
+    return path.parent == PRESET_SOURCE_DIRECTORY and path.name in {
+        RUFF_PRESET,
+        PYRIGHT_PRESET,
+    }
+
+
 class PythonFloor:
     """Checks the Python configs and vendored presets of a repository.
 
@@ -466,14 +483,17 @@ class PythonFloor:
         return self.cache[name]
 
     def configs(self) -> Iterator[tuple[PurePosixPath, str]]:
-        """List the repository's own Python tool configs, vendored presets excluded.
+        """List the repository's own Python tool configs, presets excluded.
+
+        Vendored presets are checked byte for byte instead, and the preset sources
+        webbpulse-python publishes are the floor itself rather than configs above it.
 
         Yields:
             Each config path with its contents.
 
         """
         for path in sorted(self.tree.files):
-            if VENDOR_DIRECTORY in path.parts[:-1]:
+            if VENDOR_DIRECTORY in path.parts[:-1] or is_preset_source(path):
                 continue
             if path.name in {
                 "pyproject.toml",
