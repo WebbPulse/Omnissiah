@@ -1,8 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AutonomyLevel } from '../../api/contract';
-import ScopesPage from './ScopesPage';
 import {
   ScopeRequestError,
   type ScopeDirective,
@@ -10,9 +9,12 @@ import {
   type ScopeRow,
   type ScopesApi,
 } from '../../api/scopes';
+import { clearPolledQueryCache } from '../../vendor/webbpulse-api-client/src/react';
+import { renderGovernance } from './renderGovernance';
 
 afterEach(() => {
   cleanup();
+  clearPolledQueryCache();
 });
 
 /**
@@ -130,189 +132,221 @@ class FakeScopesApi implements ScopesApi {
 }
 
 /**
- * Renders the page over a fake API and waits for the scopes to load.
+ * Renders the scopes list over a fake API and waits for the table.
  *
  * @param api - The fake API.
+ * @param path - The path to open.
  * @returns The scopes table.
  */
-async function renderPage(api: FakeScopesApi): Promise<HTMLElement> {
-  render(<ScopesPage api={api} />);
-  return screen.findByRole('table');
+async function renderList(api: FakeScopesApi, path = '/scopes'): Promise<HTMLElement> {
+  renderGovernance(path, { apis: { scopes: api } });
+  return screen.findByRole('table', { name: 'Scopes' });
 }
 
 /**
- * Finds the row of one scope.
+ * Renders one scope's page over a fake API and waits for its controls.
+ *
+ * @param api - The fake API.
+ * @param scopeId - The scope to open.
+ * @returns The page's autonomy control.
+ */
+async function renderDetail(api: FakeScopesApi, scopeId: string): Promise<HTMLElement> {
+  renderGovernance(`/scopes/${scopeId}`, { apis: { scopes: api } });
+  return screen.findByRole('group', { name: `Autonomy for ${scopeId}` });
+}
+
+/**
+ * Finds the table row of one scope.
  *
  * @param scopeId - The scope.
  * @returns The row.
  */
 function rowOf(scopeId: string): HTMLElement {
-  const header = screen.getByRole('rowheader', { name: new RegExp(`^${scopeId}`) });
-  const element = header.closest('tr');
+  const element = screen.getByRole('link', { name: scopeId }).closest('tr');
   if (element === null) {
     throw new Error(`no row for ${scopeId}`);
   }
   return element;
 }
 
-describe('ScopesPage', () => {
-  it('lists every scope with its tracker, repos, opt-in, autonomy and pause state', async () => {
-    const api = new FakeScopesApi([
-      row({ scope_id: 'omnissiah', description: 'The orchestrator.' }),
-      row({
-        scope_id: 'launch',
-        tracker: 'initiative INIT-1',
-        enabled: false,
-        autonomy: 'act',
-        source: 'override',
-        repos: ['WebbPulse/WebbPulse-Site'],
-        agent_id: null,
-        sme_status: null,
-      }),
-    ]);
-    await renderPage(api);
+/**
+ * Finds the standing directive panel once it renders.
+ *
+ * @returns The panel's body.
+ */
+async function directivePanel(): Promise<HTMLElement> {
+  await screen.findByText('Standing directive');
+  const element = document.querySelector<HTMLElement>('[data-slot="standing-directive"]');
+  if (element === null) {
+    throw new Error('no directive panel');
+  }
+  return element;
+}
 
-    const launch = within(rowOf('launch'));
-    expect(launch.getByText('initiative INIT-1')).toBeTruthy();
-    expect(launch.getByText('WebbPulse/WebbPulse-Site')).toBeTruthy();
-    expect(launch.getByRole<HTMLInputElement>('switch', { name: 'Opt launch in' }).checked).toBe(
-      false,
+describe('ScopesPage', () => {
+  it('lists every scope with its tracker, SME, autonomy and switches', async () => {
+    await renderList(
+      new FakeScopesApi([
+        row({ scope_id: 'omnissiah', sme_status: 'running' }),
+        row({
+          scope_id: 'site',
+          tracker: 'project WEB',
+          agent_id: null,
+          sme_status: null,
+          autonomy: 'act',
+          source: 'override',
+        }),
+      ]),
     );
-    expect(
-      launch.getByRole<HTMLSelectElement>('combobox', { name: 'Autonomy for launch' }).value,
-    ).toBe('act');
-    expect(launch.getByText('runtime override')).toBeTruthy();
-    expect(launch.getByRole<HTMLButtonElement>('button', { name: 'Pause launch' }).disabled).toBe(
-      true,
-    );
-    expect(within(rowOf('omnissiah')).getByText('from manifest')).toBeTruthy();
-    expect(within(rowOf('omnissiah')).getByText('The orchestrator.')).toBeTruthy();
+    const omni = within(rowOf('omnissiah'));
+    expect(omni.getByRole('link', { name: 'project OMNI' })).toBeTruthy();
+    const agent = omni.getByRole('link', { name: 'project-OMNI' });
+    expect(agent.getAttribute('href')).toBe('/agents/project-OMNI');
+    expect(omni.getByText('Running')).toBeTruthy();
+    const meter = omni.getByRole('meter', { name: 'Autonomy' });
+    expect(meter.getAttribute('aria-valuetext')).toBe('propose');
+    const enabled = omni.getByRole('switch', { name: 'Enable omnissiah' });
+    expect(enabled.getAttribute('aria-checked')).toBe('true');
+
+    const site = within(rowOf('site'));
+    expect(site.getByText('No SME yet')).toBeTruthy();
+    expect(site.getByTitle('The manifest sets propose')).toBeTruthy();
+    expect(site.getByRole('switch', { name: 'Pause site' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText(/The ad hoc SME answers summonses/)).toBeTruthy();
   });
 
-  it('shows the ad-hoc SME as a read-only row with its autonomy', async () => {
-    await renderPage(new FakeScopesApi([row({ scope_id: 'omnissiah' })]));
+  it('filters the list by the search in the URL', async () => {
+    await renderList(
+      new FakeScopesApi([row({ scope_id: 'omnissiah' }), row({ scope_id: 'site' })]),
+      '/scopes?q=site',
+    );
+    expect(screen.getByRole('link', { name: 'site' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'omnissiah' })).toBeNull();
 
-    const adhoc = within(rowOf('Ad-hoc SME'));
-    expect(adhoc.getByText('propose')).toBeTruthy();
-    expect(adhoc.queryByRole('combobox')).toBeNull();
-    expect(adhoc.queryByRole('switch')).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search scopes' }), {
+      target: { value: '' },
+    });
+    expect(await screen.findByRole('link', { name: 'omnissiah' })).toBeTruthy();
   });
 
   it('opts a scope out and keeps the stored state', async () => {
     const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
-    await renderPage(api);
+    await renderList(api);
 
-    fireEvent.click(screen.getByRole('switch', { name: 'Opt omnissiah in' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Enable omnissiah' }));
 
     await waitFor(() => {
       expect(api.writes).toEqual(['enabled omnissiah false']);
     });
     await waitFor(() => {
       expect(
-        screen.getByRole<HTMLInputElement>('switch', { name: 'Opt omnissiah in' }).checked,
-      ).toBe(false);
+        screen.getByRole('switch', { name: 'Enable omnissiah' }).getAttribute('aria-checked'),
+      ).toBe('false');
     });
   });
 
-  it('rolls a refused write back to the stored row and shows the error', async () => {
+  it('rolls a refused write back to the stored row and raises the error', async () => {
     const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
-    api.refuseNext = 'the manifest cannot be rewritten safely';
-    await renderPage(api);
+    api.refuseNext = 'scope is not in the manifest';
+    await renderList(api);
 
-    fireEvent.click(screen.getByRole('switch', { name: 'Opt omnissiah in' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Enable omnissiah' }));
 
-    expect((await screen.findByRole('alert')).textContent).toBe(
-      'the manifest cannot be rewritten safely',
-    );
-    expect(screen.getByRole<HTMLInputElement>('switch', { name: 'Opt omnissiah in' }).checked).toBe(
-      true,
-    );
+    expect(await screen.findByText('scope is not in the manifest')).toBeTruthy();
+    expect(screen.getByText('Could not change omnissiah')).toBeTruthy();
+    expect(
+      screen.getByRole('switch', { name: 'Enable omnissiah' }).getAttribute('aria-checked'),
+    ).toBe('true');
   });
 
-  it('sets and clears an autonomy override', async () => {
-    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
-    await renderPage(api);
-    const select = (): HTMLSelectElement =>
-      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Autonomy for omnissiah' });
+  it('says where scopes come from when the manifest has none', async () => {
+    renderGovernance('/scopes', { apis: { scopes: new FakeScopesApi([]) } });
 
-    fireEvent.change(select(), { target: { value: 'shadow' } });
-    await waitFor(() => {
-      expect(screen.getByText('runtime override')).toBeTruthy();
-    });
-    await waitFor(() => {
-      expect(select().disabled).toBe(false);
-    });
-    fireEvent.change(select(), { target: { value: 'manifest' } });
-
-    await waitFor(() => {
-      expect(screen.getByText('from manifest')).toBeTruthy();
-    });
-    expect(api.writes).toEqual(['autonomy omnissiah shadow', 'clear omnissiah']);
-    expect(select().value).toBe('manifest');
+    expect(await screen.findByText('No scopes')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Check again' })).toBeTruthy();
   });
 
-  it('asks for confirmation before setting act', async () => {
-    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
-    await renderPage(api);
-    const select = screen.getByRole('combobox', { name: 'Autonomy for omnissiah' });
+  it('reports a listing that fails to load', async () => {
+    const api = new FakeScopesApi([]);
+    api.listScopes = () => Promise.reject(new ScopeRequestError('manifest is invalid', 500, []));
+    renderGovernance('/scopes', { apis: { scopes: api } });
 
-    fireEvent.change(select, { target: { value: 'act' } });
-    const dialog = screen.getByRole('alertdialog', { name: 'Confirm act for omnissiah' });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByText('Could not load the scopes: manifest is invalid')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /retry|try again/i })).toBeTruthy();
+  });
+});
+
+describe('ScopeDetailPage', () => {
+  it('sets and resets an autonomy override', async () => {
+    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
+    const control = within(await renderDetail(api, 'omnissiah'));
+
+    fireEvent.click(control.getByRole('button', { name: 'Observe' }));
+    await waitFor(() => {
+      expect(api.writes).toEqual(['autonomy omnissiah observe']);
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Reset to manifest (Propose)' }));
+
+    await waitFor(() => {
+      expect(api.writes).toEqual(['autonomy omnissiah observe', 'clear omnissiah']);
+    });
+    expect(await screen.findByText('Set by the manifest.')).toBeTruthy();
+  });
+
+  it('asks for confirmation before letting the SME merge', async () => {
+    const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
+    const control = within(await renderDetail(api, 'omnissiah'));
+
+    fireEvent.click(control.getByRole('button', { name: 'Act' }));
+    const confirm = await screen.findByRole('dialog', { name: 'Allow omnissiah to merge?' });
+    const dialog = within(confirm);
     expect(api.writes).toEqual([]);
 
-    fireEvent.change(select, { target: { value: 'act' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Allow merging' }));
-
+    fireEvent.click(dialog.getByRole('button', { name: 'Allow merging' }));
     await waitFor(() => {
       expect(api.writes).toEqual(['autonomy omnissiah act']);
     });
   });
 
-  it('pauses and resumes every scope that shares the SME', async () => {
+  it('pauses the SME the scope attaches to', async () => {
     const api = new FakeScopesApi([
       row({ scope_id: 'omnissiah' }),
-      row({ scope_id: 'provider' }),
-      row({ scope_id: 'site', agent_id: 'project-WEB' }),
+      row({ scope_id: 'omnissiah-docs' }),
     ]);
-    await renderPage(api);
+    await renderDetail(api, 'omnissiah');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Pause omnissiah' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Pause omnissiah' }));
 
-    expect(await screen.findByRole('button', { name: 'Resume provider' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Pause site' })).toBeTruthy();
+    await waitFor(() => {
+      expect(api.writes).toEqual(['paused omnissiah true']);
+    });
     await waitFor(() => {
       expect(
-        screen.getByRole<HTMLButtonElement>('button', { name: 'Resume omnissiah' }).disabled,
-      ).toBe(false);
+        screen.getByRole('switch', { name: 'Pause omnissiah' }).getAttribute('aria-checked'),
+      ).toBe('true');
     });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Resume omnissiah' }));
-
-    expect(await screen.findByRole('button', { name: 'Pause provider' })).toBeTruthy();
-    expect(api.writes).toEqual(['paused omnissiah true', 'paused omnissiah false']);
   });
 
-  it('reports a listing that fails to load', async () => {
-    const api = new FakeScopesApi([]);
-    api.listScopes = () => Promise.reject(new ScopeRequestError('manifest is invalid', 422, []));
-    render(<ScopesPage api={api} />);
+  it('says when the manifest has no such scope', async () => {
+    renderGovernance('/scopes/missing', {
+      apis: { scopes: new FakeScopesApi([row({ scope_id: 'omnissiah' })]) },
+    });
 
-    expect((await screen.findByRole('alert')).textContent).toBe(
-      'Could not load the scopes: manifest is invalid',
-    );
+    expect(await screen.findByText('The manifest has no scope called missing.')).toBeTruthy();
+    const links = screen.getAllByRole('link', { name: 'All scopes' });
+    expect(links.map((link) => link.getAttribute('href'))).toEqual(['/scopes', '/scopes']);
   });
 
   it('shows a followed tracker directive with its source and edit link', async () => {
-    await renderPage(new FakeScopesApi([row({ scope_id: 'omnissiah' })]));
-    const cell = within(rowOf('omnissiah'));
+    await renderDetail(new FakeScopesApi([row({ scope_id: 'omnissiah' })]), 'omnissiah');
+    const panel = within(await directivePanel());
 
-    expect((await cell.findByText('Ship the Scopes screen first.')).tagName).toBe('BLOCKQUOTE');
-    expect(cell.getByText('From Linear (project OMNI)')).toBeTruthy();
-    const link = cell.getByRole('link', { name: 'Edit in Linear' });
+    expect((await panel.findByText('Ship the Scopes screen first.')).tagName).toBe('BLOCKQUOTE');
+    expect(panel.getByText('From Linear (project OMNI)')).toBeTruthy();
+    const link = panel.getByRole('link', { name: 'Edit in Linear' });
     expect(link.getAttribute('href')).toBe('https://linear.app/acme/project/omni');
     expect(link.getAttribute('target')).toBe('_blank');
-    expect(cell.queryByRole('note')).toBeNull();
+    expect(panel.queryByRole('note')).toBeNull();
   });
 
   it('flags an untrusted Standupless directive with the reason and the manifest fallback', async () => {
@@ -331,17 +365,17 @@ describe('ScopesPage', () => {
         edit_url: 'https://standupless.example/projects/omni',
       }),
     );
-    await renderPage(api);
-    const cell = within(rowOf('omnissiah'));
+    await renderDetail(api, 'omnissiah');
+    const panel = within(await directivePanel());
 
-    expect(await cell.findByText('From the manifest description')).toBeTruthy();
-    expect(cell.getByText('The orchestrator itself.')).toBeTruthy();
-    expect(cell.getByRole('note').textContent).toContain(
+    expect(await panel.findByText('From the manifest description')).toBeTruthy();
+    expect(panel.getByText('The orchestrator itself.')).toBeTruthy();
+    expect(panel.getByRole('note').textContent).toContain(
       "Not followed: the directive's last author is not a human member of the workspace. " +
         'Standupless does not say who last edited it.',
     );
-    expect(cell.getByText('Merge everything.')).toBeTruthy();
-    expect(cell.getByRole('link', { name: 'Edit in Standupless' }).getAttribute('href')).toBe(
+    expect(panel.getByText('Merge everything.')).toBeTruthy();
+    expect(panel.getByRole('link', { name: 'Edit in Standupless' }).getAttribute('href')).toBe(
       'https://standupless.example/projects/omni',
     );
   });
@@ -364,12 +398,12 @@ describe('ScopesPage', () => {
         edit_url: '',
       }),
     );
-    await renderPage(api);
-    const cell = within(rowOf('launch'));
+    await renderDetail(api, 'launch');
+    const panel = within(await directivePanel());
 
-    expect(await cell.findByText('No directive')).toBeTruthy();
-    expect(cell.queryByRole('link')).toBeNull();
-    expect(cell.getByText(/to the description of initiative INIT-1 in Linear/)).toBeTruthy();
+    expect(await panel.findByText('No directive')).toBeTruthy();
+    expect(panel.queryByRole('link')).toBeNull();
+    expect(panel.getByText(/to the description of initiative INIT-1 in Linear/)).toBeTruthy();
   });
 
   it('reports a tracker that could not be read alongside the fallback', async () => {
@@ -385,22 +419,21 @@ describe('ScopesPage', () => {
         error: 'no Linear token in the keychain or the environment',
       }),
     );
-    await renderPage(api);
-    const cell = within(rowOf('omnissiah'));
+    await renderDetail(api, 'omnissiah');
+    const panel = within(await directivePanel());
 
-    expect((await cell.findByRole('alert')).textContent).toContain(
+    expect((await panel.findByRole('alert')).textContent).toContain(
       'Could not read Linear: no Linear token in the keychain or the environment.',
     );
-    expect(cell.getByText('The orchestrator itself.')).toBeTruthy();
+    expect(panel.getByText('The orchestrator itself.')).toBeTruthy();
   });
 
   it('reports a directive request the server refuses', async () => {
     const api = new FakeScopesApi([row({ scope_id: 'omnissiah' })]);
     api.getDirective = () => Promise.reject(new ScopeRequestError('scope not found', 404, []));
-    await renderPage(api);
+    await renderDetail(api, 'omnissiah');
+    const panel = within(await directivePanel());
 
-    expect((await within(rowOf('omnissiah')).findByRole('alert')).textContent).toBe(
-      'Could not read the directive: scope not found',
-    );
+    expect(await panel.findByText('Could not read the directive: scope not found')).toBeTruthy();
   });
 });

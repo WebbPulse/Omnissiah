@@ -1,79 +1,65 @@
 /**
- * The Constraints screen's state: the recorded constraints, and writes that
- * reload them from the server once they land, or record the server's refusal.
+ * The Constraints screen's state: the polled constraints, and writes that
+ * refetch them once the server accepts the change.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 
-import type { ConstraintsApi, ConstraintsView, NewConstraint } from '../../api/constraints';
+import type { ConstraintsView, NewConstraint } from '../../api/constraints';
+import { describeError, type ApiQueryResult } from '../../data/apiQuery';
+import { useApis } from '../../data/apis';
+import { useConstraintsQuery } from '../../data/queries';
+import { queryKeys } from '../../data/queryKeys';
+import { useMutationWithRefetch } from '../../vendor/webbpulse-api-client/src/react';
 
 /** The Constraints screen's state and the writes it offers. */
 export interface ConstraintsState {
-  /** The constraints, or null until they first load. */
-  constraints: ConstraintsView | null;
-  /** Why the constraints failed to load, or null. */
-  loadError: string | null;
-  /** Why the last write was refused, or null. */
-  writeError: string | null;
+  /** The polled constraints. */
+  query: ApiQueryResult<ConstraintsView>;
   /** Whether a write is in flight. */
   busy: boolean;
-  /** Records a constraint; resolves true once it lands. */
-  add: (constraint: NewConstraint) => Promise<boolean>;
-  /** Lifts a constraint; resolves true once it lands. */
-  lift: (constraintId: string) => Promise<boolean>;
+  /** Records a constraint; resolves to the server's refusal, or null once it lands. */
+  add: (constraint: NewConstraint) => Promise<string | null>;
+  /** Lifts a constraint; resolves to the server's refusal, or null once it lands. */
+  lift: (constraintId: string) => Promise<string | null>;
 }
 
 /**
- * Describes an error for the operator.
+ * Runs a write the mutation wraps.
  *
- * @param error - What was thrown.
- * @returns One line on what went wrong.
+ * @param send - The write.
+ * @returns The write's promise.
  */
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function run(send: () => Promise<void>): Promise<void> {
+  return send();
 }
 
 /**
- * Loads the constraints and applies writes, reloading once each write lands.
+ * Reads the constraints and applies writes, refetching once each lands.
  *
- * @param api - The client to call.
  * @returns The state and the writes.
  */
-export function useConstraints(api: ConstraintsApi): ConstraintsState {
-  const [constraints, setConstraints] = useState<ConstraintsView | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [writeError, setWriteError] = useState<string | null>(null);
+export function useConstraints(): ConstraintsState {
+  const { constraints: api } = useApis();
+  const query = useConstraintsQuery();
+  const { mutate } = useMutationWithRefetch(run, [queryKeys.constraints]);
   const [busy, setBusy] = useState(false);
-
-  const reload = useCallback(async (): Promise<void> => {
-    try {
-      setConstraints(await api.getConstraints());
-      setLoadError(null);
-    } catch (error: unknown) {
-      setLoadError(describe(error));
-    }
-  }, [api]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
+  const refetch = query.refetch;
 
   const write = useCallback(
-    async (send: () => Promise<void>): Promise<boolean> => {
+    async (send: () => Promise<void>): Promise<string | null> => {
       setBusy(true);
-      setWriteError(null);
       try {
-        await send();
-        await reload();
-        return true;
+        await mutate(send);
+        await refetch();
+        return null;
       } catch (error: unknown) {
-        setWriteError(describe(error));
-        return false;
+        return describeError(error);
       } finally {
         setBusy(false);
       }
     },
-    [reload],
+    [mutate, refetch],
   );
 
   const add = useCallback(
@@ -86,5 +72,5 @@ export function useConstraints(api: ConstraintsApi): ConstraintsState {
     [api, write],
   );
 
-  return { constraints, loadError, writeError, busy, add, lift };
+  return { query, busy, add, lift };
 }

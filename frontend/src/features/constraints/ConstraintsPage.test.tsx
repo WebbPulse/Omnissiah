@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
-import ConstraintsPage from './ConstraintsPage';
 import {
   ConstraintRequestError,
   parseConstraints,
@@ -10,9 +10,18 @@ import {
   type ConstraintsView,
   type NewConstraint,
 } from '../../api/constraints';
+import { clearPolledQueryCache } from '../../vendor/webbpulse-api-client/src/react';
+import { renderGovernance, type RenderGovernanceResult } from '../scopes/renderGovernance';
+
+beforeAll(() => {
+  Element.prototype.hasPointerCapture = () => false;
+  Element.prototype.releasePointerCapture = () => undefined;
+  Element.prototype.scrollIntoView = () => undefined;
+});
 
 afterEach(() => {
   cleanup();
+  clearPolledQueryCache();
 });
 
 /**
@@ -117,49 +126,107 @@ function view(overrides: Partial<ConstraintsView> = {}): ConstraintsView {
   return { constraints: [freeze()], principal: 'alice', may_write: true, ...overrides };
 }
 
+/**
+ * Renders the page at a path over a fake API.
+ *
+ * @param api - The fake API.
+ * @param path - The starting path.
+ * @returns The render result.
+ */
+function renderPage(api: FakeConstraintsApi, path = '/constraints'): RenderGovernanceResult {
+  return renderGovernance(path, { apis: { constraints: api } });
+}
+
+/**
+ * Waits for the constraints table.
+ *
+ * @returns The table.
+ */
+function findTable(): Promise<HTMLElement> {
+  return screen.findByRole('table', { name: 'Constraints' });
+}
+
 describe('ConstraintsPage', () => {
   it('lists the active constraints with what they constrain and who recorded them', async () => {
-    render(<ConstraintsPage api={new FakeConstraintsApi(view())} />);
+    renderPage(new FakeConstraintsApi(view()));
 
-    const table = await screen.findByRole('table', { name: 'Recorded constraints' });
+    const table = await findTable();
     expect(table.textContent).toContain('Freeze on webbpulse/omnissiah main until lifted');
     expect(table.textContent).toContain('release week');
-    expect(table.textContent).toContain('workspace-acme at 2026-12-10 09:00 UTC');
+    expect(table.textContent).toContain('workspace-acme');
+    expect(within(table).getByText('Active')).toBeTruthy();
   });
 
-  it('hides lifted constraints until asked to show them', async () => {
+  it('keeps lifted constraints on their own tab', async () => {
     const api = new FakeConstraintsApi(
       view({ constraints: [freeze({ active: false, lifted_by: 'alice' })] }),
     );
-    render(<ConstraintsPage api={api} />);
+    const { router } = renderPage(api);
 
-    expect(await screen.findByText('No constraints hold now.')).toBeTruthy();
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Show lifted and expired constraints' }));
-    expect(screen.getByRole('table', { name: 'Recorded constraints' })).toBeTruthy();
-    expect(screen.getByText('Inactive')).toBeTruthy();
+    expect(await screen.findByText('No constraints')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Show all constraints' }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe('?state=all');
+    });
+    expect(within(await findTable()).getByText('Lifted by alice')).toBeTruthy();
   });
 
-  it('lifts a constraint and reloads the list', async () => {
+  it('opens the lifted tab from the query string', async () => {
+    renderPage(
+      new FakeConstraintsApi(
+        view({ constraints: [freeze(), freeze({ id: 'c2', active: false, reason: 'old' })] }),
+      ),
+      '/constraints?state=lifted',
+    );
+
+    const table = await findTable();
+    expect(table.textContent).toContain('old');
+    expect(table.textContent).not.toContain('release week');
+    const tab = screen.getByRole('tab', { name: /^Lifted or expired/ });
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('lifts a constraint only after confirming', async () => {
     const api = new FakeConstraintsApi(view());
-    render(<ConstraintsPage api={api} />);
+    renderPage(api);
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Lift c1' }));
+    fireEvent.click(within(await findTable()).getByRole('button', { name: 'Lift c1' }));
+    const dialog = screen.getByRole('dialog', { name: 'Lift c1?' });
+    expect(api.lifted).toEqual([]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Lift constraint' }));
 
-    expect(await screen.findByText('No constraints hold now.')).toBeTruthy();
-    expect(api.lifted).toEqual(['c1']);
+    await waitFor(() => {
+      expect(api.lifted).toEqual(['c1']);
+    });
+    expect(await screen.findByText('No constraints')).toBeTruthy();
   });
 
-  it('records a release freeze from the form', async () => {
-    const api = new FakeConstraintsApi(view({ constraints: [] }));
-    render(<ConstraintsPage api={api} />);
+  it("keeps the lift dialog open with the server's refusal", async () => {
+    const api = new FakeConstraintsApi(view());
+    api.refuseNext = 'alice may not change constraints';
+    renderPage(api);
 
-    fireEvent.change(await screen.findByRole('textbox', { name: 'Repository' }), {
+    fireEvent.click(within(await findTable()).getByRole('button', { name: 'Lift c1' }));
+    const dialog = screen.getByRole('dialog', { name: 'Lift c1?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Lift constraint' }));
+
+    expect((await within(dialog).findByRole('alert')).textContent).toBe(
+      'alice may not change constraints',
+    );
+  });
+
+  it('records a release freeze from the new constraint dialog', async () => {
+    const api = new FakeConstraintsApi(view({ constraints: [] }));
+    const { router } = renderPage(api, '/constraints/new');
+
+    const dialog = within(await screen.findByRole('dialog', { name: 'New constraint' }));
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Repository' }), {
       target: { value: 'webbpulse/site' },
     });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Reason' }), {
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Reason' }), {
       target: { value: 'launch' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Add constraint' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add constraint' }));
 
     await waitFor(() => {
       expect(api.added).toEqual([
@@ -173,25 +240,31 @@ describe('ConstraintsPage', () => {
         },
       ]);
     });
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/constraints');
+    });
     expect(
       await screen.findByText('Freeze on every branch of webbpulse/site until lifted'),
     ).toBeTruthy();
   });
 
-  it('records a same-release tie from the form', async () => {
+  it('records a same-release tie from the new constraint dialog', async () => {
+    const user = userEvent.setup();
     const api = new FakeConstraintsApi(view({ constraints: [] }));
-    render(<ConstraintsPage api={api} />);
+    renderPage(api, '/constraints/new');
 
-    fireEvent.change(await screen.findByRole('combobox', { name: 'Kind' }), {
-      target: { value: 'same_release' },
-    });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Pull requests' }), {
+    const dialog = within(await screen.findByRole('dialog', { name: 'New constraint' }));
+    dialog.getByRole('combobox', { name: 'Kind' }).focus();
+    await user.keyboard('{Enter}');
+    await user.keyboard('{ArrowDown}');
+    await user.keyboard('{Enter}');
+    fireEvent.change(await dialog.findByRole('textbox', { name: 'Pull requests' }), {
       target: { value: 'a/b#1, a/c#2' },
     });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Reason' }), {
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Reason' }), {
       target: { value: 'ship together' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Add constraint' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add constraint' }));
 
     await waitFor(() => {
       expect(api.added).toEqual([
@@ -200,32 +273,53 @@ describe('ConstraintsPage', () => {
     });
   });
 
-  it("shows the server's refusal", async () => {
-    const api = new FakeConstraintsApi(view());
-    api.refuseNext = 'alice may not change constraints';
-    render(<ConstraintsPage api={api} />);
+  it("keeps the new constraint dialog open with the server's refusal", async () => {
+    const api = new FakeConstraintsApi(view({ constraints: [] }));
+    api.refuseNext = 'a constraint on webbpulse/site already holds';
+    renderPage(api, '/constraints/new');
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Lift c1' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'New constraint' }));
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Repository' }), {
+      target: { value: 'webbpulse/site' },
+    });
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Reason' }), {
+      target: { value: 'launch' },
+    });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add constraint' }));
 
-    expect((await screen.findByRole('alert')).textContent).toBe('alice may not change constraints');
+    expect((await dialog.findByRole('alert')).textContent).toBe(
+      'a constraint on webbpulse/site already holds',
+    );
+    expect(screen.getByRole('dialog', { name: 'New constraint' })).toBeTruthy();
+  });
+
+  it('opens the new constraint dialog from the header', async () => {
+    const { router } = renderPage(new FakeConstraintsApi(view()));
+
+    await findTable();
+    fireEvent.click(screen.getByRole('link', { name: 'New constraint' }));
+
+    expect(await screen.findByRole('dialog', { name: 'New constraint' })).toBeTruthy();
+    expect(router.state.location.pathname).toBe('/constraints/new');
   });
 
   it('offers no writes to a person who may not change constraints', async () => {
-    render(<ConstraintsPage api={new FakeConstraintsApi(view({ may_write: false }))} />);
+    renderPage(new FakeConstraintsApi(view({ may_write: false })), '/constraints/new');
 
     expect(await screen.findByText(/You are alice\./)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Lift c1' })).toBeNull();
-    expect(screen.queryByRole('form', { name: 'Add a constraint' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'New constraint' })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('reports a load failure', async () => {
+  it('reports a load failure with a retry', async () => {
     const api = new FakeConstraintsApi(view());
     api.getConstraints = () => Promise.reject(new Error('offline'));
-    render(<ConstraintsPage api={api} />);
+    renderPage(api);
 
-    expect((await screen.findByRole('alert')).textContent).toBe(
-      'Could not load the constraints: offline',
-    );
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Could not load the constraints: offline');
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
 });
 

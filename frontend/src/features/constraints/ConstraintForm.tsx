@@ -5,15 +5,22 @@
 
 import { useState, type FormEvent, type ReactElement } from 'react';
 
-import { Button } from '../../vendor/webbpulse-ui/src';
 import type { NewConstraint } from '../../api/constraints';
+import { Button, Field, Input, Select, Textarea } from '../../vendor/webbpulse-ui/src';
+
+const KINDS = [
+  { value: 'release_freeze', label: 'Release freeze' },
+  { value: 'same_release', label: 'Same release' },
+] as const;
 
 /** Props for {@link ConstraintForm}. */
 export interface ConstraintFormProps {
   /** Whether a write is in flight. */
   busy: boolean;
-  /** Records the constraint; resolves true once it lands. */
-  onAdd: (constraint: NewConstraint) => Promise<boolean>;
+  /** Records the constraint; resolves to the server's refusal, or null once it lands. */
+  onAdd: (constraint: NewConstraint) => Promise<string | null>;
+  /** Closes the form without recording anything. */
+  onClose: () => void;
 }
 
 /**
@@ -30,21 +37,23 @@ function splitMembers(text: string): string[] {
 }
 
 /**
- * Renders the form.
+ * Renders the form. It closes itself once the constraint lands and shows the
+ * server's refusal otherwise.
  *
  * @param props - The form's props.
  * @returns The form.
  */
-export function ConstraintForm({ busy, onAdd }: ConstraintFormProps): ReactElement {
+export function ConstraintForm({ busy, onAdd, onClose }: ConstraintFormProps): ReactElement {
   const [kind, setKind] = useState<NewConstraint['kind']>('release_freeze');
   const [reason, setReason] = useState('');
   const [repo, setRepo] = useState('');
   const [branch, setBranch] = useState('');
   const [until, setUntil] = useState('');
   const [members, setMembers] = useState('');
+  const [problem, setProblem] = useState<string | null>(null);
 
   /**
-   * Sends the form, clearing it once the constraint lands.
+   * Sends the form, closing it once the constraint lands.
    *
    * @param event - The submit event.
    */
@@ -61,94 +70,119 @@ export function ConstraintForm({ busy, onAdd }: ConstraintFormProps): ReactEleme
             members: [],
           }
         : { kind, reason: reason.trim(), members: splitMembers(members) };
-    if (await onAdd(constraint)) {
-      setReason('');
-      setRepo('');
-      setBranch('');
-      setUntil('');
-      setMembers('');
+    setProblem(null);
+    const refusal = await onAdd(constraint);
+    if (refusal === null) {
+      onClose();
+      return;
     }
+    setProblem(refusal);
   }
 
   return (
     <form
       aria-label="Add a constraint"
-      className="constraints-form"
+      className="flex flex-col gap-4"
       onSubmit={(event) => {
         void submit(event);
       }}
     >
-      <label>
-        Kind
-        <select
-          value={kind}
-          onChange={(event) => {
-            setKind(event.target.value === 'same_release' ? 'same_release' : 'release_freeze');
-          }}
-        >
-          <option value="release_freeze">Release freeze</option>
-          <option value="same_release">Same release</option>
-        </select>
-      </label>
-      {kind === 'release_freeze' ? (
-        <>
-          <label>
-            Repository
-            <input
-              required
-              placeholder="owner/name"
-              value={repo}
-              onChange={(event) => {
-                setRepo(event.target.value);
-              }}
-            />
-          </label>
-          <label>
-            Branch
-            <input
-              placeholder="Every branch when blank"
-              value={branch}
-              onChange={(event) => {
-                setBranch(event.target.value);
-              }}
-            />
-          </label>
-          <label>
-            Until
-            <input
-              type="datetime-local"
-              value={until}
-              onChange={(event) => {
-                setUntil(event.target.value);
-              }}
-            />
-          </label>
-        </>
-      ) : (
-        <label>
-          Pull requests
-          <textarea
-            required
-            placeholder="owner/name#12, owner/name#13"
-            value={members}
-            onChange={(event) => {
-              setMembers(event.target.value);
+      <Field label="Kind">
+        {(control) => (
+          <Select
+            {...control}
+            options={KINDS}
+            value={kind}
+            disabled={busy}
+            onValueChange={(value) => {
+              setKind(value === 'same_release' ? 'same_release' : 'release_freeze');
             }}
           />
-        </label>
+        )}
+      </Field>
+      {kind === 'release_freeze' ? (
+        <>
+          <Field label="Repository" hint="As owner/name." required>
+            {(control) => (
+              <Input
+                {...control}
+                required
+                autoFocus
+                placeholder="owner/name"
+                value={repo}
+                disabled={busy}
+                onChange={(event) => {
+                  setRepo(event.target.value);
+                }}
+              />
+            )}
+          </Field>
+          <Field label="Branch" hint="Leave blank to freeze every branch.">
+            {(control) => (
+              <Input
+                {...control}
+                value={branch}
+                disabled={busy}
+                onChange={(event) => {
+                  setBranch(event.target.value);
+                }}
+              />
+            )}
+          </Field>
+          <Field label="Until" hint="Leave blank to hold until someone lifts it.">
+            {(control) => (
+              <Input
+                {...control}
+                type="datetime-local"
+                value={until}
+                disabled={busy}
+                onChange={(event) => {
+                  setUntil(event.target.value);
+                }}
+              />
+            )}
+          </Field>
+        </>
+      ) : (
+        <Field label="Pull requests" hint="One per line or comma separated." required>
+          {(control) => (
+            <Textarea
+              {...control}
+              required
+              autoFocus
+              placeholder="owner/name#12, owner/name#13"
+              value={members}
+              disabled={busy}
+              onChange={(event) => {
+                setMembers(event.target.value);
+              }}
+            />
+          )}
+        </Field>
       )}
-      <label>
-        Reason
-        <input
-          required
-          value={reason}
-          onChange={(event) => {
-            setReason(event.target.value);
-          }}
-        />
-      </label>
-      <div>
-        <Button type="submit" disabled={busy}>
+      <Field label="Reason" required>
+        {(control) => (
+          <Input
+            {...control}
+            required
+            value={reason}
+            disabled={busy}
+            onChange={(event) => {
+              setReason(event.target.value);
+            }}
+          />
+        )}
+      </Field>
+      {problem === null ? null : (
+        <p role="alert" className="text-sm text-danger">
+          {problem}
+        </p>
+      )}
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" loading={busy}>
           Add constraint
         </Button>
       </div>
