@@ -72,7 +72,7 @@ function ShellFrame(): ReactElement {
 
   return (
     <ShellSlotsContext value={slots}>
-      <div className="flex h-dvh min-h-0 bg-app text-text">
+      <div className="flex h-full min-h-0 overflow-hidden bg-app text-text">
         <Sidebar
           appName={config.appName}
           items={items}
