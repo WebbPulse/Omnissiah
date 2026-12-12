@@ -126,9 +126,7 @@ async def test_the_workspace_hub_reads_and_files_across_the_workspace() -> None:
     text, error = await world.call("list_documents", project_id="site")
     assert not error
     assert "site plan" in text
-    _, error = await world.call(
-        "file_follow_up", issue="OMNI-170", title="Next", project_id="site"
-    )
+    _, error = await world.call("file_follow_up", issue="OMNI-170", title="Next", project_id="site")
     assert not error
     (draft,) = world.tracker.drafts
     assert (draft.team_key, draft.project_id) == ("OMNI", "site")
