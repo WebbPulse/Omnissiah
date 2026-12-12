@@ -772,11 +772,7 @@ class AgentSdkRuntime:
             system_prompt=describe_grant(
                 profile.system_prompt,
                 guard.policy.commands if SHELL_TOOL in guard.policy.tools else (),
-                (
-                    server.name
-                    for server in granted.grant.mcp_servers
-                    if server.name != SERVER_NAME
-                ),
+                (server.name for server in granted.grant.mcp_servers if server.name != SERVER_NAME),
             ),
             cwd=workdir,
             resume=None if session is None else session.session_id,
