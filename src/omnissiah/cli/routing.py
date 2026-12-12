@@ -139,6 +139,14 @@ def routing_table_command(  # noqa: PLR0913
     github_app_slug: Annotated[
         str | None, typer.Option("--github-app-slug", help="The GitHub App's slug.")
     ] = None,
+    mention_alias: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--mention-alias",
+            help="An extra handle, without @, that summons the org's SMEs as the apps' own "
+            "handles do, such as omni. Repeat for several.",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print the table instead of publishing it.")
     ] = False,
@@ -156,6 +164,7 @@ def routing_table_command(  # noqa: PLR0913
         standupless_parameter: The Standupless key's SSM parameter, or empty for none.
         standupless_workspace: The org's Standupless workspace, or None.
         github_app_slug: The GitHub App's slug, or None.
+        mention_alias: The org's mention aliases, or None for none.
         dry_run: Whether to print the table instead of publishing it.
 
     Raises:
@@ -182,6 +191,7 @@ def routing_table_command(  # noqa: PLR0913
                 source,
                 standupless_workspace_id=standupless_workspace,
                 github_app_slug=github_app_slug,
+                mention_aliases=mention_alias or (),
             )
         )
     except _FAILURES as error:

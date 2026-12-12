@@ -14,7 +14,7 @@ from omnissiah.cli import app
 from omnissiah.cli import routing as routing_cli
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.issues import TrackerIssuesSource
-from omnissiah.cloud.router.routing import decode_table, encode_table
+from omnissiah.cloud.router.routing import decode_table, encode_table, mentions
 from omnissiah.cloud.router.tables import (
     OrgIdentity,
     TrackerApp,
@@ -417,3 +417,26 @@ def test_the_cli_reports_an_unreadable_tracker_credential(
     assert result.exit_code == 1
     assert "building the routing table failed" in result.output
     assert bucket.objects == {}
+
+
+@pytest.mark.parametrize("provider", [Provider.LINEAR, Provider.GITHUB])
+def test_a_mention_alias_routes_to_the_agents_the_handle_does(provider: Provider) -> None:
+    """The org's alias reaches the same SMEs as its app's handle, on every provider."""
+    identity = OrgIdentity(
+        apps=(LINEAR_APP,), github_app_slug="omnissiah", mention_aliases=("omni",)
+    )
+    table = build_table(parse_manifest(MANIFEST), REGISTRY, identity)
+
+    by_alias = table.by_handles(provider, mentions(provider, "@omni please look"))
+
+    assert by_alias
+    assert by_alias == table.by_handles(provider, mentions(provider, "@omnissiah please look"))
+    assert not table.by_handles(provider, mentions(provider, "@omnibus please look"))
+
+
+def test_an_org_with_no_aliases_routes_no_alias() -> None:
+    """Without configured aliases the alias reaches no SME."""
+    identity = OrgIdentity(apps=(LINEAR_APP,), github_app_slug="omnissiah")
+    table = build_table(parse_manifest(MANIFEST), REGISTRY, identity)
+
+    assert not table.by_handles(Provider.LINEAR, mentions(Provider.LINEAR, "@omni please look"))

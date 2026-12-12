@@ -13,6 +13,8 @@ locals {
         return {"batchItemFailures": [{"itemIdentifier": r["messageId"]} for r in event.get("Records", [])]}
   PYTHON
 
+  registry_sync_partitions = [for org_id in sort(local.turn_org_ids) : "registry#${org_id}"]
+
   dead_letter_queues = {
     ingress = aws_sqs_queue.ingress_dead_letter.name
     agents  = aws_sqs_queue.agent_dead_letter.name
@@ -253,6 +255,22 @@ data "aws_iam_policy_document" "router" {
     actions   = ["dynamodb:GetItem"]
     resources = [aws_dynamodb_table.durable["registry"].arn]
   }
+
+  dynamic "statement" {
+    for_each = length(local.registry_sync_partitions) > 0 ? [local.registry_sync_partitions] : []
+
+    content {
+      sid       = "RegistrySync"
+      actions   = ["dynamodb:PutItem", "dynamodb:Query"]
+      resources = [aws_dynamodb_table.durable["registry"].arn]
+
+      condition {
+        test     = "ForAllValues:StringEquals"
+        variable = "dynamodb:LeadingKeys"
+        values   = statement.value
+      }
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "router" {
@@ -291,6 +309,7 @@ resource "aws_lambda_function" "router" {
       TURN_ORG_IDS          = length(aws_ecs_task_definition.turn) > 0 ? join(",", sort(local.turn_org_ids)) : ""
       LOCK_TABLE            = aws_dynamodb_table.expiring["locks"].name
       REGISTRY_TABLE        = aws_dynamodb_table.durable["registry"].name
+      REGISTRY_SYNC_ORG_IDS = join(",", sort(local.turn_org_ids))
 
       OMNISSIAH_MODEL_INVOCATION_ENABLED = tostring(var.model_invocation_enabled)
 
@@ -348,6 +367,37 @@ resource "aws_lambda_event_source_mapping" "router_parked" {
   lifecycle {
     ignore_changes = [enabled]
   }
+}
+
+resource "aws_cloudwatch_event_rule" "registry_sync" {
+  count = length(local.turn_org_ids) > 0 ? 1 : 0
+
+  name                = "${local.router_name}-registry-sync"
+  description         = "Syncs each turn org's SME registry with its tracker and manifest through the router."
+  schedule_expression = var.registry_sync_schedule
+}
+
+resource "aws_cloudwatch_event_target" "registry_sync" {
+  count = length(aws_cloudwatch_event_rule.registry_sync)
+
+  rule  = aws_cloudwatch_event_rule.registry_sync[0].name
+  arn   = aws_lambda_function.router.arn
+  input = jsonencode({ omnissiah = "registry-sync" })
+
+  retry_policy {
+    maximum_event_age_in_seconds = 300
+    maximum_retry_attempts       = 0
+  }
+}
+
+resource "aws_lambda_permission" "registry_sync" {
+  count = length(aws_cloudwatch_event_rule.registry_sync)
+
+  statement_id  = "RegistrySyncSchedule"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.router.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.registry_sync[0].arn
 }
 
 resource "aws_sns_topic" "alarms" {

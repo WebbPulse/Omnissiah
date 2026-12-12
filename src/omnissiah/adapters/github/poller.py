@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 
     from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
     from omnissiah.core.manifest import Manifest
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import AgentId, Event
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
@@ -207,6 +208,7 @@ class GitHubPoller:
         policy: PollPolicy | None = None,
         discover: Discover | None = None,
         mention_fallback: AgentId | None = None,
+        aliases: AliasProvider | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -223,12 +225,16 @@ class GitHubPoller:
                 alongside `repos`, or None to watch only `repos`.
             mention_fallback: The agent woken by a mention of the App on a pull request
                 nobody owns, or None to read only pull requests that have owners.
+            aliases: Returns the installation's mention aliases, read on every poll,
+                which mention the App as its slug does; or None for none.
         """
         self._repos = tuple(repos)
         self._app = app
         self._auths: dict[str, httpx.Auth] = {}
         self._discover = discover
         self._mention_fallback = mention_fallback
+        self._read_aliases = aliases
+        self._aliases = frozenset[str]()
         self._app_slug = app_slug
         self._router = router
         self._client = client
@@ -263,6 +269,8 @@ class GitHubPoller:
         if self._backing_off():
             return EventPage(events=(), cursor=cursor)
         state = _decode_cursor(cursor)
+        if self._read_aliases is not None:
+            self._aliases = await self._read_aliases()
         repos = await self._watched()
         events: list[Event] = []
         baselining: set[str] = set()
@@ -425,7 +433,9 @@ class GitHubPoller:
             review_id = get_int(review, "id")
             if review_id <= state.review_mark:
                 continue
-            change = review_change(repo, number, review, app_slug=self._app_slug)
+            change = review_change(
+                repo, number, review, app_slug=self._app_slug, aliases=self._aliases
+            )
             if change is None:
                 continue
             self._emit(change, owners, events)
@@ -459,7 +469,9 @@ class GitHubPoller:
             comment_id = get_int(comment, "id")
             if comment_id <= state.comment_mark:
                 continue
-            change = issue_comment_change(repo, number, comment, app_slug=self._app_slug)
+            change = issue_comment_change(
+                repo, number, comment, app_slug=self._app_slug, aliases=self._aliases
+            )
             self._emit(change, owners, events)
             state.comment_mark = comment_id
         _set_etag(state, "comments", fetched.etag)

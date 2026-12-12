@@ -356,6 +356,9 @@ jobs:
             exit 1
           fi
           echo "Router reads the ingress, wake and parked queues"
+      - name: Smoke-test that a signed webhook lands its replay record
+        if: github.ref == 'refs/heads/staging' && steps.ingress.outputs.present == 'true'
+        run: uv run --frozen --no-dev python -m scripts.cloud_smoke --function "${INGRESS_FUNCTION}"
       - name: Fetch the status page generator
         env:
           RELEASE_URL: https://github.com/WebbPulse/webbpulse-python/releases/download

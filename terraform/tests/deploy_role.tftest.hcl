@@ -123,6 +123,61 @@ run "permissions_are_scoped_to_the_name_prefix" {
   }
 }
 
+run "staging_smoke_reaches_only_its_own_org" {
+  command = plan
+
+  assert {
+    condition     = length(aws_iam_role_policy.github_actions_deploy_smoke) == 1
+    error_message = "Staging must grant the post-deploy smoke its policy."
+  }
+
+  assert {
+    condition = toset(flatten([
+      for statement in data.aws_iam_policy_document.github_actions_deploy_smoke.statement :
+      statement.resources if statement.sid == "SmokeSigningSecret"
+      ])) == toset([
+      "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/webhooks/omnissiah-smoke-*",
+    ])
+    error_message = "The smoke may write signing secrets only for its own throwaway orgs."
+  }
+
+  assert {
+    condition = toset(flatten([
+      for statement in data.aws_iam_policy_document.github_actions_deploy_smoke.statement :
+      statement.actions
+      ])) == toset([
+      "ssm:DeleteParameter",
+      "ssm:GetParameter",
+      "ssm:PutParameter",
+      "dynamodb:GetItem",
+    ])
+    error_message = "The smoke may only write and delete its secret and read a replay record."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for statement in data.aws_iam_policy_document.github_actions_deploy_smoke.statement : [
+        for condition in statement.condition :
+        condition.variable == "dynamodb:LeadingKeys" && toset(condition.values) == toset(["omnissiah-smoke-*"])
+      ] if statement.sid == "SmokeReplayRecord"
+    ]))
+    error_message = "The smoke may read only the replay records of its own throwaway orgs."
+  }
+}
+
+run "production_grants_no_smoke_policy" {
+  command = plan
+
+  variables {
+    environment = "production"
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy.github_actions_deploy_smoke) == 0
+    error_message = "The post-deploy smoke runs on staging only, so production must not grant it."
+  }
+}
+
 run "production_trusts_only_production" {
   command = plan
 

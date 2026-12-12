@@ -139,13 +139,14 @@ run "the_router_role_grants_only_what_the_handler_calls" {
       "iam:PassRole",
       "dynamodb:GetItem",
       "dynamodb:PutItem",
+      "dynamodb:Query",
     ])
-    error_message = "The router role may only log, read routing tables, consume its queues, manage agent queues, gate and launch turn tasks."
+    error_message = "The router role may only log, read routing tables, consume its queues, manage agent queues, gate and launch turn tasks, and sync the turn orgs' registries."
   }
 
   assert {
     condition     = toset(one([for statement in data.aws_iam_policy_document.router.statement : statement.actions if statement.sid == "RegistryGates"])) == toset(["dynamodb:GetItem"])
-    error_message = "The router only reads the kill switch and SMEs; it never writes the registry."
+    error_message = "The router's gates only read the kill switch and SMEs; registry writes belong to the scoped RegistrySync statement."
   }
 
   assert {
@@ -165,5 +166,52 @@ run "the_router_knows_no_turn_orgs_until_a_task_exists" {
   assert {
     condition     = one([for statement in data.aws_iam_policy_document.router.statement : statement.resources if statement.sid == "AgentQueues"]) == toset(["arn:aws:sqs:us-west-2:123456789012:omnissiah-sme-*"])
     error_message = "The router may create and send to only the agent queues."
+  }
+}
+
+run "the_router_syncs_each_turn_orgs_registry_on_a_schedule" {
+  command = plan
+
+  assert {
+    condition     = length(aws_cloudwatch_event_rule.registry_sync) == 1 && aws_cloudwatch_event_rule.registry_sync[0].schedule_expression == "rate(15 minutes)"
+    error_message = "Staging runs turns for its dogfood org, so its registry syncs every 15 minutes."
+  }
+
+  assert {
+    condition     = jsondecode(aws_cloudwatch_event_target.registry_sync[0].input) == { omnissiah = "registry-sync" }
+    error_message = "The schedule invokes the router with the event it recognises as the registry sync."
+  }
+
+  assert {
+    condition     = aws_lambda_permission.registry_sync[0].principal == "events.amazonaws.com" && aws_lambda_permission.registry_sync[0].function_name == "omnissiah-router"
+    error_message = "EventBridge must be allowed to invoke the router."
+  }
+
+  assert {
+    condition     = aws_lambda_function.router.environment[0].variables["REGISTRY_SYNC_ORG_IDS"] == "webbpulse"
+    error_message = "The router syncs exactly the turn orgs."
+  }
+
+  assert {
+    condition     = local.registry_sync_partitions == ["registry#webbpulse"]
+    error_message = "The router may write only the turn orgs' registry partitions."
+  }
+}
+
+run "an_environment_without_turn_orgs_schedules_no_sync" {
+  command = plan
+
+  variables {
+    environment = "production"
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_event_rule.registry_sync) == 0 && length(aws_lambda_permission.registry_sync) == 0
+    error_message = "With no turn org there is no registry to sync."
+  }
+
+  assert {
+    condition     = local.registry_sync_partitions == []
+    error_message = "With no turn org the router may write no registry partition."
   }
 }

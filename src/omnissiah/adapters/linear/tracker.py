@@ -100,7 +100,8 @@ class LinearTracker:
     writes returned, stamped with Linear's `updatedAt`, and `get_issue` answers that
     instead of a read stamped earlier, so a caller always reads its own writes. Comment
     edits are remembered the same way, and `list_comments` answers them in place of a
-    listed comment stamped earlier.
+    listed comment stamped earlier. Relations it created are remembered too, so
+    `relate_issues` never creates one again while Linear's read still omits it.
     """
 
     def __init__(self, client: LinearClient) -> None:
@@ -115,6 +116,7 @@ class LinearTracker:
         self._sessions: dict[IssueKey, AgentSessionRef] = {}
         self._written: dict[IssueKey, tuple[datetime, Issue]] = {}
         self._edited: dict[str, tuple[datetime, Comment]] = {}
+        self._related: set[tuple[str, str, str]] = set()
 
     @property
     def capabilities(self) -> frozenset[TrackerCapability]:
@@ -376,7 +378,8 @@ class LinearTracker:
         """Relate one issue to another unless Linear already holds the relation.
 
         Linear stores `blocks` and `related` relations once and shows each from both
-        issues, so `blocked_by` is written as the target blocking the issue.
+        issues, so `blocked_by` is written as the target blocking the issue. A relation
+        this tracker created counts as held even when Linear's read still omits it.
 
         Args:
             issue: The issue the relation is read from.
@@ -413,7 +416,7 @@ class LinearTracker:
         else:
             held = (RELATED_RELATION, target_id) in outgoing | incoming
             source, related, relation_type = issue_id, target_id, RELATED_RELATION
-        if held:
+        if held or self._created_relation(source, related, relation_type):
             return
         created = await self._client.execute(
             "IssueRelationCreate",
@@ -421,6 +424,24 @@ class LinearTracker:
             {"input": {"issueId": source, "relatedIssueId": related, "type": relation_type}},
         )
         _succeeded("issueRelationCreate", created)
+        self._related.add((source, related, relation_type))
+
+    def _created_relation(self, source: str, related: str, relation_type: str) -> bool:
+        """Report whether this tracker already created a relation.
+
+        Args:
+            source: The Linear id of the issue the relation is stored on.
+            related: The Linear id of the other issue.
+            relation_type: Linear's relation type, `blocks` or `related`.
+
+        Returns:
+            True if this tracker created the relation, in either direction for `related`.
+        """
+        if (source, related, relation_type) in self._related:
+            return True
+        return relation_type == RELATED_RELATION and (related, source, relation_type) in (
+            self._related
+        )
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
         """Upload a file to Linear's storage and attach it to an issue.

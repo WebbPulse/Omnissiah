@@ -4,18 +4,27 @@ Rules over the whole tree:
 
 * `markdown`: no tracked `*.md` beyond README, CHANGELOG, CONTRIBUTING, SECURITY,
   CODE_OF_CONDUCT and LICENSE at any depth, `.github/**`, `CLAUDE.md` at any depth, and
-  `.claude/agents/**` and `.claude/skills/**`.
+  `.claude/agents/**` and `.claude/skills/**`. A Terraform provider, one with a
+  `terraform-registry-manifest.json` at its root, may also track the registry docs
+  tfplugindocs generates: `docs/index.md` and `docs/<kind>/*.md`. A repository that
+  tracks `.changeset/config.json` may also track the pending Changesets entries,
+  `.changeset/*.md` directly in that directory. Markdown under a
+  content directory the standards file declares in `[markdown] content` is also allowed.
 * `floor`: the repository's ruff, pyright, ESLint, tsconfig and tflint configs do not
   drop below the shared presets; see `floor.py`.
 * `shellcheck`: every tracked `*.sh` or `*.bash` file, and every file with a shell
   shebang, passes shellcheck at every severity.
+* `pr-trigger`: the `pull_request` trigger of `.github/workflows/ci.yml` (or `ci.yaml`)
+  sets no `branches` or `branches-ignore` filter, so a stacked pull request whose base
+  is a feature branch still runs CI.
 
 Rules over a pull request only:
 
 * `comment`: no new comment on a line the pull request adds, found with a tokenizer
   per language. Docstrings, TSDoc, Go doc comments, tool directives, a line-1 shebang,
   the declared license header, the `# vX.Y.Z` trailer after a SHA-pinned `uses:`, and a
-  line whose old counterpart in the same hunk already had a comment are exempt.
+  line whose old counterpart in the same hunk already had a comment are exempt. Files
+  a tool writes, such as `.terraform.lock.hcl` and `pnpm-lock.yaml`, are not scanned.
 * `directive-scope`: no added directive that disables checks for a whole file or block,
   or for every rule on a line.
 * `pr-title`: the title is `KEY-N: Capitalised sentence`, at most 100 characters; a
@@ -27,7 +36,10 @@ Rules over a pull request only:
 Exceptions come from `.github/standards.toml`, whose `[[allow]]` entries name a rule, a
 path glob, a ticket and an expiry at most 90 days out; an expired or malformed entry is
 itself a finding. The same file holds `[presets] python`, the webbpulse-python version
-whose presets the repository vendors, and an optional `[license] header`.
+whose presets the repository vendors, an optional `[license] header`, and an optional
+`[markdown]` table: `content`, exact tracked directories whose `*.md` files a product
+renders and serves, and `decision`, the ticket that decided it. That table never
+expires.
 """
 
 from __future__ import annotations
@@ -45,7 +57,10 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypeAlias, get_args
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checks-common"))
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "checks-common")]
 
 import checks_common
 import floor
@@ -60,11 +75,12 @@ Rule = Literal[
     "ai-attribution",
     "floor",
     "shellcheck",
+    "pr-trigger",
     "allowlist",
 ]
 RULES: frozenset[str] = frozenset(get_args(Rule))
 ALLOWABLE_RULES: frozenset[str] = frozenset(
-    {"markdown", "comment", "directive-scope", "floor", "shellcheck"}
+    {"markdown", "comment", "directive-scope", "floor", "shellcheck", "pr-trigger"}
 )
 Finding: TypeAlias = checks_common.Finding[Rule]  # noqa: UP040
 REPORT = Report(
@@ -82,6 +98,21 @@ PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
 EXEMPT_AUTHORS = frozenset({"dependabot[bot]", "github-actions[bot]"})
 ALLOWED_MARKDOWN = frozenset(
     {"README", "CHANGELOG", "CONTRIBUTING", "SECURITY", "CODE_OF_CONDUCT", "LICENSE"}
+)
+GLOB_CHARACTERS = frozenset("*?[")
+RESERVED_CONTENT_PARTS = frozenset({".github", ".claude"})
+REGISTRY_MANIFEST = PurePosixPath("terraform-registry-manifest.json")
+CHANGESET_CONFIG = PurePosixPath(".changeset/config.json")
+REGISTRY_DOC_KINDS = frozenset(
+    {
+        "actions",
+        "data-sources",
+        "ephemeral-resources",
+        "functions",
+        "guides",
+        "list-resources",
+        "resources",
+    }
 )
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 TITLE = re.compile(r"[A-Z][A-Z0-9]+-\d+: [A-Z]")
@@ -109,7 +140,8 @@ DIRECTIVES = re.compile(
     r"|prettier-ignore\b|(?:istanbul|c8|v8)\s+ignore\b|<reference\s|<amd-module\b"
     r"|shellcheck\s+(?:disable|enable|source|shell|external-sources)="
     r"|tflint-ignore(?:-file)?:|nolint\b|go:\w|lint:(?:ignore|file-ignore)\b"
-    r"|yamllint\s+(?:disable|enable)|zizmor:\s*ignore\b|yaml-language-server:)"
+    r"|yamllint\s+(?:disable|enable)|zizmor:\s*ignore\b|yaml-language-server:"
+    r"|nosec\b|checkov:skip=)"
 )
 CODES = r"\s*:\s*[A-Z]+[0-9]+"
 UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -156,9 +188,25 @@ UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"nolint\b(?!:)"),
         "a bare nolint disables every linter on the line; name the linter",
     ),
+    (
+        re.compile(r"nosec\b(?!\s*:?\s*B[0-9]+)"),
+        "a bare nosec hides every bandit finding on the line; name the test ID",
+    ),
+    (
+        re.compile(r"checkov:skip=(?![A-Z][A-Z0-9]*_[A-Z0-9_]+)"),
+        "a checkov skip without a check ID; name the check",
+    ),
 )
 SHELLCHECK_FILE_SCOPE = re.compile(r"shellcheck\s+disable=")
 SHELL_SUFFIXES = frozenset({".sh", ".bash"})
+GENERATED_FILES = frozenset({".terraform.lock.hcl", "pnpm-lock.yaml"})
+CI_WORKFLOWS = frozenset(
+    {
+        PurePosixPath(".github/workflows/ci.yml"),
+        PurePosixPath(".github/workflows/ci.yaml"),
+    }
+)
+BRANCH_FILTERS = frozenset({"branches", "branches-ignore"})
 
 
 @dataclass(frozen=True)
@@ -443,6 +491,8 @@ class DiffScan:
             f"{self.merge_base}...{self.head}",
         )
         for change in parse_diff(diff):
+            if change.path.name in GENERATED_FILES:
+                continue
             text = self.show(self.head, change.path)
             if text is None:
                 continue
@@ -565,21 +615,185 @@ def unscoped(language: Language, comment: Comment, first_code: int) -> str | Non
     return None
 
 
-def markdown_findings(files: Sequence[PurePosixPath]) -> Iterator[Finding]:
+def is_registry_doc(path: PurePosixPath) -> bool:
+    """Tell whether a path is in the Terraform registry docs layout tfplugindocs writes.
+
+    Args:
+        path: A tracked markdown file.
+
+    Returns:
+        True for `docs/index.md` and `docs/<kind>/<name>.md` with a registry kind.
+
+    """
+    match path.parts:
+        case ("docs", "index.md"):
+            return True
+        case ("docs", kind, _):
+            return kind in REGISTRY_DOC_KINDS
+        case _:
+            return False
+
+
+def is_changeset_file(path: PurePosixPath) -> bool:
+    """Tell whether a path is a pending entry Changesets writes and consumes at release.
+
+    Args:
+        path: A tracked markdown file.
+
+    Returns:
+        True for `.changeset/<name>.md` directly in the root `.changeset` directory.
+
+    """
+    match path.parts:
+        case (".changeset", _):
+            return True
+        case _:
+            return False
+
+
+@dataclass(frozen=True)
+class MarkdownContent:
+    """The `[markdown]` table of the standards file, validated.
+
+    Attributes:
+        directories: The content directories whose markdown is exempt.
+        problems: What is wrong with the table, one message each.
+
+    """
+
+    directories: tuple[PurePosixPath, ...] = ()
+    problems: tuple[str, ...] = ()
+
+
+def tracked_directories(files: Sequence[PurePosixPath]) -> frozenset[PurePosixPath]:
+    """List every directory that holds a tracked file, at any depth.
+
+    Args:
+        files: The tracked files.
+
+    Returns:
+        Each ancestor directory of a tracked file, without the repository root.
+
+    """
+    root = PurePosixPath()
+    return frozenset(
+        parent for path in files for parent in path.parents if parent != root
+    )
+
+
+def content_shape(entry: str) -> str | None:
+    """Check that a `[markdown] content` entry is an exact directory a product may own.
+
+    Args:
+        entry: The entry.
+
+    Returns:
+        What is wrong with the entry's shape, or None when it is an exact directory.
+
+    """
+    path = PurePosixPath(entry)
+    if any(character in GLOB_CHARACTERS for character in entry):
+        return "must be an exact directory, not a glob"
+    if entry in {"", ".", "/"} or path.is_absolute():
+        return "must be a directory below the repository root"
+    if str(path) != entry or ".." in path.parts:
+        return "must be a plain repository-relative path, such as content/posts"
+    if RESERVED_CONTENT_PARTS.intersection(path.parts):
+        return "may not be under `.github` or `.claude`"
+    return None
+
+
+def content_problem(entry: object, directories: frozenset[PurePosixPath]) -> str | None:
+    """Check one `[markdown] content` entry.
+
+    Args:
+        entry: The parsed entry.
+        directories: The directories that hold a tracked file.
+
+    Returns:
+        Why the entry is not a usable content directory, or None when it is.
+
+    """
+    if not isinstance(entry, str):
+        return "`[markdown] content` entries must be directory strings"
+    reason = content_shape(entry)
+    if reason is None and PurePosixPath(entry) not in directories:
+        reason = "is not a tracked directory"
+    return None if reason is None else f"`[markdown] content` entry `{entry}` {reason}"
+
+
+def markdown_content(
+    document: Mapping[str, object], files: Sequence[PurePosixPath]
+) -> MarkdownContent:
+    """Read and validate the `[markdown]` table of the standards file.
+
+    Args:
+        document: The parsed standards file.
+        files: The tracked files.
+
+    Returns:
+        The usable content directories and the problems with the table. No directory is
+        usable while `decision` is not a ticket key.
+
+    """
+    if "markdown" not in document:
+        return MarkdownContent()
+    table = floor.as_table(document["markdown"])
+    if table is None:
+        return MarkdownContent(problems=("`[markdown]` must be a table",))
+    problems: list[str] = []
+    decision = table.get("decision")
+    decided = isinstance(decision, str) and bool(
+        checks_common.TICKET.fullmatch(decision)
+    )
+    if not decided:
+        problems.append(
+            "`[markdown] decision` must name the ticket that decided the content "
+            "directories, e.g. PLAT-411"
+        )
+    raw_content = table.get("content")
+    if not isinstance(raw_content, list) or not raw_content:
+        problems.append("`[markdown] content` must be a non-empty list of directories")
+        raw_content = []
+    known = tracked_directories(files)
+    directories: list[PurePosixPath] = []
+    for entry in raw_content:
+        problem = content_problem(entry, known)
+        if problem is not None:
+            problems.append(problem)
+        elif isinstance(entry, str):
+            directories.append(PurePosixPath(entry))
+    usable = tuple(directories) if decided else ()
+    return MarkdownContent(directories=usable, problems=tuple(problems))
+
+
+def markdown_findings(
+    files: Sequence[PurePosixPath], content: Sequence[PurePosixPath] = ()
+) -> Iterator[Finding]:
     """Flag every tracked markdown file outside the standard repository documents.
 
     Args:
         files: The tracked files.
+        content: The declared content directories whose markdown is exempt.
 
     Yields:
         One finding per disallowed markdown file.
 
     """
+    provider = REGISTRY_MANIFEST in files
+    changesets = CHANGESET_CONFIG in files
+    exempt = frozenset(content)
     for path in files:
         if path.suffix.lower() != ".md":
             continue
         parts = path.parts
         if path.stem.upper() in ALLOWED_MARKDOWN or path.name == "CLAUDE.md":
+            continue
+        if provider and is_registry_doc(path):
+            continue
+        if changesets and is_changeset_file(path):
+            continue
+        if exempt.intersection(path.parents):
             continue
         if parts[0] == ".github":
             continue
@@ -691,6 +905,65 @@ def shellcheck_findings(
             )
 
 
+def mapping_entry(node: yaml.Node, key: str) -> yaml.Node | None:
+    """Find the value of a key in a composed YAML mapping.
+
+    Args:
+        node: A composed YAML node.
+        key: The scalar key to look up.
+
+    Returns:
+        The key's value node, or None when the node is not a mapping or lacks the key.
+
+    """
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    for key_node, value_node in node.value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == key:
+            return value_node
+    return None
+
+
+def pr_trigger_findings(
+    root: Path, files: Sequence[PurePosixPath]
+) -> Iterator[Finding]:
+    """Flag a branch filter on the CI workflow's `pull_request` trigger.
+
+    A file that does not parse is left to workflow lint.
+
+    Args:
+        root: The repository root.
+        files: The tracked files.
+
+    Yields:
+        One finding per `branches` or `branches-ignore` key under `on.pull_request`.
+
+    """
+    for path in sorted(CI_WORKFLOWS.intersection(files)):
+        try:
+            document = yaml.compose((root / path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if document is None:
+            continue
+        triggers = mapping_entry(document, "on")
+        trigger = None if triggers is None else mapping_entry(triggers, "pull_request")
+        if not isinstance(trigger, yaml.MappingNode):
+            continue
+        for key_node, _ in trigger.value:
+            if (
+                isinstance(key_node, yaml.ScalarNode)
+                and key_node.value in BRANCH_FILTERS
+            ):
+                yield Finding(
+                    str(path),
+                    key_node.start_mark.line + 1,
+                    "pr-trigger",
+                    f"`on.pull_request.{key_node.value}` skips CI on stacked pull "
+                    "requests; drop the filter so CI runs against any base branch",
+                )
+
+
 def title_findings(pull: PullRequest) -> Iterator[Finding]:
     """Check the pull request title's shape.
 
@@ -800,6 +1073,30 @@ class Options:
     tflint_preset: Path | None
 
 
+def repository_relative(root: Path, path: str) -> str:
+    """Express a command-line path relative to the repository root.
+
+    Findings and `[[allow]]` globs use repository paths, so a file named by an
+    absolute path must be reported by its repository path for entries to match it.
+
+    Args:
+        root: The repository root.
+        path: The path as given, absolute or relative to the root.
+
+    Returns:
+        The path relative to the root, or the path unchanged when it is relative
+        or lies outside the root.
+
+    """
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        return path
+    try:
+        return candidate.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path
+
+
 def parse_options(argv: Sequence[str] | None) -> Options:
     """Parse the command line.
 
@@ -828,7 +1125,7 @@ def parse_options(argv: Sequence[str] | None) -> Options:
     arguments = parser.parse_args(argv)
     return Options(
         root=arguments.repo_root,
-        allowlist=arguments.allowlist,
+        allowlist=repository_relative(arguments.repo_root, arguments.allowlist),
         today=arguments.today,
         event_name=arguments.event_name,
         event_path=arguments.event_path,
@@ -887,7 +1184,12 @@ def check(options: Options, allowlist: Allowlist[Rule]) -> tuple[list[Finding], 
     root = options.root
     files = discover(root)
     findings: list[Finding] = list(config_findings(allowlist, options.allowlist))
-    findings.extend(markdown_findings(files))
+    content = markdown_content(allowlist.document, files)
+    findings.extend(
+        Finding(options.allowlist, 1, "allowlist", problem)
+        for problem in content.problems
+    )
+    findings.extend(markdown_findings(files, content.directories))
     tree = floor.Tree(root=root, files=frozenset(files))
     findings.extend(
         Finding(item.path, item.line, "floor", item.message)
@@ -900,6 +1202,7 @@ def check(options: Options, allowlist: Allowlist[Rule]) -> tuple[list[Finding], 
         )
     )
     findings.extend(shellcheck_findings(root, files))
+    findings.extend(pr_trigger_findings(root, files))
     pull = pull_request_of(options.event_name, load_event(options.event_path))
     if pull is not None:
         findings.extend(

@@ -104,7 +104,13 @@ from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
-from omnissiah.core.hub import HubReason, route_ticket, sme_project_scopes, workspace_sme
+from omnissiah.core.hub import (
+    HubReason,
+    area_projects,
+    route_ticket,
+    sme_project_scopes,
+    workspace_sme,
+)
 from omnissiah.core.manifest import Model, TrackerScopeKind
 from omnissiah.core.models import (
     Event,
@@ -191,7 +197,7 @@ from omnissiah.observability import (
 )
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
 from omnissiah.runtime.subagents import AgentSdkSubagentLauncher
-from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
+from omnissiah.tools import RepoAccess, SmeToolset, ToolContext, consulted_issues
 from omnissiah.tools.ownership import caller_scopes
 from omnissiah.verification import SandboxPolicy, SubprocessVerifier, default_sandbox
 
@@ -218,6 +224,7 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.manifest import Scope as ManifestScope
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import (
         Actor,
         AgentId,
@@ -928,6 +935,7 @@ class SmeTools:
         app_slug: str | None = None,
         repairs: RepairLedger | None = None,
         repair_policy: RepairPolicy | None = None,
+        areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
     ) -> None:
         """Create the factory.
 
@@ -949,7 +957,10 @@ class SmeTools:
             repairs: Counts each SME's capped repair attempts on each pull request, or
                 None to cap none.
             repair_policy: The repair attempt cap, or None for the default.
+            areas: Reads the ownership config in force, whose area projects the hub SME
+                may route into, or None to let it route into every live project.
         """
+        self._areas = areas
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
@@ -971,7 +982,8 @@ class SmeTools:
 
         The repairs the turn's wake asks for are counted here, once per wake, and every
         pull request past the cap is closed to further pushes and rebases, whatever woke
-        the turn.
+        the turn. An issue the wake asks the SME to sign off or advise on is open to its
+        tracker tools for the turn, and the hub SME may route into every area project.
 
         Args:
             agent_id: The SME.
@@ -984,7 +996,16 @@ class SmeTools:
         if self._repairs is not None:
             limits = await repair_limits(self._repairs, agent_id, wake, self._repair_policy)
         sme = await self._registry.get(agent_id)
-        scopes = tracker_scopes(await self._registry.list_smes())
+        smes = await self._registry.list_smes()
+        scopes = tracker_scopes(smes)
+        summoned: frozenset[IssueKey] = frozenset()
+        if self._ledger is not None:
+            summoned = await self._ledger.summoned(agent_id)
+        routable: frozenset[str] | None = None
+        if sme.tracker.kind is TrackerScopeKind.WORKSPACE:
+            config = None if self._areas is None else await self._areas()
+            owners = {scope.id: scope.owner_id for scope in self._manifest.scopes}
+            routable = area_projects(config, sme_project_scopes(smes), owners)
         context = ToolContext(
             agent_id=agent_id,
             autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
@@ -994,7 +1015,8 @@ class SmeTools:
             repos={} if self._repos is None else await self._repos(agent_id),
             tracker_scope=scopes.get(agent_id),
             redactor=self._redactor,
-            summoned=frozenset() if self._ledger is None else await self._ledger.summoned(agent_id),
+            summoned=summoned | consulted_issues(wake),
+            area_projects=routable,
             tickets=self._tickets.pop(agent_id, ()),
             app_slug=self._app_slug,
             ledger=self._ledger,
@@ -1232,9 +1254,7 @@ class RegistrySyncPoller:
             self.on_rescoped()
 
 
-async def sync_and_log(
-    tracker: Tracker, store: RegistryStore, manifest: Manifest
-) -> RegistrySync:
+async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifest) -> RegistrySync:
     """Sync the registry and log its changes and orphaned scopes.
 
     Args:
@@ -1465,6 +1485,33 @@ def summons_router(
     return route
 
 
+def mention_aliases(
+    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None,
+) -> AliasProvider | None:
+    """Read the installation's mention aliases from the ownership config in force.
+
+    Args:
+        areas: Reads the ownership config in force afresh, or None when there is none.
+
+    Returns:
+        The provider a poller reads the aliases from on every poll, or None for none.
+    """
+    if areas is None:
+        return None
+    read = areas
+
+    async def aliases() -> frozenset[str]:
+        """Read the aliases now.
+
+        Returns:
+            The configured aliases, or none when no ownership config is stored.
+        """
+        config = await read()
+        return frozenset() if config is None else frozenset(config.mention_aliases)
+
+    return aliases
+
+
 def summons_only_sink(sink: EventSink) -> EventSink:
     """Drop the events that say an issue entered a scope, since entering wakes nothing.
 
@@ -1602,7 +1649,8 @@ class PollerInputs:
         ledger: Where the tracker poller's summons router records each summoned issue,
             and where it reads the out-of-scope issues it keeps watching, or None.
         areas: Reads the ownership config in force, so a summons on an area team's issue
-            in no scope wakes the area's default SME, or None to route without areas.
+            in no scope wakes the area's default SME and its mention aliases summon as
+            Omnissiah's own handle does, or None to route without areas or aliases.
     """
 
     config: LocalConfig
@@ -1663,13 +1711,15 @@ def linear_source(
         The Linear event source.
     """
     scopes = registry_scopes(registry)
+    aliases = mention_aliases(areas)
     if ledger is None:
-        return LinearEventSource(client, scopes)
+        return LinearEventSource(client, scopes, aliases=aliases)
     return LinearEventSource(
         client,
         scopes,
         summons=summons_router(registry, ledger, areas),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
+        aliases=aliases,
     )
 
 
@@ -1694,14 +1744,16 @@ def standupless_source(
         The Standupless poller.
     """
     scopes = registry_scopes(registry)
+    aliases = mention_aliases(areas)
     if ledger is None:
-        return StanduplessPoller(standupless_config(config), credentials, scopes)
+        return StanduplessPoller(standupless_config(config), credentials, scopes, aliases=aliases)
     return StanduplessPoller(
         standupless_config(config),
         credentials,
         scopes,
         router=summons_router(registry, ledger, areas),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
+        aliases=aliases,
     )
 
 
@@ -1751,6 +1803,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             client=inputs.http,
             discover=app.installed_repos,
             mention_fallback=ADHOC_AGENT_ID,
+            aliases=mention_aliases(inputs.areas),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
@@ -2292,6 +2345,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         app_slug=None if config.github is None else config.github.app_slug,
         repairs=open_repairs(config, stack),
         repair_policy=RepairPolicy(max_attempts=config.repair_max_attempts),
+        areas=ownership.current,
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(

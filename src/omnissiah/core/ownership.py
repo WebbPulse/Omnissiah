@@ -10,6 +10,7 @@ Example, with one area that owns a tracker team and several repositories:
     version: 1
     owner: alice
     writers: [bob]
+    mention_aliases: [omni]
     areas:
       - id: platform
         teams: [PLAT]
@@ -182,6 +183,8 @@ class OwnershipConfig:
         areas: The areas, in document order.
         rules: The workspace operating rule sources and the limits on reading them.
         tools: The tool and credential profiles, and which scope uses which.
+        mention_aliases: The extra handles, without `@`, that summon Omnissiah as its
+            own handle does, such as `omni`. See `omnissiah.core.mentions`.
     """
 
     version: int
@@ -190,6 +193,7 @@ class OwnershipConfig:
     areas: tuple[Area, ...] = ()
     rules: RuleSettings = field(default_factory=RuleSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
+    mention_aliases: tuple[str, ...] = ()
 
     def may_write(self, principal: Principal) -> bool:
         """Tell whether a principal may write this config.
@@ -408,6 +412,7 @@ def _build(document: dict[str, Any]) -> OwnershipConfig:
             cache_seconds=settings.get("cache_seconds", DEFAULT_CACHE_SECONDS),
         ),
         tools=_tools(document.get("tools", {})),
+        mention_aliases=tuple(document.get("mention_aliases", [])),
     )
 
 

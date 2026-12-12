@@ -14,6 +14,11 @@ The task reads its wiring from the environment:
 - `REGISTRY_TABLE`: the registry table holding the org's SME registry.
 - `OMNISSIAH_MODEL_INVOCATION_ENABLED`, optional: `true` lets turns call Bedrock. Unset or
   anything else, every turn ends without opening a model client.
+- `OMNISSIAH_REPAIR_MAX_ATTEMPTS`, optional: how many wakes may ask an SME to fix the
+  checks of, or rebase, one pull request before its tools refuse and it escalates; 3 unless
+  set. The attempts are counted in the lease table.
+- `MODEL_ROLE_ARN`: the Bedrock-only role the Agent SDK CLI signs with. The task serves its
+  sessions to the CLI from a loopback endpoint, so the CLI never holds the task role.
 
 `main` builds the boto3 clients, reads the org's manifest and registry, and runs the task
 with the first check sandbox that works here, bubblewrap or else the user-switch fallback,
@@ -36,16 +41,24 @@ import boto3
 from omnissiah.cloud.ingress.aws import StoreError
 from omnissiah.cloud.model_invocation import model_invocation_enabled
 from omnissiah.cloud.registry_store import DynamoRegistry
+from omnissiah.cloud.repair_store import DynamoRepairLedger
 from omnissiah.cloud.router.aws import Body
 from omnissiah.cloud.session_store import S3SessionStore
 from omnissiah.cloud.telemetry import start_telemetry
 from omnissiah.cloud.turn_task.inbox import AgentInbox
 from omnissiah.cloud.turn_task.invocation import gate_client_factory
 from omnissiah.cloud.turn_task.leases import DynamoLeases
+from omnissiah.cloud.turn_task.model_credentials import (
+    CredentialEndpoint,
+    ModelRoleCredentials,
+    cli_environment,
+)
+from omnissiah.cloud.turn_task.repairs import RepairCappedTools
 from omnissiah.cloud.turn_task.task import TaskOutcome, TurnTask
 from omnissiah.core.fencing import LeaseFencedSessionStore, TurnFence
 from omnissiah.core.manifest import Model, parse_manifest
 from omnissiah.core.models import AgentId, AuthMode, RuntimeConfig
+from omnissiah.core.repair import DEFAULT_MAX_ATTEMPTS, RepairPolicy
 from omnissiah.core.turn import registry_profiles, run_sme_turn
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime, default_client
 from omnissiah.verification.sandbox import SandboxPolicy, linux_sandboxes, select_sandbox
@@ -56,16 +69,19 @@ if TYPE_CHECKING:
     from omnissiah.cloud.router.aws import S3Client as ConfigClient
     from omnissiah.cloud.session_store import S3Client, SessionTableClient
     from omnissiah.cloud.turn_task.inbox import InboxClient
+    from omnissiah.cloud.turn_task.repairs import CappedToolsetFactory
     from omnissiah.core.interfaces import KillSwitch, RegistryStore
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Lease, Secret, TurnResult, Wake
+    from omnissiah.core.repair import RepairLedger
     from omnissiah.core.turn import ProfileResolver, TurnProfile
-    from omnissiah.runtime.agent_sdk import ClientFactory, ToolsetFactory
+    from omnissiah.runtime.agent_sdk import ClientFactory
     from omnissiah.verification.sandbox import Sandbox
 
 logger = logging.getLogger(__name__)
 
 SERVICE_NAME: Final = "omnissiah-turn"
+REPAIR_MAX_ATTEMPTS_VARIABLE: Final = "OMNISSIAH_REPAIR_MAX_ATTEMPTS"
 
 
 class SandboxProbe(Protocol):
@@ -110,6 +126,8 @@ class TurnTaskSettings:
         registry_table: The registry table.
         model_invocation: Whether turns may call a model; off unless the environment
             turns it on.
+        repair_max_attempts: How many wakes may ask an SME to fix the checks of, or
+            rebase, one pull request before it must escalate instead.
     """
 
     org_id: str
@@ -122,6 +140,7 @@ class TurnTaskSettings:
     config_bucket: str
     registry_table: str
     model_invocation: bool = False
+    repair_max_attempts: int = DEFAULT_MAX_ATTEMPTS
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> TurnTaskSettings:
@@ -135,6 +154,7 @@ class TurnTaskSettings:
 
         Raises:
             KeyError: If a required variable is unset.
+            ValueError: If the repair attempt cap is not a positive whole number.
         """
         return cls(
             org_id=environ["ORG_ID"],
@@ -150,12 +170,34 @@ class TurnTaskSettings:
             config_bucket=environ["CONFIG_BUCKET"],
             registry_table=environ["REGISTRY_TABLE"],
             model_invocation=model_invocation_enabled(environ),
+            repair_max_attempts=repair_max_attempts(environ),
         )
+
+
+def repair_max_attempts(environ: Mapping[str, str]) -> int:
+    """Read the repair attempt cap from the environment.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        The cap, or the default when the variable is unset or empty.
+
+    Raises:
+        ValueError: If the variable is set to anything but a positive whole number.
+    """
+    raw = environ.get(REPAIR_MAX_ATTEMPTS_VARIABLE, "").strip()
+    if not raw:
+        return DEFAULT_MAX_ATTEMPTS
+    if not raw.isdecimal() or int(raw) < 1:
+        msg = f"{REPAIR_MAX_ATTEMPTS_VARIABLE} must be a positive whole number"
+        raise ValueError(msg)
+    return int(raw)
 
 
 @dataclass(frozen=True, slots=True)
 class BedrockCredentials:
-    """The credential provider for Bedrock, which signs with the task role's credentials."""
+    """The credential provider for Bedrock, which signs with the model role's credentials."""
 
     @property
     def auth_mode(self) -> AuthMode:
@@ -163,7 +205,7 @@ class BedrockCredentials:
         return AuthMode.BEDROCK
 
     async def resolve(self) -> Secret | None:
-        """Resolve nothing: the AWS credential chain supplies the task role.
+        """Resolve nothing: the AWS credential chain supplies the model role.
 
         Returns:
             None.
@@ -252,10 +294,12 @@ def build(  # noqa: PLR0913
     registry: RegistryStore,
     kill_switch: KillSwitch,
     manifest: Manifest,
-    tools: ToolsetFactory | None = None,
+    tools: CappedToolsetFactory | None = None,
+    repairs: RepairLedger | None = None,
     client_factory: ClientFactory = default_client,
     clock: Callable[[], datetime] = now,
     holder: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> TurnTask:
     """Wire one turn task.
 
@@ -268,11 +312,16 @@ def build(  # noqa: PLR0913
         registry: The SME registry, read before each turn for the SME's status.
         kill_switch: The global kill switch, read before each turn.
         manifest: The scope manifest.
-        tools: Builds each turn's toolset, or None to run turns without tools.
+        tools: Builds each turn's toolset within the turn's repair limits, or None to run
+            turns without tools.
+        repairs: Counts each SME's capped repair attempts across tasks, or None to cap
+            none. Each turn's wake is counted before its toolset is built, under the cap
+            `settings.repair_max_attempts` sets.
         client_factory: Creates Agent SDK clients. Unless `settings.model_invocation` is
             set, every client refuses to call a model instead.
         clock: The current time.
         holder: Who the lease is held as. Defaults to a fresh random ID.
+        environ: The environment the Agent SDK CLI inherits. Defaults to the process's.
 
     Returns:
         The task.
@@ -286,6 +335,13 @@ def build(  # noqa: PLR0913
         clock=clock,
     )
     sessions = LeaseFencedSessionStore(store, clock)
+    capped = (
+        None
+        if tools is None
+        else RepairCappedTools(
+            tools, repairs, RepairPolicy(max_attempts=settings.repair_max_attempts)
+        )
+    )
     inbox = AgentInbox(
         client=sqs, prefix=settings.queue_prefix, org_id=settings.org_id, agent_id=settings.agent_id
     )
@@ -299,7 +355,8 @@ def build(  # noqa: PLR0913
         sessions,
         bedrock_profiles(registry_profiles(registry, manifest), settings.models),
         client_factory=gate_client_factory(client_factory, enabled=settings.model_invocation),
-        tools=tools,
+        environ=environ,
+        tools=capped,
         inbox=inbox,
     )
 
@@ -313,6 +370,8 @@ def build(  # noqa: PLR0913
         Returns:
             The turn's result.
         """
+        if capped is not None:
+            capped.expect(wake)
         return await run_sme_turn(
             wake,
             registry=registry,
@@ -407,6 +466,8 @@ def main() -> int:
     s3 = boto3.client("s3")
     dynamodb = boto3.client("dynamodb")
     registry = DynamoRegistry(dynamodb, settings.registry_table, org_id=settings.org_id)
+    model_endpoint = CredentialEndpoint.bind()
+    model_role = ModelRoleCredentials(boto3.client("sts"), environ["MODEL_ROLE_ARN"])
     task = build(
         settings,
         s3=s3,
@@ -415,7 +476,9 @@ def main() -> int:
         registry=registry,
         kill_switch=registry,
         manifest=org_manifest(s3, settings.config_bucket, settings.org_id),
+        repairs=DynamoRepairLedger(dynamodb, settings.lease_table, settings.org_id, now),
         client_factory=model_client_factory(),
+        environ=cli_environment(environ, model_endpoint),
     )
 
     async def start() -> TaskOutcome:
@@ -424,7 +487,8 @@ def main() -> int:
         Returns:
             How the task ended.
         """
-        return await run(task, await check_sandbox(environ), environ)
+        async with model_endpoint.serve(model_role):
+            return await run(task, await check_sandbox(environ), environ)
 
     return exit_code(asyncio.run(start()))
 

@@ -408,6 +408,36 @@ def test_a_delegation_outranks_an_assignment_in_one_change() -> None:
     )
 
 
+def test_a_handover_carries_the_actor_its_body_names() -> None:
+    """A handover by someone else carries who made it, an agent as an app."""
+    payload = handover({}, actor={"id": "agent-7", "type": "agent", "name": "Helper"})
+
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+
+    assert change.actor == Actor("agent-7", "Helper", ActorKind.APP)
+    assert change.event_id == event_key(
+        WakeReason.DELEGATION, "standupless:OMNI", f"OMNI-1@{STAMP}"
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        handover({}, actor={"id": "app-user-1", "type": "app", "name": "Omnissiah"}),
+        handover(
+            {"delegateId": None, "assigneeId": "app-user-1"},
+            action="update",
+            updatedFrom={"assigneeId": None},
+            actor={"id": "app-user-1", "type": "app"},
+        ),
+    ],
+    ids=["self-delegated", "self-assigned"],
+)
+def test_a_handover_the_holder_made_to_itself_is_dropped(payload: dict[str, Json]) -> None:
+    """A delegation or assignment whose actor is its new holder summons nobody."""
+    assert changes_of(Provider.STANDUPLESS, payload) == []
+
+
 @pytest.mark.parametrize(
     "payload",
     [
