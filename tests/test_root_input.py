@@ -138,9 +138,7 @@ def _tree() -> DelegationDirectory:
     )
 
 
-@pytest.mark.parametrize(
-    "reason", [WakeReason.COMMENT, WakeReason.MENTION, WakeReason.DELEGATION]
-)
+@pytest.mark.parametrize("reason", [WakeReason.COMMENT, WakeReason.MENTION, WakeReason.DELEGATION])
 def test_a_person_talking_wakes_the_root(reason: WakeReason) -> None:
     """A person's comment, mention or delegation is retargeted to the root."""
     (event,) = to_root([_event(reason)], ROOT)
