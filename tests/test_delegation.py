@@ -270,7 +270,9 @@ async def test_events_are_emitted_started_then_completed() -> None:
         "target": TEAM,
         "scope": "omni-team",
         "name": "OMNI",
+        "kind": "team",
         "ask_id": "ask-1",
+        "request": "plan?",
     }
     assert completed["outcome"] == DelegationOutcome.ANSWERED
     assert completed["duration_ms"] == 1500

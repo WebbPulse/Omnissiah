@@ -18,9 +18,16 @@ from omnissiah.core.ask import (
     TurnEventKind,
     ask_ids,
 )
+from omnissiah.core.delegation import (
+    DelegationOutcome,
+    DelegationTarget,
+    completed_event,
+    started_event,
+)
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId, AuditOutcome, TurnOutcome, TurnResult, Wake
 from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.core.sme_tree import NodeKind, NodeState
 from omnissiah.local.ask import OperatorChannel
 from omnissiah.local.audit_store import AuditReader, SqliteAuditSink
 from omnissiah.local.chat import (
@@ -31,7 +38,15 @@ from omnissiah.local.chat import (
     ChatService,
     ChatTiming,
 )
-from omnissiah.local.chat_store import StoredEvent, TurnFailed
+from omnissiah.local.chat_store import (
+    ChatMessage,
+    DelegationCompleted,
+    DelegationStarted,
+    MessageDelta,
+    StoredEvent,
+    ToolCall,
+    TurnFailed,
+)
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
@@ -82,6 +97,39 @@ STREAMED: Final = (
         allowed=False,
     ),
     TurnEvent(kind=TurnEventKind.TOOL_RESULT, tool_use_id="t-1", text="file body"),
+)
+TEAM: Final = DelegationTarget(
+    agent_id=AgentId("team-core"),
+    scope_id="core",
+    name="Core team",
+    kind=NodeKind.TEAM,
+    state=NodeState.ACTIVE,
+    parent_id="workspace",
+)
+PAUSED: Final = DelegationTarget(
+    agent_id=AgentId("project-web"),
+    scope_id="web",
+    name="Web project",
+    kind=NodeKind.PROJECT,
+    state=NodeState.ACTIVE,
+    parent_id="core",
+)
+TEAM_ASK: Final = "ask-team"
+DELEGATED: Final = (
+    TurnEvent(kind=TurnEventKind.TEXT, text="Checking the board"),
+    TurnEvent(kind=TurnEventKind.TOOL_CALL, tool="Grep", tool_use_id="d-1", text="release"),
+    TurnEvent(kind=TurnEventKind.TOOL_DECISION, tool="Grep", tool_use_id="d-1", allowed=True),
+    TurnEvent(kind=TurnEventKind.TOOL_RESULT, tool_use_id="d-1", text="3 matches"),
+)
+DELEGATING: Final = (
+    started_event(ROOT, TEAM, TEAM_ASK, "When can we ship?"),
+    completed_event(
+        ROOT, TEAM, TEAM_ASK, timedelta(seconds=2), DelegationOutcome.ANSWERED, "Friday."
+    ),
+    started_event(ROOT, PAUSED, "", "Is the site ready?"),
+    completed_event(
+        ROOT, PAUSED, "", timedelta(0), DelegationOutcome.REFUSED, "Web project is paused"
+    ),
 )
 STREAMED_TYPES: Final = (
     "turn.started",
@@ -422,3 +470,94 @@ async def test_a_restarted_chat_picks_up_a_running_turn(tmp_path: Path) -> None:
         assert types == ["turn.started", "message.delta", "turn.completed"]
     finally:
         await second.aclose()
+
+
+def assert_delegation_history(messages: tuple[ChatMessage, ...]) -> None:
+    """Check the history of a turn that delegated once with an answer and once refused.
+
+    Args:
+        messages: The thread's history.
+    """
+    assert [message.role for message in messages] == [
+        "user",
+        "delegation",
+        "tool",
+        "delegation",
+        "assistant",
+    ]
+    team, grep, web = messages[1].delegation, messages[2].tool, messages[3].delegation
+    assert team is not None
+    assert (team.delegation_id, team.sme.name, team.task) == (
+        TEAM_ASK,
+        "Core team",
+        "When can we ship?",
+    )
+    assert (team.result_summary, team.is_error) == ("Friday.", False)
+    assert grep is not None
+    assert messages[2].delegation_id == TEAM_ASK
+    assert (grep.name, grep.decision, grep.result_summary) == ("Grep", "allowed", "3 matches")
+    assert web is not None
+    assert (web.task, web.result_summary, web.is_error) == (
+        "Is the site ready?",
+        "Web project is paused",
+        True,
+    )
+
+
+async def test_delegations_stream_their_ask_progress_and_answer(tmp_path: Path) -> None:
+    """Each delegation streams its SME and ask, the SME's own turn, then its answer."""
+    chat = fast_chat(await install(tmp_path))
+    stream = SqliteTurnStream(tmp_path / "data")
+    try:
+        for event in DELEGATED:
+            await stream.append(TEAM.agent_id, (TEAM_ASK,), event)
+    finally:
+        stream.close()
+    try:
+        thread = await chat.create_thread(None)
+        accepted = await chat.post(thread.id, "ship date?")
+        await serve(tmp_path / "data", DELEGATING, "Friday.")
+        await chat.drain()
+        events = [item.event for item in await logged(chat, thread.id)]
+        assert [event.type for event in events] == [
+            "turn.started",
+            "delegation.started",
+            "message.delta",
+            "tool.call",
+            "tool.decision",
+            "tool.result",
+            "delegation.completed",
+            "delegation.started",
+            "delegation.completed",
+            "turn.completed",
+        ]
+        assert all(event.turn_id == accepted.turn_id for event in events)
+        started, delta, call = events[1], events[2], events[3]
+        assert isinstance(started, DelegationStarted)
+        assert (started.delegation_id, started.parent_delegation_id) == (TEAM_ASK, None)
+        assert (started.sme.id, started.sme.name, started.sme.kind) == (
+            "team-core",
+            "Core team",
+            "team",
+        )
+        assert started.task == "When can we ship?"
+        assert isinstance(delta, MessageDelta)
+        assert (delta.delegation_id, delta.text) == (TEAM_ASK, "Checking the board")
+        assert isinstance(call, ToolCall)
+        assert (call.delegation_id, call.name, call.input_summary) == (TEAM_ASK, "Grep", "release")
+        assert {event.model_dump()["delegation_id"] for event in events[2:7]} == {TEAM_ASK}
+        answered = events[6]
+        assert isinstance(answered, DelegationCompleted)
+        assert (answered.result_summary, answered.is_error) == ("Friday.", False)
+        refused_start, refused = events[7], events[8]
+        assert isinstance(refused_start, DelegationStarted)
+        assert isinstance(refused, DelegationCompleted)
+        assert refused.delegation_id == refused_start.delegation_id != TEAM_ASK
+        assert (refused_start.sme.kind, refused_start.task) == ("project", "Is the site ready?")
+        assert (refused.result_summary, refused.is_error) == ("Web project is paused", True)
+        assert_delegation_history((await chat.messages(thread.id)).messages)
+    finally:
+        await chat.aclose()
+    [decided] = await AuditReader(tmp_path / "data").by_tool(TEAM.agent_id, (DECISION_TOOL,))
+    assert decided.outcome is AuditOutcome.DONE
+    assert accepted.turn_id in decided.cause
