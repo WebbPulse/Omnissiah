@@ -42,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -162,6 +163,8 @@ from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
 from omnissiah.local.audit_store import FanOutAuditSink, SqliteAuditSink
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.budget_notices import BudgetNotices, audited_alarms, open_budget
+from omnissiah.local.chat_follow_ups import ChatFollowUps
+from omnissiah.local.chat_store import SqliteChatStore
 from omnissiah.local.config import (
     API_KEY_VAR,
     LINEAR_CLIENT_ID_ACCOUNT,
@@ -262,7 +265,7 @@ if TYPE_CHECKING:
     from omnissiah.core.ownership import OwnershipConfig
     from omnissiah.core.qa_accounts import SecretRegistrar
     from omnissiah.core.registry import Sme, TrackerProject
-    from omnissiah.core.rewake import OpenWork
+    from omnissiah.core.rewake import OpenWork, Rewake
     from omnissiah.core.rules import RulesResolver
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
     from omnissiah.core.summons import Summons, SummonsLedger, SummonsRouter
@@ -1167,21 +1170,31 @@ class FollowUpRuntime:
     """A `Runtime` that settles each turn's tool requests once the turn ends.
 
     After every turn, the re-wakes the SME asked for are scheduled and its sign-off and
-    advice requests are enqueued as wakes for their targets.
+    advice requests are enqueued as wakes for their targets. Given chat follow-ups, a
+    re-wake asked for while answering a chat message reports back into that chat thread.
     """
 
-    def __init__(self, inner: Runtime, tools: SmeTools, queue: LockQueue) -> None:
+    def __init__(
+        self,
+        inner: Runtime,
+        tools: SmeTools,
+        queue: LockQueue,
+        *,
+        chat: ChatFollowUps | None = None,
+    ) -> None:
         """Wrap a runtime.
 
         Args:
             inner: The runtime that runs each turn.
             tools: The toolset factory the inner runtime was given.
             queue: The queue to schedule follow-up wakes on.
+            chat: Ties re-wakes to the chat threads they follow up on, or None for none.
         """
         self._inner = inner
         self._tools = tools
         self._queue = queue
         self._deliver = lock_queue_sink(queue)
+        self._chat = chat
 
     async def preflight(self) -> RuntimeStatus:
         """Check the inner runtime.
@@ -1202,15 +1215,35 @@ class FollowUpRuntime:
             The inner runtime's result.
         """
         self._tools.expect(wake)
+        result: TurnResult | None = None
         try:
-            return await self._inner.run_turn(wake, session)
+            result = await self._inner.run_turn(wake, session)
+            return result
         finally:
             toolset = self._tools.take(wake.agent_id)
-            if toolset is not None:
-                for rewake in toolset.rewakes:
-                    await schedule_rewake(self._queue, rewake)
-                if toolset.requests:
-                    await self._deliver(toolset.requests)
+            rewakes = () if toolset is None else toolset.rewakes
+            for rewake in rewakes:
+                await schedule_rewake(self._queue, rewake)
+            if toolset is not None and toolset.requests:
+                await self._deliver(toolset.requests)
+            await self._follow_up(wake, result, rewakes)
+
+    async def _follow_up(
+        self, wake: Wake, result: TurnResult | None, rewakes: Sequence[Rewake]
+    ) -> None:
+        """Carry a turn's chat threads to its re-wakes and post a follow-up's reply.
+
+        Args:
+            wake: The wake the turn started from.
+            result: The turn's result, or None if the turn raised.
+            rewakes: The re-wakes the turn asked for.
+        """
+        if self._chat is None:
+            return
+        try:
+            await self._chat.settle(wake, result, rewakes)
+        except sqlite3.Error:
+            logger.exception("cannot post %s's follow-up into its chat thread", wake.agent_id)
 
 
 def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> Manifest:
@@ -2798,11 +2831,13 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         return budget, BudgetNotices(budget, tracker).paused
 
     budget, notices = budgets(config, manifest)
+    chat = ChatFollowUps(_closing(stack, SqliteChatStore(config.data_dir)), system_clock)
+    follow_ups = FollowUpRuntime(inner, tools, shaped, chat=chat)
     supervisor = Supervisor(
         queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=OperatorReplyRuntime(FollowUpRuntime(inner, tools, shaped), audit, inputs.redactor),
+        runtime=OperatorReplyRuntime(follow_ups, audit, inputs.redactor),
         project_key=local_project_key(workdir),
         fenced=stored_sessions,
         pollers=pollers,

@@ -5,14 +5,17 @@ messages shown in the UI: what the person wrote, the hub's replies, each tool ca
 the policy's decision and its result, and delegations to other SMEs. Every event a turn
 streams is also appended to the thread's event log, whose sequence numbers are the
 Server-Sent Events IDs a reconnecting client resumes after. A turn row records each ask
-the chat sent, so a restarted UI server can pick up watching a turn still running.
+the chat sent, so a restarted UI server can pick up watching a turn still running. A
+follow-up row ties a re-wake an SME asked for to the chat asks its turn answered, so what
+the re-woken turn finds is posted back into their threads.
 """
 
 import asyncio
+import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -71,6 +74,10 @@ CREATE TABLE IF NOT EXISTS events (
     at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+CREATE TABLE IF NOT EXISTS follow_ups (
+    event_id TEXT PRIMARY KEY,
+    origins TEXT NOT NULL
+) STRICT;
 """
 
 
@@ -851,6 +858,63 @@ class SqliteChatStore:
         await asyncio.to_thread(
             self._transact, lambda connection: self._upsert_delegation(connection, key, change)
         )
+
+    async def link_follow_ups(self, event_ids: Iterable[str], origins: Iterable[str]) -> None:
+        """Tie re-wake events to the chat asks they follow up on.
+
+        Args:
+            event_ids: The re-wake events' IDs.
+            origins: The asks' event IDs.
+        """
+        linked = json.dumps(list(origins))
+        rows = [(event_id, linked) for event_id in event_ids]
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.executemany(
+                "INSERT OR REPLACE INTO follow_ups (event_id, origins) VALUES (?, ?)", rows
+            ),
+        )
+
+    async def follow_up_origins(self, event_ids: Iterable[str]) -> tuple[str, ...]:
+        """Read the chat asks a wake's re-wake events follow up on.
+
+        Args:
+            event_ids: The wake's event IDs.
+
+        Returns:
+            The asks' event IDs, each once, in the order they were linked.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT origins FROM follow_ups"
+            " WHERE event_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+            (json.dumps(list(event_ids)),),
+        )
+        linked: list[str] = []
+        for row in rows:
+            stored: list[str] = json.loads(row["origins"])
+            linked.extend(stored)
+        return tuple(dict.fromkeys(linked))
+
+    async def threads_of(self, ask_ids: Iterable[str]) -> tuple[str, ...]:
+        """Find the threads chat asks were sent from, directly or as delegations.
+
+        Args:
+            ask_ids: The asks' event IDs.
+
+        Returns:
+            The threads' IDs, each once.
+        """
+        asks = json.dumps(list(ask_ids))
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT thread_id FROM turns WHERE turn_id IN (SELECT value FROM json_each(?))"
+            " UNION SELECT thread_id FROM messages"
+            " WHERE call_id IN (SELECT 'delegation:' || value FROM json_each(?))"
+            " ORDER BY thread_id",
+            (asks, asks),
+        )
+        return tuple(row["thread_id"] for row in rows)
 
     async def append_event(self, thread_id: str, event: ChatEvent) -> int:
         """Append an event to a thread's log.
