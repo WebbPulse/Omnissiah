@@ -506,14 +506,12 @@ class Supervisor:
         Raises:
             CloudRuntimeError: If the runtime authenticates through Bedrock.
         """
-        loop = asyncio.get_running_loop()
-        for signum in SHUTDOWN_SIGNALS:
-            loop.add_signal_handler(signum, self.stop)
+        signals = ShutdownSignals()
+        signals.install()
         try:
-            await self.run()
+            await signals.serve(self)
         finally:
-            for signum in SHUTDOWN_SIGNALS:
-                loop.remove_signal_handler(signum)
+            signals.remove()
 
     async def run(self) -> None:
         """Run pollers and turns until `stop` is called, then shut down gracefully.
@@ -1030,3 +1028,53 @@ class Supervisor:
             await self._queue.release(held.lease, retry_at=retry_at)
         except LeaseLostError:
             logger.warning("lease lost before the turn could release it")
+
+
+class ShutdownSignals:
+    """Routes SIGINT and SIGTERM to the supervisor running now, for as long as installed.
+
+    Installed once for a run that wires several supervisors in turn, a signal that lands
+    between two of them stops the next one instead of killing the process.
+    """
+
+    def __init__(self) -> None:
+        """Create the router, with no signal received and no supervisor running."""
+        self._received = False
+        self._running: Supervisor | None = None
+
+    @property
+    def received(self) -> bool:
+        """Whether SIGINT or SIGTERM arrived since `install`."""
+        return self._received
+
+    def install(self) -> None:
+        """Handle SIGINT and SIGTERM on the running event loop."""
+        loop = asyncio.get_running_loop()
+        for signum in SHUTDOWN_SIGNALS:
+            loop.add_signal_handler(signum, self._receive)
+
+    def remove(self) -> None:
+        """Give SIGINT and SIGTERM back their default handling."""
+        loop = asyncio.get_running_loop()
+        for signum in SHUTDOWN_SIGNALS:
+            loop.remove_signal_handler(signum)
+
+    async def serve(self, supervisor: Supervisor) -> None:
+        """Run a supervisor, stopping it for a signal received before or while it runs.
+
+        Args:
+            supervisor: The supervisor to run.
+        """
+        self._running = supervisor
+        if self._received:
+            supervisor.stop()
+        try:
+            await supervisor.run()
+        finally:
+            self._running = None
+
+    def _receive(self) -> None:
+        """Record the signal and stop the supervisor running now, if any."""
+        self._received = True
+        if self._running is not None:
+            self._running.stop()
