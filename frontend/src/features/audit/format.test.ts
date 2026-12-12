@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { entry } from './fixtures';
-import { formatAt, groupByTurn, outcomeLabel } from './format';
-import { agentFromHash, agentHref, auditHref, filtersFromSearch } from './links';
+import {
+  activitySearch,
+  formatAt,
+  groupByTurn,
+  matchesOutcome,
+  outcomeLabel,
+  parseActivityQuery,
+  patchActivity,
+  shortTurn,
+} from './format';
 
 describe('groupByTurn', () => {
   it('keeps consecutive actions of one agent’s turn together', () => {
@@ -31,25 +39,48 @@ describe('format', () => {
   });
 });
 
-describe('links', () => {
-  it('round-trips the filters through a URL', () => {
-    const href = auditHref({ agent: 'project-OMNI', issue: '', turn: 'abc' });
+describe('activity query', () => {
+  it('reads known filters and drops the rest', () => {
+    const params = new URLSearchParams(
+      'agent=project-OMNI&issue=+&turn=abc&outcome=denied&before=40&entry=x&tab=activity',
+    );
 
-    expect(href).toBe('/audit?agent=project-OMNI&turn=abc');
-    expect(filtersFromSearch(href.slice('/audit'.length))).toEqual({
+    expect(parseActivityQuery(params)).toEqual({
       agent: 'project-OMNI',
-      issue: '',
       turn: 'abc',
+      outcome: 'denied',
+      before: 40,
     });
-    expect(auditHref({})).toBe('/audit');
+    expect(parseActivityQuery(new URLSearchParams('outcome=maybe&before=0'))).toEqual({});
   });
 
-  it('links to an agent’s row and reads it back from the fragment', () => {
-    const href = agentHref('project-OMNI');
+  it('writes the filters back in a stable order', () => {
+    expect(activitySearch({ entry: 3, agent: 'project-OMNI' }, { tab: 'activity' })).toBe(
+      '?tab=activity&agent=project-OMNI&entry=3',
+    );
+    expect(activitySearch({})).toBe('');
+  });
 
-    expect(href).toBe('/agents#agent-project-OMNI');
-    expect(agentFromHash(href.slice('/agents'.length))).toBe('project-OMNI');
-    expect(agentFromHash('#spend')).toBeNull();
-    expect(agentFromHash('')).toBeNull();
+  it('filters outcomes and shortens turns', () => {
+    expect(matchesOutcome(entry({ outcome: 'done' }), { outcome: 'denied' })).toBe(false);
+    expect(matchesOutcome(entry({ outcome: 'done' }), {})).toBe(true);
+    expect(shortTurn('abcdefghijkl')).toBe('abcdefgh');
+    expect(shortTurn('')).toBe('None');
+  });
+});
+
+describe('patchActivity', () => {
+  it('sets, trims and drops filters', () => {
+    const query = { agent: 'project-OMNI', before: 9, entry: 4 };
+
+    expect(patchActivity(query, { issue: ' OMNI-1 ', before: null, entry: null })).toEqual({
+      agent: 'project-OMNI',
+      issue: 'OMNI-1',
+    });
+    expect(patchActivity(query, { agent: '', outcome: 'failed' })).toEqual({
+      outcome: 'failed',
+      before: 9,
+      entry: 4,
+    });
   });
 });

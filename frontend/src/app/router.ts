@@ -60,16 +60,11 @@ const SECTION_ROUTES: Readonly<Record<SectionId, readonly RouteObject[]>> = {
   ],
   overview: [{ path: 'overview', lazy: page(() => import('../features/overview/OverviewPage')) }],
   agents: [
-    {
-      Component: LegacyPage,
-      children: [{ path: 'agents', lazy: page(() => import('../features/agents/AgentsPage')) }],
-    },
+    { path: 'agents', lazy: page(() => import('../features/agents/AgentsPage')) },
+    { path: 'agents/:agentId', lazy: page(() => import('../features/agents/AgentDetailPage')) },
   ],
   activity: [
-    {
-      Component: LegacyPage,
-      children: [{ path: 'activity', lazy: page(() => import('../features/audit/AuditPage')) }],
-    },
+    { path: 'activity', lazy: page(() => import('../features/audit/AuditPage')) },
     { path: 'audit', loader: auditRedirect },
   ],
   scopes: [

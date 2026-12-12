@@ -1,15 +1,13 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { createMemoryRouter, RouterProvider } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import AuditPage from './AuditPage';
-import { AuditScreen } from './AuditScreen';
-import { entry, fakeAuditApi } from './fixtures';
+import { renderWithApp, type JsonRoutes } from '../../test/renderWithApp';
+import { clearPolledQueryCache } from '../../vendor/webbpulse-api-client/src/react';
+import { entry } from './fixtures';
 
 afterEach(() => {
   cleanup();
-  vi.unstubAllGlobals();
-  window.history.replaceState(null, '', '/');
+  clearPolledQueryCache();
 });
 
 const ENTRIES = [
@@ -35,188 +33,95 @@ const ENTRIES = [
     shadow: true,
   }),
   entry({ seq: 3, at: '2026-12-10T12:00:02Z', tool: 'get_issue' }),
-  entry({
-    seq: 2,
-    at: '2026-12-10T11:00:00Z',
-    tool: 'list_issues',
-    turn: '',
-    cause: [],
-    issue: null,
-    target: '',
-  }),
 ];
 
+const AGENTS = { as_of: '2026-12-10T12:00:00Z', kill_switch: null, agents: [] };
+
+const ROUTES: JsonRoutes = {
+  '/agents': AGENTS,
+  '/audit': { entries: ENTRIES, next_before: 3 },
+  '/audit/latest': { entries: [ENTRIES[0]] },
+};
+
 /**
- * Finds the table body of one turn.
+ * Reads the entry buttons in the activity table, in order.
  *
- * @param name - The body's accessible name, such as `project-OMNI turn aaaaaaaaaaaa`.
- * @returns The body.
+ * @returns Each button's accessible name.
  */
-function turnBody(name: string): HTMLElement {
-  return screen.getByRole('rowgroup', { name });
+function openers(): (string | null)[] {
+  const table = screen.getByRole('table', { name: 'Activity' });
+  const buttons = [...table.querySelectorAll('button[data-entry]')];
+  return buttons.map((button) => button.getAttribute('aria-label'));
 }
 
 describe('AuditPage', () => {
-  it('reads the filters from the URL and keeps them there', async () => {
-    const fetch = vi.fn((input: string) => {
-      const body = input.includes('agent=project-CAR')
-        ? { entries: [ENTRIES[0]], next_before: null }
-        : { entries: [], next_before: null };
-      return Promise.resolve(
-        new Response(JSON.stringify(body), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      );
+  it('lists the recorded actions newest first and asks the server for the filters', async () => {
+    const { calls } = renderWithApp('/activity?agent=project-CAR', { routes: ROUTES });
+
+    expect(await screen.findByRole('heading', { level: 2, name: 'Activity' })).toBeTruthy();
+    await screen.findByRole('table', { name: 'Activity' });
+    expect(openers()).toEqual([
+      'Open entry 5, comment',
+      'Open entry 4, set_issue_status',
+      'Open entry 3, get_issue',
+    ]);
+    expect(calls.find((url) => url.includes('/audit?'))).toContain('agent=project-CAR');
+    expect(screen.getByRole('button', { name: 'Remove Agent project-CAR' })).toBeTruthy();
+  });
+
+  it('filters to one turn from a row', async () => {
+    const { router } = renderWithApp('/activity', { routes: ROUTES });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Only turn bbbbbbbbbbbb' }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe('?turn=bbbbbbbbbbbb');
     });
-    vi.stubGlobal('fetch', fetch);
+    const turn = screen.getByRole('textbox', { name: 'Turn' });
+    expect(turn).toHaveProperty('value', 'bbbbbbbbbbbb');
+  });
 
-    const router = createMemoryRouter([{ path: '/activity', element: <AuditPage /> }], {
-      initialEntries: ['/activity?agent=project-CAR'],
+  it('keeps only the outcome in the query string', async () => {
+    renderWithApp('/activity?outcome=denied', { routes: ROUTES });
+
+    await screen.findByRole('table', { name: 'Activity' });
+    expect(screen.getAllByRole('button', { name: /^Open entry/ })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Open entry 5, comment' })).toBeTruthy();
+  });
+
+  it('opens an entry with its detail and cause chain', async () => {
+    const { router } = renderWithApp('/activity', { routes: ROUTES });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Open entry 5, comment' }));
+
+    const drawer = await screen.findByRole('dialog', { name: 'Entry 5' });
+    expect(router.state.location.search).toBe('?entry=5');
+    expect(within(drawer).getByText('observe only')).toBeTruthy();
+    const chain = within(drawer).getByRole('list', { name: 'Cause chain' });
+    expect(within(chain).getByText('e2')).toBeTruthy();
+    expect(within(drawer).getByRole('link', { name: 'Open turn in chat' })).toBeTruthy();
+  });
+
+  it('offers older entries and newer ones as they arrive', async () => {
+    renderWithApp('/activity', {
+      routes: { ...ROUTES, '/audit/latest': { entries: [entry({ seq: 9 })] } },
     });
-    render(<RouterProvider router={router} />);
 
-    expect(
-      await screen.findByRole('rowgroup', { name: 'project-CAR turn bbbbbbbbbbbb' }),
-    ).toBeTruthy();
-    expect(fetch.mock.calls[0]?.[0]).toBe('/api/audit?agent=project-CAR&limit=100');
+    expect(await screen.findByRole('button', { name: 'Load older' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Show new entries' })).toBeTruthy();
+  });
 
-    fireEvent.change(screen.getByRole('textbox', { name: 'Issue' }), {
-      target: { value: 'CAR-3' },
+  it('says when nothing is recorded yet', async () => {
+    renderWithApp('/activity', {
+      routes: { ...ROUTES, '/audit': { entries: [], next_before: null } },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
 
-    expect(router.state.location.pathname + router.state.location.search).toBe(
-      '/activity?agent=project-CAR&issue=CAR-3',
-    );
-  });
-});
-
-describe('AuditScreen', () => {
-  it('groups every action by turn with outcome chips, reads and shadowed calls included', async () => {
-    render(<AuditScreen api={fakeAuditApi(ENTRIES)} />);
-    await screen.findByRole('table');
-
-    const car = turnBody('project-CAR turn bbbbbbbbbbbb');
-    expect(within(car).getByText('Denied')).toBeTruthy();
-    expect(within(car).getByText('observe only')).toBeTruthy();
-    expect(within(car).getByText(/1 action$/)).toBeTruthy();
-
-    const omni = turnBody('project-OMNI turn aaaaaaaaaaaa');
-    expect(within(omni).getByText('2 actions')).toBeTruthy();
-    expect(within(omni).getByText('Shadowed')).toBeTruthy();
-    expect(within(omni).getByText(/^ ?shadow$/)).toBeTruthy();
-    expect(within(omni).getByRole('rowheader', { name: 'get_issue' })).toBeTruthy();
-    expect(within(omni).getByText('2026-12-10 12:00:02 UTC')).toBeTruthy();
-
-    const uncaused = turnBody('project-OMNI no recorded cause');
-    expect(within(uncaused).getByRole('rowheader', { name: 'list_issues' })).toBeTruthy();
-    expect(within(uncaused).queryByRole('button')).toBeNull();
+    expect(await screen.findByText('No activity yet')).toBeTruthy();
   });
 
-  it('links each turn to its agent’s row on the agents screen', async () => {
-    render(<AuditScreen api={fakeAuditApi(ENTRIES)} />);
-    await screen.findByRole('table');
+  it('offers a retry when the activity cannot be read', async () => {
+    renderWithApp('/activity', { routes: { '/agents': AGENTS } });
 
-    const link = within(turnBody('project-CAR turn bbbbbbbbbbbb')).getByRole('link', {
-      name: 'project-CAR',
-    });
-    expect(link.getAttribute('href')).toBe('/agents#agent-project-CAR');
-  });
-
-  it('filters by agent and issue and reports the new path', async () => {
-    const api = fakeAuditApi(ENTRIES);
-    const onFiltersChange = vi.fn();
-    render(<AuditScreen api={api} onFiltersChange={onFiltersChange} />);
-    await screen.findByRole('table');
-
-    fireEvent.change(screen.getByRole('textbox', { name: 'Agent' }), {
-      target: { value: 'project-OMNI' },
-    });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Issue' }), {
-      target: { value: ' OMNI-1 ' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
-
-    expect(await screen.findByRole('rowheader', { name: 'set_issue_status' })).toBeTruthy();
-    expect(screen.queryByRole('rowheader', { name: 'comment' })).toBeNull();
-    expect(screen.queryByRole('rowheader', { name: 'list_issues' })).toBeNull();
-    expect(onFiltersChange).toHaveBeenLastCalledWith('/audit?agent=project-OMNI&issue=OMNI-1');
-    expect(api.queries.at(-1)).toEqual({
-      agent: 'project-OMNI',
-      issue: 'OMNI-1',
-      turn: '',
-      before: null,
-      limit: 100,
-    });
-  });
-
-  it('narrows to one turn and clears back to every action', async () => {
-    const api = fakeAuditApi(ENTRIES);
-    render(<AuditScreen api={api} />);
-    await screen.findByRole('table');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Only turn aaaaaaaaaaaa' }));
-
-    expect(await screen.findByDisplayValue('aaaaaaaaaaaa')).toBeTruthy();
-    expect(await screen.findByRole('rowheader', { name: 'get_issue' })).toBeTruthy();
-    expect(screen.queryByRole('rowheader', { name: 'comment' })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
-
-    expect(await screen.findByRole('rowheader', { name: 'comment' })).toBeTruthy();
-    expect(api.queries.at(-1)?.turn).toBe('');
-  });
-
-  it('pages back with the cursor, and new actions do not shift older pages', async () => {
-    const api = fakeAuditApi(ENTRIES);
-    render(<AuditScreen api={api} pageSize={2} />);
-    await screen.findByRole('table');
-    expect(screen.queryByRole('rowheader', { name: 'get_issue' })).toBeNull();
-
-    api.entries = [entry({ seq: 6, tool: 'search_issues', turn: 'cccccccccccc' }), ...ENTRIES];
-    fireEvent.click(screen.getByRole('button', { name: 'Older' }));
-
-    expect(await screen.findByRole('rowheader', { name: 'get_issue' })).toBeTruthy();
-    expect(screen.getAllByRole('rowheader', { name: 'set_issue_status' })).toHaveLength(1);
-    expect(screen.queryByRole('rowheader', { name: 'search_issues' })).toBeNull();
-    expect(api.queries.at(-1)?.before).toBe(4);
-    expect(screen.getByRole('rowheader', { name: 'list_issues' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Older' })).toBeNull();
-  });
-
-  it('refreshes to show new actions', async () => {
-    const api = fakeAuditApi(ENTRIES);
-    render(<AuditScreen api={api} />);
-    await screen.findByRole('table');
-
-    api.entries = [entry({ seq: 6, tool: 'search_issues', turn: 'cccccccccccc' }), ...ENTRIES];
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-
-    expect(await screen.findByRole('rowheader', { name: 'search_issues' })).toBeTruthy();
-  });
-
-  it('says when nothing matches', async () => {
-    render(<AuditScreen api={fakeAuditApi([])} />);
-
-    expect(await screen.findByText('No recorded actions match.')).toBeTruthy();
-  });
-
-  it('shows a read failure', async () => {
-    const api = fakeAuditApi();
-    api.failReads = 'the audit store is unreadable';
-    render(<AuditScreen api={api} />);
-
-    expect((await screen.findByRole('alert')).textContent).toContain(
-      'the audit store is unreadable',
-    );
-  });
-
-  it('shows a loading line before the first read', () => {
-    const api = fakeAuditApi();
-    api.listAudit = () => new Promise(() => undefined);
-    render(<AuditScreen api={api} />);
-
-    expect(screen.getByRole('status').textContent).toBe('Loading the audit log…');
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeTruthy();
   });
 });

@@ -35,7 +35,7 @@ describe('the routed app', () => {
       routes: { '/audit': { entries: [], next_before: null }, '/agents': AGENTS },
     });
 
-    expect(await screen.findByRole('heading', { level: 2, name: 'Audit' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { level: 2, name: 'Activity' })).toBeTruthy();
     expect(router.state.location.pathname).toBe('/activity');
     expect(router.state.location.search).toBe('?agent=project-CAR');
 
