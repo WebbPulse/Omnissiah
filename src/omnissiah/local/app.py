@@ -118,6 +118,7 @@ from omnissiah.core.hub import (
 from omnissiah.core.manifest import Manifest, Model, TrackerScopeKind
 from omnissiah.core.merging import released_event
 from omnissiah.core.models import (
+    ActorKind,
     Event,
     RuntimeConfig,
     Scope,
@@ -127,6 +128,7 @@ from omnissiah.core.models import (
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
 from omnissiah.core.progress import LiveSessions, SessionProgress
+from omnissiah.core.pull_wakes import FinishedPullQueue, FinishedPulls, owner_narrower
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
     RoutingProvisioner,
@@ -490,6 +492,31 @@ def tracker_credentials(
         config.tracker.keychain_account,
         config.tracker.credential_env,
         environ,
+    )
+
+
+def agent_identity_problem(config: LocalConfig, me: Actor) -> str | None:
+    """Explain why a tracker identity breaks a config that requires an agent.
+
+    A person's key acts as that person, so the person's own delegations and assignments
+    to the agent read as self-authored and never wake an SME.
+
+    Args:
+        config: The local configuration.
+        me: The actor the tracker credential acts as.
+
+    Returns:
+        The problem, or None when the config does not require an agent or the identity
+        is one.
+    """
+    if not config.tracker.require_agent or me.kind is ActorKind.APP:
+        return None
+    return (
+        f"tracker.require_agent: the {config.tracker.kind} credential acts as {me.name!r} "
+        f"({me.actor_id}), a human member, so handing an issue to the agent cannot wake an "
+        f"SME; store a key minted for a {config.tracker.kind} agent in keychain account "
+        f"{config.auth.keychain_service}/{config.tracker.keychain_account} or in "
+        f"{config.tracker.credential_env}"
     )
 
 
@@ -1833,6 +1860,8 @@ class PollerInputs:
             project that works it, or None to ignore linked issues.
         watches: The SMEs' interest watches, which consult each watcher once per pull
             request head, or None to consult no one.
+        finished: Records each pull request the GitHub poller sees merged or closed, so
+            no other event about it reaches the queue, or None to keep them all.
     """
 
     config: LocalConfig
@@ -1852,6 +1881,7 @@ class PollerInputs:
     footprints: FootprintStore | None = None
     issues: IssueLookup | None = None
     watches: WatchStore | None = None
+    finished: FinishedPulls | None = None
 
 
 def root_input_sink(sink: EventSink, registry: RegistryStore) -> EventSink:
@@ -1973,9 +2003,11 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     The GitHub poller watches the manifest's repositories and every repository the App is
     installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
     with an ownership config in force, the SME of each owning area's linked or footprint
-    project, else its team. A mention of the App on a pull request no scope owns wakes
-    the ad-hoc SME. A comment, mention or delegation a person makes wakes the root SME
-    instead, when there is one.
+    project, else its team, never a team's hub alongside its own project SME. A pull
+    request another App opened wakes no owner. A mention of the App on a pull request no
+    scope owns wakes the ad-hoc SME. A comment, mention or delegation a person makes wakes
+    the root SME instead, when there is one. Once a pull request merges or closes, only
+    its merge or close reaches the queue, and only when this App opened it.
 
     Args:
         inputs: The configuration and collaborators.
@@ -2020,8 +2052,13 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             aliases=mention_aliases(inputs.areas),
             areas=pull_area_router(inputs),
             consults=pull_consulter(inputs),
+            narrow=owner_narrower(inputs.manifest),
+            finished=inputs.finished,
         )
-        github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
+        queued = sink if inputs.finished is None else finished_sink(inputs.finished, sink)
+        github_sink = (
+            queued if inputs.github_events is None else tee_sink(inputs.github_events, queued)
+        )
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
     return pollers
 
@@ -2106,6 +2143,30 @@ def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
                 ]
             )
             await merges.forget(waits)
+
+    return deliver
+
+
+def finished_sink(finished: FinishedPulls, sink: EventSink) -> EventSink:
+    """Drop events about pull requests that already merged or closed.
+
+    Args:
+        finished: The pull requests seen merged or closed.
+        sink: Receives the events that may still wake their agents.
+
+    Returns:
+        A sink that keeps only the events `FinishedPulls.live` keeps.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Forward the live events.
+
+        Args:
+            events: The batch.
+        """
+        live = finished.live(events)
+        if live:
+            await sink(live)
 
     return deliver
 
@@ -2589,7 +2650,7 @@ def _open_up_queue(stack: AsyncExitStack, data_dir: Path) -> tuple[TracedLockQue
 async def _open_up_tracker(
     inputs: UpInputs, stack: AsyncExitStack
 ) -> tuple[Tracker, LinearClient | None, Sequence[TrackerProject]]:
-    """Open the tracker, warn when it acts as a human, and list its projects.
+    """Open the tracker, check who it acts as, and list its projects.
 
     Args:
         inputs: The configuration and collaborators.
@@ -2597,12 +2658,19 @@ async def _open_up_tracker(
 
     Returns:
         The tracker, its Linear client if it is Linear, and every project it holds.
+
+    Raises:
+        UpError: If the config requires an agent and the credential acts as a person.
     """
     config = inputs.config
     tracker, linear = await inputs.tracker_opener(
         config, inputs.tracker_token, stack, inputs.redactor
     )
-    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    me = await tracker.whoami()
+    problem = agent_identity_problem(config, me)
+    if problem is not None:
+        raise UpError(problem)
+    warning = human_identity_warning(me, config.tracker.kind)
     if warning is not None:
         logger.warning(warning)
     return tracker, linear, await tracker.list_projects()
@@ -2668,6 +2736,31 @@ def _local_delegator(
         waiting=waiting,
     )
     return delegator, waiting
+
+
+async def _open_up_pollers(
+    inputs: PollerInputs,
+    head: Sequence[Poller],
+    shaper: TrafficShaper,
+    stack: AsyncExitStack,
+) -> tuple[list[Poller], ShapedLockQueue]:
+    """Build the pollers and the queue the supervisor claims from, sharing finished pulls.
+
+    The GitHub poller records each pull request it sees merged or closed, and the queue
+    drops events about those pull requests from the wakes it hands out.
+
+    Args:
+        inputs: The pollers' configuration and collaborators.
+        head: The pollers that run before the built ones.
+        shaper: Shapes the wakes the queue hands out.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The pollers, and the shaped queue over `inputs.queue`.
+    """
+    finished = FinishedPulls()
+    built = await build_pollers(replace(inputs, finished=finished), stack)
+    return [*head, *built], ShapedLockQueue(FinishedPullQueue(inputs.queue, finished), shaper)
 
 
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
@@ -2804,12 +2897,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         watches=watches,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
-    pollers = [
-        registry_sync,
-        InterruptPoller(turn_stream, stop),
-        *await build_pollers(poller_inputs, stack),
-    ]
-    shaped = ShapedLockQueue(queue, shaper)
+    pollers, shaped = await _open_up_pollers(
+        poller_inputs, (registry_sync, InterruptPoller(turn_stream, stop)), shaper, stack
+    )
 
     def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
         """Open the daily budgets a config and manifest set, warning of uncovered scopes.

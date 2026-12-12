@@ -1102,6 +1102,7 @@ class StanduplessTracker:
                 ),
                 project_ids=frozenset(strings(row, "project_ids")),
                 lead_team_key=team_keys.get(optional_identifier(row, "team_id") or ""),
+                parent_id=optional_identifier(row, "parent_initiative_id"),
             )
             for row in rows
         ]

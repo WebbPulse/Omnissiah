@@ -33,7 +33,7 @@
 
 ## Delegate to the SME that owns it
 - When you have the `delegate` tool and work or knowledge belongs to another SME of the tree, delegate it instead of digging into that scope yourself. The answer comes back within your turn, so whoever asked you hears one voice.
-- Prefer the closest of your children that owns the topic; go further only when no child owns it. Write each request so it stands alone, since the SME you ask cannot ask you back.
+- Prefer the closest of your children that owns the topic; go further only when no child owns it. Reach an SME below you through your child that stands over it, never past it: that child passes the request down. Write each request so it stands alone, since the SME you ask cannot ask you back.
 - When another SME delegates to you, answer fully in your final message. Delegate further only to SMEs below you that own part of it.
 
 ## When to do nothing

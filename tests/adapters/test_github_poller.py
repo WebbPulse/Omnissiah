@@ -32,6 +32,7 @@ from omnissiah.adapters.github.normalize import (
     closed_change,
     issue_comment_change,
     mergeable_change,
+    opened_by_other_app,
     review_change,
     review_comment_change,
 )
@@ -49,6 +50,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.ownership import OwnershipConfig, parse_ownership
+from omnissiah.core.pull_wakes import FinishedPulls, owner_narrower
 from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, watch_consulter
 from tests.fakes import (
     EPOCH,
@@ -1239,3 +1241,104 @@ async def test_the_alias_wakes_no_one_where_no_alias_is_configured(
         page = await poller.poll(None)
 
     assert page.events == ()
+
+
+OTHER_APP_USER: dict[str, object] = {"login": "omnissiah-staging[bot]", "id": 9, "type": "Bot"}
+
+
+def test_only_another_apps_bot_counts_as_another_app() -> None:
+    """A pull request opened by another App's bot is another App's; ours and a person's are not."""
+    assert opened_by_other_app({**_pull(), "user": OTHER_APP_USER}, SLUG)
+    assert not opened_by_other_app(_pull(), SLUG)
+    assert not opened_by_other_app({**_pull(), "user": HUMAN_USER}, SLUG)
+    assert not opened_by_other_app({**_pull(), "user": None}, SLUG)
+
+
+async def test_a_pull_request_another_app_opened_wakes_no_owner(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A second install's pull request on an owned path wakes no one and reads nothing more."""
+    pull = {**_pull(), "user": OTHER_APP_USER}
+    _serve(github, Served(pull=pull, reviews=[_review(11, HUMAN_USER)]))
+
+    first = await poller.poll(None)
+    second = await poller.poll(first.cursor)
+
+    assert first.events == second.events == ()
+    assert github.routes["reviews-fresh"].call_count == 0
+
+
+async def test_a_mention_on_another_apps_pull_request_wakes_only_the_fallback(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """Only a mention of this App reaches anyone on a pull request another App opened."""
+    pull = {**_pull(), "user": OTHER_APP_USER}
+    comments = [_comment(21, "@omnissiah[bot] take a look")]
+    _serve(github, Served(pull=pull, reviews=[_review(11, HUMAN_USER)], comments=comments))
+    async with _mention_poller(private_pem, clock) as poller:
+        page = await poller.poll(None)
+
+    (event,) = page.events
+    assert (event.agent_id, event.reason) == (FALLBACK, WakeReason.MENTION)
+
+
+@pytest.mark.parametrize(("user", "own"), [(APP_USER, True), (HUMAN_USER, False)])
+async def test_a_finished_pull_request_is_noted_with_whether_the_app_opened_it(
+    private_pem: str, github: respx.MockRouter, user: dict[str, object], *, own: bool
+) -> None:
+    """A merge is recorded so later events about the pull request are dropped."""
+    _serve(github, Served(pull={**_pull(), "user": user}))
+    finished = FinishedPulls()
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(parse_manifest(MANIFEST)),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            finished=finished,
+        )
+        first = await routed.poll(None)
+        merged = {**_pull(state="closed", merged_at="2026-01-01T01:00:00Z"), "user": user}
+        github.routes["list"].respond(200, json=[], headers={"ETag": '"list-2"'})
+        github.routes["pull"].respond(200, json=merged)
+        second = await routed.poll(first.cursor)
+
+    (event,) = second.events
+    assert event.reason is WakeReason.PR_MERGED
+    assert finished.keeps(event) is own
+    assert not finished.keeps(replace(event, reason=WakeReason.PR_REVIEW))
+
+
+@pytest.mark.parametrize(("narrowed", "owners"), [(False, {TEAM_HUB, SITE}), (True, {SITE})])
+async def test_the_narrower_wakes_the_project_sme_without_its_teams_hub(
+    private_pem: str, github: respx.MockRouter, *, narrowed: bool, owners: set[AgentId]
+) -> None:
+    """A pull request its project SME owns does not also wake that team's hub."""
+    pull: dict[str, object] = {**_pull(), "title": "WEB-1: fix the site"}
+    files = ["docs/guide.md", "web/x.py"]
+    _serve(github, Served(pull=pull, files=files, reviews=[_review(11, HUMAN_USER)]))
+    manifest = _team_manifest()
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(AREAS), issues=_lookup),
+            narrow=owner_narrower(manifest) if narrowed else None,
+        )
+        page = await routed.poll(None)
+
+    assert {event.agent_id for event in page.events} == owners
