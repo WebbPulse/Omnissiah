@@ -217,20 +217,36 @@ def _state(
     """
     if killed is not None:
         return "killed", KILLED_REASON.format(reason=killed.reason)
-    if node.state is NodeState.UNCONFIGURED:
-        return "paused", UNCONFIGURED_REASON
-    if node.state is NodeState.OPTED_OUT:
-        return "paused", OPTED_OUT_REASON
-    if sme is None:
-        return "paused", UNREGISTERED_REASON
-    if sme.status is SmeStatus.RETIRED:
-        return "paused", RETIRED_REASON
-    if sme.status is SmeStatus.PAUSED:
-        reason = None if sme.paused_by is None else PAUSED_REASONS.get(sme.paused_by)
-        return "paused", reason or PAUSED_REASON
+    paused = _paused_reason(node, sme)
+    if paused is not None:
+        return "paused", paused
     if node.state is NodeState.CONSULTANT:
         return "active", CONSULTANT_REASON
     return "active", None
+
+
+def _paused_reason(node: SmeNode, sme: Sme | None) -> str | None:
+    """Say why a node's SME cannot take turns, if it cannot.
+
+    Args:
+        node: The tree node.
+        sme: The SME serving it, or None when none is registered.
+
+    Returns:
+        The reason it is paused, or None when it can take turns.
+    """
+    if node.state is NodeState.UNCONFIGURED:
+        return UNCONFIGURED_REASON
+    if node.state is NodeState.OPTED_OUT:
+        return OPTED_OUT_REASON
+    if sme is None:
+        return UNREGISTERED_REASON
+    if sme.status is SmeStatus.RETIRED:
+        return RETIRED_REASON
+    if sme.status is SmeStatus.PAUSED:
+        reason = None if sme.paused_by is None else PAUSED_REASONS.get(sme.paused_by)
+        return reason or PAUSED_REASON
+    return None
 
 
 def _view(node: SmeNode, carriers: dict[str, Sme], killed: KillSwitchState | None) -> SmeTreeNode:
