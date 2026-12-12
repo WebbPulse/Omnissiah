@@ -27,7 +27,14 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 
 LINEAR_OAUTH_URL: Final = "https://api.linear.app/oauth/token"
-APP_ACTOR_SCOPES: Final = ("read", "write", "app:assignable", "app:mentionable", "initiative:read")
+APP_ACTOR_SCOPES: Final = (
+    "read",
+    "write",
+    "app:assignable",
+    "app:mentionable",
+    "initiative:read",
+    "initiative:write",
+)
 TOKEN_MAX_AGE_SECONDS: Final = 29 * 24 * 60 * 60
 AUTHENTICATION_ERROR: Final = "AUTHENTICATION_ERROR"
 

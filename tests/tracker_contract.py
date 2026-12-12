@@ -335,6 +335,22 @@ class TrackerContract:
         assert listed.state is TrackerScopeState.OPEN
         assert backend.project_id in listed.project_ids
 
+    async def test_initiative_lead_team_is_set_and_cleared(self, backend: TrackerBackend) -> None:
+        """An initiative made led by a team reads back so, and can be made workspace level."""
+        tracker = backend.tracker
+        created = await tracker.create_initiative(
+            backend.name("contract-led-initiative"), lead_team_key=backend.team_key
+        )
+        assert created.lead_team_key == backend.team_key
+        listed = {
+            initiative.initiative_id: initiative for initiative in await tracker.list_initiatives()
+        }
+        assert listed[created.initiative_id].lead_team_key == backend.team_key
+        cleared = await tracker.set_initiative_lead_team(created.initiative_id, None)
+        assert cleared.lead_team_key is None
+        led = await tracker.set_initiative_lead_team(created.initiative_id, backend.team_key)
+        assert led.lead_team_key == backend.team_key
+
     async def test_sub_issue_reads_back_with_its_parent(self, backend: TrackerBackend) -> None:
         """A draft with a parent is filed under it, and reads back naming it."""
         parent = await _file(backend, "Parent")
