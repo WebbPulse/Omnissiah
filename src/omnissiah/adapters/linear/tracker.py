@@ -39,7 +39,10 @@ from omnissiah.core.models import (
     Issue,
     IssueKey,
     IssuePriority,
+    IssueSummary,
+    ProjectStatus,
     RelationKind,
+    Status,
     StatusCategory,
     TrackerCapability,
     check_session_update,
@@ -59,6 +62,7 @@ if TYPE_CHECKING:
         FileUpload,
         IssueDraft,
         PlanStep,
+        ProjectDraft,
         Scope,
         SessionLink,
     )
@@ -85,6 +89,23 @@ PRIORITIES: Final = {
     IssuePriority.HIGH: 2,
     IssuePriority.MEDIUM: 3,
     IssuePriority.LOW: 4,
+}
+PROJECT_STATUS_TYPES: Final = {
+    ProjectStatus.BACKLOG: "backlog",
+    ProjectStatus.PLANNED: "planned",
+    ProjectStatus.STARTED: "started",
+    ProjectStatus.PAUSED: "paused",
+    ProjectStatus.COMPLETED: "completed",
+    ProjectStatus.CANCELLED: "canceled",
+}
+TSHIRT_ESTIMATES: Final = {"XS": 1, "S": 2, "M": 3, "L": 5, "XL": 8, "XXL": 13, "XXXL": 21}
+MIN_SEARCH_LENGTH: Final = 2
+ARCHIVED_QUERIES: Final = {"issue": queries.ISSUE_ARCHIVED, "project": queries.PROJECT_ARCHIVED}
+ARCHIVE_MUTATIONS: Final = {
+    ("issue", True): queries.ISSUE_ARCHIVE,
+    ("issue", False): queries.ISSUE_UNARCHIVE,
+    ("project", True): queries.PROJECT_ARCHIVE,
+    ("project", False): queries.PROJECT_UNARCHIVE,
 }
 
 type Locate = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -276,12 +297,15 @@ class LinearTracker:
         )
         return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
 
-    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
+    async def move_to_project(
+        self, key: IssueKey, project_id: str, *, milestone_id: str | None = None
+    ) -> Issue:
         """Move an issue into another project.
 
         Args:
             key: The issue to move.
             project_id: The project's UUID.
+            milestone_id: The UUID of the project milestone to put it in, or None for none.
 
         Returns:
             The issue after the move.
@@ -290,12 +314,120 @@ class LinearTracker:
             KeyError: If Linear has no such issue.
             LinearError: If Linear refuses the move.
         """
+        issue_input: dict[str, object] = {"projectId": project_id}
+        if milestone_id is not None:
+            issue_input["projectMilestoneId"] = milestone_id
         updated = await self._client.execute(
             "IssueUpdate",
             queries.ISSUE_UPDATE,
-            {"id": await self._issue_id(key), "input": {"projectId": project_id}},
+            {"id": await self._issue_id(key), "input": issue_input},
         )
         return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+
+    async def update_issue(  # noqa: PLR0913
+        self,
+        key: IssueKey,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        priority: IssuePriority | None = None,
+        labels: Sequence[str] | None = None,
+        estimate: str | None = None,
+    ) -> Issue:
+        """Edit an issue, sending only the fields given, and creating labels its team lacks.
+
+        Args:
+            key: The issue to edit.
+            title: The new title, or None to keep it.
+            body: The new description, as Markdown, or None to keep it.
+            priority: The new priority, or None to keep it.
+            labels: The label names to replace the issue's labels with, or None to keep them.
+            estimate: The new estimate in points or as a T-shirt size, or None to keep it.
+
+        Returns:
+            The issue after the edit, or as read when no field is given.
+
+        Raises:
+            KeyError: If Linear has no such issue.
+            ValueError: If the estimate is neither a whole number nor a T-shirt size.
+        """
+        issue_input: dict[str, object] = {}
+        if estimate is not None:
+            issue_input["estimate"] = _estimate_points(estimate)
+        if title is not None:
+            issue_input["title"] = title
+        if body is not None:
+            issue_input["description"] = body
+        if priority is not None:
+            issue_input["priority"] = PRIORITIES[priority]
+        if labels is not None:
+            names = list(dict.fromkeys(labels))
+            data = await self._client.execute(
+                "IssueForEdit", queries.ISSUE_FOR_EDIT, {"id": key, "labels": names}
+            )
+            issue = field_optional_object(data, "issue")
+            if issue is None:
+                raise LinearNotFoundError(key)
+            self._issue_ids[key] = field_id(issue, "id")
+            team_id = field_id(field_object(issue, "team"), "id")
+            issue_input["labelIds"] = await self._label_ids(
+                team_id, names, connection_nodes(data, "issueLabels")
+            )
+        if not issue_input:
+            return await self.get_issue(key)
+        updated = await self._client.execute(
+            "IssueUpdate",
+            queries.ISSUE_UPDATE,
+            {"id": await self._issue_id(key), "input": issue_input},
+        )
+        return self._written_issue(field_object(_succeeded("issueUpdate", updated), "issue"))
+
+    async def search_issues(self, team_key: str, query: str) -> Sequence[IssueSummary]:
+        """Search a team's unarchived issues with Linear's full-text issue search.
+
+        Args:
+            team_key: The team's key, such as "ENG".
+            query: The words to search for.
+
+        Returns:
+            Up to one page of matches, in Linear's relevance order, or none for a query
+            shorter than two characters.
+
+        Raises:
+            KeyError: If Linear has no team with the key.
+        """
+        team_id = (await self._team_ids([team_key]))[team_key]
+        term = query.strip()
+        if len(term) < MIN_SEARCH_LENGTH:
+            return ()
+        data = await self._client.execute(
+            "SearchIssues",
+            queries.SEARCH_ISSUES,
+            {"term": term, "filter": {"team": {"id": {"eq": team_id}}}},
+        )
+        return [_issue_summary(node) for node in connection_nodes(data, "searchIssues")]
+
+    async def archive_issue(self, key: IssueKey) -> None:
+        """Archive an issue unless it is already archived.
+
+        Args:
+            key: The issue to archive.
+
+        Raises:
+            KeyError: If Linear has no such issue.
+        """
+        await self._set_archived("issue", key, archive=True)
+
+    async def unarchive_issue(self, key: IssueKey) -> None:
+        """Restore an archived issue, leaving one that is not archived alone.
+
+        Args:
+            key: The issue to restore.
+
+        Raises:
+            KeyError: If Linear has no such issue.
+        """
+        await self._set_archived("issue", key, archive=False)
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link to an issue unless the issue already holds it.
@@ -620,20 +752,7 @@ class LinearTracker:
             The projects, in Linear's order, each with its phase, team keys and labels.
         """
         nodes = await self._paginate("Projects", queries.PROJECTS, {}, _root, "projects")
-        projects: list[TrackerProject] = []
-        for node in nodes:
-            status = field_str(field_object(node, "status"), "type")
-            projects.append(
-                TrackerProject(
-                    project_id=field_id(node, "id"),
-                    name=field_str(node, "name"),
-                    state=_scope_state(node, closed=status in CLOSED_PROJECT_STATUS_TYPES),
-                    phase=project_phase(status),
-                    team_keys=_connection_strings(node, "teams", "key"),
-                    labels=_connection_strings(node, "labels", "name"),
-                )
-            )
-        return projects
+        return [_project_from_node(node) for node in nodes]
 
     async def list_initiatives(self) -> Sequence[TrackerInitiative]:
         """List the workspace's unarchived initiatives, open and closed, with their projects.
@@ -677,6 +796,240 @@ class LinearTracker:
                 )
             )
         return initiatives
+
+    async def create_project(self, draft: ProjectDraft) -> TrackerProject:
+        """Create a project in the status the draft names, then add it to its initiative.
+
+        The draft's description is written to the project's content, the long Markdown
+        body, since Linear caps a project's `description` at a short summary.
+
+        Args:
+            draft: What to create.
+
+        Returns:
+            The created project.
+
+        Raises:
+            KeyError: If Linear has no team with one of the draft's keys, or no such
+                initiative.
+            ValueError: If the workspace has no project status of the draft's type.
+        """
+        team_ids = await self._team_ids(draft.team_keys)
+        if draft.initiative_id is not None:
+            data = await self._client.execute(
+                "InitiativeId", queries.INITIATIVE_ID, {"id": draft.initiative_id}
+            )
+            if field_optional_object(data, "initiative") is None:
+                raise LinearNotFoundError(draft.initiative_id)
+        project_input: dict[str, object] = {
+            "name": draft.name,
+            "teamIds": list(dict.fromkeys(team_ids[key] for key in draft.team_keys)),
+            "content": draft.description,
+            "statusId": await self._project_status_id(draft.status),
+        }
+        data = await self._client.execute(
+            "ProjectCreate", queries.PROJECT_CREATE, {"input": project_input}
+        )
+        node = field_object(_succeeded("projectCreate", data), "project")
+        if draft.initiative_id is not None:
+            await self._link_initiative(draft.initiative_id, field_id(node, "id"))
+        return _project_from_node(node)
+
+    async def update_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: ProjectStatus | None = None,
+        initiative_id: str | None = None,
+    ) -> TrackerProject:
+        """Edit a project, sending only the fields given.
+
+        Args:
+            project_id: The project's UUID.
+            name: The new name, or None to keep it.
+            description: The new content, as Markdown, or None to keep it.
+            status: The new status type, or None to keep it.
+            initiative_id: An initiative to add the project to unless it is in it already,
+                or None to leave its initiatives alone.
+
+        Returns:
+            The project after the edit.
+
+        Raises:
+            KeyError: If Linear has no such project or initiative.
+            ValueError: If the workspace has no project status of the given type.
+        """
+        if initiative_id is not None:
+            data = await self._client.execute(
+                "ProjectInitiatives", queries.PROJECT_INITIATIVES, {"id": project_id}
+            )
+            project = field_optional_object(data, "project")
+            if project is None:
+                raise LinearNotFoundError(project_id)
+            linked = {field_id(node, "id") for node in connection_nodes(project, "initiatives")}
+            if initiative_id not in linked:
+                await self._link_initiative(initiative_id, project_id)
+        project_input: dict[str, object] = {}
+        if name is not None:
+            project_input["name"] = name
+        if description is not None:
+            project_input["content"] = description
+        if status is not None:
+            project_input["statusId"] = await self._project_status_id(status)
+        if not project_input:
+            data = await self._client.execute("Project", queries.PROJECT, {"id": project_id})
+            project = field_optional_object(data, "project")
+            if project is None:
+                raise LinearNotFoundError(project_id)
+            return _project_from_node(project)
+        data = await self._client.execute(
+            "ProjectUpdate", queries.PROJECT_UPDATE, {"id": project_id, "input": project_input}
+        )
+        return _project_from_node(field_object(_succeeded("projectUpdate", data), "project"))
+
+    async def archive_project(self, project_id: str) -> None:
+        """Archive a project unless it is already archived.
+
+        Args:
+            project_id: The project's UUID.
+
+        Raises:
+            KeyError: If Linear has no such project.
+        """
+        await self._set_archived("project", project_id, archive=True)
+
+    async def unarchive_project(self, project_id: str) -> None:
+        """Restore an archived project, leaving one that is not archived alone.
+
+        Args:
+            project_id: The project's UUID.
+
+        Raises:
+            KeyError: If Linear has no such project.
+        """
+        await self._set_archived("project", project_id, archive=False)
+
+    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+        """Create an initiative in Linear's default status, with no projects.
+
+        Args:
+            name: The initiative's name.
+            description: The initiative's content, as Markdown.
+
+        Returns:
+            The created initiative.
+
+        Raises:
+            ValueError: If the name is blank.
+        """
+        if not name.strip():
+            msg = "an initiative needs a name"
+            raise ValueError(msg)
+        data = await self._client.execute(
+            "InitiativeCreate",
+            queries.INITIATIVE_CREATE,
+            {"input": {"name": name, "content": description}},
+        )
+        node = field_object(_succeeded("initiativeCreate", data), "initiative")
+        return TrackerInitiative(
+            initiative_id=field_id(node, "id"),
+            name=field_str(node, "name"),
+            state=_scope_state(
+                node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES
+            ),
+        )
+
+    async def _team_ids(self, keys: Sequence[str]) -> dict[str, str]:
+        """Resolve team keys to team UUIDs.
+
+        Args:
+            keys: The team keys.
+
+        Returns:
+            Each key's team UUID.
+
+        Raises:
+            LinearNotFoundError: If Linear has no team with one of the keys.
+        """
+        wanted = list(dict.fromkeys(keys))
+        data = await self._client.execute("TeamsByKey", queries.TEAMS_BY_KEY, {"keys": wanted})
+        found = {
+            field_str(team, "key"): field_id(team, "id") for team in connection_nodes(data, "teams")
+        }
+        missing = [key for key in wanted if key not in found]
+        if missing:
+            raise LinearNotFoundError(", ".join(missing))
+        return found
+
+    async def _project_status_id(self, status: ProjectStatus) -> str:
+        """Find the workspace's first project status of a type.
+
+        Args:
+            status: The status type wanted.
+
+        Returns:
+            The UUID of the status of that type with the lowest position.
+
+        Raises:
+            ValueError: If the workspace has no project status of the type.
+        """
+        data = await self._client.execute("ProjectStatuses", queries.PROJECT_STATUSES)
+        wanted = PROJECT_STATUS_TYPES[status]
+        matching = [
+            node
+            for node in connection_nodes(data, "projectStatuses")
+            if field_str(node, "type") == wanted
+        ]
+        if not matching:
+            msg = f"the workspace has no {wanted} project status"
+            raise ValueError(msg)
+        return field_id(min(matching, key=lambda node: field_float(node, "position")), "id")
+
+    async def _link_initiative(self, initiative_id: str, project_id: str) -> None:
+        """Add a project to an initiative.
+
+        Args:
+            initiative_id: The initiative's UUID.
+            project_id: The project's UUID.
+
+        Raises:
+            KeyError: If Linear has no such initiative or project.
+        """
+        data = await self._client.execute(
+            "InitiativeToProjectCreate",
+            queries.INITIATIVE_TO_PROJECT_CREATE,
+            {"input": {"initiativeId": initiative_id, "projectId": project_id}},
+        )
+        _succeeded("initiativeToProjectCreate", data)
+
+    async def _set_archived(self, entity: str, entity_id: str, *, archive: bool) -> None:
+        """Archive or restore an issue or project unless it is in that state already.
+
+        Args:
+            entity: "issue" or "project".
+            entity_id: The issue's identifier or the project's UUID.
+            archive: True to archive, False to restore.
+
+        Raises:
+            KeyError: If Linear has no such issue or project.
+        """
+        data = await self._client.execute(
+            f"{entity.title()}Archived", ARCHIVED_QUERIES[entity], {"id": entity_id}
+        )
+        node = field_optional_object(data, entity)
+        if node is None:
+            raise LinearNotFoundError(entity_id)
+        if (field_optional_str(node, "archivedAt") is not None) is archive:
+            return
+        field = f"{entity}{'Archive' if archive else 'Unarchive'}"
+        result = await self._client.execute(
+            field[0].upper() + field[1:],
+            ARCHIVE_MUTATIONS[entity, archive],
+            {"id": field_id(node, "id")},
+        )
+        _succeeded(field, result)
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
         """Reuse this app's open agent session on an issue, or start one.
@@ -1018,6 +1371,68 @@ def _scope_state(node: Mapping[str, object], *, closed: bool) -> TrackerScopeSta
     if field_optional_str(node, "archivedAt") is not None:
         return TrackerScopeState.ARCHIVED
     return TrackerScopeState.CLOSED if closed else TrackerScopeState.OPEN
+
+
+def _project_from_node(node: Mapping[str, object]) -> TrackerProject:
+    """Convert a project node.
+
+    Args:
+        node: The project node, with its `archivedAt`, status type, teams and labels.
+
+    Returns:
+        The project.
+    """
+    status = field_str(field_object(node, "status"), "type")
+    return TrackerProject(
+        project_id=field_id(node, "id"),
+        name=field_str(node, "name"),
+        state=_scope_state(node, closed=status in CLOSED_PROJECT_STATUS_TYPES),
+        phase=project_phase(status),
+        team_keys=_connection_strings(node, "teams", "key"),
+        labels=_connection_strings(node, "labels", "name"),
+    )
+
+
+def _issue_summary(node: Mapping[str, object]) -> IssueSummary:
+    """Convert an issue search result node.
+
+    Args:
+        node: The search result node.
+
+    Returns:
+        The issue summary.
+    """
+    state = field_object(node, "state")
+    return IssueSummary(
+        key=IssueKey(field_id(node, "identifier")),
+        title=field_str(node, "title"),
+        status=Status(
+            name=field_str(state, "name"), category=state_category(field_str(state, "type"))
+        ),
+        url=field_optional_str(node, "url") or "",
+    )
+
+
+def _estimate_points(estimate: str) -> int:
+    """Convert an estimate to the points Linear stores.
+
+    Args:
+        estimate: A whole number of points, or a T-shirt size such as "M".
+
+    Returns:
+        The points: the number itself, or the size's value on Linear's T-shirt scale.
+
+    Raises:
+        ValueError: If the estimate is neither a whole number nor a T-shirt size.
+    """
+    text = estimate.strip()
+    if text.isdecimal():
+        return int(text)
+    points = TSHIRT_ESTIMATES.get(text.upper())
+    if points is None:
+        msg = f"{estimate!r} is neither a whole number nor a T-shirt size"
+        raise ValueError(msg)
+    return points
 
 
 def _connection_strings(node: Mapping[str, object], key: str, field: str) -> frozenset[str]:

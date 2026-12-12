@@ -28,9 +28,13 @@ if TYPE_CHECKING:
         Issue,
         IssueDraft,
         IssueKey,
+        IssuePriority,
+        IssueSummary,
         Lease,
         MergeMethod,
         PlanStep,
+        ProjectDraft,
+        ProjectStatus,
         PullRequest,
         PullRequestDraft,
         RelationKind,
@@ -193,15 +197,89 @@ class Tracker(Protocol):
         """
         ...
 
-    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
-        """Move an issue into another project, keeping its team, status and labels.
+    async def move_to_project(
+        self, key: IssueKey, project_id: str, *, milestone_id: str | None = None
+    ) -> Issue:
+        """Move an issue into a project, keeping its team, status and labels.
 
         Args:
             key: The issue to move.
             project_id: The project to move it into.
+            milestone_id: The project milestone to put it in, or None for none.
 
         Returns:
             The issue after the move.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def update_issue(  # noqa: PLR0913
+        self,
+        key: IssueKey,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        priority: IssuePriority | None = None,
+        labels: Sequence[str] | None = None,
+        estimate: str | None = None,
+    ) -> Issue:
+        """Edit an issue, changing only the fields given.
+
+        Args:
+            key: The issue to edit.
+            title: The new title, or None to keep it.
+            body: The new description, as Markdown, or None to keep it.
+            priority: The new priority, or None to keep it.
+            labels: The label names to replace the issue's labels with, or None to keep
+                them. A label the team lacks is created.
+            estimate: The new estimate, such as "M" or "3", or None to keep it.
+
+        Returns:
+            The issue after the edit.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+            ValueError: If the estimate is not one the tracker can store.
+        """
+        ...
+
+    async def search_issues(self, team_key: str, query: str) -> Sequence[IssueSummary]:
+        """Search a team's issues by text, such as to find one a new issue would duplicate.
+
+        Args:
+            team_key: The key prefix of the team to search, such as "OMNI".
+            query: The words to search for.
+
+        Returns:
+            The matching issues, best match first, or none for a query too short to search.
+
+        Raises:
+            KeyError: If the tracker has no such team.
+        """
+        ...
+
+    async def archive_issue(self, key: IssueKey) -> None:
+        """Archive an issue, hiding it from lists while keeping it readable and restorable.
+
+        Archiving an archived issue changes nothing.
+
+        Args:
+            key: The issue to archive.
+
+        Raises:
+            KeyError: If the tracker has no such issue.
+        """
+        ...
+
+    async def unarchive_issue(self, key: IssueKey) -> None:
+        """Restore an archived issue to its lists.
+
+        Restoring an issue that is not archived changes nothing.
+
+        Args:
+            key: The issue to restore.
 
         Raises:
             KeyError: If the tracker has no such issue.
@@ -381,6 +459,89 @@ class Tracker(Protocol):
 
         Returns:
             The initiatives, in any order.
+        """
+        ...
+
+    async def create_project(self, draft: ProjectDraft) -> TrackerProject:
+        """Create a project, and put it in an initiative if the draft names one.
+
+        Args:
+            draft: What to create.
+
+        Returns:
+            The created project.
+
+        Raises:
+            KeyError: If the tracker has no team with one of the draft's keys, or no such
+                initiative.
+        """
+        ...
+
+    async def update_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: ProjectStatus | None = None,
+        initiative_id: str | None = None,
+    ) -> TrackerProject:
+        """Edit a project, changing only the fields given.
+
+        Args:
+            project_id: The project to edit.
+            name: The new name, or None to keep it.
+            description: The new description, as Markdown, or None to keep it.
+            status: The new stage, or None to keep it.
+            initiative_id: An initiative to add the project to, keeping the ones it is
+                already in, or None to leave its initiatives alone.
+
+        Returns:
+            The project after the edit.
+
+        Raises:
+            KeyError: If the tracker has no such project or initiative.
+        """
+        ...
+
+    async def archive_project(self, project_id: str) -> None:
+        """Archive a project, hiding it from lists while keeping it readable and restorable.
+
+        Archiving an archived project changes nothing.
+
+        Args:
+            project_id: The project to archive.
+
+        Raises:
+            KeyError: If the tracker has no such project.
+        """
+        ...
+
+    async def unarchive_project(self, project_id: str) -> None:
+        """Restore an archived project to its lists.
+
+        Restoring a project that is not archived changes nothing.
+
+        Args:
+            project_id: The project to restore.
+
+        Raises:
+            KeyError: If the tracker has no such project.
+        """
+        ...
+
+    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+        """Create an initiative with no projects.
+
+        Args:
+            name: The initiative's name.
+            description: The initiative's description, as Markdown.
+
+        Returns:
+            The created initiative.
+
+        Raises:
+            ValueError: If the name is blank.
         """
         ...
 
