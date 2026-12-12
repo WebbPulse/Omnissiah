@@ -36,7 +36,10 @@ test('filters to one turn, matching logs --audit --turn', async ({ page }, testI
   await expect(table).toBeVisible();
   await screenshot(page, testInfo, 'audit');
 
-  await page.getByRole('button', { name: `Only turn ${turn}` }).first().click();
+  await page
+    .getByRole('button', { name: `Only turn ${turn}` })
+    .first()
+    .click();
   await expect(page).toHaveURL(new RegExp(`turn=${turn}`));
   await expect(page.getByRole('textbox', { name: 'Turn' })).toHaveValue(turn);
   await expect(table.locator('button[data-entry]')).toHaveText([...expected].reverse());
@@ -46,5 +49,3 @@ test('filters to one turn, matching logs --audit --turn', async ({ page }, testI
   await expect(drawer).toContainText(expected[expected.length - 1] ?? '');
   await expect(drawer.getByRole('link', { name: 'Open turn in chat' })).toBeVisible();
 });
-
-

@@ -96,7 +96,10 @@ export function SmeTree({
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const items = useRef(new Map<string, HTMLLIElement>());
   const shown = visibleRows(rows, collapsed);
-  const focusIndex = Math.max(shown.findIndex((row) => row.key === focusedKey), 0);
+  const focusIndex = Math.max(
+    shown.findIndex((row) => row.key === focusedKey),
+    0,
+  );
 
   const toggle = (key: string, open: boolean): void => {
     setCollapsed((current) => {
@@ -257,5 +260,3 @@ export function SmeTree({
     </div>
   );
 }
-
-

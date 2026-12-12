@@ -41,7 +41,4 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   const status = cli('status');
   expect(status).toMatch(/project-OMNI\s+running\s+propose\s+\d+\s+fake-runtime/);
   expect(cli('budgets')).toContain('global: $1.75 of $20.00');
-
 });
-
-
