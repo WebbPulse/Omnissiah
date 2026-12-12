@@ -178,6 +178,21 @@ async def test_spawn_starts_a_subagent_gated_by_the_smes_own_checks() -> None:
     assert report.status is SubagentStatus.DONE
 
 
+async def test_spawn_says_the_subagent_is_queued_and_the_sme_will_be_woken() -> None:
+    """The spawn result reports the queued status and that the result arrives as a wake."""
+    world = World(Autonomy.PROPOSE)
+
+    output, error = await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    await world.pool.wait("omni-1")
+
+    result = json.loads(output)
+    assert not error
+    assert result["status"] == SubagentStatus.QUEUED
+    assert result["worktree"] is None
+    assert "queued" in result["note"]
+    assert "woken with its result" in result["note"]
+
+
 @pytest.mark.parametrize("autonomy", [Autonomy.OBSERVE, Autonomy.SHADOW])
 async def test_spawn_needs_propose_and_shadow_only_records_it(autonomy: Autonomy) -> None:
     """Below propose the call is refused; in shadow it is recorded, not run."""

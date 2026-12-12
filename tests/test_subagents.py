@@ -154,6 +154,69 @@ async def test_the_limit_caps_how_many_run_at_once() -> None:
     assert pool.limit == 2
 
 
+async def test_a_queued_subagent_starts_when_a_slot_frees_and_wakes_its_sme() -> None:
+    """A subagent queued behind a full pool runs once the slot frees, and reports when done."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher(hold=True)
+    finished: list[SubagentReport] = []
+    pool = _pool(backend, launcher, limit=1, finished=finished)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="first"))
+    queued = pool.spawn(SubagentSpec(name="omni-2", prompt="second"))
+    await _settle()
+
+    assert queued.status is SubagentStatus.QUEUED
+    assert pool.report("omni-2").status is SubagentStatus.QUEUED
+    assert "omni-2" not in launcher.sessions
+
+    launcher.sessions["omni-1"].proceed()
+    await _settle()
+
+    assert pool.report("omni-2").status is SubagentStatus.RUNNING
+    assert ROOT / "project-1" / "omni-2" in backend.worktrees
+
+    launcher.sessions["omni-2"].proceed()
+    await pool.wait("omni-2")
+
+    assert [(report.name, report.status) for report in finished] == [
+        ("omni-1", SubagentStatus.DONE),
+        ("omni-2", SubagentStatus.DONE),
+    ]
+
+
+async def test_idle_waits_for_queued_and_running_subagents() -> None:
+    """Busy counts every unfinished subagent, and idle returns only once all have finished."""
+    launcher = ScriptedSubagentLauncher(hold=True)
+    pool = _pool(_backend(), launcher, limit=1)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="first"))
+    pool.spawn(SubagentSpec(name="omni-2", prompt="second"))
+    await _settle()
+    idle = asyncio.create_task(pool.idle())
+    await _settle()
+
+    assert pool.busy == 2
+    assert not idle.done()
+
+    launcher.sessions["omni-1"].proceed()
+    await _settle()
+
+    assert pool.busy == 1
+    assert not idle.done()
+
+    launcher.sessions["omni-2"].proceed()
+    await idle
+
+    assert pool.busy == 0
+
+
+async def test_idle_returns_at_once_for_an_empty_pool() -> None:
+    """A pool with nothing unfinished is idle straight away."""
+    pool = _pool(_backend(), ScriptedSubagentLauncher())
+
+    await pool.idle()
+
+    assert pool.busy == 0
+
+
 async def test_a_running_subagent_answers_a_message() -> None:
     """A message sent mid-run reaches the subagent, and its answer is the result."""
     launcher = ScriptedSubagentLauncher(hold=True)

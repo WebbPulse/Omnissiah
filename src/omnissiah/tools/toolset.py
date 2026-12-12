@@ -339,6 +339,12 @@ TARGET_KEYS = (
     "constraint",
 )
 SHADOW_DETAIL_LIMIT = 4000
+SPAWNED_NOTE = (
+    "The subagent is queued, not yet working: it starts in the background in its own "
+    "worktree once a slot frees up, even after this turn ends. You will be woken with its "
+    "result when it finishes; until then it has done nothing you can report as progress. "
+    "Use list_subagents to see its status."
+)
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
 
@@ -1832,8 +1838,9 @@ class SmeToolset:
                 "spawn_subagent",
                 "Start a subagent on one task in its own worktree and branch. Every code "
                 "change goes through a subagent, even a one-line fix: you have no Edit or "
-                "Write. It runs in the background, at most a few at once; you are woken when "
-                "it finishes. "
+                "Write. It comes back queued: it starts in the background once one of a few "
+                "slots frees up, keeps going after your turn ends, and you are woken with its "
+                "result when it finishes. Until then, do not tell anyone it has made progress. "
                 "When it reports done, its branch has passed your scope's checks: push it "
                 "with push_branch and open its pull request.",
                 _schema(
@@ -6237,7 +6244,8 @@ class SmeToolset:
             arguments: `repo`, `name`, `task` and optionally `base`.
 
         Returns:
-            The subagent's report.
+            The subagent's report, with a note that it is queued and the SME is woken when
+            it finishes.
 
         Raises:
             ToolDeniedError: If the name is taken or cannot name a worktree.
@@ -6257,7 +6265,9 @@ class SmeToolset:
             report = pool.spawn(spec)
         except ValueError as error:
             raise ToolDeniedError(str(error)) from error
-        return render(report)
+        fields: dict[str, object] = json.loads(render(report))
+        fields["note"] = SPAWNED_NOTE
+        return json.dumps(fields, ensure_ascii=False)
 
     async def _message_subagent(self, arguments: Arguments) -> str:
         """Send a subagent a message.
