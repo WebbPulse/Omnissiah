@@ -80,6 +80,7 @@ ME: Final = json.dumps({"id": "user-bot", "display_name": "omnissiah"}).encode()
 EMPTY_PAGE: Final = json.dumps(
     {
         "issues": [],
+        "items": [],
         "notifications": [],
         "removed_ids": [],
         "synced_at": NOW.isoformat(),
@@ -480,7 +481,8 @@ async def test_up_boots_takes_one_turn_and_shuts_down_cleanly(tmp_path: Path) ->
     assert wake.agent_id == CORE
     assert [event.subject for event in wake.events] == ["smoke"]
     polled_paths = {ME_PATH, "/api/workspaces/ws-smoke/issues"}
-    assert polled_paths <= api.paths <= {*polled_paths, "/api/workspaces/ws-smoke/inbox"}
+    optional_paths = {"/api/workspaces/ws-smoke/inbox", "/api/workspaces/ws-smoke/agent-sessions"}
+    assert polled_paths <= api.paths <= {*polled_paths, *optional_paths}
     await _assert_clean_shutdown(config, runtime, before, STANDUPLESS_ENVIRON)
 
 

@@ -22,8 +22,10 @@ from omnissiah.core import (
     EventPage,
     Issue,
     IssueKey,
+    IssueSummary,
     Lease,
     LeaseLostError,
+    ProjectStatus,
     PullRequest,
     PullRequestState,
     Reservation,
@@ -47,7 +49,15 @@ from omnissiah.core.escalation import DecisionRequest, EscalationKind, Escalatio
 from omnissiah.core.manifest import normalize_path
 from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import RebaseOutcome
-from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
+from omnissiah.core.registry import (
+    KillSwitchState,
+    TrackerInitiative,
+    TrackerProject,
+    TrackerScopeState,
+    merge_change,
+    with_status,
+    with_wake,
+)
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
 from omnissiah.core.worktrees import WorktreeEntry
@@ -71,6 +81,7 @@ if TYPE_CHECKING:
         IssuePriority,
         MergeMethod,
         PlanStep,
+        ProjectDraft,
         PullRequestDraft,
         RelationKind,
         RuntimeConfig,
@@ -91,13 +102,7 @@ if TYPE_CHECKING:
     from omnissiah.core.merging import MergeHalt, MergeWait
     from omnissiah.core.models import CheckReport, ReviewThread
     from omnissiah.core.ownership import Principal
-    from omnissiah.core.registry import (
-        Sme,
-        SmeChange,
-        SmeStatus,
-        TrackerInitiative,
-        TrackerProject,
-    )
+    from omnissiah.core.registry import Sme, SmeChange, SmeStatus
     from omnissiah.core.repair import Repair, RepairKind
     from omnissiah.core.subagents import SubagentSpec
     from omnissiah.core.worktrees import Worktree
@@ -106,6 +111,8 @@ if TYPE_CHECKING:
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 BASE_SHA = "0" * 40
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
+CLOSED_PROJECT_STATUSES = frozenset({ProjectStatus.COMPLETED, ProjectStatus.CANCELLED})
+MIN_SEARCH_LENGTH = 2
 
 
 @dataclass(slots=True)
@@ -210,6 +217,12 @@ class InMemoryTracker:
         self.relations: dict[IssueKey, set[tuple[RelationKind, IssueKey]]] = {}
         self.uploads: dict[IssueKey, list[FileUpload]] = {}
         self.priorities: dict[IssueKey, IssuePriority] = {}
+        self.estimates: dict[IssueKey, str] = {}
+        self.milestones: dict[IssueKey, str | None] = {}
+        self.archived_issues: set[IssueKey] = set()
+        self.archived_projects: set[str] = set()
+        self.project_statuses: dict[str, ProjectStatus] = {}
+        self.descriptions: dict[str, str] = {}
         self.directives: dict[str, Directive | None] = {}
         self.directive_reads: list[str] = []
         self._ids = itertools.count(1)
@@ -285,7 +298,9 @@ class InMemoryTracker:
             (
                 issue
                 for issue in self.issues.values()
-                if scope.contains(issue) and issue.status.category not in CLOSED
+                if scope.contains(issue)
+                and issue.status.category not in CLOSED
+                and issue.key not in self.archived_issues
             ),
             key=lambda issue: issue.key,
         )
@@ -361,19 +376,110 @@ class InMemoryTracker:
         self.issues[key] = moved
         return moved
 
-    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
-        """Move an issue into another project.
+    async def move_to_project(
+        self, key: IssueKey, project_id: str, *, milestone_id: str | None = None
+    ) -> Issue:
+        """Move an issue into a project, and into one of its milestones or none.
 
         Args:
             key: The issue to move.
             project_id: The project to move it into.
+            milestone_id: The milestone to put it in, or None for none.
 
         Returns:
             The moved issue.
         """
         moved = replace(self._issue(key), project_id=project_id)
         self.issues[key] = moved
+        self.milestones[key] = milestone_id
         return moved
+
+    async def update_issue(  # noqa: PLR0913
+        self,
+        key: IssueKey,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        priority: IssuePriority | None = None,
+        labels: Sequence[str] | None = None,
+        estimate: str | None = None,
+    ) -> Issue:
+        """Edit an issue, changing only the fields given.
+
+        Args:
+            key: The issue to edit.
+            title: The new title, or None to keep it.
+            body: The new description, or None to keep it.
+            priority: The new priority, or None to keep it.
+            labels: The label names to replace the issue's labels with, or None to keep.
+            estimate: The new estimate, or None to keep it.
+
+        Returns:
+            The edited issue.
+
+        Raises:
+            ValueError: If the estimate is blank.
+        """
+        issue = self._issue(key)
+        if estimate is not None and not estimate.strip():
+            msg = "an estimate must not be blank"
+            raise ValueError(msg)
+        edited = replace(
+            issue,
+            title=issue.title if title is None else title,
+            body=issue.body if body is None else body,
+            labels=issue.labels if labels is None else tuple(dict.fromkeys(labels)),
+        )
+        self.issues[key] = edited
+        if priority is not None:
+            self.priorities[key] = priority
+        if estimate is not None:
+            self.estimates[key] = estimate
+        return edited
+
+    async def search_issues(self, team_key: str, query: str) -> Sequence[IssueSummary]:
+        """Find a team's unarchived issues whose title or body holds every query word.
+
+        Args:
+            team_key: The team to search.
+            query: The words to search for, matched without regard to case.
+
+        Returns:
+            The matching issues, by key, or none for a query under two characters.
+
+        Raises:
+            KeyError: If `teams` is set and lacks the team.
+        """
+        if self.teams is not None and team_key not in self.teams:
+            raise KeyError(team_key)
+        words = query.casefold().split()
+        if len(query.strip()) < MIN_SEARCH_LENGTH or not words:
+            return ()
+        return [
+            IssueSummary(key=issue.key, title=issue.title, status=issue.status, url=issue.url)
+            for issue in sorted(self.issues.values(), key=lambda issue: issue.key)
+            if issue.team_key == team_key
+            and issue.key not in self.archived_issues
+            and all(word in f"{issue.title}\n{issue.body}".casefold() for word in words)
+        ]
+
+    async def archive_issue(self, key: IssueKey) -> None:
+        """Archive an issue, leaving it readable but out of scopes and searches.
+
+        Args:
+            key: The issue to archive.
+        """
+        self._issue(key)
+        self.archived_issues.add(key)
+
+    async def unarchive_issue(self, key: IssueKey) -> None:
+        """Restore an archived issue.
+
+        Args:
+            key: The issue to restore.
+        """
+        self._issue(key)
+        self.archived_issues.discard(key)
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link once.
@@ -583,6 +689,174 @@ class InMemoryTracker:
             The initiatives, in insertion order.
         """
         return tuple(self.initiatives.values())
+
+    async def create_project(self, draft: ProjectDraft) -> TrackerProject:
+        """Store a new project, and add it to the draft's initiative if it names one.
+
+        Args:
+            draft: What to create.
+
+        Returns:
+            The created project.
+
+        Raises:
+            KeyError: If `teams` is set and lacks one of the draft's teams, or the draft
+                names an initiative that is not stored.
+        """
+        if self.teams is not None:
+            for team_key in draft.team_keys:
+                if team_key not in self.teams:
+                    raise KeyError(team_key)
+        if draft.initiative_id is not None and draft.initiative_id not in self.initiatives:
+            raise KeyError(draft.initiative_id)
+        project_id = f"project-{next(self._ids)}"
+        self.project_statuses[project_id] = draft.status
+        self.descriptions[project_id] = draft.description
+        project = TrackerProject(
+            project_id=project_id,
+            name=draft.name,
+            state=self._project_state(project_id),
+            team_keys=frozenset(draft.team_keys),
+        )
+        self.add_project(project)
+        if draft.initiative_id is not None:
+            self._link(draft.initiative_id, project_id)
+        return project
+
+    async def update_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: ProjectStatus | None = None,
+        initiative_id: str | None = None,
+    ) -> TrackerProject:
+        """Edit a stored project, changing only the fields given.
+
+        Args:
+            project_id: The project to edit.
+            name: The new name, or None to keep it.
+            description: The new description, or None to keep it.
+            status: The new stage, or None to keep it.
+            initiative_id: An initiative to add the project to, or None.
+
+        Returns:
+            The edited project.
+
+        Raises:
+            KeyError: If there is no such project or initiative.
+        """
+        project = self.projects[project_id]
+        if initiative_id is not None:
+            self._link(initiative_id, project_id)
+        if description is not None:
+            self.descriptions[project_id] = description
+        if status is not None:
+            self.project_statuses[project_id] = status
+        edited = replace(
+            project,
+            name=project.name if name is None else name,
+            state=self._project_state(project_id),
+        )
+        self.add_project(edited)
+        return edited
+
+    async def archive_project(self, project_id: str) -> None:
+        """Archive a stored project.
+
+        Args:
+            project_id: The project to archive.
+
+        Raises:
+            KeyError: If there is no such project.
+        """
+        if project_id not in self.projects:
+            raise KeyError(project_id)
+        self.archived_projects.add(project_id)
+        self._restate(project_id)
+
+    async def unarchive_project(self, project_id: str) -> None:
+        """Restore an archived project to its stage's state.
+
+        Args:
+            project_id: The project to restore.
+
+        Raises:
+            KeyError: If there is no such project.
+        """
+        if project_id not in self.projects:
+            raise KeyError(project_id)
+        self.archived_projects.discard(project_id)
+        self._restate(project_id)
+
+    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+        """Store a new initiative with no projects.
+
+        Args:
+            name: The initiative's name.
+            description: The initiative's description.
+
+        Returns:
+            The created initiative.
+
+        Raises:
+            ValueError: If the name is blank.
+        """
+        if not name.strip():
+            msg = "an initiative needs a name"
+            raise ValueError(msg)
+        initiative = TrackerInitiative(initiative_id=f"initiative-{next(self._ids)}", name=name)
+        self.descriptions[initiative.initiative_id] = description
+        self.add_initiative(initiative)
+        return initiative
+
+    def _link(self, initiative_id: str, project_id: str) -> None:
+        """Add a project to a stored initiative, keeping its other projects.
+
+        Args:
+            initiative_id: The initiative.
+            project_id: The project to add.
+
+        Raises:
+            KeyError: If there is no such initiative.
+        """
+        initiative = self.initiatives[initiative_id]
+        self.add_initiative(replace(initiative, project_ids=initiative.project_ids | {project_id}))
+
+    def _project_state(self, project_id: str) -> TrackerScopeState:
+        """Work out a project's state from whether it is archived and its stage.
+
+        Args:
+            project_id: The project.
+
+        Returns:
+            Archived, closed for a completed or cancelled stage, or open. A project stored
+            without a stage keeps its stored open or closed state.
+        """
+        if project_id in self.archived_projects:
+            return TrackerScopeState.ARCHIVED
+        status = self.project_statuses.get(project_id)
+        if status is None:
+            stored = self.projects.get(project_id)
+            if stored is not None and stored.state is TrackerScopeState.CLOSED:
+                return TrackerScopeState.CLOSED
+            return TrackerScopeState.OPEN
+        if status in CLOSED_PROJECT_STATUSES:
+            return TrackerScopeState.CLOSED
+        return TrackerScopeState.OPEN
+
+    def _restate(self, project_id: str) -> None:
+        """Store a project again with the state its archive flag and stage give it.
+
+        Args:
+            project_id: The project.
+
+        Raises:
+            KeyError: If there is no such project.
+        """
+        project = self.projects[project_id]
+        self.add_project(replace(project, state=self._project_state(project_id)))
 
 
 class InMemoryForge:

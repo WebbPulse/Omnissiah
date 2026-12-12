@@ -6,7 +6,8 @@ claimed wake through `run_sme_turn` on the runtime it was given, which in local 
 the Agent SDK on the user's Claude login. It refuses a runtime that authenticates
 through Bedrock, so local mode never depends on a cloud account.
 
-At most `SupervisorConfig.max_concurrent_turns` turns run at once, across all SMEs. The
+At most `SupervisorConfig.max_concurrent_turns` turns run at once, across all SMEs, not
+counting turns blocked waiting on another SME's delegated answer. The
 queue already guarantees that one SME never runs twice at once. Each turn's lease is
 renewed while the turn runs, and a turn whose lease is lost is abandoned, since another
 holder may now own the SME's session.
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
         TurnResult,
         Wake,
     )
+    from omnissiah.core.delegation import WaitingTurns
     from omnissiah.core.interfaces import KillSwitch, RegistryStore, StopSignal
     from omnissiah.core.progress import SessionProgress
     from omnissiah.core.registry import KillSwitchState
@@ -370,6 +372,7 @@ class Supervisor:
         progress: SessionProgress | None = None,
         turn_scope: TurnScope | None = None,
         turn_leases: TurnLeases | None = None,
+        waiting: WaitingTurns | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -405,6 +408,8 @@ class Supervisor:
                 `TrackerAuditMirror.turn`, or None for no scope.
             turn_leases: Holds each running turn's lease so events can be delivered
                 into the turn, or None to leave every event for the next claim.
+            waiting: Counts turns blocked on a delegated answer, which hold no slot of
+                the concurrency cap, or None to count every running turn.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -428,6 +433,7 @@ class Supervisor:
         self._progress = progress
         self._turn_scope = turn_scope
         self._turn_leases = turn_leases
+        self._waiting = waiting
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -584,9 +590,13 @@ class Supervisor:
             if await self._read_kill_switch() is not None:
                 await self._pause(self._config.kill_switch_interval, self._halting)
                 continue
-            if len(self._turns) >= self._config.max_concurrent_turns:
+            waiting = 0 if self._waiting is None else self._waiting.count
+            if len(self._turns) - waiting >= self._config.max_concurrent_turns:
                 running = asyncio.wait(set(self._turns), return_when=asyncio.FIRST_COMPLETED)
-                await _first(running, self._halting.wait())
+                races: list[Awaitable[object]] = [running, self._halting.wait()]
+                if self._waiting is not None:
+                    races.append(self._waiting.changed(self._waiting.generation))
+                await _first(*races)
                 continue
             lease = await self._claim()
             if lease is None:

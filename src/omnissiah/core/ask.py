@@ -65,12 +65,16 @@ class TurnEventKind(StrEnum):
         TOOL_CALL: The model called a tool.
         TOOL_DECISION: The policy allowed or denied a tool call.
         TOOL_RESULT: A tool call's result reached the model.
+        DELEGATION_STARTED: The SME handed a request to another SME and is waiting.
+        DELEGATION_COMPLETED: A delegated request ended, answered or not.
     """
 
     TEXT = "text"
     TOOL_CALL = "tool_call"
     TOOL_DECISION = "tool_decision"
     TOOL_RESULT = "tool_result"
+    DELEGATION_STARTED = "delegation.started"
+    DELEGATION_COMPLETED = "delegation.completed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,8 +83,9 @@ class TurnEvent:
 
     Attributes:
         kind: What it reports.
-        text: The text piece, the call's input as JSON, the denial's reason or the result.
-        tool: The tool's name, for calls and decisions.
+        text: The text piece, the call's input as JSON, the denial's reason, the result,
+            or a delegation's caller, target and outcome as JSON.
+        tool: The tool's name, for calls, decisions and delegations.
         tool_use_id: The call's ID, for calls and results, or an empty string.
         allowed: For a decision, whether the policy allowed the call.
         is_error: For a result, whether the tool reported an error.
