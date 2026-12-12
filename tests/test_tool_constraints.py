@@ -38,7 +38,7 @@ OWNER = Principal("alice", PrincipalKind.PERSON)
 class UnreadableStore(InMemoryConstraintStore):
     """A constraint store whose reads fail, as a corrupt or locked database would."""
 
-    async def constraints(self) -> tuple[Constraint, ...]:
+    async def constraints(self) -> list[Constraint]:
         """Fail to read.
 
         Raises:
@@ -195,7 +195,7 @@ async def test_a_freeze_end_without_an_offset_is_refused(until: str) -> None:
     )
     assert error
     assert "offset" in text
-    assert await store.constraints() == ()
+    assert await store.constraints() == []
 
 
 async def test_the_hub_cannot_lift_a_persons_constraint() -> None:

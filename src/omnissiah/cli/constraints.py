@@ -153,6 +153,7 @@ def _new(values: dict[str, object]) -> NewConstraint:
 @constraints_app.command(name="list", help=LIST_HELP)
 def list_command(
     config: ConfigOption = None,
+    *,
     everything: Annotated[
         bool, typer.Option("--all", help="Include lifted and expired constraints.")
     ] = False,
@@ -170,8 +171,9 @@ def list_command(
 
 
 @constraints_app.command(name="add", help=ADD_HELP)
-def add_command(
+def add_command(  # noqa: PLR0913
     kind: Annotated[str, typer.Argument(help=KIND_HELP)],
+    *,
     reason: Annotated[str, typer.Option("--reason", help="Why the constraint holds.")],
     repo: Annotated[
         str | None, typer.Option("--repo", help="For a freeze, the repository as owner/name.")
