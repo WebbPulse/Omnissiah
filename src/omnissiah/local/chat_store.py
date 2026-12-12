@@ -850,8 +850,7 @@ class SqliteChatStore:
             (thread_id, after, MAX_READ),
         )
         return tuple(
-            StoredEvent(seq=row["seq"], event=CHAT_EVENT.validate_json(row["data"]))
-            for row in rows
+            StoredEvent(seq=row["seq"], event=CHAT_EVENT.validate_json(row["data"])) for row in rows
         )
 
     async def last_seq(self) -> int:
@@ -956,4 +955,3 @@ class SqliteChatStore:
                 "UPDATE turns SET state = ? WHERE turn_id = ?", (state.value, turn_id)
             ),
         )
-
