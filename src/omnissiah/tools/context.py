@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from omnissiah.core.constraints import ConstraintStore
+    from omnissiah.core.delegation import Delegation
     from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.merging import MergeLedger, RuleSuite
@@ -441,6 +442,8 @@ class ToolContext:
         constraints: The cross-area constraints a merge is judged against, which the
             workspace hub SME records and lifts. With None, no constraint holds and the hub
             gets no constraint tools.
+        delegation: What `delegate` hands requests to other SMEs through and waits for
+            their answers by. With None, the SME gets no `delegate` tool.
     """
 
     agent_id: AgentId
@@ -465,6 +468,7 @@ class ToolContext:
     merges: MergeLedger | None = None
     wakes: WakeSink | None = None
     constraints: ConstraintStore | None = None
+    delegation: Delegation | None = None
 
     @property
     def coordinates(self) -> bool:

@@ -107,6 +107,13 @@ the distinctive token shapes before the call is made, so nothing the process hol
 published to the tracker or forge; the audit trail records how many were masked, never
 what. Refusal and failure messages are cleaned the same way.
 
+`delegate` is the synchronous counterpart of an advice request, offered when
+`ToolContext.delegation` is set: it hands a request to another SME of the tree, runs that
+SME's turn through the ask path and returns its answer within the caller's turn, as
+`omnissiah.core.delegation` describes. Its guardrails refuse the caller itself, a target
+already waiting upstream and a chain past the depth limit, listing valid targets with the
+caller's children first.
+
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
 collected during the turn on `rewakes` and `requests`, and the caller enqueues them after
 the turn.
@@ -126,6 +133,12 @@ from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.check_logs import filter_log
 from omnissiah.core.constraints import LiftRefusedError
+from omnissiah.core.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATION_DEPTH,
+    DelegationRefusedError,
+    delegate,
+)
 from omnissiah.core.escalation import (
     TRACKER_CHANNEL,
     DecisionOption,
@@ -916,8 +929,9 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, and for a constraint tool unless the
-            SME is the workspace hub with a constraint store; otherwise True.
+            when the SME coordinates no projects, for a constraint tool unless the SME
+            is the workspace hub with a constraint store, and for `delegate` when the
+            turn has nothing to delegate through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
@@ -925,6 +939,8 @@ class SmeToolset:
             return self._context.coordinates
         if name in CONSTRAINT_TOOLS:
             return self._context.hub and self._context.constraints is not None
+        if name == DELEGATE_TOOL:
+            return self._context.delegation is not None
         return True
 
     def _define(self) -> tuple[_Tool, ...]:
@@ -1665,6 +1681,29 @@ class SmeToolset:
                 ),
                 observe,
                 self._list_constraints,
+                writes=False,
+            ),
+            _Tool(
+                DELEGATE_TOOL,
+                "Hand a request to another SME of the tree and get its answer back in this "
+                "turn. Use it to get work done or knowledge retrieved by the SME that owns "
+                "the topic, and prefer the closest child of yours that owns it over a more "
+                "distant SME. The target runs a turn on the request with its own tools and "
+                "autonomy, and its final message is returned as the result. Write a "
+                "self-contained request; it cannot ask you follow-up questions. A chain "
+                f"of at most {MAX_DELEGATION_DEPTH} delegations is allowed, and an SME "
+                "already waiting on the chain cannot be asked again. Use request_advice "
+                "instead for a question that can wait and belongs on an issue.",
+                _schema(
+                    {
+                        "target": _string("The scope id or agent ID of the SME to ask"),
+                        "request": _string("What you need done or answered, in full"),
+                    },
+                    "target",
+                    "request",
+                ),
+                observe,
+                self._delegate,
                 writes=False,
             ),
             _Tool(
@@ -3859,6 +3898,32 @@ class SmeToolset:
             The posted question and the SME it wakes.
         """
         return await self._route(arguments, ADVICE, text(arguments, "question"), None)
+
+    async def _delegate(self, arguments: Arguments) -> str:
+        """Hand a request to another SME and wait for its answer.
+
+        Args:
+            arguments: `target` and `request`.
+
+        Returns:
+            The target's answer.
+
+        Raises:
+            ToolDeniedError: If the turn has nothing to delegate through, a guardrail
+                refuses the target, or the target cannot take a turn now.
+        """
+        delegation = self._context.delegation
+        if delegation is None:
+            msg = "this turn cannot delegate"
+            raise ToolDeniedError(msg)
+        request = redact_text(text(arguments, "request"), self._context.redactor)
+        try:
+            answer = await delegate(
+                delegation, self._context.agent_id, text(arguments, "target"), request
+            )
+        except DelegationRefusedError as error:
+            raise ToolDeniedError(str(error)) from error
+        return answer.text
 
     def _worktree(self, access: RepoAccess, branch: str) -> Path:
         """Find a branch's worktree: a subagent's, or the one create_branch made.

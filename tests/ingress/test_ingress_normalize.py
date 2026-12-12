@@ -355,6 +355,74 @@ def test_a_standupless_comment_key_matches_the_poller() -> None:
 STAMP: Final = "2026-01-01T00:00:00+00:00"
 
 
+def session_event(part: str, **replaced: Json) -> dict[str, Json]:
+    """Build a Standupless agent session webhook with some fields of one part replaced.
+
+    Args:
+        part: `agentSession` or `agentActivity`.
+        **replaced: The fields to replace.
+
+    Returns:
+        The body.
+    """
+    payload = standupless_payload("session" if part == "agentSession" else "prompt")
+    current = payload[part]
+    assert isinstance(current, dict)
+    return {**payload, part: {**current, **replaced}}
+
+
+def test_a_standupless_session_opened_without_a_comment_is_keyed_by_the_session() -> None:
+    """A session opened by delegation or by hand is a delegation keyed as the poller keys it."""
+    change = only(changes_of(Provider.STANDUPLESS, standupless_payload("session")))
+
+    assert change.kind is ChangeKind.SESSION
+    assert change.reason is WakeReason.DELEGATION
+    assert change.event_id == event_key(WakeReason.DELEGATION, "standupless:OMNI", "session-1")
+    assert change.agent_session_id == "session-1"
+    assert change.app_user_id == "app-user-1"
+    assert change.actor == Actor("u-ada", "Ada", ActorKind.HUMAN)
+
+
+def test_a_standupless_session_opened_from_a_comment_is_keyed_by_the_comment() -> None:
+    """A comment-opened session is a mention with the comment's key, as the poller has it."""
+    payload = session_event("agentSession", comment={"id": "c-1", "body": "@omni help"})
+
+    change = only(changes_of(Provider.STANDUPLESS, payload))
+
+    assert change.reason is WakeReason.MENTION
+    assert change.event_id == event_key(WakeReason.MENTION, "standupless:OMNI", "c-1")
+    assert change.comment_id == "c-1"
+
+
+def test_a_standupless_prompt_is_keyed_by_its_comment_or_activity() -> None:
+    """A direct prompt keys by its activity, a reply by its comment, and a stop by its activity."""
+    direct = only(changes_of(Provider.STANDUPLESS, standupless_payload("prompt")))
+    reply = only(
+        changes_of(Provider.STANDUPLESS, session_event("agentActivity", sourceCommentId="c-2"))
+    )
+    stop = only(
+        changes_of(
+            Provider.STANDUPLESS,
+            session_event("agentActivity", sourceCommentId="c-3", signal="stop"),
+        )
+    )
+
+    assert direct.kind is ChangeKind.PROMPT
+    assert direct.event_id == event_key(WakeReason.COMMENT, "standupless:OMNI", "activity-1")
+    assert direct.agent_session_id == "session-1"
+    assert reply.event_id == event_key(WakeReason.COMMENT, "standupless:OMNI", "c-2")
+    assert stop.reason is WakeReason.STOP
+    assert stop.event_id == event_key(WakeReason.STOP, "standupless:OMNI", "activity-1")
+
+
+def test_a_standupless_session_event_the_agent_caused_wakes_nobody() -> None:
+    """The agent opening or prompting its own session is dropped."""
+    own = {"id": "app-user-1", "name": "omni", "kind": "app"}
+    for kind in ("session", "prompt"):
+        payload = {**standupless_payload(kind), "actor": own}
+        assert changes_of(Provider.STANDUPLESS, payload) == []
+
+
 def handover(data: Mapping[str, Json], **body: Json) -> dict[str, Json]:
     """Build a Standupless issue webhook with some fields of its `data` replaced.
 
@@ -511,7 +579,10 @@ SEEDS: Final = (
         for event in (*GITHUB_EQUIVALENTS, "check_run")
     ]
     + [(Provider.LINEAR, "", linear_payload(kind)) for kind in ("session", "prompt", "comment")]
-    + [(Provider.STANDUPLESS, "", standupless_payload(kind)) for kind in ("comment", "issue")]
+    + [
+        (Provider.STANDUPLESS, "", standupless_payload(kind))
+        for kind in ("comment", "issue", "session", "prompt")
+    ]
 )
 
 

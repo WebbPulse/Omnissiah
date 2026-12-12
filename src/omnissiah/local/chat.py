@@ -316,6 +316,8 @@ class _Relay:
                     result_summary=summary,
                     is_error=event.is_error,
                 )
+            case TurnEventKind.DELEGATION_STARTED | TurnEventKind.DELEGATION_COMPLETED:
+                return None
 
 
 class ChatService:

@@ -14,6 +14,17 @@ keys:
   issue's activity names who made a delegation or an assignment, and one made by the
   agent itself summons nobody. Either is keyed by the issue's key and its `updated_at`,
   as the cloud webhook keys it, never by the activity row the webhook cannot see.
+- A person opening an agent session for the agent, from an @mention or a delegation, is
+  a summons too, read from the agent's session list: a `mention` keyed by the session's
+  thread root comment, or a `delegation` keyed by the session. A session opened on an
+  issue this poll already summoned the agent to, by a handover or an inbox mention, is
+  left to that summons, so one change wakes once. A session the agent opened itself
+  summons nobody.
+- A person's prompt in one of the agent's sessions, read from the activities of every
+  session updated since the last poll, wakes the agents watching its issue, or the
+  scope SMEs, or the ad-hoc SME, carrying the session's ID. It is a `comment` keyed by
+  its source comment, so the same reply read as a watched comment wakes once, or by the
+  activity when it has none; a stop is a `stop` keyed by the activity.
 - A summons routed away from its issue's scope SMEs, as a cross-area @mention goes to
   the hub SME, wakes that SME alone: the watched comment it came in wakes no scope SME,
   on this poll or a later one (`omnissiah.core.summons.Reroutes`).
@@ -31,7 +42,8 @@ so its follow-ups survive a lost cursor.
 
 All poll state lives in the cursor the poll returns, an opaque versioned JSON string:
 the delta read's `synced_at`, each agent's scope, what the agent holds of each open
-issue, the inbox's read mark, and for every watched issue its key, the agents watching
+issue, the inbox's read mark, the read marks of the agent's sessions and their prompts,
+and for every watched issue its key, the agents watching
 it and a `Mark` of the comments seen. `CursorFile` keeps it on disk and the loop from
 `standupless_poll_loop` saves it only after the events are handed off, so a restart
 neither replays nor misses events. The first poll, or a poll after a scope changes or
@@ -49,7 +61,8 @@ poll and keeps the IDs it returned from there on, so a comment or mention shown 
 inside that window wakes its agents once.
 
 An API key that cannot read its inbox, such as one without `notifications:read`, still
-wakes on mentions in the comments of watched issues; the refusal is logged.
+wakes on mentions in the comments of watched issues; the refusal is logged. So does one
+that cannot read agent sessions.
 
 The API key is resolved before every request and sent only in its header; it never
 reaches the cursor, a log line or an error message.
@@ -75,9 +88,13 @@ from omnissiah.adapters.standupless._summons import (
     Handover,
     Holding,
     MentionNotice,
+    PromptNotice,
+    SessionNotice,
     handover_from_activity,
     handover_upstream_id,
     mention_notice,
+    prompt_notice,
+    session_notice,
 )
 from omnissiah.adapters.standupless._wire import (
     JsonObject,
@@ -127,6 +144,7 @@ DEFAULT_SETTLE = timedelta(minutes=1)
 MENTION_KINDS = ["mentioned"]
 INBOX_PAGE_LIMIT = 100
 INBOX_MAX_PAGES = 10
+SESSION_MAX_PAGES = 10
 
 type ScopeProvider = Callable[[], Awaitable[Mapping[AgentId, Scope]]]
 type SummonedProvider = Callable[[], Awaitable[frozenset[IssueKey]]]
@@ -174,6 +192,10 @@ class _State:
             issue ID.
         inbox: How far the agent's mention notifications have been read, or None if
             they never were.
+        sessions: How far the agent's sessions have been read, by when each was
+            opened, or None if they never were.
+        prompts: How far the prompts in the agent's sessions have been read, or None
+            if they never were.
     """
 
     synced_at: str
@@ -181,6 +203,25 @@ class _State:
     issues: dict[str, _Tracked] = field(default_factory=dict[str, _Tracked])
     held: dict[str, Holding] = field(default_factory=dict[str, Holding])
     inbox: Mark | None = None
+    sessions: Mark | None = None
+    prompts: Mark | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionRead:
+    """What one poll read of the agent's sessions.
+
+    Attributes:
+        opened: The sessions newly opened, oldest first.
+        prompts: The new prompts in the agent's sessions, oldest first.
+        sessions: The sessions' new read mark.
+        marks: The prompts' new read mark.
+    """
+
+    opened: tuple[SessionNotice, ...] = ()
+    prompts: tuple[PromptNotice, ...] = ()
+    sessions: Mark | None = None
+    marks: Mark | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +364,7 @@ class StanduplessPoller:
         self._issues_path = f"{self._http.workspace_path}/issues"
         self._inbox_path = f"{self._http.workspace_path}/inbox"
         self._members_path = f"{self._http.workspace_path}/members"
+        self._sessions_path = f"{self._http.workspace_path}/agent-sessions"
         self._names: dict[str, str] | None = None
         self._started_at: datetime | None = _utc(clock())
         self._reroutes = Reroutes()
@@ -397,15 +439,42 @@ class StanduplessPoller:
             summons = await self._mention(notice, watch.issues, me)
             if summons is not None:
                 routed.append(_Summoned(notice.issue_id, summons.issue, await router(summons)))
+        sessions = await self._agent_sessions(previous, horizon, me)
+        claimed = {summoned.issue_id for summoned in routed}
+        for opened in sessions.opened:
+            if opened.issue_id in claimed or opened.creator_id == me.actor_id:
+                continue
+            summons = await self._session_summons(opened, watch.issues)
+            if summons is not None:
+                claimed.add(opened.issue_id)
+                routed.append(_Summoned(opened.issue_id, summons.issue, await router(summons)))
         for summoned in routed:
             self._reroutes.note(summoned.event, _agents_holding(summoned.issue, scopes))
             tracked[summoned.issue_id] = _follow(tracked.get(summoned.issue_id), summoned, previous)
         flat = [summoned.event for summoned in routed]
+        flat.extend(
+            self._reroutes.keep(
+                await self._prompt_events(
+                    [prompt for prompt in sessions.prompts if prompt.author_id != me.actor_id],
+                    tracked,
+                    watch.issues,
+                    scopes,
+                )
+            )
+        )
         aliases = await self._aliases() if self._aliases is not None else frozenset[str]()
         flat.extend(
             self._reroutes.keep(await self._watched_comments(tracked, horizon, me, aliases))
         )
-        state = _State(synced_at=synced_at, scopes=digests, issues=tracked, held=held, inbox=inbox)
+        state = _State(
+            synced_at=synced_at,
+            scopes=digests,
+            issues=tracked,
+            held=held,
+            inbox=inbox,
+            sessions=sessions.sessions,
+            prompts=sessions.marks,
+        )
         self._started_at = None
         return EventPage(
             events=tuple(sorted(_unique(flat), key=event_order)), cursor=encode_cursor(state)
@@ -468,6 +537,193 @@ class StanduplessPoller:
             source=_source(issue.key),
             actor=notice.actor,
         )
+
+    async def _session_summons(
+        self, opened: SessionNotice, issues: Mapping[str, Issue]
+    ) -> Summons | None:
+        """Describe a person opening an agent session for the agent as a summons.
+
+        Args:
+            opened: The session.
+            issues: The issues this poll already read, by ID.
+
+        Returns:
+            The summons, or None for a session on an issue gone.
+        """
+        issue = issues.get(opened.issue_id) or await self._issue(opened.issue_id)
+        if issue is None:
+            return None
+        return Summons(
+            kind=opened.kind,
+            issue=issue,
+            upstream_id=opened.upstream_id,
+            occurred_at=_utc(opened.created_at),
+            source=_source(issue.key),
+            actor=Actor(opened.creator_id, await self._name(opened.creator_id)),
+            agent_session_id=opened.session_id,
+        )
+
+    async def _prompt_events(
+        self,
+        prompts: Sequence[PromptNotice],
+        tracked: Mapping[str, _Tracked],
+        issues: Mapping[str, Issue],
+        scopes: Mapping[AgentId, Scope],
+    ) -> list[Event]:
+        """Turn people's prompts in the agent's sessions into the events they wake.
+
+        Args:
+            prompts: The new prompts, oldest first.
+            tracked: The watched issues, by ID.
+            issues: The issues this poll already read, by ID.
+            scopes: Each agent's scope.
+
+        Returns:
+            One event per prompt for each agent watching its issue, or else each agent
+            whose scope holds it, or else the ad-hoc SME.
+        """
+        events: list[Event] = []
+        for prompt in prompts:
+            issue = issues.get(prompt.issue_id) or await self._issue(prompt.issue_id)
+            if issue is None:
+                continue
+            entry = tracked.get(prompt.issue_id)
+            watchers = entry.watchers if entry is not None else ()
+            agents = watchers or _agents_holding(issue, scopes) or (ADHOC_AGENT_ID,)
+            source = _source(issue.key)
+            actor = Actor(prompt.author_id, await self._name(prompt.author_id))
+            events.extend(
+                Event(
+                    event_id=event_key(prompt.reason, source, prompt.upstream_id),
+                    agent_id=agent_id,
+                    reason=prompt.reason,
+                    occurred_at=_utc(prompt.created_at),
+                    subject=prompt.body.strip().partition("\n")[0] or issue.title,
+                    actor=actor,
+                    issue=issue.key,
+                    agent_session_id=prompt.session_id,
+                    source=source,
+                )
+                for agent_id in agents
+            )
+        return events
+
+    async def _agent_sessions(
+        self, previous: _State | None, horizon: datetime, me: Actor
+    ) -> _SessionRead:
+        """Read the sessions people opened for the agent and their prompts since the last poll.
+
+        Without marks, as on the first poll, the sessions and prompts already there are
+        history: the newest page sets the marks and wakes nobody.
+
+        Args:
+            previous: The last poll's state, or None on the first poll.
+            horizon: The latest time a mark may move to.
+            me: The actor Omnissiah acts as.
+
+        Returns:
+            The new sessions and prompts and the new marks. A key the API refuses the
+            sessions to answers none and keeps the marks.
+        """
+        opened = previous.sessions if previous is not None else None
+        prompted = previous.prompts if previous is not None else None
+        baseline = opened is None or prompted is None
+        if opened is None or prompted is None:
+            opened = prompted = Mark(at=horizon)
+        try:
+            rows = await self._sessions_since(
+                me.actor_id, None if baseline else min(opened.at, prompted.at)
+            )
+        except StanduplessAPIError as error:
+            if error.status_code != HTTPStatus.FORBIDDEN:
+                raise
+            logger.warning(
+                "The Standupless key cannot read its agent sessions, so only handovers, "
+                "mentions and watched comments wake agents: %s",
+                error,
+            )
+            return _SessionRead() if baseline else _SessionRead(sessions=opened, marks=prompted)
+        except KeyError:
+            logger.warning("The Standupless workspace has no agent sessions for this key")
+            return _SessionRead() if baseline else _SessionRead(sessions=opened, marks=prompted)
+        found = [session_notice(row) for row in rows]
+        stamped = [(notice.session_id, _utc(notice.created_at)) for notice in found]
+        if baseline:
+            return _SessionRead(
+                sessions=opened.advance(stamped, horizon), marks=prompted.advance([], horizon)
+            )
+        fresh = [
+            notice
+            for notice, (session_id, stamp) in zip(found, stamped, strict=True)
+            if opened.is_new(session_id, stamp)
+        ]
+        fresh.sort(key=lambda notice: (_utc(notice.created_at), notice.session_id))
+        prompts, read = await self._new_prompts(found, prompted)
+        return _SessionRead(
+            opened=tuple(fresh),
+            prompts=tuple(prompts),
+            sessions=opened.advance(stamped, horizon),
+            marks=prompted.advance(read, horizon),
+        )
+
+    async def _new_prompts(
+        self, sessions: Sequence[SessionNotice], mark: Mark
+    ) -> tuple[list[PromptNotice], list[tuple[str, datetime]]]:
+        """Read the prompts the agent's sessions gained since a mark.
+
+        Args:
+            sessions: The agent's sessions read this poll.
+            mark: How far the prompts were read.
+
+        Returns:
+            The new prompts, oldest first, and the ID and stamp of every activity read.
+        """
+        prompts: list[PromptNotice] = []
+        read: list[tuple[str, datetime]] = []
+        for session in sessions:
+            if _utc(session.updated_at) < mark.at:
+                continue
+            path = f"{self._sessions_path}/{quote(session.session_id, safe='')}/activities"
+            try:
+                rows = await self._http.pages(path, "items", {"limit": PAGE_LIMIT})
+            except KeyError:
+                continue
+            for row in rows:
+                activity_id = identifier(row, "id")
+                stamp = _utc(timestamp(row, "created_at"))
+                read.append((activity_id, stamp))
+                if mark.is_new(activity_id, stamp) and (prompt := prompt_notice(row)) is not None:
+                    prompts.append(prompt)
+        prompts.sort(key=lambda prompt: (_utc(prompt.created_at), prompt.activity_id))
+        return prompts, read
+
+    async def _sessions_since(self, agent_id: str, floor: datetime | None) -> list[JsonObject]:
+        """Read the agent's sessions, most recently updated first, back to a time.
+
+        Args:
+            agent_id: The agent's own user ID.
+            floor: The time to read back to, or None to read only the newest page.
+
+        Returns:
+            The sessions read, most recently updated first.
+        """
+        rows: list[JsonObject] = []
+        page_cursor: str | None = None
+        for _ in range(SESSION_MAX_PAGES):
+            params: dict[str, QueryValue] = {"agent_id": agent_id, "limit": PAGE_LIMIT}
+            if page_cursor is not None:
+                params["cursor"] = page_cursor
+            body = await self._http.request(
+                "GET", self._sessions_path, params=params, missing=self._sessions_path
+            )
+            page = objects(body, "items")
+            rows.extend(page)
+            page_cursor = optional_string(body, "next_cursor")
+            if floor is None or page_cursor is None:
+                break
+            if any(_utc(timestamp(row, "updated_at")) < floor for row in page):
+                break
+        return rows
 
     async def _watched_comments(
         self,
@@ -1075,11 +1331,39 @@ def encode_cursor(state: _State) -> str:
             issue_id: {"delegated": holding.delegated, "assigned": holding.assigned}
             for issue_id, holding in sorted(state.held.items())
         },
-        "inbox": None
-        if state.inbox is None
-        else {"at": state.inbox.at.isoformat(), "ids": state.inbox.ids_body()},
+        "inbox": _mark_body(state.inbox),
+        "sessions": _mark_body(state.sessions),
+        "prompts": _mark_body(state.prompts),
     }
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _mark_body(mark: Mark | None) -> dict[str, object] | None:
+    """Convert a read mark into its cursor body.
+
+    Args:
+        mark: The mark, or None if nothing was read.
+
+    Returns:
+        The mark's time under `at` and its kept IDs under `ids`, or None.
+    """
+    return None if mark is None else {"at": mark.at.isoformat(), "ids": mark.ids_body()}
+
+
+def _optional_mark(raw: object, what: str) -> Mark | None:
+    """Parse a read mark a cursor may lack.
+
+    Args:
+        raw: The mark's body, or None.
+        what: What the mark is of, for the error message.
+
+    Returns:
+        The mark, or None if there is none.
+
+    Raises:
+        CursorError: If the mark is malformed.
+    """
+    return None if raw is None else _decode_mark(_object(raw, what))
 
 
 def decode_cursor(cursor: str) -> _State | None:
@@ -1127,13 +1411,14 @@ def _decode_state(cursor: str) -> _State:
             issue_id: _decode_holding(_object(raw, "holding"))
             for issue_id, raw in _object(body.get("held"), "held").items()
         }
-        inbox = body.get("inbox")
         return _State(
             _text(body.get("synced_at"), "synced_at"),
             scopes,
             issues,
             held,
-            None if inbox is None else _decode_mark(_object(inbox, "inbox")),
+            _optional_mark(body.get("inbox"), "inbox"),
+            _optional_mark(body.get("sessions"), "sessions"),
+            _optional_mark(body.get("prompts"), "prompts"),
         )
     except (ValueError, TypeError, OverflowError) as error:
         if isinstance(error, CursorError):

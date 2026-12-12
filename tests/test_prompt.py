@@ -6,6 +6,7 @@ import pytest
 
 from omnissiah.core.manifest import Manifest, parse_manifest
 from omnissiah.core.prompt import (
+    CONFINED_TEXT,
     GRANTED_SECTION_HEADING,
     LATEST_PROMPT_VERSION,
     NO_SHELL_SENTENCE,
@@ -172,11 +173,15 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
 
 
 @pytest.mark.parametrize("scope_id", ["omnissiah", "shared-ui", "watcher"])
-def test_v3_without_a_directive_renders_v2(manifest: Manifest, scope_id: str) -> None:
-    """Without a tracker directive, v3 renders exactly the v2 prompt."""
-    assert build_sme_prompt(manifest, scope_id) == build_sme_prompt(
-        manifest, scope_id, PromptVersion.V2
-    )
+def test_v3_without_a_directive_renders_v2_plus_delegation(
+    manifest: Manifest, scope_id: str
+) -> None:
+    """Without a tracker directive, v3 renders the v2 prompt plus the delegation section."""
+    latest = build_sme_prompt(manifest, scope_id)
+    start = latest.index("## Delegate to the SME that owns it\n")
+    end = latest.index("## When to do nothing\n", start)
+    assert "`delegate` tool" in latest[start:end]
+    assert latest[:start] + latest[end:] == build_sme_prompt(manifest, scope_id, PromptVersion.V2)
 
 
 def test_directive_is_its_own_section_after_the_scope(manifest: Manifest) -> None:
@@ -346,3 +351,10 @@ def test_a_prompt_without_the_sentence_gets_a_granted_section() -> None:
         "single plain command, without shell operators, substitutions or redirections; any "
         "other program is refused and audited.\n"
     )
+
+
+def test_a_granted_git_or_gh_is_told_where_it_may_write(manifest: Manifest) -> None:
+    """Granting git or gh adds where they may read and write; other programs do not."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert CONFINED_TEXT in describe_grant(prompt, ("gh", "jq"), ())
+    assert CONFINED_TEXT not in describe_grant(prompt, ("jq",), ())

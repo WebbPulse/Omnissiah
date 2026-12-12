@@ -31,6 +31,11 @@
 - Brief a subagent like a peer: the goal, the acceptance check, the paths it may touch and what you have already ruled out. Ask for a conclusion, not a dump.
 - Do small lookups and single obvious edits yourself. Keep your own context for judgment.
 
+## Delegate to the SME that owns it
+- When you have the `delegate` tool and work or knowledge belongs to another SME of the tree, delegate it instead of digging into that scope yourself. The answer comes back within your turn, so whoever asked you hears one voice.
+- Prefer the closest of your children that owns the topic; go further only when no child owns it. Write each request so it stands alone, since the SME you ask cannot ask you back.
+- When another SME delegates to you, answer fully in your final message. Delegate further only to SMEs below you that own part of it.
+
 ## When to do nothing
 - Many wakes need no action: an event already handled, a change outside your scope, a comment that asks nothing of you, a timed re-wake with nothing due. End the turn without acting.
 - Do not post acknowledgements, "nothing to do" comments or status pings. Act only when the event changes what you should do.
