@@ -1,24 +1,16 @@
 /**
- * One open thread: its history, its live event stream, and sending and
- * stopping turns. Switching threads closes the old stream and opens the new one.
+ * One open thread as a screen sees it: its history and live events from the
+ * shared streams, and sending and stopping turns. Switching threads lets go of
+ * the old stream, which stays open while a turn in it is still running.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
-import { ChatApiError, type ChatApi, type ChatEvent, type StreamStatus } from '../../api/chat';
-import {
-  EMPTY_TRANSCRIPT,
-  addPending,
-  applyEvent,
-  bindPending,
-  dropPending,
-  fromHistory,
-  requestStop,
-  type Transcript,
-} from './transcript';
+import { ChatApiError, type ChatApi } from '../../api/chat';
+import { ChatStreams, useChatStreams, type SessionStatus } from './streams';
+import { addPending, bindPending, dropPending, requestStop, type Transcript } from './transcript';
 
-/** How long a first message waits for the stream to open before it is sent anyway. */
-export const READY_TIMEOUT_MS = 1500;
+export { READY_TIMEOUT_MS, type SessionStatus } from './streams';
 
 /** A problem to show above the composer. */
 export interface Notice {
@@ -26,9 +18,6 @@ export interface Notice {
   detail: string | null;
   status: number | null;
 }
-
-/** Where the open thread's stream stands; `idle` when no thread is open. */
-export type SessionStatus = StreamStatus | 'idle';
 
 /** Callbacks a session reports to. */
 export interface SessionOptions {
@@ -87,172 +76,116 @@ export function useThreadSession(
   threadId: string | null,
   options: SessionOptions = {},
 ): ThreadSession {
-  const [transcript, setTranscript] = useState<Transcript>(EMPTY_TRANSCRIPT);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const shared = useChatStreams();
+  const store = useMemo(
+    () => (shared !== null && shared.api === api ? shared : new ChatStreams(api)),
+    [shared, api],
+  );
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [status, setStatus] = useState<SessionStatus>('idle');
   const optionsRef = useRef(options);
   const threadRef = useRef(threadId);
-  const queue = useRef<{ pendingId: string; text: string }[]>([]);
-  const ready = useRef(false);
-  const counter = useRef(0);
 
   useEffect(() => {
     optionsRef.current = options;
   });
 
+  useEffect(() => {
+    if (store === shared) {
+      return undefined;
+    }
+    return () => {
+      store.dispose();
+    };
+  }, [store, shared]);
+
+  useEffect(() => {
+    threadRef.current = threadId;
+    setNotice(null);
+    if (threadId === null) {
+      return undefined;
+    }
+    return store.acquire(threadId);
+  }, [store, threadId]);
+
+  useEffect(
+    () =>
+      store.onTurnEnded((ended) => {
+        if (ended === threadRef.current) {
+          optionsRef.current.onTurnEnded?.();
+        }
+      }),
+    [store],
+  );
+
+  const state = useSyncExternalStore(
+    store.subscribe,
+    () => store.state(threadId),
+    () => store.state(threadId),
+  );
+
   const dispatch = useCallback(
-    (pendingId: string, text: string): void => {
-      const target = threadRef.current;
-      if (target === null) {
-        return;
-      }
+    (target: string, pendingId: string, text: string): void => {
       api
         .sendMessage(target, text)
         .then((accepted) => {
-          if (threadRef.current === target) {
-            setTranscript((current) =>
-              bindPending(current, pendingId, accepted.turn_id, Date.now()),
-            );
-          }
+          store.update(target, (current: Transcript) =>
+            bindPending(current, pendingId, accepted.turn_id, Date.now()),
+          );
         })
         .catch((failure: unknown) => {
+          store.update(target, (current: Transcript) => dropPending(current, pendingId));
           if (threadRef.current !== target) {
             return;
           }
-          setTranscript((current) => dropPending(current, pendingId));
           setNotice(noticeFrom(failure, 'The message could not be sent.'));
           const httpStatus = failure instanceof ChatApiError ? (failure.status ?? null) : null;
           optionsRef.current.onRefused?.(text, httpStatus);
         });
     },
-    [api],
+    [api, store],
   );
-
-  const flush = useCallback((): void => {
-    ready.current = true;
-    const waiting = queue.current;
-    queue.current = [];
-    for (const item of waiting) {
-      dispatch(item.pendingId, item.text);
-    }
-  }, [dispatch]);
-
-  useEffect(() => {
-    threadRef.current = threadId;
-    queue.current = [];
-    ready.current = false;
-    setTranscript(EMPTY_TRANSCRIPT);
-    setNotice(null);
-    setLoadError(null);
-    if (threadId === null) {
-      setStatus('idle');
-      setLoading(false);
-      return undefined;
-    }
-    let active = true;
-    let loaded = false;
-    const buffered: ChatEvent[] = [];
-    setLoading(true);
-
-    const subscription = api.subscribe(threadId, {
-      onEvent: (event) => {
-        if (!active) {
-          return;
-        }
-        if (!loaded) {
-          buffered.push(event);
-          return;
-        }
-        setTranscript((current) => applyEvent(current, event, Date.now()));
-        if (event.type === 'turn.completed' || event.type === 'turn.failed') {
-          optionsRef.current.onTurnEnded?.();
-        }
-      },
-      onStatus: (next) => {
-        if (!active) {
-          return;
-        }
-        setStatus(next);
-        if (next === 'open') {
-          flush();
-        }
-      },
-    });
-    const timer = setTimeout(() => {
-      if (active) {
-        flush();
-      }
-    }, READY_TIMEOUT_MS);
-
-    const settle = (history: Transcript): void => {
-      loaded = true;
-      const known = new Set(history.turns.map((turn) => turn.turn_id));
-      const replay = buffered.splice(0).filter((event) => !known.has(event.turn_id));
-      const now = Date.now();
-      setTranscript((current) =>
-        replay.reduce<Transcript>((next, event) => applyEvent(next, event, now), {
-          turns: [...history.turns, ...current.turns.filter((turn) => !known.has(turn.turn_id))],
-        }),
-      );
-      setLoading(false);
-    };
-
-    api
-      .listMessages(threadId)
-      .then((messages) => {
-        if (active) {
-          settle(fromHistory(messages));
-        }
-      })
-      .catch((failure: unknown) => {
-        if (active) {
-          setLoadError(
-            failure instanceof Error ? failure.message : 'The conversation could not be read.',
-          );
-          settle(EMPTY_TRANSCRIPT);
-        }
-      });
-
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      subscription.close();
-    };
-  }, [api, threadId, flush]);
 
   const submit = useCallback(
     (text: string): void => {
-      counter.current += 1;
-      const pendingId = `pending:${counter.current}`;
-      setNotice(null);
-      setTranscript((current) => addPending(current, pendingId, text, new Date().toISOString()));
-      if (ready.current) {
-        dispatch(pendingId, text);
-      } else {
-        queue.current.push({ pendingId, text });
+      if (threadId === null) {
+        return;
       }
+      const pendingId = store.nextPendingId();
+      setNotice(null);
+      store.update(threadId, (current) =>
+        addPending(current, pendingId, text, new Date().toISOString()),
+      );
+      store.whenReady(threadId, () => {
+        dispatch(threadId, pendingId, text);
+      });
     },
-    [dispatch],
+    [store, threadId, dispatch],
   );
 
   const stop = useCallback((): void => {
-    const target = threadRef.current;
-    if (target === null) {
+    if (threadId === null) {
       return;
     }
-    setTranscript(requestStop);
-    api.stopTurn(target).catch((failure: unknown) => {
-      if (threadRef.current === target) {
+    store.update(threadId, requestStop);
+    api.stopTurn(threadId).catch((failure: unknown) => {
+      if (threadRef.current === threadId) {
         setNotice(noticeFrom(failure, 'The turn could not be stopped.'));
       }
     });
-  }, [api]);
+  }, [api, store, threadId]);
 
   const dismissNotice = useCallback((): void => {
     setNotice(null);
   }, []);
 
-  return { transcript, loading, loadError, notice, status, submit, stop, dismissNotice };
+  return {
+    transcript: state.transcript,
+    loading: state.loading,
+    loadError: state.loadError,
+    notice,
+    status: state.status,
+    submit,
+    stop,
+    dismissNotice,
+  };
 }

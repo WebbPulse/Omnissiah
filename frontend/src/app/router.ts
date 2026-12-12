@@ -9,7 +9,6 @@ import { createBrowserRouter, redirect, type RouteObject } from 'react-router-do
 
 import type { UiMode } from '../config';
 import { AppShell } from '../shell/AppShell';
-import { LegacyFillPage } from '../shell/LegacyPage';
 import { NotFound } from '../shell/NotFound';
 import { RouteErrorElement } from '../vendor/webbpulse-app-shell/src/react-router';
 import { paths } from './paths';
@@ -52,7 +51,7 @@ export function auditRedirect({ request }: { request: Request }): Response {
 const SECTION_ROUTES: Readonly<Record<SectionId, readonly RouteObject[]>> = {
   chat: [
     {
-      Component: LegacyFillPage,
+      lazy: page(() => import('../features/chat/ChatLayout')),
       children: [
         { path: 'chat/:threadId?', lazy: page(() => import('../features/chat/ChatPage')) },
       ],

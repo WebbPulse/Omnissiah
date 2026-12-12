@@ -4,14 +4,19 @@
  * Collapsed, it narrows to an icon rail.
  */
 
-import type { ReactElement } from 'react';
-import { FiChevronsLeft, FiChevronsRight, FiPlus } from 'react-icons/fi';
+import { useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement } from 'react';
+import { FiChevronsLeft, FiChevronsRight, FiEdit2, FiPlus } from 'react-icons/fi';
 import { NavLink, useMatch } from 'react-router-dom';
 
+import type { ChatThread } from '../api/chat';
 import { paths } from '../app/paths';
 import { NAV_GROUP_LABELS, type NavGroup, type NavItem } from '../app/routes';
+import { useApis } from '../data/apis';
+import { useRunningThreads } from '../data/chatActivity';
 import { useHealthQuery, useSpendQuery, useThreadsQuery } from '../data/queries';
+import { queryKeys } from '../data/queryKeys';
 import { Money, ProgressBar, Shortcut, StatusDot, Wordmark } from '../ui';
+import { invalidateQueries } from '../vendor/webbpulse-api-client/src';
 import { cn } from '../vendor/webbpulse-ui/src';
 
 const RECENT_CONVERSATIONS = 8;
@@ -70,6 +75,104 @@ function NavRow({ item, collapsed }: NavRowProps): ReactElement {
   );
 }
 
+/** Props for {@link ConversationRow}. */
+interface ConversationRowProps {
+  thread: ChatThread;
+  active: boolean;
+  running: boolean;
+}
+
+/**
+ * One recent conversation: a link to it, a mark while a turn in it runs, and
+ * an inline rename.
+ *
+ * @param props - The conversation, whether it is open and whether a turn runs.
+ * @returns The list item.
+ */
+function ConversationRow({ thread, active, running }: ConversationRowProps): ReactElement {
+  const { chat } = useApis();
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(thread.title);
+  const [failed, setFailed] = useState(false);
+  const title = thread.title === '' ? 'Untitled conversation' : thread.title;
+
+  const startEditing = (): void => {
+    setValue(thread.title);
+    setFailed(false);
+    setEditing(true);
+  };
+
+  const commit = (): void => {
+    const next = value.trim();
+    setEditing(false);
+    if (next === '' || next === thread.title) {
+      return;
+    }
+    chat
+      .renameThread(thread.id, next)
+      .then(() => {
+        invalidateQueries(queryKeys.threads);
+      })
+      .catch(() => {
+        setFailed(true);
+      });
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setEditing(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <li className="px-0.5">
+        <input
+          aria-label="Conversation title"
+          value={value}
+          autoFocus
+          maxLength={200}
+          onChange={(event) => {
+            setValue(event.target.value);
+          }}
+          onKeyDown={onKeyDown}
+          onBlur={commit}
+          className="h-7 w-full min-w-0 rounded-md border border-line-strong bg-surface px-2 text-sm text-text outline-none focus-visible:border-focus"
+        />
+      </li>
+    );
+  }
+  return (
+    <li className="group relative">
+      <NavLink to={paths.chat(thread.id)} className={cn(rowClass(active, false), 'pr-7')}>
+        <span className="truncate">{title}</span>
+        {running ? (
+          <StatusDot tone="accent" pulse label="Running" className="ml-auto shrink-0" />
+        ) : null}
+      </NavLink>
+      <button
+        type="button"
+        aria-label={`Rename ${title}`}
+        title="Rename"
+        onClick={startEditing}
+        className="absolute top-1/2 right-1 grid size-5 -translate-y-1/2 place-items-center rounded-sm text-text-faint opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-hover hover:text-text focus-visible:opacity-100"
+      >
+        <FiEdit2 aria-hidden className="size-3" />
+      </button>
+      {failed ? (
+        <p role="alert" className="m-0 px-2 pb-1 text-2xs text-danger">
+          The conversation could not be renamed.
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
 /** Props for {@link Conversations}. */
 interface ConversationsProps {
   collapsed: boolean;
@@ -83,6 +186,7 @@ interface ConversationsProps {
  */
 function Conversations({ collapsed }: ConversationsProps): ReactElement | null {
   const threads = useThreadsQuery();
+  const running = useRunningThreads();
   const threadId = useMatch('/chat/:threadId')?.params.threadId;
   if (collapsed) {
     return null;
@@ -104,13 +208,12 @@ function Conversations({ collapsed }: ConversationsProps): ReactElement | null {
       </div>
       <ul className="flex min-h-0 flex-col gap-px overflow-y-auto">
         {recent.map((thread) => (
-          <li key={thread.id}>
-            <NavLink to={paths.chat(thread.id)} className={rowClass(thread.id === threadId, false)}>
-              <span className="truncate">
-                {thread.title === '' ? 'Untitled conversation' : thread.title}
-              </span>
-            </NavLink>
-          </li>
+          <ConversationRow
+            key={thread.id}
+            thread={thread}
+            active={thread.id === threadId}
+            running={running.has(thread.id)}
+          />
         ))}
       </ul>
     </section>
