@@ -201,7 +201,7 @@ def sme_scope(sme: Sme, manifest: Manifest) -> Scope:
     )
 
 
-def sme_system_prompt(
+def sme_system_prompt(  # noqa: PLR0913
     sme: Sme,
     manifest: Manifest,
     version: PromptVersion = LATEST_PROMPT_VERSION,
@@ -249,7 +249,7 @@ def sme_system_prompt(
     )
 
 
-def sme_profile(
+def sme_profile(  # noqa: PLR0913
     sme: Sme,
     manifest: Manifest,
     *,
@@ -311,7 +311,7 @@ def _directive_version(sme: Sme, manifest: Manifest, directive: EffectiveDirecti
     return DirectiveSource.NONE.value
 
 
-def registry_profiles(
+def registry_profiles(  # noqa: PLR0913
     registry: RegistryStore,
     manifest: Manifest,
     *,

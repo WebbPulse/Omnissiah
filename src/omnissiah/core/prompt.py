@@ -380,7 +380,7 @@ def _root_sections(
     return (_render(version, "root_tree", tree=_tree_lines(scope, delegates)),)
 
 
-def build_sme_prompt(
+def build_sme_prompt(  # noqa: PLR0913
     manifest: Manifest,
     scope_id: str,
     version: PromptVersion = LATEST_PROMPT_VERSION,

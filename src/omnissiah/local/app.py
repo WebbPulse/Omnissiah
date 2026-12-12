@@ -1152,7 +1152,7 @@ def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> M
     return replace(manifest, scopes=scopes)
 
 
-def overridden_profiles(
+def overridden_profiles(  # noqa: PLR0913, PLR0917
     registry: RegistryStore,
     manifest: Manifest,
     overrides: FileAutonomyOverrides,
