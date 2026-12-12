@@ -50,6 +50,7 @@ from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
+from omnissiah.core.watches import Watch
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.repair import Repair, RepairKind
     from omnissiah.core.subagents import SubagentSpec
+    from omnissiah.core.watches import WatchDraft
     from omnissiah.core.worktrees import Worktree
     from omnissiah.tools import ReviewVerdict
 
@@ -2513,3 +2515,75 @@ class InMemoryFootprintStore:
             for (scope_id, key), paths in self.paths.items()
             if key == target and paths
         }
+
+
+class InMemoryWatchStore:
+    """A watch store held in memory.
+
+    Attributes:
+        held: Every SME's watches, oldest first.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.held: list[Watch] = []
+        self._ids = itertools.count(1)
+
+    async def add(self, agent_id: AgentId, draft: WatchDraft, at: datetime) -> Watch:
+        """Add a watch for an SME, or return the same watch it already keeps.
+
+        Args:
+            agent_id: The SME that keeps the watch.
+            draft: The watch, already normalized.
+            at: When it is added.
+
+        Returns:
+            The stored watch.
+        """
+        repo = draft.repo.casefold() if draft.repo else None
+        for watch in self.held:
+            same_repo = (watch.repo.casefold() if watch.repo else None) == repo
+            if (
+                watch.agent_id == agent_id
+                and watch.kind is draft.kind
+                and watch.pattern == draft.pattern
+                and same_repo
+            ):
+                return watch
+        watch = Watch(
+            watch_id=f"w{next(self._ids)}",
+            agent_id=agent_id,
+            kind=draft.kind,
+            pattern=draft.pattern,
+            repo=draft.repo,
+            reason=draft.reason,
+            created_at=at,
+        )
+        self.held.append(watch)
+        return watch
+
+    async def remove(self, agent_id: AgentId, watch_id: str) -> bool:
+        """Remove one of an SME's watches.
+
+        Args:
+            agent_id: The SME that keeps the watch.
+            watch_id: The watch's identifier.
+
+        Returns:
+            True if the SME kept such a watch and it is gone.
+        """
+        kept = [w for w in self.held if not (w.agent_id == agent_id and w.watch_id == watch_id)]
+        removed = len(kept) < len(self.held)
+        self.held = kept
+        return removed
+
+    async def watches(self, agent_id: AgentId | None = None) -> Sequence[Watch]:
+        """List watches, oldest first.
+
+        Args:
+            agent_id: Only this SME's watches, or None for every SME's.
+
+        Returns:
+            The watches.
+        """
+        return [w for w in self.held if agent_id is None or w.agent_id == agent_id]

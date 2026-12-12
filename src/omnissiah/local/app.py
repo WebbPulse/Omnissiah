@@ -153,6 +153,7 @@ from omnissiah.core.traffic import (
     combined_policy,
 )
 from omnissiah.core.turn import registry_profiles
+from omnissiah.core.watches import watch_consulter
 from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
 from omnissiah.local.audit_store import FanOutAuditSink, SqliteAuditSink
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
@@ -189,6 +190,7 @@ from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
+from omnissiah.local.watch_store import SqliteWatchStore
 from omnissiah.observability import (
     JsonFormatter,
     Redactor,
@@ -251,6 +253,7 @@ if TYPE_CHECKING:
     from omnissiah.core.tool_profiles import GrantResolver
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
+    from omnissiah.core.watches import Consulter, WatchStore
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
     from omnissiah.local.supervisor import BudgetPausedHook, SupervisorConfig
     from omnissiah.runtime.agent_sdk import WorkdirResolver
@@ -947,6 +950,7 @@ class SmeTools:
         merges: MergeLedger | None = None,
         wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+        watches: WatchStore | None = None,
     ) -> None:
         """Create the factory.
 
@@ -974,8 +978,11 @@ class SmeTools:
                 the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
+            watches: Where each SME keeps its interest watches, or None to offer no
+                watch tools.
         """
         self._areas = areas
+        self._watches = watches
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
@@ -1040,6 +1047,7 @@ class SmeTools:
             escalated_repairs=limits.escalated,
             merges=self._merges,
             wakes=self._wake_sink,
+            watches=self._watches,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -1684,6 +1692,8 @@ class PollerInputs:
             to route pull requests by linked issue and team alone.
         issues: Fetches the issues a pull request names, so its linked issues pick the
             project that works it, or None to ignore linked issues.
+        watches: The SMEs' interest watches, which consult each watcher once per pull
+            request head, or None to consult no one.
     """
 
     config: LocalConfig
@@ -1702,6 +1712,7 @@ class PollerInputs:
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None
     footprints: FootprintStore | None = None
     issues: IssueLookup | None = None
+    watches: WatchStore | None = None
 
 
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
@@ -1840,6 +1851,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             mention_fallback=ADHOC_AGENT_ID,
             aliases=mention_aliases(inputs.areas),
             areas=pull_area_router(inputs),
+            consults=pull_consulter(inputs),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
@@ -1861,6 +1873,31 @@ def pull_area_router(inputs: PollerInputs) -> AreaRouter | None:
     return area_router(
         inputs.manifest, inputs.areas, footprints=inputs.footprints, issues=inputs.issues
     )
+
+
+def pull_consulter(inputs: PollerInputs) -> Consulter | None:
+    """Build the consulter that asks watching SMEs for advice on a pull request.
+
+    Args:
+        inputs: The watch store, the registry and the issue lookup the consulter reads.
+
+    Returns:
+        The consulter, or None when no watch store is wired.
+    """
+    if inputs.watches is None:
+        return None
+    registry = inputs.registry
+
+    async def active() -> frozenset[AgentId]:
+        """Read the SMEs whose watches still fire.
+
+        Returns:
+            Every SME that is not retired.
+        """
+        smes = await registry.list_smes()
+        return frozenset(sme.agent_id for sme in smes if sme.status is not SmeStatus.RETIRED)
+
+    return watch_consulter(inputs.watches, system_clock, active=active, issues=inputs.issues)
 
 
 def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
@@ -2396,6 +2433,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
+    watches = _closing(stack, SqliteWatchStore(config.data_dir))
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
@@ -2445,6 +2483,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         merges=merges,
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
+        watches=watches,
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
@@ -2491,6 +2530,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         areas=ownership.current,
         footprints=footprints,
         issues=tracker.get_issue,
+        watches=watches,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
     pollers = [registry_sync, *await build_pollers(poller_inputs, stack)]
