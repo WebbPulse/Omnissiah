@@ -103,7 +103,10 @@ PLAN_HELP = (
     "and initiatives, show the SME each manifest scope attaches to, and check that the "
     "GitHub App can reach every manifest repository. Writes nothing and starts no turn."
 )
-STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and last wake."
+STATUS_HELP = (
+    "List every SME with its state, autonomy, queue depth, lease and last wake, then count "
+    "the swarm: SMEs and the subagents they spawned, by state."
+)
 WAKE_HELP = "Queue a manual wake for an SME."
 WAKE_NOW_HELP = "Clear the SME's hold (backoff, rate limit, re-wake) so the wake runs now."
 ASK_HELP = (
@@ -375,6 +378,8 @@ def status(config: ConfigOption = None) -> None:
         typer.echo("No SMEs yet: `omnissiah up` creates them from the manifest.")
         return
     for line in control.format_rows(rows, now):
+        typer.echo(line)
+    for line in control.swarm_lines(rows, view.subagents):
         typer.echo(line)
     if any(row.overridden for row in rows):
         typer.echo("* autonomy overridden with `omnissiah autonomy`")

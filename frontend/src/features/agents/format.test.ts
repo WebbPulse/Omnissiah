@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   agentFromHash,
+  countByState,
+  describeCounts,
   formatCountdown,
   formatRelative,
   formatUsd,
@@ -9,6 +11,7 @@ import {
   statusLabel,
   treeKind,
 } from './format';
+import { subagent } from './fixtures';
 
 describe('formatUsd', () => {
   it('rounds to the cent', () => {
@@ -71,5 +74,19 @@ describe('agentFromHash', () => {
     expect(agentFromHash('#agent-')).toBeNull();
     expect(agentFromHash('#%E0%A4%A')).toBeNull();
     expect(agentFromHash('')).toBeNull();
+  });
+});
+
+describe('countByState', () => {
+  it('counts subagents in each state', () => {
+    const counts = countByState([
+      subagent(),
+      subagent({ name: 'b', state: 'running' }),
+      subagent({ name: 'c', status: 'queued', state: 'queued' }),
+      subagent({ name: 'd', status: 'unverified', state: 'failed' }),
+    ]);
+
+    expect(counts).toEqual({ queued: 1, running: 2, finished: 0, failed: 1 });
+    expect(describeCounts(counts)).toBe('1 queued, 2 running, 0 finished, 1 failed');
   });
 });

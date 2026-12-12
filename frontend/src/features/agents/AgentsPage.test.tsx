@@ -4,29 +4,27 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { renderWithApp } from '../../test/renderWithApp';
 import { clearPolledQueryCache } from '../../vendor/webbpulse-api-client/src/react';
 import { entry } from '../audit/fixtures';
-import { AS_OF, agent, spend } from './fixtures';
+import { AS_OF, agent, spend, subagent, swarmOf } from './fixtures';
 
 afterEach(() => {
   cleanup();
   clearPolledQueryCache();
 });
 
-const AGENTS = {
-  as_of: AS_OF,
-  kill_switch: null,
-  agents: [
-    agent(),
-    agent({
-      agent_id: 'project-CAR',
-      name: 'CarModPicker',
-      status: 'paused',
-      paused_by: 'operator',
-      pending_events: 0,
-      last_wake: null,
-      spent_today_usd: 0,
-    }),
-  ],
-};
+const LISTED = [
+  agent(),
+  agent({
+    agent_id: 'project-CAR',
+    name: 'CarModPicker',
+    status: 'paused',
+    paused_by: 'operator',
+    pending_events: 0,
+    last_wake: null,
+    spent_today_usd: 0,
+  }),
+];
+
+const AGENTS = { as_of: AS_OF, kill_switch: null, agents: LISTED, swarm: swarmOf(LISTED) };
 
 const ROUTES = {
   '/agents': AGENTS,
@@ -64,6 +62,44 @@ describe('AgentsPage', () => {
     const paused = await rowOf('CarModPicker');
     expect(within(paused).getByText('By operator')).toBeTruthy();
     expect(within(paused).getByText('Never')).toBeTruthy();
+  });
+
+  it('counts the whole swarm, subagents included, in the header and the table', async () => {
+    const spawning = [
+      agent({
+        subagents: [
+          subagent(),
+          subagent({ name: 'queued-one', status: 'queued', state: 'queued', branch: null }),
+          subagent({ name: 'docs', status: 'done', state: 'finished' }),
+          subagent({ name: 'broken', status: 'failed', state: 'failed', error: 'boom' }),
+        ],
+      }),
+      agent({ agent_id: 'project-OLD', name: 'Old', status: 'retired' }),
+    ];
+    renderWithApp('/agents?view=table', {
+      routes: {
+        ...ROUTES,
+        '/agents': {
+          as_of: AS_OF,
+          kill_switch: null,
+          agents: spawning,
+          swarm: swarmOf(spawning),
+        },
+      },
+    });
+
+    const summary = await screen.findByLabelText('Swarm');
+    expect(summary.textContent).toContain('Swarm5');
+    expect(summary.textContent).toContain('SMEs1');
+    expect(summary.textContent).toContain('Subagents4');
+    expect(summary.textContent).toContain('Queued1');
+    expect(summary.textContent).toContain('Running1');
+    expect(summary.textContent).toContain('Finished1');
+    expect(summary.textContent).toContain('Failed1');
+
+    const row = await rowOf('Omnissiah');
+    expect(within(row).getByText('4')).toBeTruthy();
+    expect(within(row).getByText('1 running, 1 queued')).toBeTruthy();
   });
 
   it('lists the agents flat in the tree view when the hierarchy is missing', async () => {
@@ -106,7 +142,10 @@ describe('AgentsPage', () => {
 
   it('says when there are no agents yet', async () => {
     renderWithApp('/agents', {
-      routes: { ...ROUTES, '/agents': { as_of: AS_OF, kill_switch: null, agents: [] } },
+      routes: {
+        ...ROUTES,
+        '/agents': { as_of: AS_OF, kill_switch: null, agents: [], swarm: swarmOf([]) },
+      },
     });
 
     expect(await screen.findByText('No agents yet')).toBeTruthy();

@@ -16,6 +16,18 @@ export type Agent = Schemas['AgentView'];
 /** The answer to `GET /agents`. */
 export type AgentList = Schemas['AgentList'];
 
+/** One subagent an SME spawned. */
+export type Subagent = Schemas['SubagentView'];
+
+/** A chat thread a subagent's launching turn reported to. */
+export type SubagentChat = Schemas['ChatLinkView'];
+
+/** A subagent's status folded into the four states the swarm is counted by. */
+export type SwarmState = Schemas['SwarmState'];
+
+/** How large the swarm is: SMEs and subagents, subagents by state. */
+export type Swarm = Schemas['SwarmView'];
+
 /** The kill switch while it is engaged. */
 export type KillSwitch = Schemas['KillSwitchView'];
 
@@ -65,6 +77,21 @@ const AUTONOMY_LEVELS = [
   'propose',
   'act',
 ] as const satisfies readonly Agent['autonomy'][];
+const SUBAGENT_STATUSES = [
+  'queued',
+  'running',
+  'verifying',
+  'done',
+  'unverified',
+  'failed',
+  'stopped',
+] as const satisfies readonly Subagent['status'][];
+const SWARM_STATES = [
+  'queued',
+  'running',
+  'finished',
+  'failed',
+] as const satisfies readonly SwarmState[];
 const CAP_SOURCES = [
   'file',
   'environment',
@@ -250,6 +277,73 @@ function list<T>(value: unknown, where: string, parse: (item: unknown, where: st
 }
 
 /**
+ * Validates one chat link of a subagent.
+ *
+ * @param value - One element of a subagent's chats array.
+ * @param where - Its position, for the error message.
+ * @returns The chat link.
+ * @throws {@link AgentsApiError} When the entry does not match.
+ */
+function parseSubagentChat(value: unknown, where: string): SubagentChat {
+  const entry = record(value, where);
+  const delegation = entry['delegation_id'];
+  return {
+    thread_id: text(entry['thread_id'], `${where}.thread_id`),
+    turn_id: text(entry['turn_id'], `${where}.turn_id`),
+    delegation_id:
+      delegation === undefined ? null : optionalText(delegation, `${where}.delegation_id`),
+  };
+}
+
+/**
+ * Validates one subagent entry.
+ *
+ * @param value - One element of an agent's subagents array.
+ * @param where - Its position, for the error message.
+ * @returns The subagent.
+ * @throws {@link AgentsApiError} When the entry does not match.
+ */
+function parseSubagent(value: unknown, where: string): Subagent {
+  const entry = record(value, where);
+  return {
+    name: text(entry['name'], `${where}.name`),
+    repo: text(entry['repo'], `${where}.repo`),
+    status: oneOf(SUBAGENT_STATUSES, entry['status'], `${where}.status`),
+    state: oneOf(SWARM_STATES, entry['state'], `${where}.state`),
+    branch: optionalText(entry['branch'], `${where}.branch`),
+    issue: optionalText(entry['issue'], `${where}.issue`),
+    pull_request: optionalAmount(entry['pull_request'], `${where}.pull_request`),
+    pull_request_url: optionalText(entry['pull_request_url'], `${where}.pull_request_url`),
+    error: optionalText(entry['error'], `${where}.error`),
+    started_at: text(entry['started_at'], `${where}.started_at`),
+    updated_at: text(entry['updated_at'], `${where}.updated_at`),
+    finished_at: optionalText(entry['finished_at'], `${where}.finished_at`),
+    delegations: texts(entry['delegations'], `${where}.delegations`),
+    chats: list(entry['chats'], `${where}.chats`, parseSubagentChat),
+  };
+}
+
+/**
+ * Validates the swarm's counts.
+ *
+ * @param value - The swarm object.
+ * @returns The counts.
+ * @throws {@link AgentsApiError} When the object does not match.
+ */
+function parseSwarm(value: unknown): Swarm {
+  const entry = record(value, 'swarm');
+  return {
+    smes: amount(entry['smes'], 'swarm.smes'),
+    subagents: amount(entry['subagents'], 'swarm.subagents'),
+    queued: amount(entry['queued'], 'swarm.queued'),
+    running: amount(entry['running'], 'swarm.running'),
+    finished: amount(entry['finished'], 'swarm.finished'),
+    failed: amount(entry['failed'], 'swarm.failed'),
+    total: amount(entry['total'], 'swarm.total'),
+  };
+}
+
+/**
  * Validates one agent entry.
  *
  * @param value - One element of the agents array.
@@ -260,6 +354,7 @@ function list<T>(value: unknown, where: string, parse: (item: unknown, where: st
 function parseAgent(value: unknown, where: string): Agent {
   const entry = record(value, where);
   const pausedBy = entry['paused_by'];
+  const subagents = entry['subagents'];
   return {
     agent_id: text(entry['agent_id'], `${where}.agent_id`),
     name: text(entry['name'], `${where}.name`),
@@ -276,6 +371,7 @@ function parseAgent(value: unknown, where: string): Agent {
     lease_expires_at: optionalText(entry['lease_expires_at'], `${where}.lease_expires_at`),
     last_capped: optionalText(entry['last_capped'], `${where}.last_capped`),
     spent_today_usd: amount(entry['spent_today_usd'], `${where}.spent_today_usd`),
+    subagents: subagents === undefined ? [] : list(subagents, `${where}.subagents`, parseSubagent),
   };
 }
 
@@ -301,6 +397,7 @@ export function parseAgentList(body: unknown): AgentList {
     as_of: text(value['as_of'], 'as_of'),
     kill_switch: killSwitch,
     agents: list(value['agents'], 'agents', parseAgent),
+    swarm: parseSwarm(value['swarm']),
   };
 }
 

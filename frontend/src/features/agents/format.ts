@@ -1,9 +1,9 @@
 /**
  * Formatting for the agents screens: money, relative times, status labels, lease
- * countdowns and the agent named by an older link's fragment.
+ * countdowns, subagent counts and the agent named by an older link's fragment.
  */
 
-import type { Agent, AgentStatus } from '../../api/agents';
+import type { Agent, AgentStatus, Subagent, SwarmState } from '../../api/agents';
 import type { SmeKind } from '../../api/chat';
 
 const USD = new Intl.NumberFormat('en-US', {
@@ -19,6 +19,14 @@ const UNITS: readonly (readonly [Intl.RelativeTimeFormatUnit, number])[] = [
   ['minute', 60],
   ['second', 1],
 ];
+
+/** The states the swarm is counted by, in the order the screens list them. */
+export const SWARM_STATES = [
+  'queued',
+  'running',
+  'finished',
+  'failed',
+] as const satisfies readonly SwarmState[];
 
 const RELATIVE = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
 
@@ -153,4 +161,28 @@ export function agentFromHash(hash: string): string | null {
   return fragment.startsWith(AGENT_FRAGMENT) && fragment.length > AGENT_FRAGMENT.length
     ? fragment.slice(AGENT_FRAGMENT.length)
     : null;
+}
+
+/**
+ * Counts subagents by state.
+ *
+ * @param subagents - The subagents.
+ * @returns How many are in each state.
+ */
+export function countByState(subagents: readonly Subagent[]): Record<SwarmState, number> {
+  const counts: Record<SwarmState, number> = { queued: 0, running: 0, finished: 0, failed: 0 };
+  for (const subagent of subagents) {
+    counts[subagent.state] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Describes counts by state, such as `1 queued, 2 running, 0 finished, 0 failed`.
+ *
+ * @param counts - How many are in each state.
+ * @returns The text.
+ */
+export function describeCounts(counts: Readonly<Record<SwarmState, number>>): string {
+  return SWARM_STATES.map((state) => `${counts[state]} ${state}`).join(', ');
 }

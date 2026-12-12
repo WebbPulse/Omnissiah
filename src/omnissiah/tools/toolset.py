@@ -4886,7 +4886,7 @@ class SmeToolset:
         """Verify a branch's worktree, then open a pull request linked to its issue.
 
         The body carries the evidence and names the issue, and the issue gets a link back
-        to the pull request.
+        to the pull request. A subagent working on the branch is linked to it too.
 
         Args:
             arguments: `repo`, `issue`, `title`, `body`, `head`, `base` and optionally
@@ -4948,6 +4948,8 @@ class SmeToolset:
             ),
         )
         opened = linked.pull_request
+        if access.subagents is not None:
+            await access.subagents.link_pull_request(head, opened.number, opened.url)
         if evidence is not None:
             await self._context.tracker.comment(issue, evidence)
         requested = await self._ask_signers(

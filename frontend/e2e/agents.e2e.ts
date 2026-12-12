@@ -1,6 +1,6 @@
 /**
  * The agents pages show the seeded running SME, its lease and spend from the fake runtime,
- * and its recorded activity.
+ * its recorded activity, and the size of the swarm with the subagents it spawned.
  */
 
 import { cli, evidence, expect, screenshot, test } from './harness';
@@ -16,6 +16,12 @@ test('shows the seeded running agent and its spend from the fake runtime', async
 
   await page.goto('/agents?view=table');
   await expect(page.getByRole('heading', { level: 2, name: 'Agents' })).toBeVisible();
+  const swarm = page.getByLabel('Swarm');
+  await expect(swarm).toContainText(/Swarm\s*\d+/);
+  await expect(swarm).toContainText(/SMEs\s*\d+/);
+  await expect(swarm).toContainText(/Subagents\s*\d+/);
+  await expect(swarm).toContainText(/Running\s*\d+/);
+  await expect(page.getByRole('columnheader', { name: /Subagents/ })).toBeVisible();
   const row = page.getByRole('row', { name: /project-OMNI/ });
   await expect(row).toContainText('Omnissiah');
   await expect(row).toContainText('Running');
@@ -34,11 +40,15 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   await expect(page.getByRole('heading', { level: 2, name: 'Omnissiah' })).toBeVisible();
   const lease = page.getByRole('region', { name: 'Lease' });
   await expect(lease).toContainText('fake-runtime');
+  await expect(page.getByRole('region', { name: 'Subagents' })).toBeVisible();
   await page.getByRole('tab', { name: 'Activity' }).click();
   await expect(page).toHaveURL(/tab=activity/);
   await expect(page.getByRole('table', { name: 'Activity' })).toContainText('open_pull_request');
 
   const status = cli('status');
   expect(status).toMatch(/project-OMNI\s+running\s+propose\s+\d+\s+\S+\s+fake-runtime/);
+  expect(status).toMatch(
+    /Swarm: \d+ agents, \d+ SMEs and \d+ subagents \(\d+ queued, \d+ running, \d+ finished, \d+ failed\)/,
+  );
   expect(cli('budgets')).toContain('global: $1.75 of $20.00');
 });
