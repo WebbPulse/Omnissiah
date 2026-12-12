@@ -326,6 +326,23 @@ class TrackerIssuesSource:
         held.token, held.minted_at = token, self.clock()
         return token, LinearTokenKind.OAUTH
 
+    async def linear(self, http: httpx.AsyncClient) -> LinearTracker:
+        """Build a Linear tracker over an HTTP client the caller closes.
+
+        Args:
+            http: The client every request is made on.
+
+        Returns:
+            The tracker.
+
+        Raises:
+            TrackerUnavailableError: If no Linear secret is configured, or it cannot be
+                read or parsed.
+            IssueLookupError: If Linear refuses to mint a token.
+        """
+        token, kind = await self.linear_token(http)
+        return LinearTracker(LinearClient(token, token_kind=kind, http=http))
+
     def forget_linear_token(self) -> None:
         """Drop the kept Linear token, so the next read mints a new one."""
         self._linear_token.token = None
@@ -436,6 +453,5 @@ class _TrackerSession:
         if self._linear is None:
             http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, transport=self.source.transport)
             self.stack.push_async_callback(http.aclose)
-            token, kind = await self.source.linear_token(http)
-            self._linear = LinearTracker(LinearClient(token, token_kind=kind, http=http))
+            self._linear = await self.source.linear(http)
         return self._linear
