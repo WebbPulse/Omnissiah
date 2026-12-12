@@ -1007,9 +1007,7 @@ class SmeTools:
                 are narrowed from by `planning_reach`, or None for the manifest's
                 team-scoped teams with no project marked `omni:off`.
         """
-        self._planning = (
-            planning if planning is not None else PlanningPolicy.for_manifest(manifest)
-        )
+        self._planning = planning if planning is not None else PlanningPolicy.for_manifest(manifest)
         self._delegations = delegations
         self._areas = areas
         self._constraints = constraints

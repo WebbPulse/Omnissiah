@@ -68,9 +68,7 @@ PROJECTS = (
     TrackerProject("core", "OMNI core", team_keys=frozenset({"OMNI"})),
     TrackerProject("ui", "OMNI ui", team_keys=frozenset({"OMNI"})),
     TrackerProject("web", "WEB site", team_keys=frozenset({"WEB"})),
-    TrackerProject(
-        "old", "WEB old", team_keys=frozenset({"WEB"}), labels=frozenset({"Omni:Off"})
-    ),
+    TrackerProject("old", "WEB old", team_keys=frozenset({"WEB"}), labels=frozenset({"Omni:Off"})),
 )
 POLICY = PlanningPolicy(frozenset({"OMNI", "WEB"}))
 
@@ -161,9 +159,7 @@ async def test_the_hub_plans_an_unscoped_ticket_it_was_summoned_to(tmp_path: Pat
     for child in (IssueKey("WEB-3"), IssueKey("WEB-4")):
         assert tracker.issues[child].parent == IssueKey("WEB-1")
         assert tracker.issues[child].project_id == "web"
-    assert tracker.relations[IssueKey("WEB-2")] == {
-        (RelationKind.DUPLICATE_OF, IssueKey("WEB-1"))
-    }
+    assert tracker.relations[IssueKey("WEB-2")] == {(RelationKind.DUPLICATE_OF, IssueKey("WEB-1"))}
     assert tracker.issues[IssueKey("WEB-2")].status.category is StatusCategory.CANCELLED
     assert tracker.comments[IssueKey("WEB-1")][0].body == "Plan: file into web."
 
