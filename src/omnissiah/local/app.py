@@ -941,6 +941,21 @@ class LocalRepos:
         )
 
 
+def opened_issues(wake: Wake | None, *, hub: bool) -> frozenset[IssueKey]:
+    """Find the issues outside an SME's scope that its wake lets its tracker tools touch.
+
+    Args:
+        wake: The wake, or None.
+        hub: Whether the SME is the workspace hub, which may touch every issue its wake names.
+
+    Returns:
+        The issues it is consulted on, and for the hub every issue its events name.
+    """
+    if wake is None or not hub:
+        return consulted_issues(wake)
+    return frozenset(event.issue for event in wake.events if event.issue is not None)
+
+
 class SmeTools:
     """Builds each turn's `SmeToolset` and keeps it until the turn's follow-up is done.
 
@@ -1035,8 +1050,8 @@ class SmeTools:
 
         The repairs the turn's wake asks for are counted here, once per wake, and every
         pull request past the cap is closed to further pushes and rebases, whatever woke
-        the turn. An issue the wake asks the SME to sign off or advise on is open to its
-        tracker tools for the turn, and the hub SME may route into every area project. The
+        the turn. The issues `opened_issues` finds in the wake are open to its tracker
+        tools for the turn, and the hub SME may route into every area project. The
         planning tools reach what `planning_reach` gives the SME.
 
         Args:
@@ -1056,7 +1071,8 @@ class SmeTools:
         if self._ledger is not None:
             summoned = await self._ledger.summoned(agent_id)
         routable: frozenset[str] | None = None
-        if sme.tracker.kind is TrackerScopeKind.WORKSPACE:
+        hub = sme.tracker.kind is TrackerScopeKind.WORKSPACE
+        if hub:
             config = None if self._areas is None else await self._areas()
             routable = area_projects(config, sme_project_scopes(smes), self._manifest)
         context = ToolContext(
@@ -1068,7 +1084,7 @@ class SmeTools:
             repos={} if self._repos is None else await self._repos(agent_id),
             tracker_scope=scopes.get(agent_id),
             redactor=self._redactor,
-            summoned=summoned | consulted_issues(wake),
+            summoned=summoned | opened_issues(wake, hub=hub),
             area_projects=routable,
             tickets=self._tickets.pop(agent_id, ()),
             app_slug=self._app_slug,
@@ -1097,6 +1113,16 @@ class SmeTools:
             dict.fromkeys(event.issue for event in wake.events if event.issue is not None)
         )
 
+    def absorb(self, wake: Wake) -> None:
+        """Open the issues a wake that reached a running turn names to that turn's tools.
+
+        Args:
+            wake: The events the running turn took.
+        """
+        toolset = self._open.get(wake.agent_id)
+        if toolset is not None:
+            toolset.open_issues(opened_issues(wake, hub=toolset.context.hub))
+
     def take(self, agent_id: AgentId) -> SmeToolset | None:
         """Hand over and forget the toolset an SME's last turn used.
 
@@ -1107,6 +1133,34 @@ class SmeTools:
             The toolset, or None if no turn built one.
         """
         return self._open.pop(agent_id, None)
+
+
+class OpeningInbox:
+    """A `TurnInbox` that opens the issues each taken wake names to the running turn."""
+
+    def __init__(self, inner: TurnInbox, tools: SmeTools) -> None:
+        """Wrap an inbox.
+
+        Args:
+            inner: The inbox the running turns take from.
+            tools: The toolset factory whose open toolsets the taken wakes reach.
+        """
+        self._inner = inner
+        self._tools = tools
+
+    async def take(self, agent_id: AgentId) -> Wake | None:
+        """Take the events that arrived for a running SME, opening the issues they name.
+
+        Args:
+            agent_id: The SME whose turn is running.
+
+        Returns:
+            A wake carrying them, or None if none arrived.
+        """
+        wake = await self._inner.take(agent_id)
+        if wake is not None:
+            self._tools.absorb(wake)
+        return wake
 
 
 class FollowUpRuntime:
@@ -2692,7 +2746,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                 store, ownership.current, LocalCredentialSource(os.environ), inputs.redactor.add
             ),
             observers=observers,
-            inbox=inbox,
+            inbox=OpeningInbox(inbox, tools),
         )
     )
     poller_inputs = PollerInputs(

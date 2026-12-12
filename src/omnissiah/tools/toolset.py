@@ -95,7 +95,8 @@ written. Sign-off and
 advice requests post on the issue under discussion, which must be in scope, and reach the
 other SME only through its wake. The SME woken that way may read and comment on that
 issue during the turn, as `consulted_issues` gives them, and on no other issue outside
-its scope. The one exception is a sign-off verdict, which may also
+its scope; a request that reaches a turn already running opens its issue through
+`SmeToolset.open_issues`. The one exception is a sign-off verdict, which may also
 be posted on an issue the pull request names in its title or head branch, since the issue
 asking for it belongs to the requesting SME.
 
@@ -1064,6 +1065,7 @@ class SmeToolset:
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
         self._created: list[IssueKey] = []
+        self._opened: set[IssueKey] = set()
         self._notes: list[str] = []
         self._tools = self._define()
 
@@ -1071,6 +1073,14 @@ class SmeToolset:
     def context(self) -> ToolContext:
         """The SME, its autonomy, and what its tools act on this turn."""
         return self._context
+
+    def open_issues(self, issues: Iterable[IssueKey]) -> None:
+        """Let the tracker tools touch more issues for the rest of the turn.
+
+        Args:
+            issues: The issues, such as those a request that reached the running turn names.
+        """
+        self._opened.update(issues)
 
     @property
     def rewakes(self) -> tuple[Rewake, ...]:
@@ -2428,14 +2438,15 @@ class SmeToolset:
         Raises:
             IssueNotFoundError: If the tracker has no issue with that key.
             ToolDeniedError: If the issue is outside the SME's tracker scope and the SME
-                was not summoned to it, nor created it this turn.
+                was not summoned to it, nor created it or had it opened this turn.
         """
         try:
             issue = await self._context.tracker.get_issue(key)
         except KeyError:
             msg = f"issue {key} does not exist in the tracker"
             raise IssueNotFoundError(msg) from None
-        if issue.key in self._context.summoned or issue.key in self._created:
+        touchable = (self._context.summoned, self._created, self._opened)
+        if any(issue.key in keys for keys in touchable):
             return issue
         scope = self._context.issue_scope
         if scope is None or not scope.contains(issue):
