@@ -113,7 +113,7 @@ from omnissiah.core.hub import (
     sme_project_scopes,
     workspace_sme,
 )
-from omnissiah.core.manifest import Model, TrackerScopeKind
+from omnissiah.core.manifest import Manifest, Model, TrackerScopeKind
 from omnissiah.core.merging import released_event
 from omnissiah.core.models import (
     Event,
@@ -171,6 +171,7 @@ from omnissiah.local.config import (
     scope_budget_warnings,
 )
 from omnissiah.local.credential_refs import LocalCredentialSource
+from omnissiah.local.footprint_store import SqliteFootprintStore
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
 from omnissiah.local.ownership_store import SqliteOwnershipStore, stored_config_problems
@@ -214,6 +215,7 @@ if TYPE_CHECKING:
     from types_boto3_secretsmanager import SecretsManagerClient as Boto3SecretsManagerClient
 
     from omnissiah.adapters.aws import KmsClient, SecretsManagerClient
+    from omnissiah.adapters.github import AreaRouter, IssueLookup
     from omnissiah.adapters.polling import EventSink
     from omnissiah.core import (
         Budget,
@@ -227,8 +229,9 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.ask import TurnObservers
     from omnissiah.core.directive import DirectiveResolver
+    from omnissiah.core.footprints import FootprintStore
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
-    from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.manifest import Autonomy
     from omnissiah.core.manifest import Scope as ManifestScope
     from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.merging import MergeLedger
@@ -1021,8 +1024,7 @@ class SmeTools:
         routable: frozenset[str] | None = None
         if sme.tracker.kind is TrackerScopeKind.WORKSPACE:
             config = None if self._areas is None else await self._areas()
-            owners = {scope.id: scope.owner_id for scope in self._manifest.scopes}
-            routable = area_projects(config, sme_project_scopes(smes), owners)
+            routable = area_projects(config, sme_project_scopes(smes), self._manifest)
         context = ToolContext(
             agent_id=agent_id,
             autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
@@ -1375,10 +1377,7 @@ def summons_owners(smes: Sequence[Sme]) -> list[tuple[AgentId, Scope]]:
 
 
 def area_default_owner(
-    config: OwnershipConfig | None,
-    issue: Issue,
-    smes: Sequence[Sme],
-    manifest: Manifest | None = None,
+    config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme], manifest: Manifest
 ) -> AgentId | None:
     """Find the SME of the area scope that works an issue, by its project and then its team.
 
@@ -1387,7 +1386,7 @@ def area_default_owner(
         issue: The issue, which sits in no enabled scope.
         smes: The registry's SMEs.
         manifest: The scope manifest, so `OwnershipConfig.route_issue` can match the
-            issue's project to an area scope, or None to use the team's default scope.
+            issue's project to a scope and its team to a team scope.
 
     Returns:
         The enabled SME serving the scope `OwnershipConfig.route_issue` picks, first by
@@ -1395,11 +1394,7 @@ def area_default_owner(
     """
     if config is None:
         return None
-    if manifest is None:
-        area = config.area_of_team(issue.team_key)
-        scope_id = None if area is None else area.default_scope
-    else:
-        scope_id = config.route_issue(issue.team_key, issue.project_id, manifest)
+    scope_id = config.route_issue(issue.team_key, issue.project_id, manifest)
     if scope_id is None:
         return None
     enabled = {agent_id for agent_id, _ in summons_owners(smes)}
@@ -1436,7 +1431,11 @@ def team_owner(issue: Issue, smes: Sequence[Sme]) -> AgentId | None:
 
 
 def hub_owner(
-    config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme], routed: AgentId
+    config: OwnershipConfig | None,
+    issue: Issue,
+    smes: Sequence[Sme],
+    routed: AgentId,
+    manifest: Manifest,
 ) -> AgentId | None:
     """Find the hub SME a summons goes to instead of the SME it was routed to.
 
@@ -1445,6 +1444,7 @@ def hub_owner(
         issue: The summoned issue.
         smes: The registry's SMEs.
         routed: The SME scope routing picked, or the ad-hoc SME.
+        manifest: The scope manifest, with any derived scopes.
 
     Returns:
         The workspace hub SME when one is enabled, an ownership config is in force, and
@@ -1453,7 +1453,7 @@ def hub_owner(
     hub = workspace_sme(smes)
     if hub is None or config is None:
         return None
-    routing = route_ticket(config, issue, sme_project_scopes(smes))
+    routing = route_ticket(config, issue, sme_project_scopes(smes), manifest=manifest)
     if routing.reason is HubReason.CROSS_AREA:
         return hub
     if routing.reason is HubReason.UNOWNED and routed == ADHOC_AGENT_ID:
@@ -1473,8 +1473,8 @@ def summons_router(
     the next one. The issue is recorded against the SME it wakes, so that SME's tools may
     act on it and its follow-ups keep reaching it after the issue leaves every scope. An
     issue in no enabled scope that an area owns wakes the SME of the area scope
-    `OwnershipConfig.route_issue` picks, by the issue's project and then its team's default
-    scope, instead of the ad-hoc SME. An issue in no project of a team that a team scope
+    `OwnershipConfig.route_issue` picks, by the issue's project and then its team scope,
+    instead of the ad-hoc SME. An issue in no project of a team that a team scope
     opts in wakes that team's hub SME (`team_owner`). When the manifest configures a
     workspace hub SME and an ownership config is in force, an issue that spans areas, or
     that no area owns, wakes the hub instead (`hub_owner`).
@@ -1483,12 +1483,13 @@ def summons_router(
         registry: The SME registry.
         ledger: Where each summoned issue is recorded.
         areas: Reads the ownership config in force afresh, or None to route without areas.
-        manifest: The scope manifest area scopes are matched to projects through, or None
-            to route by the area's default scope alone.
+        manifest: The scope manifest whose team and project scopes work each area, or
+            None for one with no scopes, so no summons is routed to an area.
 
     Returns:
         The router a tracker poller hands each summons to.
     """
+    known = Manifest(version=1, scopes=()) if manifest is None else manifest
 
     async def route(summons: Summons) -> Event:
         """Route one summons.
@@ -1505,11 +1506,11 @@ def summons_router(
         if team is not None:
             event = summons_event(summons, team)
         config = None if areas is None else await areas()
-        hub = hub_owner(config, summons.issue, smes, event.agent_id)
+        hub = hub_owner(config, summons.issue, smes, event.agent_id, known)
         if hub is not None:
             event = summons_event(summons, hub)
         elif event.agent_id == ADHOC_AGENT_ID:
-            owner = area_default_owner(config, summons.issue, smes, manifest)
+            owner = area_default_owner(config, summons.issue, smes, known)
             if owner is not None:
                 event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
@@ -1682,9 +1683,13 @@ class PollerInputs:
         ledger: Where the tracker poller's summons router records each summoned issue,
             and where it reads the out-of-scope issues it keeps watching, or None.
         areas: Reads the ownership config in force, so a summons on an area team's issue
-            in no scope wakes the area's default SME, its mention aliases summon as
-            Omnissiah's own handle does, and a pull request wakes the SMEs whose area
-            path rules own its files, or None to route without areas or aliases.
+            in no scope wakes the area's team or project SME, its mention aliases summon
+            as Omnissiah's own handle does, and a pull request wakes one SME in each area
+            that owns its files, or None to route without areas or aliases.
+        footprints: Where the GitHub poller learns and reads project footprints, or None
+            to route pull requests by linked issue and team alone.
+        issues: Fetches the issues a pull request names, so its linked issues pick the
+            project that works it, or None to ignore linked issues.
     """
 
     config: LocalConfig
@@ -1701,6 +1706,8 @@ class PollerInputs:
     github_events: EventSink | None = None
     ledger: SummonsLedger | None = None
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None
+    footprints: FootprintStore | None = None
+    issues: IssueLookup | None = None
 
 
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
@@ -1741,7 +1748,7 @@ def linear_source(
         ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
             None to route summonses by scope alone.
         areas: Reads the ownership config in force, or None to route without areas.
-        manifest: The scope manifest area scopes are matched to projects through, or None.
+        manifest: The scope manifest whose team and project scopes work each area, or None.
 
     Returns:
         The Linear event source.
@@ -1765,7 +1772,7 @@ def standupless_source(inputs: PollerInputs) -> StanduplessPoller:
     Args:
         inputs: The configuration and collaborators: the workspace config, the tracker
             token's provider, the SME registry, the summons ledger, the ownership areas
-            and the scope manifest area scopes are matched to projects through.
+            and the scope manifest whose team and project scopes work each area.
 
     Returns:
         The Standupless poller.
@@ -1795,8 +1802,8 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
 
     The GitHub poller watches the manifest's repositories and every repository the App is
     installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
-    with an ownership config in force, those whose area path rules own them. A mention of
-    the App on a pull request no scope owns wakes the ad-hoc SME.
+    with an ownership config in force, the SME of each owning area's linked or footprint
+    project, else its team. A mention on a pull request no scope owns wakes the ad-hoc SME.
 
     Args:
         inputs: The configuration and collaborators.
@@ -1838,11 +1845,28 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             discover=app.installed_repos,
             mention_fallback=ADHOC_AGENT_ID,
             aliases=mention_aliases(inputs.areas),
-            areas=None if inputs.areas is None else area_router(inputs.manifest, inputs.areas),
+            areas=pull_area_router(inputs),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
     return pollers
+
+
+def pull_area_router(inputs: PollerInputs) -> AreaRouter | None:
+    """Build the router that wakes one SME in each area owning a pull request's files.
+
+    Args:
+        inputs: The manifest, the ownership areas, the footprint store and the issue
+            lookup the router reads.
+
+    Returns:
+        The router, or None when no ownership config is wired.
+    """
+    if inputs.areas is None:
+        return None
+    return area_router(
+        inputs.manifest, inputs.areas, footprints=inputs.footprints, issues=inputs.issues
+    )
 
 
 def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
@@ -2377,6 +2401,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
+    footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
@@ -2443,6 +2468,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                     ownership.current,
                     LocalRuleReader(tracker, http, rule_protected_dirs(config)),
                     clock=system_clock,
+                    manifest=manifest,
                     audit=audit,
                 ),
             ),
@@ -2471,6 +2497,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         ),
         ledger=ledger,
         areas=ownership.current,
+        footprints=footprints,
+        issues=tracker.get_issue,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
     pollers = [

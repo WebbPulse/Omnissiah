@@ -9,6 +9,7 @@ import { createRoot } from 'react-dom/client';
 
 import { App } from './App';
 import { loadOmnissiahConfig } from './config';
+import { themeStore } from './theme';
 import './vendor/webbpulse-ui/src/styles.css';
 import './styles.css';
 
@@ -18,6 +19,7 @@ if (container === null) {
 }
 
 installChunkRecovery();
+themeStore.apply();
 const config = loadOmnissiahConfig(import.meta.env);
 
 createRoot(container).render(
