@@ -1,0 +1,191 @@
+"""Tests for the milestone and status an SME files an issue with, and `list_milestones`."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from typing import cast
+
+import pytest
+
+from omnissiah.core import AuditOutcome, IssueKey, ProjectMilestone, StatusCategory
+from omnissiah.core.manifest import Autonomy
+from omnissiah.core.registry import TrackerProject
+from tests.test_tools import ISSUE, World
+
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
+
+
+def _world(autonomy: Autonomy = Autonomy.PROPOSE) -> World:
+    """Build a project SME whose own project OMNI has an open and a completed milestone.
+
+    Args:
+        autonomy: The SME's autonomy.
+
+    Returns:
+        The world.
+    """
+    world = World(autonomy)
+    world.tracker.add_project(TrackerProject("OMNI", "Omnissiah", team_keys=frozenset({"OMNI"})))
+    world.tracker.project_milestones["OMNI"] = [
+        ProjectMilestone("ms-done", "Shipped", completed=True, target_date=date(2026, 11, 1)),
+        ProjectMilestone("ms-open", "Next", target_date=date(2026, 12, 20)),
+    ]
+    return world
+
+
+def _schema(world: World, name: str) -> dict[str, object]:
+    """Find a tool's input schema.
+
+    Args:
+        world: The world.
+        name: The tool's name.
+
+    Returns:
+        The tool's JSON Schema.
+    """
+    tool = next(tool for tool in world.toolset.tools if tool.name == name)
+    return cast("dict[str, object]", tool.input_schema)
+
+
+def test_every_required_argument_is_a_property_of_its_tool() -> None:
+    """A schema never requires an argument it does not describe."""
+    world = World(Autonomy.ACT)
+    for tool in world.toolset.tools:
+        schema = cast("dict[str, object]", tool.input_schema)
+        properties = cast("dict[str, object]", schema["properties"])
+        required = cast("list[str]", schema.get("required", []))
+        assert set(required) <= set(properties), tool.name
+
+
+def test_filing_schemas_offer_status_and_milestone() -> None:
+    """create_issue requires its title and estimate; both filing tools take the new fields."""
+    world = World(Autonomy.ACT)
+    create = _schema(world, "create_issue")
+    assert set(cast("list[str]", create["required"])) == {"title", "estimate"}
+    assert {"status", "milestone_id"} <= set(cast("dict[str, object]", create["properties"]))
+    follow_up = _schema(world, "file_follow_up")
+    assert set(cast("list[str]", follow_up["required"])) == {"issue", "title"}
+    assert {"status", "milestone_id"} <= set(cast("dict[str, object]", follow_up["properties"]))
+
+
+async def test_create_issue_files_into_a_named_status() -> None:
+    """A named status, in any case, takes the place of the team's default."""
+    world = _world()
+    _, error = await world.call(
+        "create_issue", project_id="OMNI", title="Ready", estimate="S", status="todo"
+    )
+    assert not error
+    issue = world.tracker.issues[IssueKey("OMNI-2")]
+    assert issue.status.name == "Todo"
+    assert issue.status.category is StatusCategory.UNSTARTED
+    assert world.tracker.drafts[-1].status == "todo"
+    assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-open"
+
+
+async def test_create_issue_without_a_status_keeps_the_default() -> None:
+    """With no status named, the draft names none and the tracker picks its default."""
+    world = _world()
+    _, error = await world.call("create_issue", project_id="OMNI", title="Plain", estimate="S")
+    assert not error
+    assert world.tracker.drafts[-1].status is None
+    assert world.tracker.issues[IssueKey("OMNI-2")].status.name == "Backlog"
+
+
+async def test_create_issue_with_an_unknown_status_fails_listing_the_workflow() -> None:
+    """A status the team lacks fails with the ones it has, and files nothing."""
+    world = _world()
+    result, error = await world.call(
+        "create_issue", project_id="OMNI", title="Odd", estimate="S", status="Shipping"
+    )
+    assert error
+    assert "team OMNI has no status 'Shipping'" in result
+    assert "Todo" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("create_issue", AuditOutcome.FAILED)]
+
+
+async def test_create_issue_may_name_a_completed_milestone() -> None:
+    """A named milestone of the project is used even when it is completed."""
+    world = _world()
+    _, error = await world.call(
+        "create_issue",
+        project_id="OMNI",
+        title="Late",
+        estimate="S",
+        milestone_id="ms-done",
+    )
+    assert not error
+    assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-done"
+
+
+async def test_file_follow_up_takes_a_milestone_and_status() -> None:
+    """A follow-up goes into the named milestone of its project and the named status."""
+    world = _world()
+    _, error = await world.call(
+        "file_follow_up",
+        issue=ISSUE,
+        title="Later",
+        milestone_id="ms-open",
+        status="In Progress",
+    )
+    assert not error
+    created = IssueKey("OMNI-2")
+    assert world.tracker.milestones[created] == "ms-open"
+    assert world.tracker.issues[created].status.category is StatusCategory.STARTED
+
+
+async def test_file_follow_up_files_without_a_milestone_unless_named() -> None:
+    """A follow-up with no milestone named goes into none, as before."""
+    world = _world()
+    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later")
+    assert not error
+    assert IssueKey("OMNI-2") not in world.tracker.milestones
+    assert world.tracker.drafts[-1].status is None
+
+
+async def test_file_follow_up_refuses_a_milestone_of_another_project() -> None:
+    """A milestone that is not one of the landing project's is refused, filing nothing."""
+    world = _world()
+    result, error = await world.call(
+        "file_follow_up", issue=ISSUE, title="Later", milestone_id="ms-elsewhere"
+    )
+    assert error
+    assert "milestone ms-elsewhere is not one of project OMNI's milestones" in result
+    assert "`ms-open` (Next)" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("file_follow_up", AuditOutcome.DENIED)]
+
+
+async def test_list_milestones_reads_a_project_in_scope() -> None:
+    """Every milestone comes back with its id, name, target date and completion."""
+    world = _world(Autonomy.OBSERVE)
+    text, error = await world.call("list_milestones", project_id="OMNI")
+    assert not error
+    assert json.loads(text) == [
+        {
+            "milestone_id": "ms-done",
+            "name": "Shipped",
+            "target_date": "2026-11-01",
+            "completed": True,
+        },
+        {
+            "milestone_id": "ms-open",
+            "name": "Next",
+            "target_date": "2026-12-20",
+            "completed": False,
+        },
+    ]
+    assert world.outcomes == [("list_milestones", AuditOutcome.DONE)]
+
+
+async def test_list_milestones_outside_the_smes_scope_is_denied() -> None:
+    """Another project's milestones cannot be read."""
+    world = _world(Autonomy.OBSERVE)
+    world.tracker.add_project(TrackerProject("WEB", "Site", team_keys=frozenset({"WEB"})))
+    world.tracker.project_milestones["WEB"] = [ProjectMilestone("ms-web", "Their plan")]
+    text, error = await world.call("list_milestones", project_id="WEB")
+    assert error
+    assert "project WEB is outside this SME's tracker scope" in text
+    assert "Their plan" not in text
+    assert world.outcomes == [("list_milestones", AuditOutcome.DENIED)]

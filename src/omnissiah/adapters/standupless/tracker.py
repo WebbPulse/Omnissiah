@@ -15,6 +15,7 @@ header and never appears in a log, error or repr.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
@@ -586,7 +587,9 @@ class StanduplessTracker:
         """Create an issue, creating any label the team lacks first.
 
         A triage draft goes to the team's triage queue, and a draft with a parent is
-        filed as that issue's sub-issue. The estimate is sent in the team's scale.
+        filed as that issue's sub-issue. The estimate is sent in the team's scale. A
+        named status is sent as its identifier, and the name Triage files into the
+        triage queue.
 
         Args:
             draft: What to create, and where.
@@ -597,6 +600,7 @@ class StanduplessTracker:
         Raises:
             KeyError: If the workspace has no team with the draft's key prefix, or no
                 issue with the draft's parent key.
+            ValueError: If the team has no status the draft's status names.
             StanduplessAPIError: If the API refuses a request.
         """
         team_id = await self._team_id(draft.team_key)
@@ -611,6 +615,12 @@ class StanduplessTracker:
             "label_ids": list(await self._label_ids(team_id, draft.labels)),
             "triage": draft.triage,
         }
+        if draft.status is not None:
+            status_id = await self._named_status_id(team_id, draft.team_key, draft.status)
+            if status_id is None:
+                payload["triage"] = True
+            else:
+                payload["status_id"] = status_id
         if draft.project_id is not None:
             payload["project_id"] = draft.project_id
         if draft.milestone_id is not None:
@@ -766,7 +776,7 @@ class StanduplessTracker:
         """List a project's milestones in its manual order.
 
         A milestone counts as completed once it holds issues and none is still to do or
-        in progress.
+        in progress. Its target date is read when it has one.
 
         Args:
             project_id: The project whose milestones to list.
@@ -789,6 +799,7 @@ class StanduplessTracker:
                     milestone_id=identifier(row, "milestone_id"),
                     name=string(row, "name"),
                     completed=integer(counts, "total") > 0 and remaining == 0,
+                    target_date=_target_date(row),
                 )
             )
         return milestones
@@ -1357,6 +1368,37 @@ class StanduplessTracker:
             raise ValueError(msg)
         return min(candidates, key=lambda entry: entry.position).status_id
 
+    async def _named_status_id(self, team_id: str, team_key: str, named: str) -> str | None:
+        """Resolve a status a draft names, by identifier or by name in any case.
+
+        Args:
+            team_id: The team whose workflow to use.
+            team_key: The team's key, for the error.
+            named: The status's identifier or name.
+
+        Returns:
+            The status's identifier, or None when it names the triage queue.
+
+        Raises:
+            ValueError: If the team has no such status, listing the visible ones.
+        """
+        wanted = named.strip()
+        if wanted.casefold() in {TRIAGE_STATUS_ID, TRIAGE_STATUS_NAME.casefold()}:
+            return None
+        statuses = await self._team_statuses(team_id, refresh=True)
+        if wanted in statuses:
+            return wanted
+        for entry in sorted(statuses.values(), key=lambda entry: entry.position):
+            if entry.status.name.casefold() == wanted.casefold():
+                return entry.status_id
+        names = ", ".join(
+            entry.status.name
+            for entry in sorted(statuses.values(), key=lambda entry: entry.position)
+            if not entry.hidden
+        )
+        msg = f"team {team_key} has no status {named!r}; name one of {names}"
+        raise ValueError(msg)
+
     async def _team_statuses(
         self, team_id: str, *, refresh: bool = False
     ) -> dict[str, _TeamStatus]:
@@ -1543,6 +1585,28 @@ def _project_state(row: JsonObject) -> TrackerScopeState:
     if string(row, "status") in CLOSED_PROJECT_STATUSES:
         return TrackerScopeState.CLOSED
     return TrackerScopeState.OPEN
+
+
+def _target_date(row: JsonObject) -> date | None:
+    """Read a milestone's target date.
+
+    Args:
+        row: The milestone as the API lists it.
+
+    Returns:
+        The day it is due, or None when it has none.
+
+    Raises:
+        StanduplessProtocolError: If the target date is not an ISO 8601 date.
+    """
+    raw = optional_string(row, "target_date")
+    if raw is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as error:
+        msg = f"expected 'target_date' to be an ISO 8601 date, not {raw!r}"
+        raise StanduplessProtocolError(msg) from error
 
 
 def _category(raw: str) -> StatusCategory:

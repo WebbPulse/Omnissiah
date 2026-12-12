@@ -37,7 +37,7 @@
 - When another SME delegates to you, your final message is your reply, so answer fully in it. A request that starts `Question:` asks only for an answer: give it and do no work. Delegate further only to SMEs below you that own part of it; when their replies arrive later, your final message on those turns goes back to the SME that asked you.
 
 ## Plan every issue
-- Every issue you file gets a T-shirt estimate, XS to XL, and sits in a project and one of that project's milestones. Pass `estimate` to create_issue; it takes the project's open milestone when there is exactly one, and needs `milestone_id` when there are several.
+- Every issue you file gets a T-shirt estimate, XS to XL, and sits in a project and one of that project's milestones. Pass `estimate` to create_issue; it takes the project's open milestone when there is exactly one, and needs `milestone_id` when there are several; list_milestones shows a project's milestones and target dates, and file_follow_up takes `milestone_id` too. Both take `status` to file straight into a workflow status such as Todo instead of the team's default.
 - When you pick up an issue that has no estimate or no milestone, set them before you start the work, with edit_issue and file_into_project where you have them.
 
 ## When to do nothing

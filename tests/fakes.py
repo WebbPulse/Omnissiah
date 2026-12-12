@@ -116,6 +116,14 @@ BASE_SHA = "0" * 40
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
 CLOSED_PROJECT_STATUSES = frozenset({ProjectStatus.COMPLETED, ProjectStatus.CANCELLED})
 MIN_SEARCH_LENGTH = 2
+WORKFLOW = (
+    Status("Triage", StatusCategory.TRIAGE),
+    Status("Backlog", StatusCategory.BACKLOG),
+    Status("Todo", StatusCategory.UNSTARTED),
+    Status("In Progress", StatusCategory.STARTED),
+    Status("Done", StatusCategory.COMPLETED),
+    Status("Cancelled", StatusCategory.CANCELLED),
+)
 
 
 @dataclass(slots=True)
@@ -223,6 +231,7 @@ class InMemoryTracker:
         self.estimates: dict[IssueKey, str] = {}
         self.milestones: dict[IssueKey, str | None] = {}
         self.project_milestones: dict[str, list[ProjectMilestone]] = {}
+        self.workflow: tuple[Status, ...] = WORKFLOW
         self.archived_issues: set[IssueKey] = set()
         self.archived_projects: set[str] = set()
         self.project_statuses: dict[str, ProjectStatus] = {}
@@ -503,22 +512,25 @@ class InMemoryTracker:
             draft: What to create.
 
         Returns:
-            The created issue, in triage or the backlog.
+            The created issue, in the named status of `workflow`, else in triage or the
+            backlog.
 
         Raises:
             KeyError: If `teams` is set and lacks the draft's team, or the draft's parent
                 is not an issue here.
+            ValueError: If the draft names a status `workflow` lacks.
         """
         if self.teams is not None and draft.team_key not in self.teams:
             raise KeyError(draft.team_key)
         if draft.parent is not None:
             self._issue(draft.parent)
+        if draft.status is not None:
+            status = self._workflow_status(draft.team_key, draft.status)
+        elif draft.triage:
+            status = Status("Triage", StatusCategory.TRIAGE)
+        else:
+            status = Status("Backlog", StatusCategory.BACKLOG)
         self.drafts.append(draft)
-        status = (
-            Status("Triage", StatusCategory.TRIAGE)
-            if draft.triage
-            else Status("Backlog", StatusCategory.BACKLOG)
-        )
         taken = [
             int(number)
             for team, _, number in (key.rpartition("-") for key in self.issues)
@@ -540,6 +552,26 @@ class InMemoryTracker:
         if draft.milestone_id is not None:
             self.milestones[created.key] = draft.milestone_id
         return created
+
+    def _workflow_status(self, team_key: str, named: str) -> Status:
+        """Resolve a status a draft names in the workflow, by name in any case.
+
+        Args:
+            team_key: The draft's team, for the error.
+            named: The status's name.
+
+        Returns:
+            The status.
+
+        Raises:
+            ValueError: If the workflow has no such status, listing the ones it has.
+        """
+        for status in self.workflow:
+            if status.name.casefold() == named.strip().casefold():
+                return status
+        names = ", ".join(status.name for status in self.workflow)
+        msg = f"team {team_key} has no status {named!r}; name one of {names}"
+        raise ValueError(msg)
 
     async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
         """Relate two issues once, keeping the inverse on the target.

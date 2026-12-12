@@ -571,6 +571,10 @@ NUMBER: dict[str, object] = {
 ISSUE = _string("The issue key, such as OMNI-12")
 SUBAGENT = _string("The subagent's name, as you spawned it")
 BODY = _string("The text, as Markdown")
+STATUS = _string(
+    "A status in the team's workflow to file it into, by name or id, such as Todo or "
+    "In Progress; the team's default, often Triage, if omitted"
+)
 
 
 def _target(arguments: Arguments) -> str:
@@ -1572,9 +1576,11 @@ class SmeToolset:
                 "project_id to file a team-level issue in its team with no project; "
                 "project_id is a project ID, never a team key. Every issue needs a T-shirt "
                 "estimate, XS to XL. It goes into the project's open milestone when there "
-                "is exactly one; when there are several, pass milestone_id. You may keep "
-                "working it afterwards. A project outside your scope is refused: file it in "
-                "your own and move it with propose_restructure, or ask the hub SME.",
+                "is exactly one; when there are several, pass milestone_id, listed by "
+                "list_milestones. It goes to the team's default status, often Triage, "
+                "unless you name one. You may keep working it afterwards. A project "
+                "outside your scope is refused: file it in your own and move it with "
+                "propose_restructure, or ask the hub SME.",
                 _schema(
                     {
                         "project_id": _string(
@@ -1584,11 +1590,14 @@ class SmeToolset:
                         "title": _string("The issue's title"),
                         "body": BODY,
                         "priority": _enum("The issue's priority", priorities),
-                        "estimate": _enum("The issue's T-shirt estimate", list(ISSUE_ESTIMATES)),
+                        "estimate": _enum(
+                            "The issue's T-shirt estimate; required", list(ISSUE_ESTIMATES)
+                        ),
                         "milestone_id": _string(
                             "The project milestone to put it in; needed when the project "
                             "has more than one open milestone"
                         ),
+                        "status": STATUS,
                         "team": _string(
                             "One of the project's team keys; needed if it has more than one"
                         ),
@@ -1625,7 +1634,9 @@ class SmeToolset:
                 "file_follow_up",
                 "File a follow-up issue for work found while on an issue, in the issue's "
                 "team, and relate it to the issue. It lands in the issue's project unless "
-                "you name another project in your scope. You may keep working it afterwards.",
+                "you name another project in your scope, in no milestone unless you name "
+                "one of that project's, and in the team's default status unless you name "
+                "one. You may keep working it afterwards.",
                 _schema(
                     {
                         "issue": _string("The issue the follow-up comes from"),
@@ -1635,6 +1646,10 @@ class SmeToolset:
                         "project_id": _string(
                             "A project in your tracker scope to file it in instead"
                         ),
+                        "milestone_id": _string(
+                            "A milestone of the project it lands in to put it in"
+                        ),
+                        "status": STATUS,
                         "relation": _enum(
                             "How the follow-up relates to the issue; relates_to if omitted",
                             relations,
@@ -1748,6 +1763,15 @@ class SmeToolset:
                 ),
                 propose,
                 self._request_human_action,
+            ),
+            _Tool(
+                "list_milestones",
+                "List a tracker project's milestones, completed ones included, with their "
+                "ids, names and target dates, to pick a milestone_id when filing.",
+                _schema({"project_id": _string("The project id")}, "project_id"),
+                observe,
+                self._list_milestones,
+                writes=False,
             ),
             _Tool(
                 "list_documents",
@@ -3079,7 +3103,7 @@ class SmeToolset:
 
         Args:
             arguments: `title` and `estimate`, and optionally `project_id`, `body`,
-                `priority`, `milestone_id` and `team`.
+                `priority`, `milestone_id`, `status` and `team`.
 
         Returns:
             The created issue, with its estimate and milestone.
@@ -3098,6 +3122,7 @@ class SmeToolset:
             project_id=filing.project_id,
             estimate=filing.estimate,
             milestone_id=filing.milestone_id,
+            status=optional_text(arguments, "status"),
         )
         created = await self._context.tracker.create_issue(draft)
         await self._adopt(created.key)
@@ -3126,8 +3151,8 @@ class SmeToolset:
         """File a follow-up issue and relate it to the issue it came from.
 
         Args:
-            arguments: `issue`, `title`, and optionally `body`, `priority`, `project_id`
-                and `relation`.
+            arguments: `issue`, `title`, and optionally `body`, `priority`, `project_id`,
+                `milestone_id`, `status` and `relation`.
 
         Returns:
             The created follow-up and how it relates to its origin.
@@ -4309,14 +4334,16 @@ class SmeToolset:
 
         Args:
             origin: The issue the new one comes from, already checked to be in reach.
-            arguments: `title`, and optionally `body`, `priority` and `project_id`.
+            arguments: `title`, and optionally `body`, `priority`, `project_id`,
+                `milestone_id` and `status`.
             under: Whether to file it as the origin's sub-issue.
 
         Returns:
             The created issue.
 
         Raises:
-            ToolDeniedError: If a named project is outside the SME's tracker scope.
+            ToolDeniedError: If a named project is outside the SME's tracker scope, or a
+                named milestone is not one of the project's.
         """
         project_id = optional_text(arguments, "project_id")
         if project_id is None:
@@ -4336,10 +4363,43 @@ class SmeToolset:
             priority=priority,
             project_id=project_id,
             parent=origin.key if under else None,
+            milestone_id=await self._named_milestone(
+                project_id, optional_text(arguments, "milestone_id")
+            ),
+            status=optional_text(arguments, "status"),
         )
         created = await self._context.tracker.create_issue(draft)
         await self._adopt(created.key)
         return created
+
+    async def _named_milestone(self, project_id: str | None, named: str | None) -> str | None:
+        """Check that a milestone named for a new issue is one of its project's.
+
+        Args:
+            project_id: The project the issue lands in, or None for none.
+            named: The milestone the SME named, or None for none.
+
+        Returns:
+            The named milestone, or None when none is named.
+
+        Raises:
+            ToolDeniedError: If the issue has no project or the milestone is not one of
+                the project's.
+        """
+        if named is None:
+            return None
+        if project_id is None:
+            msg = "the issue lands in no project, so omit milestone_id"
+            raise ToolDeniedError(msg)
+        milestones = await self._context.tracker.list_milestones(project_id)
+        if named not in {milestone.milestone_id for milestone in milestones}:
+            listing = _milestone_list(m for m in milestones if not m.completed) or "none open"
+            msg = (
+                f"milestone {named} is not one of project {project_id}'s milestones; "
+                f"pass milestone_id as one of {listing}"
+            )
+            raise ToolDeniedError(msg)
+        return named
 
     async def _adopt(self, key: IssueKey) -> None:
         """Note an issue the SME created, so it may touch it now and in later turns.
@@ -4351,6 +4411,35 @@ class SmeToolset:
         ledger = self._context.ledger
         if ledger is not None:
             await ledger.record(self._context.agent_id, key, self._clock())
+
+    async def _list_milestones(self, arguments: Arguments) -> str:
+        """List a project's milestones.
+
+        Args:
+            arguments: `project_id`.
+
+        Returns:
+            Each milestone's id, name, target date and whether it is completed.
+
+        Raises:
+            ToolDeniedError: If the project is outside the SME's tracker scope.
+        """
+        project_id = text(arguments, "project_id")
+        if not await self._context.reaches_documents(project_id):
+            msg = f"project {project_id} is outside this SME's tracker scope"
+            raise ToolDeniedError(msg)
+        milestones = await self._context.tracker.list_milestones(project_id)
+        return render(
+            [
+                {
+                    "milestone_id": milestone.milestone_id,
+                    "name": milestone.name,
+                    "target_date": milestone.target_date,
+                    "completed": milestone.completed,
+                }
+                for milestone in milestones
+            ]
+        )
 
     async def _list_documents(self, arguments: Arguments) -> str:
         """Read a project's documents.

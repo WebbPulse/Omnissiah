@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
@@ -1280,6 +1280,90 @@ async def test_create_issue_sends_the_estimate_and_the_milestone(
     sent = json.loads(create.calls.last.request.content)
     assert sent["estimate"] == "M"
     assert sent["project_milestone_id"] == "ms-1"
+
+
+@pytest.mark.parametrize("named", ["in progress", "st-progress"])
+async def test_create_issue_sends_a_named_status_as_its_id(
+    api: respx.MockRouter, tracker: StanduplessTracker, named: str
+) -> None:
+    """A status named by its name in any case, or by its id, goes out as its id."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    await tracker.create_issue(IssueDraft("OMNI", "Crash", status=named))
+
+    sent = json.loads(create.calls.last.request.content)
+    assert sent["status_id"] == "st-progress"
+    assert sent["triage"] is False
+
+
+async def test_create_issue_files_a_status_named_triage_into_triage(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """The name Triage sends the issue to the triage queue rather than a status id."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    await tracker.create_issue(IssueDraft("OMNI", "Crash", status="triage"))
+
+    sent = json.loads(create.calls.last.request.content)
+    assert "status_id" not in sent
+    assert sent["triage"] is True
+
+
+async def test_create_issue_refuses_a_status_the_team_lacks(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An unknown status fails listing the visible statuses, creating nothing."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    with pytest.raises(ValueError, match="team OMNI has no status 'Shipping'") as raised:
+        await tracker.create_issue(IssueDraft("OMNI", "Crash", status="Shipping"))
+
+    assert "Backlog, Todo, In Progress, In Review, Done" in str(raised.value)
+    assert not create.called
+
+
+async def test_list_milestones_reads_the_target_date(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A milestone's ISO 8601 target date is read, and a missing one is None."""
+    counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {
+                    "milestone_id": "ms-1",
+                    "name": "Alpha",
+                    "target_date": "2026-12-10",
+                    "counts": counts,
+                },
+                {"milestone_id": "ms-2", "name": "Beta", "target_date": None, "counts": counts},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha", target_date=date(2026, 12, 10)),
+        ProjectMilestone("ms-2", "Beta"),
+    ]
+
+
+async def test_list_milestones_refuses_a_malformed_target_date(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A target date that is not an ISO 8601 date is a protocol error."""
+    counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {"milestone_id": "ms-1", "name": "Alpha", "target_date": "soon", "counts": counts}
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    with pytest.raises(StanduplessProtocolError, match="target_date"):
+        await tracker.list_milestones("p1")
 
 
 async def test_list_milestones_marks_a_milestone_with_nothing_left_completed(

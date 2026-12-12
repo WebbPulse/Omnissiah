@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -362,9 +362,9 @@ class FakeLinear:
     def add_team(self, key: str, *, triage: bool = True) -> Json:
         """Store a team whose workflow has a triage, a backlog and a todo state."""
         states: list[Json] = [
-            {"id": f"{key}-backlog", "type": "backlog", "position": 0.0},
-            {"id": f"{key}-triage", "type": "triage", "position": 0.0},
-            {"id": f"{key}-todo", "type": "unstarted", "position": 1.0},
+            {"id": f"{key}-backlog", "name": "Backlog", "type": "backlog", "position": 0.0},
+            {"id": f"{key}-triage", "name": "Triage", "type": "triage", "position": 0.0},
+            {"id": f"{key}-todo", "name": "Todo", "type": "unstarted", "position": 1.0},
         ]
         team: Json = {
             "id": f"team-{key}",
@@ -404,7 +404,13 @@ class FakeLinear:
         team = next(team for team in self.teams if team["id"] == issue_input["teamId"])
         key = f"{team['key']}-{len(self.issues) + 1}"
         state_id = issue_input.get("stateId", f"{team['key']}-backlog")
-        state_type = str(state_id).rpartition("-")[2]
+        states = field_object(team, "states")["nodes"]
+        assert isinstance(states, list)
+        state = next(
+            (node for node in cast("list[Json]", states) if node["id"] == state_id),
+            {"type": str(state_id).rpartition("-")[2]},
+        )
+        state_type = str(state["type"])
         label_ids = issue_input["labelIds"]
         assert isinstance(label_ids, list)
         names = [{"name": label["name"]} for label in self.labels if label["id"] in label_ids]
@@ -924,6 +930,30 @@ async def test_list_milestones_orders_them_and_marks_full_progress_completed(
         await tracker.list_milestones("nothing")
 
 
+async def test_list_milestones_reads_the_target_date(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A milestone's target date is read, and a missing one is None."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.milestones = {
+        "proj-1": [
+            {
+                "id": "m1",
+                "name": "Alpha",
+                "sortOrder": 1.0,
+                "progress": 0,
+                "targetDate": "2026-12-10",
+            },
+            {"id": "m2", "name": "Beta", "sortOrder": 2.0, "progress": 0, "targetDate": None},
+        ]
+    }
+
+    assert await tracker.list_milestones("proj-1") == [
+        ProjectMilestone("m1", "Alpha", target_date=date(2026, 12, 10)),
+        ProjectMilestone("m2", "Beta"),
+    ]
+
+
 async def test_list_projects_maps_open_closed_and_archived(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:
@@ -1334,6 +1364,32 @@ async def test_create_issue_sends_the_estimate_as_points_and_the_milestone(
     sent = field_object(linear.variables[-1], "input")
     assert sent["estimate"] == 5
     assert sent["projectMilestoneId"] == "m1"
+
+
+@pytest.mark.parametrize("named", ["todo", "ENG-todo"])
+async def test_create_issue_files_into_a_named_state(
+    linear: FakeLinear, tracker: LinearTracker, named: str
+) -> None:
+    """A status named by its name in any case, or by its id, goes out as the stateId."""
+    linear.add_team("ENG")
+
+    issue = await tracker.create_issue(IssueDraft("ENG", "Plan", status=named))
+
+    assert field_object(linear.variables[-1], "input")["stateId"] == "ENG-todo"
+    assert issue.status.category is StatusCategory.UNSTARTED
+
+
+async def test_create_issue_refuses_a_state_the_team_lacks(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An unknown status fails listing the team's states, filing nothing."""
+    linear.add_team("ENG")
+
+    with pytest.raises(ValueError, match="team ENG has no status 'Shipping'") as raised:
+        await tracker.create_issue(IssueDraft("ENG", "Plan", status="Shipping"))
+
+    assert "Todo" in str(raised.value)
+    assert "IssueCreate" not in linear.operations
 
 
 async def test_create_issue_refuses_an_estimate_linear_cannot_store(
