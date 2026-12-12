@@ -116,6 +116,7 @@ from omnissiah.local.chat_store import ChatTurn, SqliteChatStore, TurnState
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.subagent_launches import SubagentLaunch, SubagentLaunches
 from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
@@ -476,6 +477,58 @@ async def test_follow_up_runtime_posts_a_chat_turns_follow_up_into_its_thread(
     await runtime.run_turn(rewake.wake, None)
     (posted,) = [message for message in await chat.messages(thread.id) if message.role != "user"]
     assert posted.text == f"Follow-up from {CORE}: check CI\n\nCI is green"
+    chat.close()
+    store.close()
+
+
+async def test_follow_up_runtime_reports_a_finished_subagent_into_its_launching_thread(
+    tmp_path: Path,
+) -> None:
+    """The turn a finished subagent wakes posts its reply into the thread that launched it."""
+    tools, _, store = await _tools(tmp_path)
+    chat = SqliteChatStore(tmp_path)
+    thread = await chat.create_thread(None)
+    ask = ask_event(CORE, NOW, "fix the flaky test")
+    await chat.start_turn(
+        ChatTurn(
+            turn_id=ask.event_id,
+            thread_id=thread.id,
+            agent_id=CORE,
+            message="fix the flaky test",
+            asked_at=NOW,
+            state=TurnState.RUNNING,
+            stream_seq=0,
+        )
+    )
+    launches = SubagentLaunches()
+    launches.launched(CORE, REPO, "fix", SubagentLaunch(origins=(ask.event_id,)))
+    launches.finished(CORE, REPO, "fix", "finished-fix")
+    finished = Event(
+        event_id="finished-fix",
+        agent_id=CORE,
+        reason=WakeReason.SUBAGENT_FINISHED,
+        occurred_at=NOW,
+        subject="Subagent fix is done",
+    )
+    config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
+    opened = TurnResult(
+        agent_id=CORE,
+        outcome=TurnOutcome.COMPLETED,
+        session=None,
+        cost_micro_usd=0,
+        summary="PR #7 is open",
+    )
+    inner = ScriptedRuntime(
+        config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")), (opened,)
+    )
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    runtime = FollowUpRuntime(
+        inner, tools, queue, chat=ChatFollowUps(chat, lambda: NOW), launches=launches
+    )
+    await runtime.run_turn(Wake(agent_id=CORE, events=(finished,)), None)
+    (posted,) = [message for message in await chat.messages(thread.id) if message.role != "user"]
+    assert posted.text == f"Follow-up from {CORE}: Subagent fix is done\n\nPR #7 is open"
+    assert launches.take(["finished-fix"]) == ()
     chat.close()
     store.close()
 
@@ -1119,7 +1172,7 @@ async def test_a_reload_with_no_subagents_running_happens_at_once() -> None:
 async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
     tmp_path: Path,
 ) -> None:
-    """A merged pull request from a subagent's branch releases its worktree."""
+    """A finished subagent wakes its SME on its launch's issue; its merge releases it."""
     origin = _origin(tmp_path)
     config = _config(tmp_path)
     _app_key(tmp_path / "key.pem")
@@ -1146,10 +1199,15 @@ async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
         _installation(github)
         async with httpx.AsyncClient() as http:
             app = github_app(config.github, http, None)
-            subagents = LocalSubagents(_launching(launcher), launchers, ScriptedVerifier(), sink)
+            launches = SubagentLaunches()
+            subagents = LocalSubagents(
+                _launching(launcher), launchers, ScriptedVerifier(), sink, launches=launches
+            )
             clone = _cloning(origin)(repo, tmp_path / "clone", app, GitIdentity("t", "t@t"))
             forge = GitHubForge(repo, app, client=http)
             pool = await subagents.pool(CORE, repo, clone, tmp_path / "worktrees", forge)
+            launch = SubagentLaunch(issue=IssueKey("OMNI-1"), origins=("ask-1",))
+            launches.launched(CORE, repo.full_name.upper(), "omni-1", launch)
             pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
             report = await pool.wait("omni-1")
             assert report.worktree is not None
@@ -1169,7 +1227,11 @@ async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
             assert pool.reports == ()
             assert not report.worktree.path.exists()
             await subagents.close()
-    assert [event.reason for event in woken] == [WakeReason.SUBAGENT_FINISHED]
+    (finished,) = woken
+    assert finished.reason is WakeReason.SUBAGENT_FINISHED
+    assert finished.issue == IssueKey("OMNI-1")
+    assert launches.take([finished.event_id]) == (launch,)
+    assert launches.take([finished.event_id]) == ()
 
 
 def _merged_pull(number: int, head_ref: str) -> dict[str, object]:

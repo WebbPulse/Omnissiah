@@ -62,6 +62,7 @@ class WakeReason(StrEnum):
     ADVICE_GIVEN = "advice_given"
     TIMED_REWAKE = "timed_rewake"
     SUBAGENT_FINISHED = "subagent_finished"
+    DELEGATION_REPLIED = "delegation_replied"
     MANUAL = "manual"
     STOP = "stop"
 
