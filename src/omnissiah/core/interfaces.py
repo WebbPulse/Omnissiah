@@ -308,7 +308,9 @@ class Tracker(Protocol):
         Labels the team lacks are created on the team first. A tracker or team without
         a triage queue files a triage draft into the team's default status. A draft with
         a parent is filed as that issue's sub-issue, and reads back with it as `parent`.
-        The draft's estimate and milestone are set when it names them.
+        The draft's estimate and milestone are set when it names them, and a draft that
+        names a status starts in that status of the team's workflow, matched by
+        identifier or by name in any case.
 
         Args:
             draft: What to create, and where.
@@ -319,7 +321,8 @@ class Tracker(Protocol):
         Raises:
             KeyError: If the tracker has no team with the draft's team key, or no issue
                 with the draft's parent key.
-            ValueError: If the estimate is not one the tracker can store.
+            ValueError: If the estimate is not one the tracker can store, or the team has
+                no status the draft's status names, listing the ones it has.
         """
         ...
 
@@ -371,7 +374,7 @@ class Tracker(Protocol):
         ...
 
     async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
-        """List a project's milestones, completed ones included.
+        """List a project's milestones, completed ones included, with their target dates.
 
         Args:
             project_id: The project whose milestones to list.

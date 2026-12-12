@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 from typing import TYPE_CHECKING, Final
 
 from omnissiah.adapters.linear import queries
@@ -15,6 +16,7 @@ from omnissiah.adapters.linear.nodes import (
     state_category,
 )
 from omnissiah.adapters.linear.parse import (
+    LinearResponseError,
     as_list,
     as_object,
     connection_next_cursor,
@@ -473,8 +475,9 @@ class LinearTracker:
         """Create an issue, creating any label the team cannot see first.
 
         A triage draft goes to the team's triage state when the team has triage turned
-        on, and to the team's default state otherwise. A draft with a parent is filed as
-        that issue's sub-issue. A T-shirt estimate is stored as its points.
+        on, and to the team's default state otherwise. A draft that names a status goes
+        to the team's workflow state with that identifier or name. A draft with a parent
+        is filed as that issue's sub-issue. A T-shirt estimate is stored as its points.
 
         Args:
             draft: What to create, and where.
@@ -485,7 +488,8 @@ class LinearTracker:
         Raises:
             KeyError: If Linear has no team with the draft's key, or no issue with the
                 draft's parent key.
-            ValueError: If the estimate is neither a whole number nor a T-shirt size.
+            ValueError: If the estimate is neither a whole number nor a T-shirt size, or
+                the team has no workflow state the draft's status names.
         """
         labels = list(dict.fromkeys(draft.labels))
         data = await self._client.execute(
@@ -513,6 +517,10 @@ class LinearTracker:
             if triage:
                 state = min(triage, key=lambda candidate: field_float(candidate, "position"))
                 issue_input["stateId"] = field_id(state, "id")
+        if draft.status is not None:
+            issue_input["stateId"] = _named_state_id(
+                connection_nodes(team, "states"), draft.team_key, draft.status
+            )
         if draft.project_id is not None:
             issue_input["projectId"] = draft.project_id
         if draft.milestone_id is not None:
@@ -767,6 +775,8 @@ class LinearTracker:
     async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
         """List a project's milestones in Linear's order, a fully progressed one as completed.
 
+        Each carries its target date when it has one.
+
         Args:
             project_id: The project's UUID.
 
@@ -789,6 +799,7 @@ class LinearTracker:
                 milestone_id=field_id(node, "id"),
                 name=field_str(node, "name"),
                 completed=field_float(node, "progress") >= 1,
+                target_date=_target_date(node),
             )
             for node in ordered
         ]
@@ -1438,6 +1449,55 @@ def _issue_of(key: IssueKey) -> Locate:
         A function that returns the issue's object.
     """
     return _child("issue", key)
+
+
+def _named_state_id(states: Sequence[Mapping[str, object]], team_key: str, named: str) -> str:
+    """Resolve the workflow state a draft names, by identifier or by name in any case.
+
+    Args:
+        states: The team's workflow states.
+        team_key: The team's key, for the error.
+        named: The state's identifier or name.
+
+    Returns:
+        The state's identifier.
+
+    Raises:
+        ValueError: If the team has no such state, listing the ones it has.
+    """
+    wanted = named.strip()
+    ordered = sorted(states, key=lambda state: field_float(state, "position"))
+    for state in ordered:
+        if field_id(state, "id") == wanted:
+            return wanted
+    for state in ordered:
+        if field_str(state, "name").casefold() == wanted.casefold():
+            return field_id(state, "id")
+    names = ", ".join(field_str(state, "name") for state in ordered)
+    msg = f"team {team_key} has no status {named!r}; name one of {names}"
+    raise ValueError(msg)
+
+
+def _target_date(node: Mapping[str, object]) -> date | None:
+    """Read a milestone's target date.
+
+    Args:
+        node: The milestone node.
+
+    Returns:
+        The day it is due, or None when it has none.
+
+    Raises:
+        LinearResponseError: If the target date is not an ISO 8601 date.
+    """
+    raw = field_optional_str(node, "targetDate")
+    if raw is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as error:
+        msg = f"expected targetDate to be an ISO 8601 date, not {raw!r}"
+        raise LinearResponseError(msg) from error
 
 
 def _scope_state(node: Mapping[str, object], *, closed: bool) -> TrackerScopeState:

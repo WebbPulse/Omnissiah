@@ -174,7 +174,7 @@ PROJECT_MILESTONES: Final = f"""
 query ProjectMilestones($id: String!, $after: String) {{
   project(id: $id) {{
     projectMilestones(first: {PAGE_SIZE}, after: $after) {{
-      nodes {{ id name sortOrder progress }} {_PAGE_INFO}
+      nodes {{ id name sortOrder progress targetDate }} {_PAGE_INFO}
     }}
   }}
 }}
@@ -287,7 +287,7 @@ query TeamForFiling($key: String!, $labels: [String!]!) {
   teams(first: 1, filter: { key: { eq: $key } }) {
     nodes {
       id triageEnabled
-      states(first: 100) { nodes { id type position } }
+      states(first: 100) { nodes { id name type position } }
     }
   }
   issueLabels(first: 100, filter: { name: { in: $labels } }) {

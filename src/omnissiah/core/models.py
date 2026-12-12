@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import NewType, NoReturn, NotRequired, Required, Self, TypedDict
 
@@ -429,6 +429,9 @@ class IssueDraft:
         estimate: The estimate in the team's scale, such as "M", or None for none.
         milestone_id: The milestone of the project to put it in, or None for none. It
             needs a project.
+        status: The status in the team's workflow to file it into, by its name in any
+            case or its identifier, or None for the team's default. It takes the place
+            of `triage`.
     """
 
     team_key: str
@@ -441,14 +444,15 @@ class IssueDraft:
     parent: IssueKey | None = None
     estimate: str | None = None
     milestone_id: str | None = None
+    status: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the draft.
 
         Raises:
-            ValueError: If the team key or the title is blank, a label name or the
-                estimate is, the parent is in another team, or a milestone is named
-                without a project.
+            ValueError: If the team key or the title is blank, a label name, the
+                estimate or the status is, the parent is in another team, a milestone is
+                named without a project, or a status is named for a triage draft.
         """
         if not self.team_key.strip():
             msg = "an issue draft needs a team key"
@@ -468,6 +472,12 @@ class IssueDraft:
         if self.milestone_id is not None and self.project_id is None:
             msg = "an issue draft's milestone needs a project"
             raise ValueError(msg)
+        if self.status is not None and not self.status.strip():
+            msg = "an issue draft's status must not be blank"
+            raise ValueError(msg)
+        if self.status is not None and self.triage:
+            msg = "an issue draft names a status or goes to triage, not both"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,11 +488,13 @@ class ProjectMilestone:
         milestone_id: The tracker's identifier for the milestone.
         name: The milestone's display name.
         completed: Whether the milestone is done, so new issues no longer belong in it.
+        target_date: The day the milestone is due, or None when it has none.
     """
 
     milestone_id: str
     name: str
     completed: bool = False
+    target_date: date | None = None
 
 
 class ProjectStatus(StrEnum):
