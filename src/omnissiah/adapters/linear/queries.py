@@ -170,6 +170,16 @@ query ProjectDocuments($id: String!, $after: String) {{
 }}
 """
 
+PROJECT_MILESTONES: Final = f"""
+query ProjectMilestones($id: String!, $after: String) {{
+  project(id: $id) {{
+    projectMilestones(first: {PAGE_SIZE}, after: $after) {{
+      nodes {{ id name sortOrder progress }} {_PAGE_INFO}
+    }}
+  }}
+}}
+"""
+
 INITIATIVE_DOCUMENTS: Final = f"""
 query InitiativeDocuments($id: String!, $after: String) {{
   initiative(id: $id) {{

@@ -209,11 +209,13 @@ V3_EDITS_GO_TO_SUBAGENTS = (
 def test_v3_without_a_directive_renders_v2_plus_delegation(
     manifest: Manifest, scope_id: str
 ) -> None:
-    """Without a directive, v3 is v2 plus delegation, with every code edit sent to a subagent."""
+    """Without a directive, v3 is v2 plus delegation and planning, with code edits delegated."""
     latest = build_sme_prompt(manifest, scope_id)
     start = latest.index("## Delegate to the SME that owns it\n")
-    end = latest.index("## When to do nothing\n", start)
-    assert "`delegate` tool" in latest[start:end]
+    planning = latest.index("## Plan every issue\n", start)
+    end = latest.index("## When to do nothing\n", planning)
+    assert "`delegate` tool" in latest[start:planning]
+    assert "T-shirt estimate, XS to XL" in latest[planning:end]
     expected = build_sme_prompt(manifest, scope_id, PromptVersion.V2)
     for before, after in V3_EDITS_GO_TO_SUBAGENTS:
         expected = expected.replace(before, after)

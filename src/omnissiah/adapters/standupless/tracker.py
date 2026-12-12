@@ -55,6 +55,7 @@ from omnissiah.core.models import (
     Issue,
     IssueKey,
     IssueSummary,
+    ProjectMilestone,
     ProjectStatus,
     RelationKind,
     Status,
@@ -585,7 +586,7 @@ class StanduplessTracker:
         """Create an issue, creating any label the team lacks first.
 
         A triage draft goes to the team's triage queue, and a draft with a parent is
-        filed as that issue's sub-issue.
+        filed as that issue's sub-issue. The estimate is sent in the team's scale.
 
         Args:
             draft: What to create, and where.
@@ -612,6 +613,10 @@ class StanduplessTracker:
         }
         if draft.project_id is not None:
             payload["project_id"] = draft.project_id
+        if draft.milestone_id is not None:
+            payload["project_milestone_id"] = draft.milestone_id
+        if draft.estimate is not None:
+            payload["estimate"] = draft.estimate
         if parent_id is not None:
             payload["parent_id"] = parent_id
         created = await self._http.request(
@@ -756,6 +761,37 @@ class StanduplessTracker:
                 )
             )
         return documents
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones in its manual order.
+
+        A milestone counts as completed once it holds issues and none is still to do or
+        in progress.
+
+        Args:
+            project_id: The project whose milestones to list.
+
+        Returns:
+            The milestones.
+
+        Raises:
+            KeyError: If the workspace has no such project.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/milestones"
+        listing = await self._http.request("GET", path, missing=project_id)
+        milestones: list[ProjectMilestone] = []
+        for row in objects(listing, "items"):
+            counts = as_object(row.get("counts"), "a milestone's counts")
+            remaining = integer(counts, "todo") + integer(counts, "in_progress")
+            milestones.append(
+                ProjectMilestone(
+                    milestone_id=identifier(row, "milestone_id"),
+                    name=string(row, "name"),
+                    completed=integer(counts, "total") > 0 and remaining == 0,
+                )
+            )
+        return milestones
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
         """Reuse this agent's open session on an issue, or open one.

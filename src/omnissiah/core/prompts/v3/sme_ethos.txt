@@ -36,6 +36,10 @@
 - Prefer the closest of your children that owns the topic; go further only when no child owns it. Reach an SME below you through your child that stands over it, never past it: that child passes the request down. Write each request so it stands alone, since the SME you ask cannot ask you back.
 - When another SME delegates to you, your final message is your reply, so answer fully in it. A request that starts `Question:` asks only for an answer: give it and do no work. Delegate further only to SMEs below you that own part of it; when their replies arrive later, your final message on those turns goes back to the SME that asked you.
 
+## Plan every issue
+- Every issue you file gets a T-shirt estimate, XS to XL, and sits in a project and one of that project's milestones. Pass `estimate` to create_issue; it takes the project's open milestone when there is exactly one, and needs `milestone_id` when there are several.
+- When you pick up an issue that has no estimate or no milestone, set them before you start the work, with edit_issue and file_into_project where you have them.
+
 ## When to do nothing
 - Many wakes need no action: an event already handled, a change outside your scope, a comment that asks nothing of you, a timed re-wake with nothing due. End the turn without acting.
 - Do not post acknowledgements, "nothing to do" comments or status pings. Act only when the event changes what you should do.

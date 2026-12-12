@@ -32,6 +32,7 @@ from omnissiah.core.models import (
     IssuePriority,
     PlanStep,
     PlanStepStatus,
+    ProjectMilestone,
     RelationKind,
     Scope,
     Secret,
@@ -110,6 +111,7 @@ class FakeLinear:
     projects: list[Json] = field(default_factory=list[Json])
     initiatives: list[Json] = field(default_factory=list[Json])
     documents: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    milestones: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
     operations: list[str] = field(default_factory=list[str])
     variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
@@ -457,6 +459,14 @@ class FakeLinear:
     def _op_ProjectDocuments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `project { documents }`."""
         return self._documents("project", variables)
+
+    def _op_ProjectMilestones(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `project { projectMilestones }`."""
+        project_id = field_str(variables, "id")
+        if not any(project["id"] == project_id for project in self.projects):
+            return _not_found("Project")
+        page = _page(self.milestones.get(project_id, []), variables.get("after"))
+        return {"data": {"project": {"projectMilestones": page}}}
 
     def _op_InitiativeDocuments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `initiative { documents }`."""
@@ -890,6 +900,30 @@ async def test_list_documents_reads_projects_then_initiatives(
         await tracker.list_documents("nothing")
 
 
+async def test_list_milestones_orders_them_and_marks_full_progress_completed(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Milestones come back in sort order, completed only at full progress."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.milestones = {
+        "proj-1": [
+            {"id": "m2", "name": "Beta", "sortOrder": 2.0, "progress": 0.5},
+            {"id": "m1", "name": "Alpha", "sortOrder": 1.0, "progress": 1},
+            {"id": "m3", "name": "GA", "sortOrder": 3.0, "progress": 0},
+        ]
+    }
+
+    milestones = await tracker.list_milestones("proj-1")
+
+    assert milestones == [
+        ProjectMilestone("m1", "Alpha", completed=True),
+        ProjectMilestone("m2", "Beta"),
+        ProjectMilestone("m3", "GA"),
+    ]
+    with pytest.raises(KeyError):
+        await tracker.list_milestones("nothing")
+
+
 async def test_list_projects_maps_open_closed_and_archived(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:
@@ -1285,6 +1319,33 @@ async def test_create_issue_files_into_triage_and_creates_missing_labels(
     assert issue.status.category is StatusCategory.TRIAGE
     assert issue.labels == ("bug", "qa-exploratory")
     assert issue.project_id == "proj-1"
+
+
+async def test_create_issue_sends_the_estimate_as_points_and_the_milestone(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A T-shirt estimate goes as its points on Linear's scale, with the milestone."""
+    linear.add_team("ENG")
+
+    await tracker.create_issue(
+        IssueDraft("ENG", "Plan", project_id="proj-1", estimate="L", milestone_id="m1")
+    )
+
+    sent = field_object(linear.variables[-1], "input")
+    assert sent["estimate"] == 5
+    assert sent["projectMilestoneId"] == "m1"
+
+
+async def test_create_issue_refuses_an_estimate_linear_cannot_store(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An estimate that is neither points nor a T-shirt size files nothing."""
+    linear.add_team("ENG")
+
+    with pytest.raises(ValueError, match="neither a whole number nor a T-shirt size"):
+        await tracker.create_issue(IssueDraft("ENG", "Plan", estimate="huge"))
+
+    assert "IssueCreate" not in linear.operations
 
 
 async def test_create_issue_uses_the_default_state_without_triage(

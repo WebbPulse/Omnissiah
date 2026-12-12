@@ -314,7 +314,13 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.merging import PullRequestReader, RuleSuite
-    from omnissiah.core.models import MergeMethod, PullRequest, RebaseOutcome, Wake
+    from omnissiah.core.models import (
+        MergeMethod,
+        ProjectMilestone,
+        PullRequest,
+        RebaseOutcome,
+        Wake,
+    )
     from omnissiah.core.planning import PlanningDecision, PlanningPolicy
     from omnissiah.core.registry import TrackerInitiative, TrackerProject
     from omnissiah.core.restructure import Consultation
@@ -375,6 +381,7 @@ CODE_TOOLS = frozenset(
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
 OWN_PROJECT_TOOLS = frozenset({"create_issue"})
+ISSUE_ESTIMATES = ("XS", "S", "M", "L", "XL")
 PLANNING_TOOLS = frozenset(
     {
         "search_issues",
@@ -729,6 +736,59 @@ def _ids(values: Iterable[str]) -> str:
         The names, sorted, each in backticks and comma-separated.
     """
     return ", ".join(f"`{value}`" for value in sorted(values))
+
+
+def _issue_estimate(arguments: Arguments) -> str:
+    """Read the T-shirt estimate a new issue must carry.
+
+    Args:
+        arguments: The call's arguments.
+
+    Returns:
+        The size, upper-cased.
+
+    Raises:
+        ToolDeniedError: If no estimate is given, or it is not a size from XS to XL.
+    """
+    sizes = ", ".join(ISSUE_ESTIMATES)
+    value = optional_text(arguments, "estimate")
+    if value is None:
+        msg = f"every issue needs a T-shirt estimate; pass estimate as one of {sizes}"
+        raise ToolDeniedError(msg)
+    size = value.strip().upper()
+    if size not in ISSUE_ESTIMATES:
+        msg = f"estimate {value!r} is not a T-shirt size; pass one of {sizes}"
+        raise ToolDeniedError(msg)
+    return size
+
+
+def _milestone_list(milestones: Iterable[ProjectMilestone]) -> str:
+    """List milestones for a message.
+
+    Args:
+        milestones: The milestones.
+
+    Returns:
+        Each milestone's ID in backticks with its name, comma-separated.
+    """
+    return ", ".join(f"`{milestone.milestone_id}` ({milestone.name})" for milestone in milestones)
+
+
+@dataclass(frozen=True, slots=True)
+class _Filing:
+    """Where and how a standalone issue is filed.
+
+    Attributes:
+        project_id: The project, or None for a team hub's team-level issue.
+        team: The team key to file in.
+        estimate: The T-shirt estimate.
+        milestone_id: The project milestone, or None for none.
+    """
+
+    project_id: str | None
+    team: str
+    estimate: str
+    milestone_id: str | None
 
 
 def _link_kind(arguments: Arguments, name: str) -> RelationKind:
@@ -1503,9 +1563,11 @@ class SmeToolset:
                 "project, or for a team hub any project its team is on. It lands in the "
                 "project's team unless you name another of its teams. A team hub may omit "
                 "project_id to file a team-level issue in its team with no project; "
-                "project_id is a project ID, never a team key. You may keep working it "
-                "afterwards. A project outside your scope is refused: file it in your own "
-                "and move it with propose_restructure, or ask the hub SME.",
+                "project_id is a project ID, never a team key. Every issue needs a T-shirt "
+                "estimate, XS to XL. It goes into the project's open milestone when there "
+                "is exactly one; when there are several, pass milestone_id. You may keep "
+                "working it afterwards. A project outside your scope is refused: file it in "
+                "your own and move it with propose_restructure, or ask the hub SME.",
                 _schema(
                     {
                         "project_id": _string(
@@ -1515,11 +1577,17 @@ class SmeToolset:
                         "title": _string("The issue's title"),
                         "body": BODY,
                         "priority": _enum("The issue's priority", priorities),
+                        "estimate": _enum("The issue's T-shirt estimate", list(ISSUE_ESTIMATES)),
+                        "milestone_id": _string(
+                            "The project milestone to put it in; needed when the project "
+                            "has more than one open milestone"
+                        ),
                         "team": _string(
                             "One of the project's team keys; needed if it has more than one"
                         ),
                     },
                     "title",
+                    "estimate",
                 ),
                 propose,
                 self._create_issue,
@@ -2822,12 +2890,69 @@ class SmeToolset:
         return render({"attached": key})
 
     async def _check_create_issue(self, arguments: Arguments) -> None:
-        """Refuse filing an issue outside the SME's tracker scope or the project's teams.
+        """Refuse filing an issue outside the SME's scope, unestimated or unplaced.
 
         Args:
-            arguments: Optionally `project_id` and `team`.
+            arguments: `estimate`, and optionally `project_id`, `team` and
+                `milestone_id`.
         """
-        await self._own_project_team(arguments)
+        await self._filing(arguments)
+
+    async def _filing(self, arguments: Arguments) -> _Filing:
+        """Resolve where a standalone issue is filed, its estimate and its milestone.
+
+        Args:
+            arguments: `estimate`, and optionally `project_id`, `team` and
+                `milestone_id`.
+
+        Returns:
+            The filing.
+        """
+        project_id, team = await self._own_project_team(arguments)
+        estimate = _issue_estimate(arguments)
+        milestone_id = await self._filing_milestone(
+            project_id, optional_text(arguments, "milestone_id")
+        )
+        return _Filing(project_id, team, estimate, milestone_id)
+
+    async def _filing_milestone(self, project_id: str | None, named: str | None) -> str | None:
+        """Resolve the project milestone a standalone issue goes into.
+
+        Args:
+            project_id: The project, or None for a team-level issue.
+            named: The milestone the SME named, or None to take the project's only open one.
+
+        Returns:
+            The named milestone, else the project's only open milestone, or None when
+            the issue has no project or the project has no open milestone.
+
+        Raises:
+            ToolDeniedError: If a milestone is named for a team-level issue or is not one
+                of the project's, or none is named and the project has several open.
+        """
+        if project_id is None:
+            if named is not None:
+                msg = "a team-level issue has no project, so omit milestone_id"
+                raise ToolDeniedError(msg)
+            return None
+        milestones = await self._context.tracker.list_milestones(project_id)
+        open_milestones = [milestone for milestone in milestones if not milestone.completed]
+        if named is not None:
+            if named not in {milestone.milestone_id for milestone in milestones}:
+                listing = _milestone_list(open_milestones) or "none open"
+                msg = (
+                    f"milestone {named} is not one of project {project_id}'s milestones; "
+                    f"pass milestone_id as one of {listing}"
+                )
+                raise ToolDeniedError(msg)
+            return named
+        if len(open_milestones) > 1:
+            msg = (
+                f"project {project_id} has several open milestones; pass milestone_id as "
+                f"one of {_milestone_list(open_milestones)}"
+            )
+            raise ToolDeniedError(msg)
+        return open_milestones[0].milestone_id if open_milestones else None
 
     async def _own_project_team(self, arguments: Arguments) -> tuple[str | None, str]:
         """Resolve the project and team a standalone issue is filed in.
@@ -2910,28 +3035,36 @@ class SmeToolset:
         """File a standalone issue in a project or, for a team hub, its team.
 
         Args:
-            arguments: `title`, and optionally `project_id`, `body`, `priority` and
-                `team`.
+            arguments: `title` and `estimate`, and optionally `project_id`, `body`,
+                `priority`, `milestone_id` and `team`.
 
         Returns:
-            The created issue.
+            The created issue, with its estimate and milestone.
         """
-        project_id, team = await self._own_project_team(arguments)
+        filing = await self._filing(arguments)
         priority = (
             choice(arguments, "priority", IssuePriority)
             if "priority" in arguments
             else IssuePriority.NONE
         )
         draft = IssueDraft(
-            team_key=team,
+            team_key=filing.team,
             title=text(arguments, "title"),
             body=optional_text(arguments, "body") or "",
             priority=priority,
-            project_id=project_id,
+            project_id=filing.project_id,
+            estimate=filing.estimate,
+            milestone_id=filing.milestone_id,
         )
         created = await self._context.tracker.create_issue(draft)
         await self._adopt(created.key)
-        return render(created)
+        return render(
+            {
+                "issue": created,
+                "estimate": filing.estimate,
+                "milestone_id": filing.milestone_id,
+            }
+        )
 
     async def _create_sub_issue(self, arguments: Arguments) -> str:
         """File a sub-issue under an issue.
