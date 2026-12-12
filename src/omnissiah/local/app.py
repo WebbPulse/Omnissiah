@@ -2555,7 +2555,6 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
-    constraints = _closing(stack, SqliteConstraintStore(config.data_dir))
     footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
     watches = _closing(stack, SqliteWatchStore(config.data_dir))
     stored_sessions, sessions = _local_sessions(config.data_dir)
@@ -2609,7 +2608,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         merges=merges,
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
-        constraints=constraints,
+        constraints=_closing(stack, SqliteConstraintStore(config.data_dir)),
         watches=watches,
         delegations=LocalDelegations(delegator, TreeDirectory(manifest, tracker), observers),
     )
