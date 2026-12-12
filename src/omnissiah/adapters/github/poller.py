@@ -6,7 +6,10 @@ request being merged or closed, with `omnissiah.adapters.github.normalize`, the 
 normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
 Events go to the agents that own the files a pull request changes, as `Router` says, and
 to those an `AreaRouter` finds through the ownership config's areas and the project
-footprints learned from linked pull requests.
+footprints learned from linked pull requests, narrowed by an `OwnerNarrower` to the most
+specific of them. A pull request another App opened, such as one from a second install
+watching the same repository, has no owners. Each pull request seen merged or closed is
+recorded in `FinishedPulls`, with whether this App opened it.
 
 Given a `discover` callable, the poller also watches every repository the App is installed
 on. On a pull request nobody owns it reads only reviews and conversation comments, and
@@ -58,8 +61,11 @@ from omnissiah.adapters.github.normalize import (
     check_run_change,
     closed_change,
     conflict_change,
+    is_app,
     issue_comment_change,
     mergeable_change,
+    opened_by_other_app,
+    pull_author,
     review_change,
 )
 from omnissiah.adapters.polling import exponential_backoff
@@ -85,6 +91,7 @@ if TYPE_CHECKING:
     from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import AgentId, Event, Issue
     from omnissiah.core.ownership import OwnershipConfig
+    from omnissiah.core.pull_wakes import FinishedPulls, OwnerNarrower
     from omnissiah.core.watches import Consulter
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
@@ -93,12 +100,14 @@ type IssueLookup = Callable[[IssueKey], Awaitable[Issue]]
 type Discover = Callable[[], Awaitable[Sequence[RepoRef]]]
 type Clock = Callable[[], datetime]
 type _Resource = Literal["pull", "reviews", "comments", "checks"]
+type _Opener = Literal["", "own", "app", "person"]
 
 CURSOR_VERSION = 1
 PAGE_SIZE = 100
 READ_PERMISSIONS: Mapping[str, PermissionLevel] = {"pull_requests": "read", "checks": "read"}
 
 _log = logging.getLogger(__name__)
+_OPENERS: Mapping[str, _Opener] = {"own": "own", "app": "app", "person": "person"}
 _SERVER_ERROR = HTTPStatus.INTERNAL_SERVER_ERROR
 
 
@@ -249,6 +258,8 @@ class _PullState:
         conflict: The key parts of the conflict last reported, joined, or None.
         mergeable: The head last reported mergeable, or None.
         etags: The ETag last returned for each resource.
+        opener: Who opened the pull request: `own` for this App, `app` for another App,
+            `person` for anyone else, or an empty string before the first fetch.
     """
 
     head_sha: str = ""
@@ -258,6 +269,7 @@ class _PullState:
     conflict: str | None = None
     mergeable: str | None = None
     etags: dict[str, str] = field(default_factory=dict[str, str])
+    opener: _Opener = ""
 
 
 @dataclass(slots=True)
@@ -309,6 +321,8 @@ class GitHubPoller:
         aliases: AliasProvider | None = None,
         areas: AreaRouter | None = None,
         consults: Consulter | None = None,
+        narrow: OwnerNarrower | None = None,
+        finished: FinishedPulls | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -331,6 +345,10 @@ class GitHubPoller:
                 the issue keys it names, or None to route by `router` alone.
             consults: Consults the SMEs whose interest watches match an owned pull
                 request, once per head, or None to consult no one.
+            narrow: Narrows a pull request's owners to the most specific ones, such as
+                its project SME rather than also its team's hub, or None to wake them all.
+            finished: Told of every pull request seen merged or closed, and whether this
+                App opened it, or None to tell no one.
         """
         self._repos = tuple(repos)
         self._app = app
@@ -353,6 +371,8 @@ class GitHubPoller:
         self._paths: dict[tuple[str, int, str], tuple[str, ...]] = {}
         self._consults = consults
         self._consulted: set[tuple[str, int, str]] = set()
+        self._narrow = narrow
+        self._finished = finished
 
     @property
     def resume_at(self) -> datetime | None:
@@ -477,9 +497,13 @@ class GitHubPoller:
                 pull_state.head_sha = head_sha
                 pull_state.checks = set()
                 pull_state.etags.pop("checks", None)
-            owners = await self._owners_of(repo, number, head_sha)
+            pull_state.opener = self._opener(pull)
+            owners = await self._pull_owners(repo, number, pull_state)
             closed = closed_change(repo, pull)
             if closed is not None:
+                if self._finished is not None:
+                    own = pull_state.opener == "own"
+                    self._finished.note(repo.full_name, number, own=own)
                 self._emit(closed, owners, events)
                 del state.pulls[number]
                 self._forget_owners(repo, number)
@@ -488,7 +512,7 @@ class GitHubPoller:
             self._note_mergeable(repo, pull, pull_state, owners, events)
             await self._consult(repo, pull, head_sha, owners, events)
             _set_etag(pull_state, "pull", fetched.etag)
-        owners = await self._owners_of(repo, number, pull_state.head_sha)
+        owners = await self._pull_owners(repo, number, pull_state)
         if not owners and self._mention_fallback is None:
             return
         await self._poll_reviews(repo, number, pull_state, owners, events)
@@ -694,6 +718,42 @@ class GitHubPoller:
             state.checks.add(run_id)
         _set_etag(state, "checks", fetched.etag)
 
+    def _opener(self, pull: Mapping[str, object]) -> _Opener:
+        """Classify who opened a pull request.
+
+        Args:
+            pull: The pull request object.
+
+        Returns:
+            `own` for this App, `app` for another App, else `person`.
+        """
+        if is_app(pull_author(pull), self._app_slug):
+            return "own"
+        if opened_by_other_app(pull, self._app_slug):
+            return "app"
+        return "person"
+
+    async def _pull_owners(
+        self, repo: RepoRef, number: int, state: _PullState
+    ) -> frozenset[AgentId]:
+        """Find the agents that own a pull request, or none when another App opened it.
+
+        A pull request another App opened, such as a second Omnissiah install watching
+        the same repository, belongs to that install, so only a mention of this App on it
+        wakes anyone, and then the fallback agent.
+
+        Args:
+            repo: The repository.
+            number: The pull request number.
+            state: The pull request's state, with its head and opener.
+
+        Returns:
+            The owning agents.
+        """
+        if state.opener == "app":
+            return frozenset()
+        return await self._owners_of(repo, number, state.head_sha)
+
     async def _owners_of(self, repo: RepoRef, number: int, head_sha: str) -> frozenset[AgentId]:
         """Find the agents that own a pull request at a head commit, once per commit.
 
@@ -704,7 +764,8 @@ class GitHubPoller:
 
         Returns:
             The owning agents, from the router and the area router over the files the
-            pull request changes and the issue keys it names.
+            pull request changes and the issue keys it names, narrowed to the most
+            specific ones when a narrower is set.
         """
         cache_key = (repo.full_name, number, head_sha)
         cached = self._owners.get(cache_key)
@@ -718,6 +779,8 @@ class GitHubPoller:
         if self._areas is not None:
             keys = self._links.get((repo.full_name, number), ())
             owners |= await self._areas(repo, paths, keys)
+        if self._narrow is not None:
+            owners = self._narrow(owners)
         self._owners[cache_key] = owners
         return owners
 
@@ -1009,6 +1072,7 @@ def _encode_cursor(state: Mapping[str, _RepoState]) -> str:
                     "conflict": pull.conflict,
                     "mergeable": pull.mergeable,
                     "etags": dict(sorted(pull.etags.items())),
+                    "opener": pull.opener,
                 }
                 for number, pull in sorted(repo.pulls.items())
             },
@@ -1081,6 +1145,7 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
     """
     conflict = raw.get("conflict")
     mergeable = raw.get("mergeable")
+    opener = raw.get("opener")
     etags = get_object(raw, "etags")
     checks: set[int] = set()
     for check in as_list(raw.get("checks"), "checks"):
@@ -1096,4 +1161,5 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
         conflict=conflict if isinstance(conflict, str) else None,
         mergeable=mergeable if isinstance(mergeable, str) else None,
         etags={name: value for name, value in etags.items() if isinstance(value, str)},
+        opener=_OPENERS.get(opener, "") if isinstance(opener, str) else "",
     )
