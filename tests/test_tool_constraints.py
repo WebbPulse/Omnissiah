@@ -17,10 +17,10 @@ from omnissiah.core import (
     CheckRun,
     CheckStatus,
     MergeState,
-    await_mergeability,
 )
 from omnissiah.core.constraints import ReleaseFreeze
 from omnissiah.core.manifest import Autonomy
+from omnissiah.core.merging import await_mergeability
 from omnissiah.core.ownership import Principal, PrincipalKind
 from omnissiah.tools import SmeToolset
 from tests.fakes import InMemoryConstraintStore
