@@ -1,0 +1,959 @@
+"""The local UI's chat threads with the root SME, kept in `<data_dir>/chat.sqlite3`.
+
+A thread is one conversation a person has with the workspace hub. Its history is the
+messages shown in the UI: what the person wrote, the hub's replies, each tool call with
+the policy's decision and its result, and delegations to other SMEs. Every event a turn
+streams is also appended to the thread's event log, whose sequence numbers are the
+Server-Sent Events IDs a reconnecting client resumes after. A turn row records each ask
+the chat sent, so a restarted UI server can pick up watching a turn still running.
+"""
+
+import asyncio
+import sqlite3
+import threading
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Final, Literal
+
+from pydantic import Field, TypeAdapter
+
+from omnissiah.local.config_service import View
+from omnissiah.local.sqlite_open import open_database
+
+DATABASE_NAME: Final = "chat.sqlite3"
+EVENT_RETENTION: Final = timedelta(days=7)
+DEFAULT_TITLE: Final = "New chat"
+MAX_TITLE_LENGTH: Final = 200
+PREVIEW_LENGTH: Final = 160
+MAX_READ: Final = 1_000
+UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+MICROSECOND: Final = timedelta(microseconds=1)
+
+SCHEMA: Final = """
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    auto_title INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    preview TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    call_id TEXT,
+    body TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_call ON messages (turn_id, call_id);
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    message TEXT NOT NULL,
+    asked_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    stream_seq INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS turns_thread ON turns (thread_id, state);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    data TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
+"""
+
+
+def _micros(moment: datetime) -> int:
+    """Turn an aware datetime into whole microseconds since the Unix epoch.
+
+    Args:
+        moment: The instant.
+
+    Returns:
+        The microseconds.
+    """
+    return (moment - UNIX_EPOCH) // MICROSECOND
+
+
+def _moment(micros: int) -> datetime:
+    """Turn microseconds since the Unix epoch back into an aware datetime.
+
+    Args:
+        micros: The microseconds.
+
+    Returns:
+        The instant, in UTC.
+    """
+    return UNIX_EPOCH + micros * MICROSECOND
+
+
+def _now() -> datetime:
+    """Read the current time.
+
+    Returns:
+        The current time in UTC.
+    """
+    return datetime.now(UTC)
+
+
+def clip(text: str, length: int) -> str:
+    """Shorten text to a length on one line, marking the cut.
+
+    Args:
+        text: The text.
+        length: The most characters to keep.
+
+    Returns:
+        The text, or its first characters and an ellipsis.
+    """
+    flat = " ".join(text.split())
+    return flat if len(flat) <= length else flat[: length - 1] + "…"
+
+
+type SmeKind = Literal["root", "team", "initiative", "project", "area"]
+type Decision = Literal["allowed", "denied"]
+type ChatRole = Literal["user", "assistant", "tool", "system", "delegation"]
+
+
+class TurnState(StrEnum):
+    """Where a chat turn stands.
+
+    Attributes:
+        RUNNING: Sent and not yet answered.
+        COMPLETED: The root replied.
+        FAILED: The turn ended without a reply, was stopped or could not be watched.
+    """
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class SmeRef(View):
+    """The SME a delegation went to.
+
+    Attributes:
+        id: Its agent ID.
+        name: Its display name.
+        kind: Where it sits in the SME tree.
+    """
+
+    id: str
+    name: str
+    kind: SmeKind
+
+
+class TurnUsage(View):
+    """Token counts for one turn, where known.
+
+    Attributes:
+        input_tokens: Input tokens.
+        output_tokens: Output tokens.
+        cache_read_input_tokens: Input tokens read from the prompt cache.
+        cache_creation_input_tokens: Input tokens written to the prompt cache.
+    """
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+
+
+class ChatProblem(View):
+    """An RFC 9457 problem detail, as chat routes and failed turns report it.
+
+    Attributes:
+        type: A URI naming the kind of problem.
+        title: A short summary of the kind of problem.
+        status: The HTTP status it maps to.
+        detail: What went wrong this time, for a person to read.
+        problems: Every specific problem found, one line each; may be empty.
+    """
+
+    type: str = "about:blank"
+    title: str
+    status: int
+    detail: str
+    problems: tuple[str, ...] = ()
+
+
+class ChatThread(View):
+    """One conversation with the root SME.
+
+    Attributes:
+        id: The thread ID, also the ask path's thread ID.
+        title: Its title.
+        created_at: When it was started.
+        updated_at: When its last message was added or it was renamed.
+        last_message_preview: The start of its newest message, or None while empty.
+    """
+
+    id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    last_message_preview: str | None
+
+
+class ThreadList(View):
+    """Every chat thread, newest first.
+
+    Attributes:
+        threads: The threads.
+    """
+
+    threads: tuple[ChatThread, ...]
+
+
+class ToolRecord(View):
+    """A tool call as the history records it.
+
+    Attributes:
+        name: The tool.
+        input_summary: Its input, shortened.
+        decision: The policy's answer, or None while it has not decided.
+        reason: Why it decided, for a denial or a pre-approval.
+        result_summary: The result, shortened, or None before it arrives.
+        is_error: Whether the tool reported an error.
+    """
+
+    name: str
+    input_summary: str
+    decision: Decision | None = None
+    reason: str | None = None
+    result_summary: str | None = None
+    is_error: bool = False
+
+
+class DelegationRecord(View):
+    """A delegation to another SME as the history records it.
+
+    Attributes:
+        delegation_id: The delegation.
+        parent_delegation_id: The delegation it was made from, or None for the root's own.
+        sme: Who it went to.
+        task: What was asked of it.
+        result_summary: What it answered, shortened, or None while it runs.
+        is_error: Whether it ended in an error.
+    """
+
+    delegation_id: str
+    parent_delegation_id: str | None = None
+    sme: SmeRef
+    task: str
+    result_summary: str | None = None
+    is_error: bool = False
+
+
+class ChatMessage(View):
+    """One item of a thread's history.
+
+    Attributes:
+        id: The message ID.
+        role: Who wrote it.
+        text: What it says; empty for a tool call or delegation.
+        tool: The tool call, for a `tool` message.
+        delegation: The delegation, for a `delegation` message.
+        delegation_id: The delegation it happened inside, or None for the root's own.
+        created_at: When it was added.
+        turn_id: The turn it belongs to.
+        usage: The turn's token counts, on a final assistant message, where known.
+        cost_usd: The turn's cost, on a final assistant message, where known.
+    """
+
+    id: str
+    role: ChatRole
+    text: str = ""
+    tool: ToolRecord | None = None
+    delegation: DelegationRecord | None = None
+    delegation_id: str | None = None
+    created_at: datetime
+    turn_id: str
+    usage: TurnUsage | None = None
+    cost_usd: float | None = None
+
+
+class MessageList(View):
+    """A thread's history, oldest first.
+
+    Attributes:
+        messages: The messages.
+    """
+
+    messages: tuple[ChatMessage, ...]
+
+
+class TurnStarted(View):
+    """A turn was sent to the root.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+    """
+
+    type: Literal["turn.started"] = "turn.started"
+    turn_id: str
+
+
+class MessageDelta(View):
+    """A piece of a reply's text, in the order written.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        delegation_id: The delegation that wrote it, or None for the root.
+        text: The piece.
+    """
+
+    type: Literal["message.delta"] = "message.delta"
+    turn_id: str
+    delegation_id: str | None = None
+    text: str
+
+
+class ToolCall(View):
+    """The model called a tool.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        delegation_id: The delegation that called it, or None for the root.
+        call_id: The call.
+        name: The tool.
+        input_summary: Its input, shortened.
+    """
+
+    type: Literal["tool.call"] = "tool.call"
+    turn_id: str
+    delegation_id: str | None = None
+    call_id: str
+    name: str
+    input_summary: str
+
+
+class ToolDecisionEvent(View):
+    """The policy allowed or denied a tool call.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        delegation_id: The delegation whose call it was, or None for the root.
+        call_id: The call.
+        decision: The policy's answer.
+        reason: Why, for a denial or a pre-approval.
+    """
+
+    type: Literal["tool.decision"] = "tool.decision"
+    turn_id: str
+    delegation_id: str | None = None
+    call_id: str
+    decision: Decision
+    reason: str | None = None
+
+
+class ToolResult(View):
+    """A tool call's result reached the model.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        delegation_id: The delegation whose call it was, or None for the root.
+        call_id: The call.
+        result_summary: The result, shortened.
+        is_error: Whether the tool reported an error.
+    """
+
+    type: Literal["tool.result"] = "tool.result"
+    turn_id: str
+    delegation_id: str | None = None
+    call_id: str
+    result_summary: str
+    is_error: bool = False
+
+
+class DelegationStarted(View):
+    """An SME handed part of the turn to another SME.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        delegation_id: The delegation.
+        parent_delegation_id: The delegation it was made from, or None for the root's own.
+        sme: Who it went to.
+        task: What was asked of it.
+    """
+
+    type: Literal["delegation.started"] = "delegation.started"
+    turn_id: str
+    delegation_id: str
+    parent_delegation_id: str | None = None
+    sme: SmeRef
+    task: str
+
+
+class DelegationCompleted(View):
+    """A delegated SME answered.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        delegation_id: The delegation.
+        result_summary: What it answered, shortened.
+        is_error: Whether it ended in an error.
+    """
+
+    type: Literal["delegation.completed"] = "delegation.completed"
+    turn_id: str
+    delegation_id: str
+    result_summary: str
+    is_error: bool = False
+
+
+class TurnCompleted(View):
+    """The root replied.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        usage: Its token counts, where known.
+        cost_usd: Its cost, where known.
+    """
+
+    type: Literal["turn.completed"] = "turn.completed"
+    turn_id: str
+    usage: TurnUsage | None = None
+    cost_usd: float | None = None
+
+
+class TurnFailed(View):
+    """The turn ended without a reply.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn.
+        problem: Why.
+    """
+
+    type: Literal["turn.failed"] = "turn.failed"
+    turn_id: str
+    problem: ChatProblem
+
+
+type ChatEvent = Annotated[
+    TurnStarted
+    | MessageDelta
+    | ToolCall
+    | ToolDecisionEvent
+    | ToolResult
+    | DelegationStarted
+    | DelegationCompleted
+    | TurnCompleted
+    | TurnFailed,
+    Field(discriminator="type"),
+]
+CHAT_EVENT: Final[TypeAdapter[ChatEvent]] = TypeAdapter(ChatEvent)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEvent:
+    """A chat event as stored, with its place in the log.
+
+    Attributes:
+        seq: Its Server-Sent Events ID; later events have larger numbers.
+        event: The event.
+    """
+
+    seq: int
+    event: ChatEvent
+
+
+@dataclass(frozen=True, slots=True)
+class ChatTurn:
+    """An ask the chat sent to the root.
+
+    Attributes:
+        turn_id: The ask's event ID, which is also the turn's ID.
+        thread_id: The thread it was sent on.
+        agent_id: The root SME asked.
+        message: What was asked.
+        asked_at: When.
+        state: Where it stands.
+        stream_seq: The last turn-stream sequence number already relayed.
+    """
+
+    turn_id: str
+    thread_id: str
+    agent_id: str
+    message: str
+    asked_at: datetime
+    state: TurnState
+    stream_seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class ToolKey:
+    """Names one tool call within a thread.
+
+    Attributes:
+        thread_id: The thread.
+        turn_id: The turn that made the call.
+        call_id: The call.
+    """
+
+    thread_id: str
+    turn_id: str
+    call_id: str
+
+
+def _thread(row: sqlite3.Row) -> ChatThread:
+    """Read a thread row.
+
+    Args:
+        row: The row.
+
+    Returns:
+        The thread.
+    """
+    return ChatThread(
+        id=row["thread_id"],
+        title=row["title"],
+        created_at=_moment(row["created_at"]),
+        updated_at=_moment(row["updated_at"]),
+        last_message_preview=row["preview"],
+    )
+
+
+def _turn(row: sqlite3.Row) -> ChatTurn:
+    """Read a turn row.
+
+    Args:
+        row: The row.
+
+    Returns:
+        The turn.
+    """
+    return ChatTurn(
+        turn_id=row["turn_id"],
+        thread_id=row["thread_id"],
+        agent_id=row["agent_id"],
+        message=row["message"],
+        asked_at=_moment(row["asked_at"]),
+        state=TurnState(row["state"]),
+        stream_seq=row["stream_seq"],
+    )
+
+
+class SqliteChatStore:
+    """Chat threads, their history, their event log and their turns, in SQLite."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        retention: timedelta = EVENT_RETENTION,
+        clock: Callable[[], datetime] = _now,
+    ) -> None:
+        """Open or create the database and drop logged events past the retention window.
+
+        Args:
+            data_dir: The local-mode data directory. It is created if it does not exist.
+            retention: How long a logged event is kept for resuming streams.
+            clock: Returns the current time.
+        """
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.path = data_dir / DATABASE_NAME
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._connection = open_database(self.path)
+        self._connection.row_factory = sqlite3.Row
+        self._connection.executescript(SCHEMA)
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM events WHERE at < ?", (_micros(clock() - retention),)
+            )
+
+    def close(self) -> None:
+        """Close the database connection."""
+        with self._lock:
+            self._connection.close()
+
+    def _rows(self, sql: str, values: tuple[object, ...]) -> list[sqlite3.Row]:
+        """Run one read.
+
+        Args:
+            sql: The query.
+            values: Its parameters.
+
+        Returns:
+            The rows.
+        """
+        with self._lock:
+            return self._connection.execute(sql, values).fetchall()
+
+    def _transact[T](self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        """Run statements in one write transaction.
+
+        Args:
+            operation: Runs the statements on the connection.
+
+        Returns:
+            What the operation returns.
+        """
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                result = operation(self._connection)
+            except BaseException:
+                self._connection.execute("ROLLBACK")
+                raise
+            self._connection.execute("COMMIT")
+            return result
+
+    async def create_thread(self, title: str | None) -> ChatThread:
+        """Start a thread.
+
+        Args:
+            title: Its title; without one it is named after its first message.
+
+        Returns:
+            The thread.
+        """
+        clean = None if title is None else clip(title, MAX_TITLE_LENGTH)
+        now = _micros(self._clock())
+        thread_id = uuid.uuid4().hex
+        values = (thread_id, clean or DEFAULT_TITLE, int(not clean), now, now)
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, NULL)", values
+            ),
+        )
+        return ChatThread(
+            id=thread_id,
+            title=clean or DEFAULT_TITLE,
+            created_at=_moment(now),
+            updated_at=_moment(now),
+            last_message_preview=None,
+        )
+
+    async def threads(self) -> tuple[ChatThread, ...]:
+        """List every thread.
+
+        Returns:
+            The threads, most recently updated first.
+        """
+        rows = await asyncio.to_thread(
+            self._rows, "SELECT * FROM threads ORDER BY updated_at DESC, created_at DESC", ()
+        )
+        return tuple(_thread(row) for row in rows)
+
+    async def thread(self, thread_id: str) -> ChatThread | None:
+        """Read one thread.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The thread, or None if there is no such thread.
+        """
+        rows = await asyncio.to_thread(
+            self._rows, "SELECT * FROM threads WHERE thread_id = ?", (thread_id,)
+        )
+        return _thread(rows[0]) if rows else None
+
+    async def rename(self, thread_id: str, title: str) -> ChatThread | None:
+        """Retitle a thread.
+
+        Args:
+            thread_id: The thread.
+            title: Its new title.
+
+        Returns:
+            The thread, or None if there is no such thread.
+        """
+        clean = clip(title, MAX_TITLE_LENGTH) or DEFAULT_TITLE
+        values = (clean, _micros(self._clock()), thread_id)
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "UPDATE threads SET title = ?, auto_title = 0, updated_at = ? WHERE thread_id = ?",
+                values,
+            ),
+        )
+        return await self.thread(thread_id)
+
+    async def messages(self, thread_id: str) -> tuple[ChatMessage, ...]:
+        """Read a thread's history.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The messages, oldest first.
+        """
+        rows = await asyncio.to_thread(
+            self._rows, "SELECT body FROM messages WHERE thread_id = ? ORDER BY seq", (thread_id,)
+        )
+        return tuple(ChatMessage.model_validate_json(row["body"]) for row in rows)
+
+    def _add_message(
+        self,
+        connection: sqlite3.Connection,
+        thread_id: str,
+        message: ChatMessage,
+        call_id: str | None,
+    ) -> None:
+        """Insert a message and bump its thread.
+
+        Args:
+            connection: The connection, inside a transaction.
+            thread_id: The thread.
+            message: The message.
+            call_id: The tool call it records, for a tool message.
+        """
+        connection.execute(
+            "INSERT INTO messages (message_id, thread_id, turn_id, call_id, body)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (message.id, thread_id, message.turn_id, call_id, message.model_dump_json()),
+        )
+        if message.role in {"user", "assistant"} and message.text:
+            preview = clip(message.text, PREVIEW_LENGTH)
+            connection.execute(
+                "UPDATE threads SET preview = ?, updated_at = ? WHERE thread_id = ?",
+                (preview, _micros(message.created_at), thread_id),
+            )
+            if message.role == "user":
+                connection.execute(
+                    "UPDATE threads SET title = ?, auto_title = 0"
+                    " WHERE thread_id = ? AND auto_title = 1",
+                    (clip(message.text, MAX_TITLE_LENGTH // 2), thread_id),
+                )
+
+    async def add_message(self, thread_id: str, message: ChatMessage) -> None:
+        """Add a message to a thread's history.
+
+        Args:
+            thread_id: The thread.
+            message: The message.
+        """
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: self._add_message(connection, thread_id, message, None),
+        )
+
+    def _upsert_tool(
+        self,
+        connection: sqlite3.Connection,
+        key: ToolKey,
+        change: Callable[[ToolRecord | None], ToolRecord],
+    ) -> None:
+        """Create or update the tool message of one call.
+
+        Args:
+            connection: The connection, inside a transaction.
+            key: The call.
+            change: Turns the call's record so far, if any, into its new record.
+        """
+        row = connection.execute(
+            "SELECT message_id, body FROM messages WHERE turn_id = ? AND call_id = ?",
+            (key.turn_id, key.call_id),
+        ).fetchone()
+        if row is None:
+            message = ChatMessage(
+                id=uuid.uuid4().hex,
+                role="tool",
+                tool=change(None),
+                created_at=self._clock(),
+                turn_id=key.turn_id,
+            )
+            self._add_message(connection, key.thread_id, message, key.call_id)
+            return
+        before = ChatMessage.model_validate_json(row["body"])
+        after = before.model_copy(update={"tool": change(before.tool)})
+        connection.execute(
+            "UPDATE messages SET body = ? WHERE message_id = ?",
+            (after.model_dump_json(), row["message_id"]),
+        )
+
+    async def record_tool(
+        self, key: ToolKey, change: Callable[[ToolRecord | None], ToolRecord]
+    ) -> None:
+        """Create or update the tool message of one call.
+
+        Args:
+            key: The call.
+            change: Turns the call's record so far, if any, into its new record.
+        """
+        await asyncio.to_thread(
+            self._transact, lambda connection: self._upsert_tool(connection, key, change)
+        )
+
+    async def append_event(self, thread_id: str, event: ChatEvent) -> int:
+        """Append an event to a thread's log.
+
+        Args:
+            thread_id: The thread.
+            event: The event.
+
+        Returns:
+            Its sequence number.
+        """
+        values = (
+            thread_id,
+            event.turn_id,
+            event.type,
+            event.model_dump_json(),
+            _micros(self._clock()),
+        )
+
+        def operation(connection: sqlite3.Connection) -> int:
+            """Insert the event.
+
+            Args:
+                connection: The connection.
+
+            Returns:
+                The new row's sequence number.
+            """
+            cursor = connection.execute(
+                "INSERT INTO events (thread_id, turn_id, name, data, at) VALUES (?, ?, ?, ?, ?)",
+                values,
+            )
+            return cursor.lastrowid or 0
+
+        return await asyncio.to_thread(self._transact, operation)
+
+    async def events(self, thread_id: str, *, after: int) -> tuple[StoredEvent, ...]:
+        """Read a thread's logged events past a point.
+
+        Args:
+            thread_id: The thread.
+            after: Keep only events with a larger sequence number.
+
+        Returns:
+            Up to `MAX_READ` events, oldest first.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT seq, data FROM events WHERE thread_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+            (thread_id, after, MAX_READ),
+        )
+        return tuple(
+            StoredEvent(seq=row["seq"], event=CHAT_EVENT.validate_json(row["data"]))
+            for row in rows
+        )
+
+    async def last_seq(self) -> int:
+        """Read the newest logged event's sequence number.
+
+        Returns:
+            The number, or 0 when the log is empty.
+        """
+        rows = await asyncio.to_thread(self._rows, "SELECT MAX(seq) AS seq FROM events", ())
+        return rows[0]["seq"] or 0
+
+    async def first_seq_of(self, turn_id: str) -> int | None:
+        """Read the sequence number of a turn's first logged event.
+
+        Args:
+            turn_id: The turn.
+
+        Returns:
+            The number, or None if it logged nothing.
+        """
+        rows = await asyncio.to_thread(
+            self._rows, "SELECT MIN(seq) AS seq FROM events WHERE turn_id = ?", (turn_id,)
+        )
+        return rows[0]["seq"]
+
+    async def start_turn(self, turn: ChatTurn) -> None:
+        """Record a turn the chat sent.
+
+        Args:
+            turn: The turn.
+        """
+        values = (
+            turn.turn_id,
+            turn.thread_id,
+            turn.agent_id,
+            turn.message,
+            _micros(turn.asked_at),
+            turn.state.value,
+            turn.stream_seq,
+        )
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?, ?)", values
+            ),
+        )
+
+    async def running_turn(self, thread_id: str) -> ChatTurn | None:
+        """Read a thread's running turn.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The turn, or None if none is running.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT * FROM turns WHERE thread_id = ? AND state = ? ORDER BY asked_at DESC",
+            (thread_id, TurnState.RUNNING.value),
+        )
+        return _turn(rows[0]) if rows else None
+
+    async def running_turns(self) -> tuple[ChatTurn, ...]:
+        """Read every running turn.
+
+        Returns:
+            The turns, oldest first.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT * FROM turns WHERE state = ? ORDER BY asked_at",
+            (TurnState.RUNNING.value,),
+        )
+        return tuple(_turn(row) for row in rows)
+
+    async def relayed(self, turn_id: str, stream_seq: int) -> None:
+        """Note the last turn-stream event relayed for a turn.
+
+        Args:
+            turn_id: The turn.
+            stream_seq: The turn-stream sequence number.
+        """
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "UPDATE turns SET stream_seq = MAX(stream_seq, ?) WHERE turn_id = ?",
+                (stream_seq, turn_id),
+            ),
+        )
+
+    async def end_turn(self, turn_id: str, state: TurnState) -> None:
+        """Mark a turn answered or failed.
+
+        Args:
+            turn_id: The turn.
+            state: Where it ended.
+        """
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "UPDATE turns SET state = ? WHERE turn_id = ?", (state.value, turn_id)
+            ),
+        )
+
