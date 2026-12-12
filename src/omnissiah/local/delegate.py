@@ -279,7 +279,6 @@ class TreeDirectory:
         self._cached = (now, directory)
         return directory
 
-
     async def _issue_teamed(self, projects: Sequence[TrackerProject]) -> list[TrackerProject]:
         """Give each manifest project without teams the teams of its open issues.
 

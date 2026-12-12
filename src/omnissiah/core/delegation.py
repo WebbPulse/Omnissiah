@@ -184,9 +184,7 @@ class DelegationDirectory:
         node_id = target.parent_id
         while node_id is not None and node_id in by_scope and len(between) < len(by_scope):
             if node_id in own:
-                return next(
-                    (item for item in reversed(between) if item.state in DELEGATABLE), None
-                )
+                return next((item for item in reversed(between) if item.state in DELEGATABLE), None)
             node = by_scope[node_id]
             between.append(node)
             node_id = node.parent_id

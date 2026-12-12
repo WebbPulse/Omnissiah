@@ -335,9 +335,7 @@ LINEAR_TEXT: Final = "version: 1\nscopes:\n" + "".join(
     ]
 )
 LINEAR_PROJECTS: Final = (
-    TrackerProject(
-        "baad74f1-4cf2-41dd-946a-b7192c33b131", "Sandbox", team_keys=frozenset({"E2E"})
-    ),
+    TrackerProject("baad74f1-4cf2-41dd-946a-b7192c33b131", "Sandbox", team_keys=frozenset({"E2E"})),
 )
 STANDUPLESS_TEXT: Final = "version: 1\nscopes:\n" + "".join(
     [
@@ -355,9 +353,7 @@ LINEAR_DIRECTORY: Final = delegation_directory(
     build_sme_tree(parse_manifest(LINEAR_TEXT), LINEAR_PROJECTS), parse_manifest(LINEAR_TEXT)
 )
 STANDUPLESS_DIRECTORY: Final = delegation_directory(
-    build_sme_tree(
-        parse_manifest(STANDUPLESS_TEXT), STANDUPLESS_PROJECTS, STANDUPLESS_INITIATIVES
-    ),
+    build_sme_tree(parse_manifest(STANDUPLESS_TEXT), STANDUPLESS_PROJECTS, STANDUPLESS_INITIATIVES),
     parse_manifest(STANDUPLESS_TEXT),
 )
 WORKSPACE: Final = AgentId("workspace-webbpulse")
