@@ -1467,6 +1467,77 @@ async def test_summonses_go_through_the_given_router(
     assert {event.agent_id for event in second.events} == {OMNI_SME, UI_SME}
 
 
+HUB = AgentId("workspace-acme")
+
+
+async def _to_hub(summons: Summons) -> Event:
+    """Route every summons to the hub SME, as a cross-area @mention is.
+
+    Args:
+        summons: The summons.
+
+    Returns:
+        The hub SME's event.
+    """
+    return summons_event(summons, HUB)
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_mention_rerouted_to_the_hub_wakes_no_scope_sme_for_its_comment(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A hub-routed inbox mention is not also a mention for the watching scope SME."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock, router=_to_hub) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment(
+            "OMNI-1",
+            {**stamped_comment("c-1", T0 + timedelta(minutes=19)), "mentions": [ME]},
+        )
+        workspace.inbox = [{**mentioned("n-1", "OMNI-1", comment_id="c-1"), "created_at": at(19)}]
+        page = await subject.poll(cursor)
+        settle_clock.advance(timedelta(minutes=5))
+        workspace.comment("OMNI-1", stamped_comment("c-2", T0 + timedelta(minutes=24)))
+        later = await subject.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), HUB)
+    ]
+    assert sorted(reasons(later.events)) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), OMNI_SME),
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), HUB),
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_hub_routed_mention_comment_read_on_a_later_poll_wakes_no_scope_sme(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A watched comment shown after its hub-routed inbox mention still wakes no scope SME."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock, router=_to_hub) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.inbox = [{**mentioned("n-1", "OMNI-1", comment_id="c-1"), "created_at": at(19)}]
+        first = await subject.poll(cursor)
+        workspace.inbox = []
+        settle_clock.advance(timedelta(minutes=5))
+        workspace.comment(
+            "OMNI-1",
+            {**stamped_comment("c-1", T0 + timedelta(minutes=24)), "mentions": [ME]},
+        )
+        workspace.comment("OMNI-1", stamped_comment("c-2", T0 + timedelta(minutes=24)))
+        second = await subject.poll(first.cursor)
+
+    assert reasons(first.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), HUB)
+    ]
+    assert sorted(reasons(second.events)) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), OMNI_SME),
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), HUB),
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), HUB),
+    ]
+
+
 async def _omni() -> frozenset[str]:
     """Answer an installation whose one mention alias is `omni`.
 
