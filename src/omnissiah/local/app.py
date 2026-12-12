@@ -185,12 +185,8 @@ from omnissiah.local.config import (
 )
 from omnissiah.local.constraint_store import SqliteConstraintStore
 from omnissiah.local.credential_refs import LocalCredentialSource
-from omnissiah.local.delegate import (
-    LocalDelegations,
-    LocalDelegator,
-    TreeDirectory,
-    audit_replies,
-)
+from omnissiah.local.delegate import LocalDelegations, LocalDelegator, TreeDirectory
+from omnissiah.local.delegation_store import SqliteDelegationStore
 from omnissiah.local.footprint_store import SqliteFootprintStore
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
@@ -1367,8 +1363,10 @@ class FollowUpRuntime:
     """A `Runtime` that settles each turn's tool requests once the turn ends.
 
     After every turn, the re-wakes the SME asked for are scheduled and its sign-off and
-    advice requests are enqueued as wakes for their targets. Given chat follow-ups, a
-    re-wake asked for while answering a chat message reports back into that chat thread.
+    advice requests are enqueued as wakes for their targets. Given a delegator, the turn's
+    final message goes back as the reply to each delegation it answered. Given chat
+    follow-ups, a re-wake asked for while answering a chat message reports back into that
+    chat thread, and a delegation reply is recorded in the chat thread that sent it.
     """
 
     def __init__(
@@ -1378,6 +1376,7 @@ class FollowUpRuntime:
         queue: LockQueue,
         *,
         chat: ChatFollowUps | None = None,
+        delegator: LocalDelegator | None = None,
     ) -> None:
         """Wrap a runtime.
 
@@ -1386,12 +1385,15 @@ class FollowUpRuntime:
             tools: The toolset factory the inner runtime was given.
             queue: The queue to schedule follow-up wakes on.
             chat: Ties re-wakes to the chat threads they follow up on, or None for none.
+            delegator: Sends each finished turn's reply back to the delegations it
+                answered, or None for none.
         """
         self._inner = inner
         self._tools = tools
         self._queue = queue
         self._deliver = lock_queue_sink(queue)
         self._chat = chat
+        self._delegator = delegator
 
     async def preflight(self) -> RuntimeStatus:
         """Check the inner runtime.
@@ -1423,7 +1425,32 @@ class FollowUpRuntime:
                 await schedule_rewake(self._queue, rewake)
             if toolset is not None and toolset.requests:
                 await self._deliver(toolset.requests)
+            await self._reply(wake, result)
             await self._follow_up(wake, result, rewakes)
+
+    async def _reply(self, wake: Wake, result: TurnResult | None) -> None:
+        """Send a turn's final message back to the delegations it answered.
+
+        Args:
+            wake: The wake the turn started from.
+            result: The turn's result, or None if the turn raised.
+        """
+        if self._delegator is None:
+            return
+        try:
+            queued = await self._delegator.settle(wake, result)
+        except sqlite3.Error:
+            logger.exception("cannot send %s's reply back to its delegations", wake.agent_id)
+            return
+        if self._chat is None:
+            return
+        for entry in queued:
+            if entry.answer is None:
+                continue
+            try:
+                await self._chat.answered(entry.delegation_id, entry.answer)
+            except sqlite3.Error:
+                logger.exception("cannot record delegation %s's reply", entry.delegation_id)
 
     async def _follow_up(
         self, wake: Wake, result: TurnResult | None, rewakes: Sequence[Rewake]
@@ -2879,8 +2906,10 @@ async def _open_up_http(
     return http, None if github is None else github_app(github, http, inputs.redactor)
 
 
-def _local_delegator(
+def _local_delegator(  # noqa: PLR0913
+    stack: AsyncExitStack,
     data_dir: Path,
+    *,
     store: SqliteRegistryStore,
     queue: LockQueue,
     stream: SqliteTurnStream,
@@ -2889,9 +2918,10 @@ def _local_delegator(
     """Wire the delegator SMEs hand requests down the tree through, and its waiting turns.
 
     Args:
-        data_dir: The data directory, whose audit trail holds the replies.
+        stack: Closes the delegation store when local mode exits.
+        data_dir: The data directory, which holds the open delegations.
         store: The SME registry, which is also the global kill switch.
-        queue: The queue requests are enqueued on.
+        queue: The queue requests and their replies are enqueued on.
         stream: The turn stream, which keeps each request's thread and caller.
         audit: Where requests are recorded.
 
@@ -2904,7 +2934,7 @@ def _local_delegator(
         queue=queue,
         stream=stream,
         audit=audit,
-        replies=audit_replies(data_dir),
+        store=_closing(stack, SqliteDelegationStore(data_dir)),
         kill_switch=store,
         waiting=waiting,
     )
@@ -3028,7 +3058,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     stop = StopBoard()
     turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     observers = StreamObservers(turn_stream)
-    delegator, waiting = _local_delegator(config.data_dir, store, queue, turn_stream, audit)
+    delegator, waiting = _local_delegator(
+        stack, config.data_dir, store=store, queue=queue, stream=turn_stream, audit=audit
+    )
     tree = TreeDirectory(manifest, tracker, registry=store)
     tools = SmeTools(
         store,
@@ -3129,7 +3161,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
 
     budget, notices = budgets(config, manifest)
     chat = ChatFollowUps(_closing(stack, SqliteChatStore(config.data_dir)), system_clock)
-    follow_ups = FollowUpRuntime(inner, tools, shaped, chat=chat)
+    follow_ups = FollowUpRuntime(inner, tools, shaped, chat=chat, delegator=delegator)
     supervisor = Supervisor(
         queue=shaped,
         registry=store,

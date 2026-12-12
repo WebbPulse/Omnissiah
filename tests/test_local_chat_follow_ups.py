@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 import pytest
 
 from omnissiah.core.ask import ask_event
+from omnissiah.core.delegation import DelegationAnswer
 from omnissiah.core.models import AgentId, TurnOutcome, TurnResult, Wake
 from omnissiah.core.rewake import Rewake
 from omnissiah.local.chat_follow_ups import ChatFollowUps
@@ -170,4 +171,36 @@ async def test_a_follow_up_taken_with_a_new_ask_in_its_thread_is_not_posted_twic
     assert await _replies(store, thread_id) == []
     posted = [f"Follow-up from {ROOT}: hourly check\n\nall clear"]
     assert await _replies(store, other_id) == posted
+    store.close()
+
+
+async def test_an_open_delegation_is_marked_answered_when_its_reply_arrives(
+    tmp_path: Path,
+) -> None:
+    """A delegation left open in a thread records its reply there once, with an event."""
+    store = SqliteChatStore(tmp_path)
+    follow_ups = ChatFollowUps(store, lambda: NOW)
+    thread_id, ask = await _asked(store, "ask OMNI when v2 ships", NOW)
+    delegated = ask_event(PROJECT, NOW + timedelta(seconds=1), "when does v2 ship?")
+    record = DelegationRecord(
+        delegation_id=delegated.event_id,
+        sme=SmeRef(id=PROJECT, name="Omnissiah", kind="project"),
+        task="when does v2 ship?",
+        status="open",
+    )
+    await store.record_delegation(
+        ToolKey(thread_id=thread_id, turn_id=ask.event_id, call_id=delegated.event_id),
+        lambda _: record,
+    )
+    seq = await store.last_seq()
+    await follow_ups.answered(delegated.event_id, DelegationAnswer(ok=True, text="Friday"))
+    (message,) = [message for message in await store.messages(thread_id) if message.delegation]
+    assert message.delegation is not None
+    assert message.delegation.status == "answered"
+    assert message.delegation.result_summary == "Friday"
+    assert not message.delegation.is_error
+    events = await store.events(thread_id, after=seq)
+    assert [event.event.type for event in events] == ["delegation.completed"]
+    await follow_ups.answered(delegated.event_id, DelegationAnswer(ok=True, text="again"))
+    assert await store.events(thread_id, after=seq) == events
     store.close()

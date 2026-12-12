@@ -20,7 +20,13 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from omnissiah.core.ask import ASK_HEADING
-from omnissiah.core.delegation import DELEGATION_HEADING, is_delegated, is_operator_asked
+from omnissiah.core.delegation import (
+    DELEGATION_HEADING,
+    DELEGATION_REPLY_HEADING,
+    is_delegated,
+    is_delegation_reply,
+    is_operator_asked,
+)
 from omnissiah.core.directive import DirectiveSource
 from omnissiah.core.manifest import Manifest, RepoRule, Scope, TrackerScopeKind
 from omnissiah.core.models import (
@@ -138,9 +144,9 @@ def render_wake(wake: Wake) -> str:
     The events are serialized as JSON after a fixed preamble, so text an outsider wrote,
     such as an issue title, can never close a delimiter and pose as instructions. A wake
     whose forge events ask for repairs to pull requests carries Omnissiah's own guidance
-    for each, a wake carrying an operator's ask says how to answer it, and one carrying a
-    request another SME delegated says how to answer that, between the preamble and the
-    events.
+    for each, a wake carrying an operator's ask says how to answer it, one carrying a
+    request another SME delegated says how to answer that, and one bringing back a
+    delegation's reply says how to use it, between the preamble and the events.
 
     Args:
         wake: The wake to render.
@@ -158,6 +164,8 @@ def render_wake(wake: Wake) -> str:
         sections.append(ASK_HEADING)
     if is_delegated(wake):
         sections.append(DELEGATION_HEADING)
+    if is_delegation_reply(wake):
+        sections.append(DELEGATION_REPLY_HEADING)
     guidance = render_repairs(plan_repairs(wake))
     if guidance:
         sections.extend((REPAIR_HEADING, guidance))

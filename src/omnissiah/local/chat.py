@@ -306,7 +306,10 @@ def _answered(
         The new record.
     """
     base = before or started
-    return base.model_copy(update={"result_summary": summary, "is_error": is_error})
+    status = None if base.status is None else "answered"
+    return base.model_copy(
+        update={"result_summary": summary, "is_error": is_error, "status": status}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,6 +532,7 @@ class _Relay:
             parent_delegation_id=self._delegation_id,
             sme=sme,
             task=_shorten(_text(body, "request"), TASK_LENGTH),
+            status="open" if ask_id else None,
         )
         await self._store.record_delegation(self._key(delegation_id), lambda _: record)
         if ask_id and self._followers is not None:
@@ -541,23 +545,29 @@ class _Relay:
             task=record.task,
         )
 
-    async def _completed(self, event: TurnEvent) -> DelegationCompleted:
+    async def _completed(self, event: TurnEvent) -> DelegationCompleted | None:
         """Relay the rest of a delegated turn, then record how the delegation ended.
+
+        A delegation sent without waiting for its reply stays open, and its delegated
+        turn is still tailed while this turn runs; its reply is recorded when it arrives.
 
         Args:
             event: The `delegation.completed` event.
 
         Returns:
-            The chat event.
+            The chat event, or None for a delegation that is still open.
         """
         body = _body(event.text)
         sme = _sme(body)
         ask_id = _text(body, "ask_id")
+        outcome = _text(body, "outcome")
+        if ask_id and outcome == DelegationOutcome.SENT.value:
+            return None
         delegation_id = ask_id or self._refused.pop(sme.id, "") or uuid.uuid4().hex
         if ask_id and self._followers is not None:
             await self._followers.finish(delegation_id)
         summary = _shorten(_text(body, "answer"), RESULT_LENGTH)
-        is_error = _text(body, "outcome") != DelegationOutcome.ANSWERED.value
+        is_error = outcome != DelegationOutcome.ANSWERED.value
         started = DelegationRecord(
             delegation_id=delegation_id,
             parent_delegation_id=self._delegation_id,

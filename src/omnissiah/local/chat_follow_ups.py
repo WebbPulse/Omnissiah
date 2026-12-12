@@ -5,16 +5,23 @@ re-woken turn has no ask, so its reply would reach no thread. `ChatFollowUps` ti
 re-wake a turn asked for to the chat asks that turn answered, and when a turn woken by
 such a re-wake ends, it adds the turn's reply to each of their threads. A follow-up turn
 that asks for another re-wake passes the same threads on.
+
+A delegation a chat turn sent without waiting stays open in its thread until the
+delegated SME replies; `answered` then records the reply there.
 """
 
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime
+from typing import Final
 
 from omnissiah.core.ask import ask_ids, reply_of, with_absorbed
+from omnissiah.core.delegation import DelegationAnswer
 from omnissiah.core.models import AuditOutcome, TurnResult, Wake, WakeReason
 from omnissiah.core.rewake import Rewake
 from omnissiah.local.chat_store import ChatMessage, SqliteChatStore
+
+SUMMARY_LENGTH: Final = 2_000
 
 
 class ChatFollowUps:
@@ -72,3 +79,14 @@ class ChatFollowUps:
                     turn_id=follow_up.event_id,
                 ),
             )
+
+    async def answered(self, delegation_id: str, answer: DelegationAnswer) -> None:
+        """Record in its threads the reply that came back to an open delegation.
+
+        Args:
+            delegation_id: The delegation.
+            answer: Its reply, or why its turn ended without one.
+        """
+        text = answer.text.strip()
+        summary = text if len(text) <= SUMMARY_LENGTH else text[: SUMMARY_LENGTH - 1] + "…"
+        await self._store.answer_delegation(delegation_id, summary, is_error=not answer.ok)
