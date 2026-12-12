@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
     from omnissiah.adapters.github.poller import Discover
     from omnissiah.core.interfaces import EventSource
+    from omnissiah.core.mentions import AliasProvider
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -707,6 +708,7 @@ async def _mention_poller(
     *,
     repos: Sequence[RepoRef] = (REPO,),
     discover: Discover | None = None,
+    aliases: AliasProvider | None = None,
 ) -> AsyncGenerator[GitHubPoller]:
     """Make a poller that wakes the fallback agent on mentions of unowned pull requests.
 
@@ -715,6 +717,7 @@ async def _mention_poller(
         clock: The test clock.
         repos: The configured repositories.
         discover: Lists the installed repositories, or None.
+        aliases: The installation's mention aliases, or None for none.
 
     Yields:
         The poller.
@@ -733,6 +736,7 @@ async def _mention_poller(
             policy=PollPolicy(min_remaining=10),
             discover=discover,
             mention_fallback=FALLBACK,
+            aliases=aliases,
         )
 
 
@@ -849,3 +853,50 @@ def test_without_a_slug_a_mentioning_comment_stays_a_comment() -> None:
     """Callers that pass no slug, like webhook ingress, keep reading comments as comments."""
     change = issue_comment_change(REPO, 5, _comment(21, "@omnissiah"))
     assert change.kind is ChangeKind.COMMENT
+
+
+async def _omni() -> frozenset[str]:
+    """Answer an installation whose one mention alias is `omni`.
+
+    Returns:
+        The aliases.
+    """
+    return frozenset({"omni"})
+
+
+@pytest.mark.parametrize("handle", ["@omnissiah", "@omni"])
+async def test_the_alias_in_a_pull_request_comment_wakes_the_owner_as_the_handle_does(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter, handle: str
+) -> None:
+    """A PR comment naming the alias wakes the same SME as one naming the App's slug."""
+    _serve(github, Served(comments=[_comment(21, f"{handle} rebase please")]))
+    async with _mention_poller(private_pem, clock, aliases=_omni) as poller:
+        page = await poller.poll(None)
+
+    (event,) = page.events
+    assert (event.agent_id, event.reason) == (OWNER, WakeReason.MENTION)
+
+
+@pytest.mark.parametrize("handle", ["@omnissiah", "@omni"])
+async def test_the_alias_in_a_review_wakes_the_owner_as_the_handle_does(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter, handle: str
+) -> None:
+    """A review whose body names the alias is a mention for the same SME as the slug."""
+    review = {**_review(11, HUMAN_USER), "body": f"{handle} see the inline notes"}
+    _serve(github, Served(reviews=[review]))
+    async with _mention_poller(private_pem, clock, aliases=_omni) as poller:
+        page = await poller.poll(None)
+
+    (event,) = page.events
+    assert (event.agent_id, event.reason) == (OWNER, WakeReason.MENTION)
+
+
+async def test_the_alias_wakes_no_one_where_no_alias_is_configured(
+    private_pem: str, clock: ManualClock, github: respx.MockRouter
+) -> None:
+    """Without configured aliases, the alias on an unowned pull request is plain text."""
+    _serve(github, Served(files=["README.md"], comments=[_comment(21, "@omni can you look?")]))
+    async with _mention_poller(private_pem, clock) as poller:
+        page = await poller.poll(None)
+
+    assert page.events == ()

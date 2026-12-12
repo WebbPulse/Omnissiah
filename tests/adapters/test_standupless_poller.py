@@ -57,6 +57,8 @@ if TYPE_CHECKING:
     )
     from pathlib import Path
 
+    from omnissiah.core.mentions import AliasProvider
+
 type Json = dict[str, object]
 
 API = "https://api.example.test"
@@ -1533,4 +1535,114 @@ async def test_a_hub_routed_mention_comment_read_on_a_later_poll_wakes_no_scope_
         (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), OMNI_SME),
         (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), HUB),
         (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), HUB),
+    ]
+
+
+async def _omni() -> frozenset[str]:
+    """Answer an installation whose one mention alias is `omni`.
+
+    Returns:
+        The aliases.
+    """
+    return frozenset({"omni"})
+
+
+def aliased_poller(
+    scopes: Scopes, clock: ManualClock, aliases: AliasProvider | None
+) -> StanduplessPoller:
+    """Build a poller for the mocked workspace that reads mention aliases.
+
+    Args:
+        scopes: The scopes it reads.
+        clock: The clock it reads.
+        aliases: The installation's mention aliases, or None for none.
+
+    Returns:
+        The poller.
+    """
+    return StanduplessPoller(
+        StanduplessConfig(workspace_id=WS, api_url=API),
+        StaticCredentialProvider(AuthMode.API_KEY, Secret(TOKEN)),
+        scopes,
+        aliases=aliases,
+        clock=clock,
+    )
+
+
+@pytest.mark.usefixtures("api")
+@pytest.mark.parametrize(
+    ("body", "resolved"),
+    [
+        ("@omnissiah please look", [ME]),
+        ("@omni please look", []),
+        ("@omni please look", [ME]),
+    ],
+    ids=["handle", "alias-as-text", "alias-resolved-by-standupless"],
+)
+async def test_the_alias_in_a_comment_wakes_the_sme_the_handle_does(
+    workspace: FakeWorkspace,
+    scopes: Scopes,
+    settle_clock: ManualClock,
+    body: str,
+    resolved: list[str],
+) -> None:
+    """The alias as text, or already resolved to the agent, is a mention like the handle."""
+    workspace.inbox_status = 403
+    workspace.add(issue_json("OMNI-1"))
+    async with aliased_poller(scopes, settle_clock, _omni) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-1", comment_json("c-1", created=19, body=body, mentions=resolved))
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), OMNI_SME)
+    ]
+
+
+@pytest.mark.usefixtures("api")
+@pytest.mark.parametrize(
+    ("aliases", "body"),
+    [
+        (None, "@omni please look"),
+        (_omni, "@omnibus please look"),
+        (_omni, "@omni-dev please look"),
+        (_omni, "write to omni@example.com"),
+        (_omni, "run `@omni` here"),
+        (_omni, "see https://example.com/@omni"),
+    ],
+    ids=["no-aliases-configured", "longer-word", "longer-handle", "email", "code", "url"],
+)
+async def test_text_that_is_not_a_configured_alias_is_a_plain_comment(
+    workspace: FakeWorkspace,
+    scopes: Scopes,
+    settle_clock: ManualClock,
+    aliases: AliasProvider | None,
+    body: str,
+) -> None:
+    """Only a configured alias, as a whole handle in prose, makes a comment a mention."""
+    workspace.inbox_status = 403
+    workspace.add(issue_json("OMNI-1"))
+    async with aliased_poller(scopes, settle_clock, aliases) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-1", comment_json("c-1", created=19, body=body))
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-1"), OMNI_SME)
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_the_alias_in_a_description_wakes_the_sme_through_the_inbox(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """Standupless resolves the alias in a description to the agent, as it does the handle."""
+    workspace.add(issue_json("OMNI-1"))
+    async with aliased_poller(scopes, settle_clock, _omni) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.inbox = [{**mentioned("n-1", "OMNI-1"), "created_at": at(19)}]
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "n-1"), OMNI_SME)
     ]

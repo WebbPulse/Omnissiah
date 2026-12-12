@@ -18,7 +18,9 @@ Each call is checked against the SME's autonomy first:
 An initiative SME coordinates its project SMEs rather than writing code. It gets
 `route_issue`, which moves an issue between its child projects so the child project's SME
 owns it, and by default none of the tools in `CODE_TOOLS`; `ToolContext.code_tools`
-overrides that either way. A project SME gets every code tool and no `route_issue`.
+overrides that either way. The workspace hub SME coordinates the same way, and routes an
+issue into the project of any area scope, as `ToolContext.area_projects` lists them. A
+project SME gets every code tool and no `route_issue`.
 
 Pushing a branch, opening a pull request, marking one ready, signing one off and merging
 one are held to scope ownership, as `omnissiah.tools.ownership` describes. A push or pull
@@ -72,7 +74,9 @@ Every tracker tool is confined to the SME's own issues and documents, as
 `ToolContext.issue_scope` and `ToolContext.document_scope` define them. A call naming an
 issue or project outside them is refused before anything is read or written. Sign-off and
 advice requests post on the issue under discussion, which must be in scope, and reach the
-other SME only through its wake. The one exception is a sign-off verdict, which may also
+other SME only through its wake. The SME woken that way may read and comment on that
+issue during the turn, as `consulted_issues` gives them, and on no other issue outside
+its scope. The one exception is a sign-off verdict, which may also
 be posted on an issue the pull request names in its title or head branch, since the issue
 asking for it belongs to the requesting SME.
 
@@ -185,7 +189,7 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
-    from omnissiah.core.models import AgentId, PullRequest, RebaseOutcome
+    from omnissiah.core.models import AgentId, PullRequest, RebaseOutcome, Wake
     from omnissiah.core.rewake import Rewake
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
@@ -555,6 +559,25 @@ class _Route:
 
 SIGNOFF = _Route(WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, "Sign-off requested")
 ADVICE = _Route(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "Advice requested")
+CONSULTING_ROUTES = frozenset({(SIGNOFF.reason, SIGNOFF.source), (ADVICE.reason, ADVICE.source)})
+
+
+def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
+    """Find the issues a wake asks its SME to sign off or advise on.
+
+    Args:
+        wake: The wake the SME's turn handles, or None.
+
+    Returns:
+        The issues named by its sign-off and advice requests from other SMEs.
+    """
+    if wake is None:
+        return frozenset()
+    return frozenset(
+        event.issue
+        for event in wake.events
+        if event.issue is not None and (event.reason, event.source) in CONSULTING_ROUTES
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -890,13 +913,14 @@ class SmeToolset:
             ),
             _Tool(
                 "route_issue",
-                "Move an issue into another of your child projects so that project's SME "
-                "owns it, and post why on the issue. That SME is woken when the issue "
-                "enters its scope.",
+                "Move an issue into another project you route to, so that project's SME "
+                "owns it, and post why on the issue: one of your child projects, or for "
+                "the workspace hub, the project of any area scope. That SME is woken when "
+                "the issue enters its scope.",
                 _schema(
                     {
                         "issue": ISSUE,
-                        "project_id": _string("The child project to move it into"),
+                        "project_id": _string("The project to move it into"),
                         "reason": _string("Why that project's SME should own it"),
                     },
                     "issue",
@@ -1567,7 +1591,7 @@ class SmeToolset:
         return render(issue)
 
     async def _route_issue(self, arguments: Arguments) -> str:
-        """Move an issue to a child project and say why on the issue.
+        """Move an issue to a project the SME routes to and say why on the issue.
 
         Args:
             arguments: `issue`, `project_id` and `reason`.
@@ -1581,9 +1605,9 @@ class SmeToolset:
         """
         issue = await self._issue(IssueKey(text(arguments, "issue")))
         project_id = text(arguments, "project_id")
-        scope = self._context.issue_scope
-        if scope is None or project_id not in scope.project_ids:
-            msg = f"project {project_id} is not one of this SME's child projects"
+        if project_id not in self._context.route_projects:
+            kind = "area projects" if self._context.hub else "child projects"
+            msg = f"project {project_id} is not one of this SME's {kind}"
             raise ToolDeniedError(msg)
         if issue.project_id == project_id:
             msg = f"issue {issue.key} is already in project {project_id}"
