@@ -76,6 +76,7 @@ class JournalKind(StrEnum):
         WAKE_CLAIMED: A wake was leased to run a turn.
         WAKE_COMPLETED: A leased wake was handled and dropped.
         WAKE_RELEASED: A leased wake went back to the queue.
+        WAKE_DEFERRED: A failed wake's own events were held back until a retry time.
         TURN_STARTED: A turn began.
         TURN_SETTLED: A turn ended, with its outcome and cost.
     """
@@ -84,6 +85,7 @@ class JournalKind(StrEnum):
     WAKE_CLAIMED = "wake.claimed"
     WAKE_COMPLETED = "wake.completed"
     WAKE_RELEASED = "wake.released"
+    WAKE_DEFERRED = "wake.deferred"
     TURN_STARTED = "turn.started"
     TURN_SETTLED = "turn.settled"
 
@@ -426,6 +428,22 @@ class JournaledLockQueue:
             _wake_ids(lease.wake),
             issues=_wake_issues(lease.wake),
             detail={"retry_at": None if retry_at is None else retry_at.isoformat()},
+        )
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """Hold back a lease's own events until a time and journal when they may run again.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the wake's events may be claimed again.
+        """
+        await self._inner.defer(lease, retry_at=retry_at)
+        await self._journal.record(
+            JournalKind.WAKE_DEFERRED,
+            lease.agent_id,
+            _wake_ids(lease.wake),
+            issues=_wake_issues(lease.wake),
+            detail={"retry_at": retry_at.isoformat()},
         )
 
 

@@ -39,6 +39,6 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   await expect(page.getByRole('table', { name: 'Activity' })).toContainText('open_pull_request');
 
   const status = cli('status');
-  expect(status).toMatch(/project-OMNI\s+running\s+propose\s+\d+\s+fake-runtime/);
+  expect(status).toMatch(/project-OMNI\s+running\s+propose\s+\d+\s+\S+\s+fake-runtime/);
   expect(cli('budgets')).toContain('global: $1.75 of $20.00');
 });

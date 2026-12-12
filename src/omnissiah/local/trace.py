@@ -69,6 +69,7 @@ class TraceKind(StrEnum):
         WAKE_CLAIMED: A wake was leased to run a turn.
         WAKE_COMPLETED: A leased wake was handled and dropped.
         WAKE_RELEASED: A leased wake went back to the queue.
+        WAKE_DEFERRED: A failed wake's own events were held back until a retry time.
         TURN_STARTED: A turn began.
         TURN_SETTLED: A turn ended.
         TOOL_CALL: An audited tool call.
@@ -85,6 +86,7 @@ class TraceKind(StrEnum):
     WAKE_CLAIMED = "wake.claimed"
     WAKE_COMPLETED = "wake.completed"
     WAKE_RELEASED = "wake.released"
+    WAKE_DEFERRED = "wake.deferred"
     TURN_STARTED = "turn.started"
     TURN_SETTLED = "turn.settled"
     TOOL_CALL = "tool.call"
@@ -98,6 +100,7 @@ JOURNAL_KINDS: Final = {
     JournalKind.WAKE_CLAIMED: TraceKind.WAKE_CLAIMED,
     JournalKind.WAKE_COMPLETED: TraceKind.WAKE_COMPLETED,
     JournalKind.WAKE_RELEASED: TraceKind.WAKE_RELEASED,
+    JournalKind.WAKE_DEFERRED: TraceKind.WAKE_DEFERRED,
     JournalKind.TURN_STARTED: TraceKind.TURN_STARTED,
     JournalKind.TURN_SETTLED: TraceKind.TURN_SETTLED,
 }
@@ -399,6 +402,8 @@ def _journal_item(entry: JournalEntry) -> TraceItem:
     elif entry.kind is JournalKind.WAKE_RELEASED:
         retry = detail.get("retry_at")
         text = "retry now" if retry is None else f"retry at {retry}"
+    elif entry.kind is JournalKind.WAKE_DEFERRED:
+        text = f"failed; retry at {detail.get('retry_at', '?')}"
     elif entry.kind is JournalKind.TURN_STARTED:
         session = detail.get("session")
         text = "new session" if session is None else f"session {session}"
