@@ -69,7 +69,7 @@ class TrafficPolicy:
 
     debounce: timedelta = timedelta(seconds=30)
     max_delay: timedelta = timedelta(minutes=5)
-    max_wakes_per_hour: int | None = 12
+    max_wakes_per_hour: int | None = None
     own_actor_ids: frozenset[str] = frozenset()
     min_rewake_delay: timedelta = DEFAULT_MIN_REWAKE_DELAY
 
