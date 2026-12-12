@@ -654,3 +654,29 @@ async def test_a_granted_guard_audits_refusals_with_secrets_masked(tmp_path: Pat
     [event] = audit.events
     assert event.outcome is AuditOutcome.DENIED
     assert token not in (event.detail or "")
+
+
+async def test_a_granted_git_is_held_to_the_worktrees_and_audited(
+    dirs: tuple[Path, Path],
+) -> None:
+    """A granted SME's git and gh write only in its worktrees, and each refusal is audited."""
+    workdir, worktrees = dirs
+    worktree = worktrees / "wt"
+    worktree.mkdir()
+    base = sme_policy(_context(Autonomy.PROPOSE, worktrees), workdir, tool_name(""))
+    audit = InMemoryAuditSink()
+    guard = BuiltinGuard(grant_policy(base, GRANT), SME, audit, lambda: EPOCH)
+    assert await guard.check("Bash", {"command": f"git -C {worktree} commit -m x"}) is None
+    assert await guard.check("Bash", {"command": f"gh repo clone owner/repo {worktree}/r"}) is None
+    assert await guard.check("Bash", {"command": "git status"}) is None
+    escape = f"git -C {worktree} worktree add {workdir}/escape"
+    reason = await guard.check("Bash", {"command": escape})
+    assert reason == (
+        f"Bash may not run 'git' with '{workdir}/escape': it writes to "
+        f"{workdir.resolve() / 'escape'}, outside this agent's worktrees"
+    )
+    upload = await guard.check("Bash", {"command": "gh api x -F body=@/etc/hosts"})
+    assert upload is not None
+    [first, second] = audit.events
+    assert (first.tool, first.outcome, first.detail) == ("Bash", AuditOutcome.DENIED, reason)
+    assert (second.tool, second.outcome, second.detail) == ("Bash", AuditOutcome.DENIED, upload)
