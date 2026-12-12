@@ -109,6 +109,11 @@ NO_SHELL_SENTENCE = (
     "You have no shell and no web access; push_branch commits and verifies your changes."
 )
 GRANTED_SECTION_HEADING = "# Granted tools"
+CONFINED_PROGRAMS = frozenset({"gh", "git"})
+CONFINED_TEXT = (
+    "Run git in a worktree with `git -C <worktree>`: git and gh may write files only inside "
+    "your worktrees, and read or upload them only from there or your working directory."
+)
 AUTONOMY_TEMPLATES: dict[Autonomy, str] = {
     Autonomy.SHADOW: "autonomy_shadow",
     Autonomy.OBSERVE: "autonomy_observe",
@@ -516,7 +521,8 @@ def _granted_text(programs: tuple[str, ...], servers: tuple[str, ...]) -> str:
         servers: The granted MCP servers' names, sorted.
 
     Returns:
-        Sentences naming each, and that any other program is refused.
+        Sentences naming each, that any other program is refused, and where a granted git
+        or gh may read and write.
     """
     shell = (
         f"You have a shell for these programs only: {', '.join(programs)}. Run one with the "
@@ -525,6 +531,8 @@ def _granted_text(programs: tuple[str, ...], servers: tuple[str, ...]) -> str:
         if programs
         else "You have no shell."
     )
+    if CONFINED_PROGRAMS.intersection(programs):
+        shell = f"{shell} {CONFINED_TEXT}"
     if not servers:
         return shell
     return f"{shell} You may also call the tools of these MCP servers: {', '.join(servers)}."

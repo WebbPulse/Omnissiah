@@ -6,6 +6,7 @@ import pytest
 
 from omnissiah.core.manifest import Manifest, parse_manifest
 from omnissiah.core.prompt import (
+    CONFINED_TEXT,
     GRANTED_SECTION_HEADING,
     LATEST_PROMPT_VERSION,
     NO_SHELL_SENTENCE,
@@ -350,3 +351,10 @@ def test_a_prompt_without_the_sentence_gets_a_granted_section() -> None:
         "single plain command, without shell operators, substitutions or redirections; any "
         "other program is refused and audited.\n"
     )
+
+
+def test_a_granted_git_or_gh_is_told_where_it_may_write(manifest: Manifest) -> None:
+    """Granting git or gh adds where they may read and write; other programs do not."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert CONFINED_TEXT in describe_grant(prompt, ("gh", "jq"), ())
+    assert CONFINED_TEXT not in describe_grant(prompt, ("jq",), ())

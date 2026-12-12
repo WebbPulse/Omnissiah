@@ -1,11 +1,11 @@
-"""The ownership config: which SME scopes own which tracker teams, repositories and paths.
+"""The ownership config: which tracker teams own which repositories and paths.
 
 The ownership config lives in Omnissiah's own config store, never in a product
 repository, and is edited without code review by its owner or a principal the owner
 designates (Decision, Tyler, 2026-12-10). It is a YAML document validated against
 `ownership.schema.json`, which ships in this package.
 
-Example, with one area that owns a tracker team and several repositories:
+Example, with one area whose tracker team owns several repositories:
     ```yaml
     version: 1
     owner: alice
@@ -14,24 +14,22 @@ Example, with one area that owns a tracker team and several repositories:
     areas:
       - id: platform
         teams: [PLAT]
-        scopes: [platform-modules, platform-python]
-        default_scope: platform-modules
         repos:
           - repo: example/terraform-modules
-            paths: ["**"]
           - repo: example/python-lib
-            paths: ["**"]
-            scope: platform-python
+            paths: ["src/**"]
     ```
 
-An area resolves to the manifest scopes that work it. A ticket in one of those scopes'
-tracker projects goes to that scope; a ticket in one of the area's teams that sits in no
-project, such as triage or the loose backlog, goes to the area's `default_scope`. A path
-goes to the area repository rule whose matching glob is the most specific, as in the
-manifest, and to that rule's `scope`, or the area's default. An area may name a project
-scope a team scope derives, `<team scope>--<project>`, to give that project paths of its
-own: a pull request touching them wakes the project's SME, whatever the project's status,
-and goes to the team hub SME while the project has no SME.
+The config holds team to repository ownership only. Projects churn every few weeks and
+many share one repository, so which project works a change is learned at runtime from
+the paths its linked pull requests touch (`omnissiah.core.footprints`), never written
+here. An area's SMEs are the manifest team scopes that report to its teams and the
+project scopes those derive. A ticket in a project goes to that project's scope; a ticket
+in an area team that sits in no project goes to the team scope. A path goes to the area
+whose repository rule has the most specific matching glob; a rule with no `paths` owns
+the whole repository. The keys `scopes`, `default_scope` and a repository rule's `scope`
+were removed, and a config that still holds them is refused with each one named. A stored
+version that still holds them is rewritten without them (`migrate_removed_keys`).
 
 Two areas may not hold globs that can match the same path in the same repository unless
 both rules say `shared: true`. Only people may write the config: an SME never can, for its
@@ -84,11 +82,17 @@ if TYPE_CHECKING:
 
     from jsonschema.exceptions import ValidationError
 
-    from omnissiah.core.manifest import Manifest
+    from omnissiah.core.manifest import Manifest, Scope
 
 OWNERSHIP_VERSION = 1
 SCHEMA_RESOURCE = "ownership.schema.json"
 SOURCE = "ownership config"
+REMOVED_AREA_KEYS = ("scopes", "default_scope")
+REMOVED_RULE_KEY = "scope"
+REMOVED_REASON = (
+    "removed; the config holds team to repository ownership only, and the project that "
+    "works a change is learned from the paths its linked pull requests touch"
+)
 SME_WRITE_REFUSED = (
     "an SME cannot write the ownership config, for its own scope or another's; "
     "file a ticket to propose the change"
@@ -143,26 +147,22 @@ class AreaRepo:
 
     Attributes:
         repo: The repository as `owner/name`.
-        paths: The path globs, as written.
-        scope: The area scope that owns the paths.
+        paths: The path globs, as written; `**` when the rule names none.
         shared: Whether another area may own overlapping paths here.
     """
 
     repo: str
-    paths: tuple[str, ...]
-    scope: str
+    paths: tuple[str, ...] = (RECURSIVE,)
     shared: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Area:
-    """One area: tracker teams and repositories, worked by one or more SME scopes.
+    """One area: tracker teams and the repositories they own.
 
     Attributes:
         id: The unique area id.
         teams: The tracker team keys the area owns.
-        scopes: The manifest scope ids whose SMEs work the area.
-        default_scope: The scope that takes the area's tickets that sit in no project.
         repos: The repositories and paths the area owns.
         description: A human-readable summary, or an empty string.
         rules: The operating rule sources the area's SMEs read.
@@ -170,8 +170,6 @@ class Area:
 
     id: str
     teams: tuple[str, ...]
-    scopes: tuple[str, ...]
-    default_scope: str
     repos: tuple[AreaRepo, ...] = ()
     description: str = ""
     rules: tuple[RuleSource, ...] = ()
@@ -228,6 +226,97 @@ class OwnershipConfig:
                 return area
         return None
 
+    def area(self, area_id: str) -> Area:
+        """Look up an area by id.
+
+        Args:
+            area_id: The area id.
+
+        Returns:
+            The area.
+
+        Raises:
+            KeyError: If no area has that id.
+        """
+        for area in self.areas:
+            if area.id == area_id:
+                return area
+        raise KeyError(area_id)
+
+    def team_scopes(self, area: Area, manifest: Manifest) -> tuple[Scope, ...]:
+        """List the manifest team scopes that report to an area's teams.
+
+        Args:
+            area: The area.
+            manifest: The scope manifest.
+
+        Returns:
+            The team scopes, in the order the area lists its teams.
+        """
+        found: list[Scope] = []
+        for team in area.teams:
+            found.extend(
+                scope
+                for scope in manifest.scopes
+                if scope.tracker.kind is TrackerScopeKind.TEAM
+                and scope.tracker.id.casefold() == team.casefold()
+            )
+        return tuple(found)
+
+    def team_scope(self, team_key: str, manifest: Manifest) -> Scope | None:
+        """Find the team scope of the area that owns a tracker team.
+
+        Args:
+            team_key: The team key, matched case-insensitively.
+            manifest: The scope manifest.
+
+        Returns:
+            The team scope reporting to that team when an area owns it, otherwise the
+            area's first team scope, or None when no area owns the team or it has none.
+        """
+        area = self.area_of_team(team_key)
+        if area is None:
+            return None
+        scopes = self.team_scopes(area, manifest)
+        own = [scope for scope in scopes if scope.tracker.id.casefold() == team_key.casefold()]
+        return next(iter(own or scopes), None)
+
+    def area_scopes(self, area: Area, manifest: Manifest) -> tuple[Scope, ...]:
+        """List the scopes that work an area: its team scopes and the scopes they derive.
+
+        Args:
+            area: The area.
+            manifest: The scope manifest, with any derived scopes.
+
+        Returns:
+            The team scopes, then the derived project scopes in manifest order.
+        """
+        teams = self.team_scopes(area, manifest)
+        ids = {scope.id for scope in teams}
+        derived = tuple(scope for scope in manifest.scopes if scope.derived_from in ids)
+        return (*teams, *derived)
+
+    def area_of_scope(self, scope_id: str, manifest: Manifest) -> Area | None:
+        """Find the area a scope works, through the team its team scope reports to.
+
+        Args:
+            scope_id: A scope id, derived or not, and present in the manifest or not.
+            manifest: The scope manifest.
+
+        Returns:
+            The area owning the team of the scope's team scope, or None for a scope that
+            is not a team scope and was not derived from one.
+        """
+        known = {scope.id: scope for scope in manifest.scopes}
+        scope = known.get(scope_id)
+        if scope is not None and scope.derived_from is not None:
+            scope = known.get(scope.derived_from)
+        elif scope is None:
+            scope = deriving_team(manifest, scope_id)
+        if scope is None or scope.tracker.kind is not TrackerScopeKind.TEAM:
+            return None
+        return self.area_of_team(scope.tracker.id)
+
     def route_issue(self, team_key: str, project_id: str | None, manifest: Manifest) -> str | None:
         """Pick the scope that works a ticket, by its project first and its team second.
 
@@ -238,29 +327,28 @@ class OwnershipConfig:
                 any scopes a team scope derived.
 
         Returns:
-            The id of the area scope, or of a scope derived from one, whose tracker project
-            holds the ticket; otherwise the default scope of the area that owns the
-            ticket's team; otherwise None.
+            For a team an area owns, the scope whose tracker project holds the ticket,
+            otherwise the team scope; None when no area owns the team or neither exists.
         """
+        if self.area_of_team(team_key) is None:
+            return None
         if project_id is not None:
             target = TrackerScope(TrackerScopeKind.PROJECT, project_id)
-            for area in self.areas:
-                for scope in manifest.scopes:
-                    named = scope.id in area.scopes or scope.owner_id in area.scopes
-                    if named and scope.tracker == target:
-                        return scope.id
-        area = self.area_of_team(team_key)
-        return None if area is None else area.default_scope
+            for scope in manifest.scopes:
+                if scope.tracker == target:
+                    return scope.id
+        team = self.team_scope(team_key, manifest)
+        return None if team is None else team.id
 
-    def owners_of(self, repo: str, path: str) -> frozenset[str]:
-        """Find the scopes that own one path through an area.
+    def areas_of(self, repo: str, path: str) -> frozenset[str]:
+        """Find the areas that own one path.
 
         Args:
             repo: The repository as `owner/name`, matched case-insensitively.
             path: The repository-relative path.
 
         Returns:
-            The scopes of the area rules whose matching glob is the most specific. Several
+            The ids of the areas whose rules hold the most specific matching glob. Several
             when shared rules tie, and none when no area rule matches.
         """
         target = repo.casefold()
@@ -276,24 +364,24 @@ class OwnershipConfig:
                         continue
                     rank = specificity(pattern)
                     if best is None or rank > best:
-                        best, winners = rank, {rule.scope}
+                        best, winners = rank, {area.id}
                     elif rank == best:
-                        winners.add(rule.scope)
+                        winners.add(area.id)
         return frozenset(winners)
 
-    def path_owners(self, repo: str, paths: Iterable[str]) -> frozenset[str]:
-        """Find the scopes that own any of several paths through an area.
+    def path_areas(self, repo: str, paths: Iterable[str]) -> frozenset[str]:
+        """Find the areas that own any of several paths.
 
         Args:
             repo: The repository as `owner/name`.
             paths: The repository-relative paths, such as a pull request's changed files.
 
         Returns:
-            The union of `owners_of` over the paths.
+            The union of `areas_of` over the paths.
         """
         found: set[str] = set()
         for path in paths:
-            found |= self.owners_of(repo, path)
+            found |= self.areas_of(repo, path)
         return frozenset(found)
 
 
@@ -385,12 +473,10 @@ def _build(document: dict[str, Any]) -> OwnershipConfig:
     """
     areas: list[Area] = []
     for area in document.get("areas", []):
-        default = area["default_scope"]
         repos = tuple(
             AreaRepo(
                 repo=rule["repo"],
-                paths=tuple(rule["paths"]),
-                scope=rule.get("scope", default),
+                paths=tuple(rule.get("paths", [RECURSIVE])),
                 shared=rule.get("shared", False),
             )
             for rule in area.get("repos", [])
@@ -399,8 +485,6 @@ def _build(document: dict[str, Any]) -> OwnershipConfig:
             Area(
                 id=area["id"],
                 teams=tuple(area["teams"]),
-                scopes=tuple(area["scopes"]),
-                default_scope=default,
                 repos=repos,
                 description=area.get("description", ""),
                 rules=_sources(area.get("rules", [])),
@@ -540,8 +624,8 @@ def _area_problems(config: OwnershipConfig) -> list[str]:
         config: The config built from a schema-valid document.
 
     Returns:
-        One line per duplicate area id, team claimed twice, default or rule scope outside
-        the area's scopes, and overlap between two areas' paths.
+        One line per duplicate area id, team claimed twice, and overlap between two
+        areas' paths.
     """
     problems: list[str] = []
     seen_ids: set[str] = set()
@@ -558,16 +642,6 @@ def _area_problems(config: OwnershipConfig) -> list[str]:
                     f"{where}.teams: team {team!r} is already owned by area {team_owner[key]!r}"
                 )
             team_owner.setdefault(key, area.id)
-        if area.default_scope not in area.scopes:
-            problems.append(
-                f"{where}.default_scope: {area.default_scope!r} is not one of the area's scopes"
-            )
-        for rule_index, rule in enumerate(area.repos):
-            if rule.scope not in area.scopes:
-                problems.append(
-                    f"{where}.repos[{rule_index}].scope: {rule.scope!r} is not one of the "
-                    "area's scopes"
-                )
     return [*problems, *overlap_problems(config), *tool_problems(config.tools)]
 
 
@@ -668,30 +742,102 @@ def _segment_overlap(first: str, second: str) -> bool:
 
 
 def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
-    """Find area scopes the manifest does not define.
+    """Find tool profile scopes the manifest does not define.
 
     Args:
         config: The ownership config.
         manifest: The scope manifest.
 
     Returns:
-        One line per area scope that names neither a manifest scope nor a project scope a
-        team scope derives, and per scope given a tool profile that names no manifest scope.
+        One line per scope given a tool profile that names no manifest scope.
     """
     known = {scope.id for scope in manifest.scopes}
     return [
-        *(
-            f"areas[{index}].scopes: {scope_id!r} is not a scope in the manifest"
-            for index, area in enumerate(config.areas)
-            for scope_id in area.scopes
-            if scope_id not in known and deriving_team(manifest, scope_id) is None
-        ),
-        *(
-            f"tools.scopes.{scope_id}: {scope_id!r} is not a scope in the manifest"
-            for scope_id in sorted(config.tools.scopes)
-            if scope_id not in known
-        ),
+        f"tools.scopes.{scope_id}: {scope_id!r} is not a scope in the manifest"
+        for scope_id in sorted(config.tools.scopes)
+        if scope_id not in known
     ]
+
+
+def removed_key_problems(document: Any) -> list[str]:  # noqa: ANN401
+    """Name every key a document still holds that the config format removed.
+
+    Args:
+        document: The parsed YAML document, of any shape.
+
+    Returns:
+        One line per area `scopes` or `default_scope` and per repository rule `scope`.
+    """
+    if not isinstance(document, dict):
+        return []
+    areas = cast("dict[str, Any]", document).get("areas")
+    if not isinstance(areas, list):
+        return []
+    problems: list[str] = []
+    for index, area in enumerate(cast("list[Any]", areas)):
+        if not isinstance(area, dict):
+            continue
+        entry = cast("dict[str, Any]", area)
+        problems.extend(
+            f"areas[{index}].{key}: {REMOVED_REASON}" for key in REMOVED_AREA_KEYS if key in entry
+        )
+        rules = entry.get("repos")
+        if not isinstance(rules, list):
+            continue
+        for rule_index, rule in enumerate(cast("list[Any]", rules)):
+            if isinstance(rule, dict) and REMOVED_RULE_KEY in rule:
+                problems.append(
+                    f"areas[{index}].repos[{rule_index}].{REMOVED_RULE_KEY}: {REMOVED_REASON}"
+                )
+    return problems
+
+
+def _without_removed_keys(document: Any) -> Any:  # noqa: ANN401
+    """Copy a document without the keys the config format removed.
+
+    Args:
+        document: The parsed YAML document, of any shape.
+
+    Returns:
+        The document with no area `scopes` or `default_scope` and no rule `scope`.
+    """
+    if not isinstance(document, dict):
+        return document
+    copied = dict(cast("dict[str, Any]", document))
+    areas = copied.get("areas")
+    if not isinstance(areas, list):
+        return copied
+    cleaned: list[Any] = []
+    for area in cast("list[Any]", areas):
+        if not isinstance(area, dict):
+            cleaned.append(area)
+            continue
+        entry = {
+            key: value
+            for key, value in cast("dict[str, Any]", area).items()
+            if key not in REMOVED_AREA_KEYS
+        }
+        rules = entry.get("repos")
+        if isinstance(rules, list):
+            entry["repos"] = [_without_rule_scope(rule) for rule in cast("list[Any]", rules)]
+        cleaned.append(entry)
+    copied["areas"] = cleaned
+    return copied
+
+
+def _without_rule_scope(rule: Any) -> Any:  # noqa: ANN401
+    """Copy a repository rule without its removed `scope` key.
+
+    Args:
+        rule: One entry of an area's `repos`, of any shape.
+
+    Returns:
+        The rule without `scope`, or the entry unchanged when it is not a mapping.
+    """
+    if not isinstance(rule, dict):
+        return rule
+    entries = cast("dict[str, Any]", rule).items()
+    return {key: value for key, value in entries if key != REMOVED_RULE_KEY}
 
 
 def validate(document: Any) -> list[str]:  # noqa: ANN401
@@ -705,10 +851,12 @@ def validate(document: Any) -> list[str]:  # noqa: ANN401
     """
     if document is None:
         return [f"{SOURCE}: the document is empty"]
-    errors: list[ValidationError] = list(_validator().iter_errors(document))  # pyright: ignore[reportUnknownMemberType]
+    removed = removed_key_problems(document)
+    current = _without_removed_keys(document)
+    errors: list[ValidationError] = list(_validator().iter_errors(current))  # pyright: ignore[reportUnknownMemberType]
     if errors:
-        return sorted(_message(error) for error in errors)
-    return _area_problems(_build(cast("dict[str, Any]", document)))
+        return [*removed, *sorted(_message(error) for error in errors)]
+    return [*removed, *_area_problems(_build(cast("dict[str, Any]", current)))]
 
 
 def parse_ownership(text: str, manifest: Manifest | None = None) -> OwnershipConfig:
@@ -716,7 +864,7 @@ def parse_ownership(text: str, manifest: Manifest | None = None) -> OwnershipCon
 
     Args:
         text: The YAML text.
-        manifest: The scope manifest to check area scopes against, or None to skip that.
+        manifest: The scope manifest to check tool profile scopes against, or None to skip.
 
     Returns:
         The validated config.
@@ -736,3 +884,41 @@ def parse_ownership(text: str, manifest: Manifest | None = None) -> OwnershipCon
     if manifest is not None and (missing := manifest_problems(config, manifest)):
         raise OwnershipError(missing)
     return config
+
+
+def migrate_removed_keys(text: str) -> str | None:
+    """Rewrite config text that still holds removed keys into the current, areas-only shape.
+
+    Args:
+        text: Stored config YAML, written before the keys were removed or after.
+
+    Returns:
+        The YAML without area `scopes`, `default_scope` and rule `scope` when the text held
+        any and is valid without them, otherwise None.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not removed_key_problems(document):
+        return None
+    current = _without_removed_keys(document)
+    if validate(current):
+        return None
+    return yaml.safe_dump(current, sort_keys=False, allow_unicode=True)  # pyright: ignore[reportUnknownMemberType]
+
+
+def removed_key_paths(text: str) -> tuple[str, ...]:
+    """Name where config text still holds keys the config format removed.
+
+    Args:
+        text: Config YAML.
+
+    Returns:
+        Each removed key's path, such as `areas[0].scopes`, or nothing for invalid YAML.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return ()
+    return tuple(problem.split(": ", 1)[0] for problem in removed_key_problems(document))
