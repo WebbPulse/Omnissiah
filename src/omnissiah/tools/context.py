@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from pathlib import Path
 
+    from omnissiah.core.delegation import Delegation
     from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.merging import MergeLedger, RuleSuite
@@ -437,6 +438,8 @@ class ToolContext:
         wakes: Durably hands the SMEs woken by a merge their events, before the waits
             that asked for them are dropped. With None, they go out with the turn's
             requests, which a crash before the turn ends loses.
+        delegation: What `delegate` hands requests to other SMEs through and waits for
+            their answers by. With None, the SME gets no `delegate` tool.
     """
 
     agent_id: AgentId
@@ -460,6 +463,7 @@ class ToolContext:
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
     merges: MergeLedger | None = None
     wakes: WakeSink | None = None
+    delegation: Delegation | None = None
 
     @property
     def coordinates(self) -> bool:

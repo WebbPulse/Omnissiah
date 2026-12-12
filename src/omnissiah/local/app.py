@@ -104,6 +104,7 @@ from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
 from omnissiah.core.ask import OperatorReplyRuntime
 from omnissiah.core.charter import SecretStore
+from omnissiah.core.delegation import WaitingTurns
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
 from omnissiah.core.hub import (
@@ -171,6 +172,12 @@ from omnissiah.local.config import (
     scope_budget_warnings,
 )
 from omnissiah.local.credential_refs import LocalCredentialSource
+from omnissiah.local.delegate import (
+    LocalDelegations,
+    LocalDelegator,
+    TreeDirectory,
+    audit_replies,
+)
 from omnissiah.local.footprint_store import SqliteFootprintStore
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
@@ -228,6 +235,7 @@ if TYPE_CHECKING:
         TurnResult,
     )
     from omnissiah.core.ask import TurnObservers
+    from omnissiah.core.delegation import Delegation
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.footprints import FootprintStore
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
@@ -950,6 +958,7 @@ class SmeTools:
         merges: MergeLedger | None = None,
         wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+        delegations: Callable[[Wake | None], Awaitable[Delegation]] | None = None,
     ) -> None:
         """Create the factory.
 
@@ -977,7 +986,10 @@ class SmeTools:
                 the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
+            delegations: Gives each turn what its `delegate` tool hands requests to other
+                SMEs through, from the turn's wake, or None to offer no `delegate` tool.
         """
+        self._delegations = delegations
         self._areas = areas
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
@@ -1043,6 +1055,7 @@ class SmeTools:
             escalated_repairs=limits.escalated,
             merges=self._merges,
             wakes=self._wake_sink,
+            delegation=None if self._delegations is None else await self._delegations(wake),
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -2378,6 +2391,38 @@ async def _open_up_tracker(
     return tracker, linear, await tracker.list_projects()
 
 
+def _local_delegator(
+    data_dir: Path,
+    store: SqliteRegistryStore,
+    queue: LockQueue,
+    stream: SqliteTurnStream,
+    audit: AuditSink,
+) -> tuple[LocalDelegator, WaitingTurns]:
+    """Wire the delegator SMEs hand requests down the tree through, and its waiting turns.
+
+    Args:
+        data_dir: The data directory, whose audit trail holds the replies.
+        store: The SME registry, which is also the global kill switch.
+        queue: The queue requests are enqueued on.
+        stream: The turn stream, which keeps each request's thread and caller.
+        audit: Where requests are recorded.
+
+    Returns:
+        The delegator, and the count of turns blocked on its answers.
+    """
+    waiting = WaitingTurns()
+    delegator = LocalDelegator(
+        registry=store,
+        queue=queue,
+        stream=stream,
+        audit=audit,
+        replies=audit_replies(data_dir),
+        kill_switch=store,
+        waiting=waiting,
+    )
+    return delegator, waiting
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2436,6 +2481,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     mirror = TrackerAuditMirror(audit, tracker, live=live)
     stop = StopBoard()
     turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
+    observers = StreamObservers(turn_stream)
+    delegator, waiting = _local_delegator(config.data_dir, store, queue, turn_stream, audit)
     tools = SmeTools(
         store,
         tracker,
@@ -2452,6 +2499,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         merges=merges,
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
+        delegations=LocalDelegations(delegator, TreeDirectory(manifest, tracker), observers),
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
@@ -2477,7 +2525,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             grants=registry_grants(
                 store, ownership.current, LocalCredentialSource(os.environ), inputs.redactor.add
             ),
-            observers=StreamObservers(turn_stream),
+            observers=observers,
         )
     )
     poller_inputs = PollerInputs(
@@ -2545,6 +2593,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         stop=stop,
         progress=SessionProgress(tracker, live, inputs.redactor),
         turn_scope=mirror.turn,
+        waiting=waiting,
     )
     registry_sync.on_rescoped = supervisor.request_reload
 
