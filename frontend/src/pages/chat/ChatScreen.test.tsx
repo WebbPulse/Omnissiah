@@ -163,6 +163,63 @@ describe('ChatScreen', () => {
     expect(within(checkout).getByText('Denied by policy')).toBeTruthy();
   });
 
+  it('streams the text and tools of a running delegation before its answer', async () => {
+    await openThread('t1');
+    await sendAndStart('t1', 'Can we ship refunds?');
+    emit('t1', {
+      type: 'delegation.started',
+      turn_id: 'turn-1',
+      delegation_id: 'ask-pay',
+      parent_delegation_id: null,
+      sme: PAYMENTS,
+      task: 'Is the refund fix merged?',
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Asking Payments…/ }));
+    const payments = screen.getByRole('region', { name: 'Payments' });
+    expect(within(payments).getByText('Is the refund fix merged?')).toBeTruthy();
+    expect(within(payments).getByLabelText('Payments is working')).toBeTruthy();
+
+    emit(
+      't1',
+      { type: 'message.delta', turn_id: 'turn-1', delegation_id: 'ask-pay', text: 'Checking ' },
+      { type: 'message.delta', turn_id: 'turn-1', delegation_id: 'ask-pay', text: 'the PR.' },
+      {
+        type: 'tool.call',
+        turn_id: 'turn-1',
+        delegation_id: 'ask-pay',
+        call_id: 'c1',
+        name: 'Grep',
+        input_summary: 'refund',
+      },
+    );
+    expect(within(payments).getByText('Checking the PR.')).toBeTruthy();
+    expect(within(payments).getByLabelText('Running Grep')).toBeTruthy();
+    expect(within(payments).queryByText('Result')).toBeNull();
+
+    emit(
+      't1',
+      {
+        type: 'tool.result',
+        turn_id: 'turn-1',
+        delegation_id: 'ask-pay',
+        call_id: 'c1',
+        result_summary: '2 matches',
+        is_error: false,
+      },
+      {
+        type: 'delegation.completed',
+        turn_id: 'turn-1',
+        delegation_id: 'ask-pay',
+        result_summary: 'Merged on Tuesday.',
+        is_error: false,
+      },
+    );
+    expect(screen.getByRole('button', { name: /Consulted Payments/ })).toBeTruthy();
+    expect(within(payments).queryByLabelText('Running Grep')).toBeNull();
+    expect(within(payments).getByText('Result')).toBeTruthy();
+    expect(within(payments).getByText('Merged on Tuesday.')).toBeTruthy();
+  });
+
   it('shows cost and usage once a turn completes', async () => {
     await openThread('t1');
     await sendAndStart('t1', 'Hello');

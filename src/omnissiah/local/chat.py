@@ -4,21 +4,26 @@ A person talks only to the root SME, the workspace hub, which delegates to the o
 `ChatService` sends each message through `OperatorChannel`, the path every ask takes, and
 watches the turn in the background: each streamed text piece, tool call, policy decision
 and tool result becomes a chat event in the thread's log, and tool calls also enter the
-thread's history. `follow` replays that log from any point, so a client that reconnects
-with `Last-Event-ID` misses nothing.
+thread's history. A delegation becomes a `delegation.started` and a `delegation.completed`
+event and a history entry, and while it runs the delegated SME's own turn is tailed from
+the turn stream, so its text and tool activity reach the thread under the delegation's ID.
+`follow` replays that log from any point, so a client that reconnects with `Last-Event-ID`
+misses nothing.
 """
 
 import asyncio
+import json
 import logging
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 from omnissiah.core.ask import OPERATOR, STOPPED_REPLY, TurnEvent, TurnEventKind
+from omnissiah.core.delegation import DelegationOutcome
 from omnissiah.core.manifest import TrackerScopeKind
 from omnissiah.core.models import AgentId, AuditEvent, AuditOutcome
 from omnissiah.core.registry import SmeStatus
@@ -38,8 +43,13 @@ from omnissiah.local.chat_store import (
     ChatThread,
     ChatTurn,
     Decision,
+    DelegationCompleted,
+    DelegationRecord,
+    DelegationStarted,
     MessageDelta,
     MessageList,
+    SmeKind,
+    SmeRef,
     SqliteChatStore,
     StoredEvent,
     ThreadList,
@@ -56,13 +66,20 @@ from omnissiah.local.chat_store import (
 )
 from omnissiah.local.config_service import LocalConfigService, View
 from omnissiah.local.registry_store import SqliteRegistryStore
-from omnissiah.local.turn_stream import StreamedEvent
+from omnissiah.local.turn_stream import SqliteTurnStream, StreamedEvent
 
 LOG: Final = logging.getLogger(__name__)
 STOP_TOOL: Final = "operator.stop"
 DECISION_TOOL: Final = "operator.tool_decision"
 INPUT_LENGTH: Final = 500
 RESULT_LENGTH: Final = 2_000
+TASK_LENGTH: Final = 2_000
+SME_KINDS: Final[dict[str, SmeKind]] = {
+    "root": "root",
+    "team": "team",
+    "initiative": "initiative",
+    "project": "project",
+}
 STOPPED_STATUS: Final = 499
 NO_ROOT: Final = (
     "The manifest configures no workspace scope, so there is no root SME to talk to. "
@@ -213,19 +230,226 @@ def _resulted(before: ToolRecord | None, *, summary: str, is_error: bool) -> Too
     return base.model_copy(update={"result_summary": summary, "is_error": is_error})
 
 
-class _Relay:
-    """Turns one chat turn's streamed events into chat events and history."""
+def _shorten(text: str, length: int) -> str:
+    """Cut text to a length, keeping its line breaks.
 
-    def __init__(self, store: SqliteChatStore, turn: ChatTurn) -> None:
+    Args:
+        text: The text.
+        length: The most characters to keep.
+
+    Returns:
+        The text, ending in an ellipsis if it was cut.
+    """
+    stripped = text.strip()
+    return stripped if len(stripped) <= length else stripped[: length - 1] + "…"
+
+
+def _body(text: str) -> dict[str, object]:
+    """Read a delegation event's JSON body.
+
+    Args:
+        text: The event's text.
+
+    Returns:
+        The body, or an empty one if the text is not a JSON object.
+    """
+    try:
+        loaded: object = json.loads(text)
+    except ValueError:
+        return {}
+    return cast("dict[str, object]", loaded) if isinstance(loaded, dict) else {}
+
+
+def _text(body: dict[str, object], name: str) -> str:
+    """Read one text field of a delegation event's body.
+
+    Args:
+        body: The body.
+        name: The field.
+
+    Returns:
+        The field, or an empty string if it is missing or not text.
+    """
+    value = body.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def _sme(body: dict[str, object]) -> SmeRef:
+    """Name the SME a delegation event went to.
+
+    Args:
+        body: The event's body.
+
+    Returns:
+        The SME, an unknown kind read as an area.
+    """
+    target = _text(body, "target")
+    kind = SME_KINDS.get(_text(body, "kind"), "area")
+    return SmeRef(id=target, name=_text(body, "name") or target, kind=kind)
+
+
+def _answered(
+    before: DelegationRecord | None, started: DelegationRecord, *, summary: str, is_error: bool
+) -> DelegationRecord:
+    """Record how a delegation ended.
+
+    Args:
+        before: The delegation's record so far, if any.
+        started: The record to start from when there is none.
+        summary: The answer, shortened.
+        is_error: Whether it ended without an answer.
+
+    Returns:
+        The new record.
+    """
+    base = before or started
+    return base.model_copy(update={"result_summary": summary, "is_error": is_error})
+
+
+@dataclass(frozen=True, slots=True)
+class _Delegated:
+    """The delegated SME's turn a relay carries.
+
+    Attributes:
+        agent_id: The delegated SME.
+        delegation_id: The delegation, which its events are tagged with.
+    """
+
+    agent_id: str
+    delegation_id: str
+
+
+@dataclass(slots=True)
+class _Source:
+    """A delegated SME's turn being tailed into the thread.
+
+    Attributes:
+        agent_id: The delegated SME.
+        ask_id: The delegated ask, whose turn's events are tailed.
+        relay: Relays its events under the delegation's ID.
+        lock: Held while its events are read and relayed.
+        closed: Whether the delegation completed, so nothing more is relayed.
+    """
+
+    agent_id: str
+    ask_id: str
+    relay: "_Relay"
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    closed: bool = False
+
+
+class _Followers:
+    """Tails the turns of the SMEs a chat turn delegated to, while each delegation runs."""
+
+    def __init__(self, store: SqliteChatStore, turn: ChatTurn, stream: SqliteTurnStream) -> None:
+        """Bind the followers to a chat turn.
+
+        Args:
+            store: The chat store.
+            turn: The chat turn.
+            stream: The turn stream the delegated turns are read from.
+        """
+        self._store = store
+        self._turn = turn
+        self._stream = stream
+        self._sources: dict[str, _Source] = {}
+
+    def start(self, agent_id: str, ask_id: str, delegation_id: str) -> None:
+        """Begin tailing a delegated turn.
+
+        Args:
+            agent_id: The delegated SME.
+            ask_id: The delegated ask.
+            delegation_id: The delegation, which its events are relayed under.
+        """
+        if delegation_id in self._sources:
+            return
+        relay = _Relay(self._store, self._turn, self, _Delegated(agent_id, delegation_id))
+        self._sources[delegation_id] = _Source(agent_id=agent_id, ask_id=ask_id, relay=relay)
+
+    async def _drain(self, source: _Source, *, close: bool = False) -> None:
+        """Relay every event a delegated turn streamed that is not relayed yet.
+
+        Args:
+            source: The delegated turn.
+            close: Whether to stop tailing it afterwards.
+        """
+        async with source.lock:
+            if source.closed:
+                return
+            while True:
+                batch = await self._stream.events_for(
+                    AgentId(source.agent_id), source.ask_id, after=source.relay.after
+                )
+                for item in batch:
+                    await source.relay(item)
+                if not batch:
+                    break
+            source.closed = close
+
+    async def finish(self, delegation_id: str) -> None:
+        """Relay the rest of a delegated turn and stop tailing it.
+
+        Args:
+            delegation_id: The delegation that completed.
+        """
+        source = self._sources.pop(delegation_id, None)
+        if source is not None:
+            await self._drain(source, close=True)
+
+    async def pump(self) -> None:
+        """Relay what every running delegated turn streamed since the last pump."""
+        for source in list(self._sources.values()):
+            await self._drain(source)
+
+    async def run(self, poll: timedelta) -> None:
+        """Pump until cancelled.
+
+        Args:
+            poll: How long to wait between pumps.
+        """
+        while True:
+            try:
+                await self.pump()
+            except Exception:
+                LOG.exception("tailing delegated turns of chat turn %s failed", self._turn.turn_id)
+            await asyncio.sleep(poll.total_seconds())
+
+
+class _Relay:
+    """Turns one turn's streamed events into chat events and history.
+
+    The root's relay records how far it got on the chat turn, so a restarted chat resumes
+    there; a delegated SME's relay tags each event with its delegation's ID instead.
+    """
+
+    def __init__(
+        self,
+        store: SqliteChatStore,
+        turn: ChatTurn,
+        followers: _Followers | None = None,
+        delegated: _Delegated | None = None,
+    ) -> None:
         """Bind the relay to a turn.
 
         Args:
             store: The chat store.
-            turn: The turn, whose `stream_seq` marks what was already relayed.
+            turn: The chat turn, whose `stream_seq` marks what the root already relayed.
+            followers: Tails the turns of the SMEs this turn delegates to, if any.
+            delegated: The delegated SME's turn this relays, or None for the root's.
         """
         self._store = store
         self._turn = turn
-        self._after = turn.stream_seq
+        self._followers = followers
+        self._agent_id = turn.agent_id if delegated is None else delegated.agent_id
+        self._delegation_id = None if delegated is None else delegated.delegation_id
+        self._after = turn.stream_seq if delegated is None else 0
+        self._refused: dict[str, str] = {}
+
+    @property
+    def after(self) -> int:
+        """The last turn-stream sequence number relayed."""
+        return self._after
 
     async def __call__(self, item: StreamedEvent) -> None:
         """Relay one streamed event, skipping any already relayed.
@@ -238,7 +462,8 @@ class _Relay:
         event = await self._record(item.event)
         if event is not None:
             await self._store.append_event(self._turn.thread_id, event)
-        await self._store.relayed(self._turn.turn_id, item.seq)
+        if self._delegation_id is None:
+            await self._store.relayed(self._turn.turn_id, item.seq)
         self._after = item.seq
 
     async def _audit_decision(self, event: TurnEvent, reason: str | None) -> None:
@@ -253,7 +478,7 @@ class _Relay:
         try:
             await audit.record(
                 AuditEvent(
-                    agent_id=AgentId(self._turn.agent_id),
+                    agent_id=AgentId(self._agent_id),
                     tool=DECISION_TOOL,
                     outcome=AuditOutcome.DONE if event.allowed else AuditOutcome.DENIED,
                     at=_now(),
@@ -265,6 +490,88 @@ class _Relay:
         finally:
             audit.close()
 
+    def _key(self, call_id: str) -> ToolKey:
+        """Name a tool call or delegation made in this relay's turn.
+
+        Args:
+            call_id: The call's or delegation's ID.
+
+        Returns:
+            The key, inside this relay's delegation.
+        """
+        return ToolKey(
+            thread_id=self._turn.thread_id,
+            turn_id=self._turn.turn_id,
+            call_id=call_id,
+            delegation_id=self._delegation_id,
+        )
+
+    async def _started(self, event: TurnEvent) -> DelegationStarted:
+        """Record a delegation that started and begin tailing the delegated turn.
+
+        Args:
+            event: The `delegation.started` event.
+
+        Returns:
+            The chat event.
+        """
+        body = _body(event.text)
+        sme = _sme(body)
+        ask_id = _text(body, "ask_id")
+        delegation_id = ask_id or uuid.uuid4().hex
+        if not ask_id:
+            self._refused[sme.id] = delegation_id
+        record = DelegationRecord(
+            delegation_id=delegation_id,
+            parent_delegation_id=self._delegation_id,
+            sme=sme,
+            task=_shorten(_text(body, "request"), TASK_LENGTH),
+        )
+        await self._store.record_delegation(self._key(delegation_id), lambda _: record)
+        if ask_id and self._followers is not None:
+            self._followers.start(sme.id, ask_id, delegation_id)
+        return DelegationStarted(
+            turn_id=self._turn.turn_id,
+            delegation_id=delegation_id,
+            parent_delegation_id=self._delegation_id,
+            sme=sme,
+            task=record.task,
+        )
+
+    async def _completed(self, event: TurnEvent) -> DelegationCompleted:
+        """Relay the rest of a delegated turn, then record how the delegation ended.
+
+        Args:
+            event: The `delegation.completed` event.
+
+        Returns:
+            The chat event.
+        """
+        body = _body(event.text)
+        sme = _sme(body)
+        ask_id = _text(body, "ask_id")
+        delegation_id = ask_id or self._refused.pop(sme.id, "") or uuid.uuid4().hex
+        if ask_id and self._followers is not None:
+            await self._followers.finish(delegation_id)
+        summary = _shorten(_text(body, "answer"), RESULT_LENGTH)
+        is_error = _text(body, "outcome") != DelegationOutcome.ANSWERED.value
+        started = DelegationRecord(
+            delegation_id=delegation_id,
+            parent_delegation_id=self._delegation_id,
+            sme=sme,
+            task="",
+        )
+        await self._store.record_delegation(
+            self._key(delegation_id),
+            lambda before: _answered(before, started, summary=summary, is_error=is_error),
+        )
+        return DelegationCompleted(
+            turn_id=self._turn.turn_id,
+            delegation_id=delegation_id,
+            result_summary=summary,
+            is_error=is_error,
+        )
+
     async def _record(self, event: TurnEvent) -> ChatEvent | None:
         """Update the history for one turn event and build its chat event.
 
@@ -275,11 +582,14 @@ class _Relay:
             The chat event, or None for an empty text piece.
         """
         turn_id = self._turn.turn_id
+        inside = self._delegation_id
         call_id = event.tool_use_id
-        key = ToolKey(thread_id=self._turn.thread_id, turn_id=turn_id, call_id=call_id)
+        key = self._key(call_id)
         match event.kind:
             case TurnEventKind.TEXT:
-                return MessageDelta(turn_id=turn_id, text=event.text) if event.text else None
+                text = event.text
+                delta = MessageDelta(turn_id=turn_id, delegation_id=inside, text=text)
+                return delta if text else None
             case TurnEventKind.TOOL_CALL:
                 summary = clip(event.text, INPUT_LENGTH)
                 if call_id:
@@ -287,7 +597,11 @@ class _Relay:
                         key, lambda before: _called(before, name=event.tool, summary=summary)
                     )
                 return ToolCall(
-                    turn_id=turn_id, call_id=call_id, name=event.tool, input_summary=summary
+                    turn_id=turn_id,
+                    delegation_id=inside,
+                    call_id=call_id,
+                    name=event.tool,
+                    input_summary=summary,
                 )
             case TurnEventKind.TOOL_DECISION:
                 decision: Decision = "allowed" if event.allowed else "denied"
@@ -301,7 +615,11 @@ class _Relay:
                     )
                 await self._audit_decision(event, reason)
                 return ToolDecisionEvent(
-                    turn_id=turn_id, call_id=call_id, decision=decision, reason=reason
+                    turn_id=turn_id,
+                    delegation_id=inside,
+                    call_id=call_id,
+                    decision=decision,
+                    reason=reason,
                 )
             case TurnEventKind.TOOL_RESULT:
                 summary = clip(event.text, RESULT_LENGTH)
@@ -312,12 +630,15 @@ class _Relay:
                     )
                 return ToolResult(
                     turn_id=turn_id,
+                    delegation_id=inside,
                     call_id=call_id,
                     result_summary=summary,
                     is_error=event.is_error,
                 )
-            case TurnEventKind.DELEGATION_STARTED | TurnEventKind.DELEGATION_COMPLETED:
-                return None
+            case TurnEventKind.DELEGATION_STARTED:
+                return await self._started(event)
+            case TurnEventKind.DELEGATION_COMPLETED:
+                return await self._completed(event)
 
 
 class ChatService:
@@ -421,12 +742,18 @@ class ChatService:
             self._watch(store, turn)
         return turn
 
-    async def _follow_turn(self, store: SqliteChatStore, turn: ChatTurn) -> None:
-        """Relay a turn's events until it replies, then record how it ended.
+    async def _await_reply(
+        self, store: SqliteChatStore, turn: ChatTurn, followers: _Followers
+    ) -> Reply | ChatProblem:
+        """Relay a turn's events, and those of the turns it delegates to, until it replies.
 
         Args:
             store: The chat store.
             turn: The turn.
+            followers: Tails the turns it delegates to.
+
+        Returns:
+            The reply, or the problem that ended the turn without one.
         """
         sent = AskSent(
             agent_id=turn.agent_id,
@@ -437,22 +764,38 @@ class ChatService:
             asked_at=turn.asked_at,
         )
         try:
-            reply = await self._channel.reply(
-                sent, on_event=_Relay(store, turn), wait=self._timing.reply_timeout
+            return await self._channel.reply(
+                sent, on_event=_Relay(store, turn, followers), wait=self._timing.reply_timeout
             )
         except AskRefusedError as error:
-            problem = ChatProblem(title="Turn blocked", status=423, detail=str(error))
-            await self._fail(store, turn, problem)
+            return ChatProblem(title="Turn blocked", status=423, detail=str(error))
         except ReplyTimeoutError as error:
-            problem = ChatProblem(title="No reply", status=504, detail=str(error))
-            await self._fail(store, turn, problem)
+            return ChatProblem(title="No reply", status=504, detail=str(error))
         except Exception as error:
             LOG.exception("watching chat turn %s failed", turn.turn_id)
             detail = f"the chat stopped watching the turn: {error}"
-            problem = ChatProblem(title="Turn lost", status=500, detail=detail)
-            await self._fail(store, turn, problem)
+            return ChatProblem(title="Turn lost", status=500, detail=detail)
+
+    async def _follow_turn(self, store: SqliteChatStore, turn: ChatTurn) -> None:
+        """Relay a turn's events until it replies, then record how it ended.
+
+        Args:
+            store: The chat store.
+            turn: The turn.
+        """
+        stream = SqliteTurnStream(store.path.parent, clock=self._clock)
+        followers = _Followers(store, turn, stream)
+        pump = asyncio.create_task(followers.run(self._timing.poll))
+        try:
+            ended = await self._await_reply(store, turn, followers)
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+            stream.close()
+        if isinstance(ended, ChatProblem):
+            await self._fail(store, turn, ended)
         else:
-            await self._finish(store, turn, reply)
+            await self._finish(store, turn, ended)
 
     async def _finish(self, store: SqliteChatStore, turn: ChatTurn, reply: Reply) -> None:
         """Record a turn's reply.
