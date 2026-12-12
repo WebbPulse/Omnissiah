@@ -905,7 +905,7 @@ def migrate_removed_keys(text: str) -> str | None:
     current = _without_removed_keys(document)
     if validate(current):
         return None
-    return str(yaml.safe_dump(current, sort_keys=False, allow_unicode=True))
+    return yaml.safe_dump(current, sort_keys=False, allow_unicode=True)  # pyright: ignore[reportUnknownMemberType]
 
 
 def removed_key_paths(text: str) -> tuple[str, ...]:
