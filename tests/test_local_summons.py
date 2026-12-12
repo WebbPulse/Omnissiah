@@ -207,6 +207,42 @@ async def test_router_keeps_the_adhoc_sme_when_the_area_default_sme_is_not_enabl
     assert event.agent_id == ADHOC_AGENT_ID
 
 
+PROJECT_AREAS = parse_ownership(
+    "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
+    "    scopes: [scope, lib]\n    default_scope: scope\n"
+)
+LIB = AgentId("project-LIB")
+AREA_MANIFEST = Manifest(
+    version=1,
+    scopes=tuple(
+        Scope(
+            id=scope_id,
+            tracker=TrackerScope(TrackerScopeKind.PROJECT, project),
+            repos=(RepoRule(repo="example/x", paths=("**",)),),
+            checks=(),
+            autonomy=Autonomy.PROPOSE,
+            model=Model.OPUS,
+        )
+        for scope_id, project in (("scope", "OMNI"), ("lib", "proj-lib"))
+    ),
+)
+
+
+async def _project_areas() -> OwnershipConfig:
+    """Read an area config with two scopes, each on its own tracker project."""
+    return PROJECT_AREAS
+
+
+async def test_router_sends_an_area_ticket_to_the_scope_of_its_project() -> None:
+    """An area ticket goes to the scope on its project, and to the default without one."""
+    store = await _registry(_sme(OMNI), replace(_sme(LIB), scope_ids=("lib",)))
+    route = summons_router(store, InMemorySummonsLedger(), _project_areas, AREA_MANIFEST)
+    assert (await route(_summons("PLAT-5", "proj-lib"))).agent_id == LIB
+    assert (await route(_summons("PLAT-6", None))).agent_id == OMNI
+    without_manifest = summons_router(store, InMemorySummonsLedger(), _project_areas)
+    assert (await without_manifest(_summons("PLAT-7", "proj-lib"))).agent_id == OMNI
+
+
 HUB = AgentId("workspace-acme")
 TWO_AREAS = parse_ownership(
     "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"

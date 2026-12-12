@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+from omnissiah.core.ask import ASK_HEADING, ask_ids
 from omnissiah.core.directive import DirectiveSource
 from omnissiah.core.manifest import Manifest, RepoRule, Scope, TrackerScopeKind
 from omnissiah.core.models import (
@@ -132,7 +133,8 @@ def render_wake(wake: Wake) -> str:
     The events are serialized as JSON after a fixed preamble, so text an outsider wrote,
     such as an issue title, can never close a delimiter and pose as instructions. A wake
     whose forge events ask for repairs to pull requests carries Omnissiah's own guidance
-    for each, between the preamble and the events.
+    for each, and a wake carrying an operator's ask says how to answer it, between the
+    preamble and the events.
 
     Args:
         wake: The wake to render.
@@ -145,10 +147,14 @@ def render_wake(wake: Wake) -> str:
         "events": [_event_record(event) for event in wake.events],
     }
     body = json.dumps(document, indent=2, ensure_ascii=False)
+    sections = [WAKE_PREAMBLE]
+    if ask_ids(wake):
+        sections.append(ASK_HEADING)
     guidance = render_repairs(plan_repairs(wake))
     if guidance:
-        return f"{WAKE_PREAMBLE}\n\n{REPAIR_HEADING}\n\n{guidance}\n\n{body}\n"
-    return f"{WAKE_PREAMBLE}\n\n{body}\n"
+        sections.extend((REPAIR_HEADING, guidance))
+    sections.append(body)
+    return "\n\n".join(sections) + "\n"
 
 
 def sme_scope(sme: Sme, manifest: Manifest) -> Scope:

@@ -79,6 +79,32 @@ def integer(arguments: Arguments, name: str) -> int:
     return value
 
 
+def integers(arguments: Arguments, name: str) -> tuple[int, ...]:
+    """Read a required, non-empty list of positive integers.
+
+    Args:
+        arguments: The tool's arguments.
+        name: The argument's name.
+
+    Returns:
+        Each value once, in the order first given.
+
+    Raises:
+        ValueError: If the argument is not a non-empty list of positive integers.
+    """
+    value = arguments.get(name)
+    if not isinstance(value, list) or not value:
+        msg = f"{name} must be a non-empty list of positive integers"
+        raise ValueError(msg)
+    items: dict[int, None] = {}
+    for item in value:  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            msg = f"{name} must be a non-empty list of positive integers"
+            raise ValueError(msg)
+        items[item] = None
+    return tuple(items)
+
+
 def flag(arguments: Arguments, name: str, *, default: bool) -> bool:
     """Read an optional boolean argument.
 

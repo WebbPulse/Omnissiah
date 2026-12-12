@@ -34,7 +34,18 @@ select:focus-visible {
   outline-offset: var(--wp-focus-ring-offset);
 }
 
+.shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+
+.shell--fill {
+  height: 100dvh;
+}
+
 .shell-header {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 2rem;
@@ -62,6 +73,39 @@ select:focus-visible {
   cursor: not-allowed;
 }
 
+.shell-theme {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--wp-radius-md);
+  background: transparent;
+  color: var(--wp-color-muted-foreground);
+  cursor: pointer;
+}
+
+.shell-theme:hover {
+  background: var(--wp-color-muted);
+  color: var(--wp-color-foreground);
+}
+
+.shell-theme:focus-visible {
+  outline: var(--wp-focus-ring-width) solid var(--wp-color-ring);
+  outline-offset: var(--wp-focus-ring-offset);
+}
+
 .shell-main {
+  flex: 1;
   padding: 1.5rem;
+}
+
+.shell--fill .shell-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
 }

@@ -19,6 +19,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.summons import (
+    Reroutes,
     Summons,
     SummonsKind,
     route_summons,
@@ -171,3 +172,57 @@ def test_scope_entry_events_are_dropped_and_others_kept_in_order() -> None:
     delegated = event(WakeReason.DELEGATION, "c")
     assert without_scope_entries([entered, comment, entered, delegated]) == (comment, delegated)
     assert without_scope_entries([entered]) == ()
+
+
+HUB_SME = AgentId("workspace-acme")
+
+
+def _comment(upstream_id: str, agent_id: AgentId) -> Event:
+    """Build a plain comment event for one SME.
+
+    Args:
+        upstream_id: The comment's upstream ID.
+        agent_id: The SME it wakes.
+
+    Returns:
+        The event.
+    """
+    return Event(
+        event_key(WakeReason.COMMENT, "s", upstream_id), agent_id, WakeReason.COMMENT, WHEN
+    )
+
+
+def test_a_summons_routed_off_scope_keeps_its_comment_from_the_scope_smes() -> None:
+    """Only the SME a rerouted summons woke keeps events for its comment."""
+    reroutes = Reroutes()
+    hub_mention = Event(
+        event_key(WakeReason.MENTION, "s", "c-1"), HUB_SME, WakeReason.MENTION, WHEN
+    )
+    reroutes.note(hub_mention, [WEB_SME, PLATFORM_SME])
+
+    kept = reroutes.keep(
+        [_comment("c-1", WEB_SME), _comment("c-1", HUB_SME), _comment("c-2", WEB_SME)]
+    )
+
+    assert kept == (_comment("c-1", HUB_SME), _comment("c-2", WEB_SME))
+
+
+def test_a_summons_routed_to_a_scope_sme_drops_nothing() -> None:
+    """A summons that woke one of the issue's scope SMEs leaves the others their comment."""
+    reroutes = Reroutes()
+    reroutes.note(_comment("c-1", WEB_SME), [WEB_SME, PLATFORM_SME])
+
+    events = [_comment("c-1", WEB_SME), _comment("c-1", PLATFORM_SME)]
+
+    assert reroutes.keep(events) == tuple(events)
+
+
+def test_reroutes_forget_the_oldest_past_their_limit() -> None:
+    """Past its limit the oldest rerouted summons is forgotten."""
+    reroutes = Reroutes(limit=1)
+    reroutes.note(_comment("c-1", HUB_SME), [WEB_SME])
+    reroutes.note(_comment("c-2", HUB_SME), [WEB_SME])
+
+    assert reroutes.keep([_comment("c-1", WEB_SME), _comment("c-2", WEB_SME)]) == (
+        _comment("c-1", WEB_SME),
+    )

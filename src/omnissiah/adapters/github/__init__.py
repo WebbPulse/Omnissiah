@@ -22,10 +22,18 @@ from omnissiah.adapters.github.git import (
 )
 from omnissiah.adapters.github.normalize import ChangeKind, GitHubChange, change_events
 from omnissiah.adapters.github.open_work import GitHubOpenPullRequests
-from omnissiah.adapters.github.poller import GitHubPoller, PollPolicy, Router, manifest_router
+from omnissiah.adapters.github.poller import (
+    AreaRouter,
+    GitHubPoller,
+    PollPolicy,
+    Router,
+    area_router,
+    manifest_router,
+)
 
 __all__ = [
     "AppNotInstalledError",
+    "AreaRouter",
     "ChangeKind",
     "FilePrivateKey",
     "GitCommandError",
@@ -48,6 +56,7 @@ __all__ = [
     "Router",
     "TokenSource",
     "UntrustedWorktreeError",
+    "area_router",
     "change_events",
     "manifest_router",
 ]

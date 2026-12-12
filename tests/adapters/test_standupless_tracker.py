@@ -48,6 +48,7 @@ from omnissiah.core import (
     TrackerCapability,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+from omnissiah.core.team_scopes import ProjectPhase
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -998,11 +999,49 @@ async def test_list_projects_classifies_states(
 
     assert projects == [
         TrackerProject("p1", "Live", TrackerScopeState.OPEN),
-        TrackerProject("p2", "Done", TrackerScopeState.CLOSED),
-        TrackerProject("p3", "Dropped", TrackerScopeState.CLOSED),
+        TrackerProject("p2", "Done", TrackerScopeState.CLOSED, phase=ProjectPhase.COMPLETED),
+        TrackerProject("p3", "Dropped", TrackerScopeState.CLOSED, phase=ProjectPhase.CANCELED),
         TrackerProject("p4", "Old", TrackerScopeState.ARCHIVED),
     ]
     assert route.calls.last.request.url.params["include_archived"] == "true"
+
+
+async def test_list_projects_reads_phases_team_keys_and_label_names(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Each project carries its phase, its teams' keys and its labels' names."""
+    api.get(f"{BASE}/projects").respond(
+        json={
+            "projects": [
+                {
+                    "project_id": "p1",
+                    "name": "Planned",
+                    "status": "planned",
+                    "team_ids": ["team-omni", "team-gone"],
+                    "label_ids": ["pl-off", "pl-gone"],
+                },
+                {"project_id": "p2", "name": "Waiting", "status": "backlog"},
+                {"project_id": "p3", "name": "Held", "status": "paused"},
+            ]
+        }
+    )
+    api.get(f"{BASE}/project-labels").respond(
+        json={"labels": [{"id": "pl-off", "name": "omni:off"}]}
+    )
+
+    projects = await tracker.list_projects()
+
+    assert projects == [
+        TrackerProject(
+            "p1",
+            "Planned",
+            TrackerScopeState.OPEN,
+            team_keys=frozenset({"OMNI"}),
+            labels=frozenset({"omni:off"}),
+        ),
+        TrackerProject("p2", "Waiting", TrackerScopeState.OPEN, phase=ProjectPhase.ACTIVE),
+        TrackerProject("p3", "Held", TrackerScopeState.OPEN, phase=ProjectPhase.ACTIVE),
+    ]
 
 
 async def test_list_initiatives_carries_direct_projects(
@@ -1028,6 +1067,40 @@ async def test_list_initiatives_carries_direct_projects(
         TrackerInitiative("i1", "Ship", TrackerScopeState.OPEN, frozenset({"p1"})),
         TrackerInitiative("i2", "Past", TrackerScopeState.CLOSED),
     ]
+
+
+async def test_list_initiatives_reads_the_lead_team_key(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An initiative's lead team becomes its key, and a workspace level one has none."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={
+            "initiatives": [
+                {"initiative_id": "i1", "name": "Car", "status": "active", "team_id": "team-car"},
+                {"initiative_id": "i2", "name": "All", "status": "active", "team_id": None},
+                {"initiative_id": "i3", "name": "Gone", "status": "active", "team_id": "team-x"},
+            ]
+        }
+    )
+
+    initiatives = await tracker.list_initiatives()
+
+    assert [initiative.lead_team_key for initiative in initiatives] == ["CAR", None, None]
+
+
+async def test_list_initiatives_without_lead_teams_skips_the_teams_read(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """No initiative has a lead team, so the teams are not read and every key is None."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={"initiatives": [{"initiative_id": "i1", "name": "All", "status": "active"}]}
+    )
+    teams = api.get(f"{BASE}/teams").respond(json={"teams": []})
+
+    initiatives = await tracker.list_initiatives()
+
+    assert [initiative.lead_team_key for initiative in initiatives] == [None]
+    assert not teams.called
 
 
 async def test_malformed_fields_are_protocol_errors(
@@ -1516,7 +1589,9 @@ async def test_update_project_adds_an_initiative_to_the_held_set(
         "p1", name="New", status=ProjectStatus.CANCELLED, initiative_id="i1"
     )
 
-    assert project == TrackerProject("p1", "New", TrackerScopeState.CLOSED)
+    assert project == TrackerProject(
+        "p1", "New", TrackerScopeState.CLOSED, phase=ProjectPhase.CANCELED
+    )
     assert json.loads(route.calls.last.request.read()) == {
         "name": "New",
         "status": "canceled",

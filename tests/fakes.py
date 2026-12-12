@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import itertools
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+
+import anyio.lowlevel
 
 from omnissiah.core import (
     MERGEABLE_STATES,
@@ -43,6 +46,7 @@ from omnissiah.core import (
 from omnissiah.core.constraints import Constraint, authorize_lift
 from omnissiah.core.directive import directive_from_description
 from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
+from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.registry import (
     KillSwitchState,
@@ -58,7 +62,7 @@ from omnissiah.core.verification import CheckEvidence, CheckStatus, Verification
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from omnissiah.core import (
@@ -94,6 +98,7 @@ if TYPE_CHECKING:
     from omnissiah.core.constraints import Rule
     from omnissiah.core.escalation import DecisionAnswer, Escalation
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
+    from omnissiah.core.merging import MergeHalt, MergeWait
     from omnissiah.core.models import CheckReport, ReviewThread
     from omnissiah.core.ownership import Principal
     from omnissiah.core.registry import Sme, SmeChange, SmeStatus
@@ -707,7 +712,10 @@ class InMemoryTracker:
         self.project_statuses[project_id] = draft.status
         self.descriptions[project_id] = draft.description
         project = TrackerProject(
-            project_id=project_id, name=draft.name, state=self._project_state(project_id)
+            project_id=project_id,
+            name=draft.name,
+            state=self._project_state(project_id),
+            team_keys=frozenset(draft.team_keys),
         )
         self.add_project(project)
         if draft.initiative_id is not None:
@@ -855,6 +863,12 @@ class InMemoryForge:
 
     Attributes:
         readied: The numbers of the pull requests taken out of draft, in order.
+        actions: The writes that change branches, in order, such as `merge 2`,
+            `retarget 3 onto main` and `delete feature`.
+        review_threads: How many unresolved review threads each pull request has.
+        suites: The rule suites each branch reports, newest first.
+        suites_hidden: Whether reading rule suites is refused, as for an installation
+            without administration read.
     """
 
     def __init__(self, me: Actor, repo_id: int = 1) -> None:
@@ -880,7 +894,28 @@ class InMemoryForge:
         self.threads: dict[int, list[ReviewThread]] = {}
         self.replies: list[tuple[str, str]] = []
         self.resolved: list[str] = []
+        self.actions: list[str] = []
+        self.review_threads: dict[int, int] = {}
+        self.suites: dict[str, list[RuleSuite]] = {}
+        self.suites_hidden = False
+        self.broken: set[str] = set()
+        self.break_on_merge: set[str] = set()
+        self.suite_on_merge: RuleSuiteResult | None = RuleSuiteResult.PASS
+        self.yield_on_merge = False
         self._numbers = itertools.count(1)
+
+    def _fail_if_broken(self, operation: str) -> None:
+        """Fail an operation a test broke.
+
+        Args:
+            operation: The method's name.
+
+        Raises:
+            ConnectionError: If the operation is in `broken`.
+        """
+        if operation in self.broken:
+            msg = f"{operation} is broken"
+            raise ConnectionError(msg)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
         """Store or replace a pull request, such as one opened by someone else.
@@ -913,6 +948,7 @@ class InMemoryForge:
         Returns:
             The pull request.
         """
+        self._fail_if_broken("get_pull_request")
         return self._pull_request(number)
 
     async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
@@ -1052,6 +1088,8 @@ class InMemoryForge:
             ValueError: If the head moved, the pull request is not open, or its merge
                 state says the forge would not merge it.
         """
+        if self.yield_on_merge:
+            await anyio.lowlevel.checkpoint()
         pull_request = self._pull_request(number)
         if pull_request.is_fork:
             msg = "refusing to merge a fork pull request"
@@ -1067,8 +1105,99 @@ class InMemoryForge:
         ):
             msg = f"the forge reports {pull_request.merge_state}"
             raise ValueError(msg)
-        self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
+        merge_sha = format(number, "040x")
+        self.pull_requests[number] = replace(
+            pull_request, state=PullRequestState.MERGED, merge_commit_sha=merge_sha
+        )
+        if self.suite_on_merge is not None:
+            self.suites.setdefault(pull_request.base_ref, []).append(
+                RuleSuite(
+                    ref=f"refs/heads/{pull_request.base_ref}",
+                    after_sha=merge_sha,
+                    result=self.suite_on_merge,
+                    actor_name=self.me.name,
+                )
+            )
+        self.broken |= self.break_on_merge
         self.merges.append((number, method))
+        self.actions.append(f"merge {number}")
+
+    async def list_pull_requests(
+        self, *, base_ref: str | None = None, head_ref: str | None = None
+    ) -> Sequence[PullRequest]:
+        """List the open pull requests, optionally by base or head branch.
+
+        Args:
+            base_ref: Only pull requests that merge into this branch, if given.
+            head_ref: Only pull requests from this branch, if given.
+
+        Returns:
+            The open pull requests, by number.
+        """
+        return [
+            replace(pull_request, merge_state=None)
+            for _, pull_request in sorted(self.pull_requests.items())
+            if pull_request.state is PullRequestState.OPEN
+            and base_ref in {None, pull_request.base_ref}
+            and head_ref in {None, pull_request.head_ref}
+        ]
+
+    async def unresolved_review_threads(self, number: int) -> int:
+        """Count a pull request's unresolved review threads.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The count set in `review_threads`, zero by default.
+        """
+        self._pull_request(number)
+        return self.review_threads.get(number, 0)
+
+    async def retarget(self, number: int, base_ref: str) -> PullRequest:
+        """Change the branch a pull request merges into.
+
+        Args:
+            number: The pull request number.
+            base_ref: The new base branch.
+
+        Returns:
+            The pull request afterwards.
+        """
+        retargeted = replace(self._pull_request(number), base_ref=base_ref)
+        self.pull_requests[number] = retargeted
+        self.actions.append(f"retarget {number} onto {base_ref}")
+        return retargeted
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch, closing every open pull request based on it as GitHub does.
+
+        Args:
+            branch: The branch's name.
+        """
+        self._fail_if_broken("delete_branch")
+        self.heads.pop(branch, None)
+        for number, pull_request in self.pull_requests.items():
+            if pull_request.state is PullRequestState.OPEN and pull_request.base_ref == branch:
+                self.pull_requests[number] = replace(pull_request, state=PullRequestState.CLOSED)
+        self.actions.append(f"delete {branch}")
+
+    async def rule_suites(self, branch: str) -> Sequence[RuleSuite]:
+        """Read the rule suites set for a branch.
+
+        Args:
+            branch: The branch's name.
+
+        Returns:
+            The suites in `suites`, none by default.
+
+        Raises:
+            PermissionError: If `suites_hidden` is set.
+        """
+        if self.suites_hidden:
+            msg = "administration read is not granted"
+            raise PermissionError(msg)
+        return list(self.suites.get(branch, ()))
 
     async def mark_ready_for_review(self, number: int) -> PullRequest:
         """Take a pull request out of draft.
@@ -2204,6 +2333,114 @@ class InMemoryTrafficStore:
             state: The state.
         """
         self.states[agent_id] = state
+
+
+class InMemoryMergeLedger:
+    """A merge ledger held in memory.
+
+    Attributes:
+        waits: The deferrals, oldest first.
+        stopped: Each stop on merging, by repository in lower case.
+        locked: The repositories whose merge lock is held, in lower case.
+        held_during: For each `halted` call, whether that repository's lock was held.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty ledger."""
+        self.waits: list[MergeWait] = []
+        self.stopped: dict[str, MergeHalt] = {}
+        self.locked: set[str] = set()
+        self.held_during: list[bool] = []
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def defer(self, wait: MergeWait) -> None:
+        """Record a deferral, replacing any earlier one for the same pull request and SME.
+
+        Args:
+            wait: The deferral.
+        """
+        self.waits = [
+            held
+            for held in self.waits
+            if (held.agent_id, held.repo.lower(), held.number)
+            != (wait.agent_id, wait.repo.lower(), wait.number)
+        ]
+        self.waits.append(wait)
+
+    async def waiting_on(self, repo: str, merged: int) -> Sequence[MergeWait]:
+        """Read every wait on a pull request, without dropping any.
+
+        Args:
+            repo: The repository as `owner/name`.
+            merged: The pull request that merged or closed.
+
+        Returns:
+            The waits, oldest first.
+        """
+        waiting = [
+            wait
+            for wait in self.waits
+            if wait.repo.lower() == repo.lower() and merged in wait.waiting_for
+        ]
+        return sorted(waiting, key=lambda wait: wait.deferred_at)
+
+    async def forget(self, waits: Sequence[MergeWait]) -> None:
+        """Drop waits whose wakes were delivered. A wait deferred again since is kept.
+
+        Args:
+            waits: The waits, as `waiting_on` returned them.
+        """
+        self.waits = [wait for wait in self.waits if wait not in waits]
+
+    async def halt(self, repo: str, halt: MergeHalt) -> None:
+        """Stop merging in a repository.
+
+        Args:
+            repo: The repository as `owner/name`.
+            halt: Why and after which merge.
+        """
+        self.stopped[repo.lower()] = halt
+
+    async def halted(self, repo: str) -> MergeHalt | None:
+        """Tell whether merging in a repository has stopped.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            The stop, or None.
+        """
+        self.held_during.append(repo.lower() in self.locked)
+        return self.stopped.get(repo.lower())
+
+    async def clear(self, repo: str) -> bool:
+        """Let SMEs merge in a repository again.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            Whether merging there had stopped.
+        """
+        return self.stopped.pop(repo.lower(), None) is not None
+
+    @contextlib.asynccontextmanager
+    async def lock(self, repo: str) -> AsyncGenerator[None]:
+        """Hold a repository's merge lock, recording that it is held.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Yields:
+            Nothing, while the lock is held.
+        """
+        key = repo.lower()
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            self.locked.add(key)
+            try:
+                yield
+            finally:
+                self.locked.discard(key)
 
 
 class InMemorySummonsLedger:

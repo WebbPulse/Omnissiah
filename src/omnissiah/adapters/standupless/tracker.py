@@ -61,6 +61,7 @@ from omnissiah.core.models import (
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+from omnissiah.core.team_scopes import project_phase
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -865,7 +866,7 @@ class StanduplessTracker:
 
         Returns:
             The projects, archived ones as archived, and completed or cancelled ones as
-            closed.
+            closed, each with its phase, team keys and label names.
 
         Raises:
             StanduplessAPIError: If the API refuses a request.
@@ -875,7 +876,18 @@ class StanduplessTracker:
             "projects",
             {"include_archived": True, "limit": PAGE_LIMIT},
         )
-        return [_project_from_wire(row) for row in rows]
+        return await self._projects_from_wire(rows)
+
+    async def _project_label_names(self) -> dict[str, str]:
+        """Read the workspace's project labels and every team's, by id.
+
+        Returns:
+            Each project label's name by its id.
+        """
+        body = await self._http.request(
+            "GET", f"{self._workspace_path}/project-labels", missing="project-labels"
+        )
+        return {identifier(row, "id"): string(row, "name") for row in objects(body, "labels")}
 
     async def list_initiatives(self) -> Sequence[TrackerInitiative]:
         """List the workspace's initiatives with the projects each holds directly.
@@ -884,7 +896,8 @@ class StanduplessTracker:
         each initiative's SME sees only its own projects.
 
         Returns:
-            The initiatives, completed ones as closed.
+            The initiatives, completed ones as closed, each with its lead team's key, or None
+            for a workspace level initiative.
 
         Raises:
             StanduplessAPIError: If the API refuses a request.
@@ -892,7 +905,7 @@ class StanduplessTracker:
         rows = await self._http.pages(
             f"{self._workspace_path}/initiatives", "initiatives", {"limit": PAGE_LIMIT}
         )
-        return [_initiative_from_wire(row) for row in rows]
+        return await self._initiatives_from_wire(rows)
 
     async def create_project(self, draft: ProjectDraft) -> TrackerProject:
         """Create a project on the draft's teams, in the draft's initiative if it names one.
@@ -920,7 +933,7 @@ class StanduplessTracker:
         created = await self._http.request(
             "POST", f"{self._workspace_path}/projects", json=payload, missing=draft.name
         )
-        return _project_from_wire(created)
+        return (await self._projects_from_wire([created]))[0]
 
     async def update_project(
         self,
@@ -967,9 +980,9 @@ class StanduplessTracker:
         if not payload:
             if current is None:
                 current = await self._http.request("GET", path, missing=project_id)
-            return _project_from_wire(current)
+            return (await self._projects_from_wire([current]))[0]
         edited = await self._http.request("PATCH", path, json=payload, missing=project_id)
-        return _project_from_wire(edited)
+        return (await self._projects_from_wire([edited]))[0]
 
     async def archive_project(self, project_id: str) -> None:
         """Archive a project; Standupless keeps it readable and restorable.
@@ -1020,7 +1033,73 @@ class StanduplessTracker:
             json={"name": name, "description": description},
             missing=name,
         )
-        return _initiative_from_wire(created)
+        return (await self._initiatives_from_wire([created]))[0]
+
+    async def _projects_from_wire(self, rows: Sequence[JsonObject]) -> list[TrackerProject]:
+        """Convert the API's projects, resolving team ids to keys and label ids to names.
+
+        Args:
+            rows: The projects as the API returns them.
+
+        Returns:
+            The projects, in order, each with its phase, team keys and label names.
+        """
+        team_keys: dict[str, str] = {}
+        if any(strings(row, "team_ids") for row in rows):
+            team_keys = {
+                team_id: key for key, team_id in (await self._team_ids_by_key_map()).items()
+            }
+        label_names: dict[str, str] = {}
+        if any(strings(row, "label_ids") for row in rows):
+            label_names = await self._project_label_names()
+        return [
+            TrackerProject(
+                project_id=identifier(row, "project_id"),
+                name=string(row, "name"),
+                state=_project_state(row),
+                phase=project_phase(string(row, "status")),
+                team_keys=frozenset(
+                    team_keys[team_id]
+                    for team_id in strings(row, "team_ids")
+                    if team_id in team_keys
+                ),
+                labels=frozenset(
+                    label_names[label_id]
+                    for label_id in strings(row, "label_ids")
+                    if label_id in label_names
+                ),
+            )
+            for row in rows
+        ]
+
+    async def _initiatives_from_wire(self, rows: Sequence[JsonObject]) -> list[TrackerInitiative]:
+        """Convert the API's initiatives, resolving each lead team's id to its key.
+
+        Args:
+            rows: The initiatives as the API returns them.
+
+        Returns:
+            The initiatives, in order, completed ones as closed.
+        """
+        team_keys: dict[str, str] = {}
+        if any(optional_identifier(row, "team_id") for row in rows):
+            team_keys = {
+                team_id: key for key, team_id in (await self._team_ids_by_key_map()).items()
+            }
+        return [
+            TrackerInitiative(
+                initiative_id=identifier(row, "initiative_id"),
+                name=string(row, "name"),
+                state=(
+                    TrackerScopeState.CLOSED
+                    if string(row, "status") in CLOSED_INITIATIVE_STATUSES
+                    else TrackerScopeState.OPEN
+                ),
+                project_ids=frozenset(strings(row, "project_ids")),
+                lead_team_key=team_keys.get(optional_identifier(row, "team_id") or ""),
+            )
+            for row in rows
+        ]
 
     async def _resolve_me(self) -> Actor:
         """Ask the API who the API key acts as.
@@ -1377,43 +1456,6 @@ class StanduplessTracker:
             self._slug = string(workspace, "slug")
         base = self._config.web_url.rstrip("/")
         return f"{base}/w/{quote(self._slug, safe='')}/{collection}/{quote(entity_id, safe='')}"
-
-
-def _project_from_wire(row: JsonObject) -> TrackerProject:
-    """Convert the API's project into the domain model.
-
-    Args:
-        row: The project as the API returns it.
-
-    Returns:
-        The project.
-    """
-    return TrackerProject(
-        project_id=identifier(row, "project_id"),
-        name=string(row, "name"),
-        state=_project_state(row),
-    )
-
-
-def _initiative_from_wire(row: JsonObject) -> TrackerInitiative:
-    """Convert the API's initiative into the domain model.
-
-    Args:
-        row: The initiative as the API returns it.
-
-    Returns:
-        The initiative, closed when completed.
-    """
-    return TrackerInitiative(
-        initiative_id=identifier(row, "initiative_id"),
-        name=string(row, "name"),
-        state=(
-            TrackerScopeState.CLOSED
-            if string(row, "status") in CLOSED_INITIATIVE_STATUSES
-            else TrackerScopeState.OPEN
-        ),
-        project_ids=frozenset(strings(row, "project_ids")),
-    )
 
 
 def _project_state(row: JsonObject) -> TrackerScopeState:

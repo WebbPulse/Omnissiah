@@ -54,6 +54,7 @@ class WakeReason(StrEnum):
     CI_FAILED = "ci_failed"
     CI_PASSED = "ci_passed"
     MERGE_CONFLICT = "merge_conflict"
+    PR_MERGEABLE = "pr_mergeable"
     PR_MERGED = "pr_merged"
     PR_CLOSED = "pr_closed"
     SIGNOFF_REQUESTED = "signoff_requested"
@@ -738,6 +739,8 @@ class PullRequest:
         draft: Whether the pull request is a draft.
         merge_state: Whether the forge would merge it now, or None when the forge did
             not say, as in a list of pull requests.
+        body: The pull request's description, or an empty string.
+        merge_commit_sha: The commit its merge made on the base branch, once merged.
     """
 
     number: int
@@ -752,6 +755,8 @@ class PullRequest:
     state: PullRequestState = PullRequestState.OPEN
     draft: bool = False
     merge_state: MergeState | None = None
+    body: str = ""
+    merge_commit_sha: str | None = None
 
     @property
     def is_fork(self) -> bool:

@@ -169,6 +169,8 @@ def manifest_repos(manifest: Manifest) -> tuple[str, ...]:
 async def resolve_scopes(manifest: Manifest, tracker: Tracker) -> UpPlan:
     """Resolve every manifest scope against the tracker, as a fresh `up` would.
 
+    The project scopes a team scope derives are listed after the manifest's own.
+
     Args:
         manifest: The scope manifest.
         tracker: The tracker, read only.
@@ -179,7 +181,7 @@ async def resolve_scopes(manifest: Manifest, tracker: Tracker) -> UpPlan:
     sync = plan_sync(await tracker.list_projects(), await tracker.list_initiatives(), manifest, ())
     live = {sme.agent_id: sme for sme in sync.smes}
     scopes: list[ScopePlan] = []
-    for scope in manifest.scopes:
+    for scope in (*manifest.scopes, *sync.derived):
         sme = live.get(sme_id(scope.tracker))
         scopes.append(
             ScopePlan(

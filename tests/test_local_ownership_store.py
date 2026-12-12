@@ -7,9 +7,24 @@ import pytest
 from typer.testing import CliRunner
 
 from omnissiah.cli import app
+from omnissiah.core.manifest import (
+    Autonomy,
+    Manifest,
+    Model,
+    RepoRule,
+    Scope,
+    TrackerScope,
+    TrackerScopeKind,
+)
 from omnissiah.core.models import AuditOutcome
 from omnissiah.core.ownership import OwnershipError, Principal, PrincipalKind, WriteRefusedError
-from omnissiah.local.ownership_store import AUDIT_TOOL, SqliteOwnershipStore
+from omnissiah.local.ownership_store import (
+    AUDIT_TOOL,
+    OwnershipConflictError,
+    OwnershipVersion,
+    SqliteOwnershipStore,
+    stored_config_problems,
+)
 from tests.fakes import InMemoryAuditSink
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
@@ -33,6 +48,32 @@ BOB = Principal("bob", PrincipalKind.PERSON)
 def _store(tmp_path: Path, audit: InMemoryAuditSink | None = None) -> SqliteOwnershipStore:
     """Open a store with a fixed clock."""
     return SqliteOwnershipStore(tmp_path, audit, clock=lambda: AT)
+
+
+class _StaleStore(SqliteOwnershipStore):
+    """A store that read the config in force before another writer stored a version."""
+
+    async def current_version(self) -> OwnershipVersion | None:
+        """Report no config, as a writer that read before the first write would."""
+        return None
+
+
+def _manifest(*scope_ids: str) -> Manifest:
+    """Build a manifest holding one project scope per id."""
+    return Manifest(
+        version=1,
+        scopes=tuple(
+            Scope(
+                id=scope_id,
+                tracker=TrackerScope(TrackerScopeKind.PROJECT, f"proj-{scope_id}"),
+                repos=(RepoRule(repo="example/x", paths=("**",)),),
+                checks=(),
+                autonomy=Autonomy.PROPOSE,
+                model=Model.OPUS,
+            )
+            for scope_id in scope_ids
+        ),
+    )
 
 
 async def test_an_empty_store_has_no_config(tmp_path: Path) -> None:
@@ -155,3 +196,34 @@ def test_cli_sets_shows_lists_and_reverts(tmp_path: Path) -> None:
     assert [line.split()[0] for line in history.output.splitlines()] == ["v1", "v2", "v3"]
     shown = runner.invoke(app, [*base, "show", *options])
     assert shown.output == FIRST
+
+
+async def test_a_concurrent_write_fails_with_an_audited_conflict(tmp_path: Path) -> None:
+    """A writer that lost the race gets a typed, audited conflict and stores nothing."""
+    audit = InMemoryAuditSink()
+    first = _store(tmp_path)
+    late = _StaleStore(tmp_path, audit, clock=lambda: AT)
+    await first.write(FIRST, ALICE)
+
+    with pytest.raises(OwnershipConflictError) as raised:
+        await late.write(SECOND, ALICE)
+
+    assert raised.value.version == 1
+    assert [version.text for version in await first.history()] == [FIRST]
+    assert [(event.outcome, event.target) for event in audit.events] == [
+        (AuditOutcome.DENIED, "ownership config")
+    ]
+    assert audit.events[0].detail == str(raised.value)
+
+
+async def test_the_stored_config_is_checked_against_the_manifest(tmp_path: Path) -> None:
+    """The stored config is checked against the manifest, and an empty store passes."""
+    assert stored_config_problems(tmp_path, _manifest("other")) == []
+    await _store(tmp_path).write(FIRST, ALICE)
+
+    problems = stored_config_problems(tmp_path, _manifest("other"))
+
+    assert problems == [
+        "ownership config: areas[0].scopes: 'modules' is not a scope in the manifest"
+    ]
+    assert stored_config_problems(tmp_path, _manifest("modules")) == []

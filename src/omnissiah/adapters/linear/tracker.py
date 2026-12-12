@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING, Final
 
 from omnissiah.adapters.linear import queries
@@ -47,6 +48,7 @@ from omnissiah.core.models import (
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+from omnissiah.core.team_scopes import project_phase
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -743,8 +745,11 @@ class LinearTracker:
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List the workspace's unarchived projects, open and closed.
 
+        Linear's `projects` connection leaves archived projects out unless asked to include
+        them, so an archived project drops off the list and its SME is retired.
+
         Returns:
-            The projects, in Linear's order.
+            The projects, in Linear's order, each with its phase, team keys and labels.
         """
         nodes = await self._paginate("Projects", queries.PROJECTS, {}, _root, "projects")
         return [_project_from_node(node) for node in nodes]
@@ -752,11 +757,15 @@ class LinearTracker:
     async def list_initiatives(self) -> Sequence[TrackerInitiative]:
         """List the workspace's unarchived initiatives, open and closed, with their projects.
 
+        Linear gives an initiative no team, so its lead team is the one that owns most of
+        its projects, or None when no single team does.
+
         Returns:
             The initiatives, in Linear's order.
         """
         nodes = await self._paginate("Initiatives", queries.INITIATIVES, {}, _root, "initiatives")
         initiatives: list[TrackerInitiative] = []
+        project_teams: dict[str, frozenset[str]] | None = None
         for node in nodes:
             initiative_id = field_id(node, "id")
             projects = connection_nodes(node, "projects")
@@ -770,6 +779,11 @@ class LinearTracker:
                     "projects",
                     after=after,
                 )
+            project_ids = frozenset(field_id(project, "id") for project in projects)
+            if project_ids and project_teams is None:
+                project_teams = {
+                    project.project_id: project.team_keys for project in await self.list_projects()
+                }
             initiatives.append(
                 TrackerInitiative(
                     initiative_id=initiative_id,
@@ -777,7 +791,8 @@ class LinearTracker:
                     state=_scope_state(
                         node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES
                     ),
-                    project_ids=frozenset(field_id(project, "id") for project in projects),
+                    project_ids=project_ids,
+                    lead_team_key=_majority_team_key(project_ids, project_teams or {}),
                 )
             )
         return initiatives
@@ -1362,18 +1377,19 @@ def _project_from_node(node: Mapping[str, object]) -> TrackerProject:
     """Convert a project node.
 
     Args:
-        node: The project node, with its `archivedAt` and status type.
+        node: The project node, with its `archivedAt`, status type, teams and labels.
 
     Returns:
         The project.
     """
+    status = field_str(field_object(node, "status"), "type")
     return TrackerProject(
         project_id=field_id(node, "id"),
         name=field_str(node, "name"),
-        state=_scope_state(
-            node,
-            closed=field_str(field_object(node, "status"), "type") in CLOSED_PROJECT_STATUS_TYPES,
-        ),
+        state=_scope_state(node, closed=status in CLOSED_PROJECT_STATUS_TYPES),
+        phase=project_phase(status),
+        team_keys=_connection_strings(node, "teams", "key"),
+        labels=_connection_strings(node, "labels", "name"),
     )
 
 
@@ -1417,6 +1433,44 @@ def _estimate_points(estimate: str) -> int:
         msg = f"{estimate!r} is neither a whole number nor a T-shirt size"
         raise ValueError(msg)
     return points
+
+
+def _connection_strings(node: Mapping[str, object], key: str, field: str) -> frozenset[str]:
+    """Read one string field from every node of an optional connection.
+
+    Args:
+        node: The object holding the connection.
+        key: The connection field's name.
+        field: The string field to read from each of its nodes.
+
+    Returns:
+        The values, or none when the connection is absent.
+    """
+    if node.get(key) is None:
+        return frozenset()
+    return frozenset(field_str(child, field) for child in connection_nodes(node, key))
+
+
+def _majority_team_key(
+    project_ids: frozenset[str], project_teams: Mapping[str, frozenset[str]]
+) -> str | None:
+    """Pick the team that owns the most of the given projects.
+
+    Args:
+        project_ids: The projects to count.
+        project_teams: Each known project's team keys, by project id.
+
+    Returns:
+        The team's key, or None when no project has a team or the lead is tied.
+    """
+    counts = Counter(key for project_id in project_ids for key in project_teams.get(project_id, ()))
+    ranked = counts.most_common(2)
+    if not ranked:
+        return None
+    leader, top = ranked[0]
+    if any(count == top for _, count in ranked[1:]):
+        return None
+    return leader
 
 
 def _activity_content(activity: AgentActivity) -> dict[str, str]:

@@ -48,7 +48,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, Protocol, TextIO
 
 import boto3
 import httpx
@@ -67,6 +67,7 @@ from omnissiah.adapters.github import (
     GitWorkspace,
     RepoRef,
     TokenSource,
+    area_router,
     manifest_router,
 )
 from omnissiah.adapters.github._payload import as_object
@@ -101,6 +102,7 @@ from omnissiah.adapters.standupless import (
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
+from omnissiah.core.ask import OperatorReplyRuntime
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
@@ -112,6 +114,7 @@ from omnissiah.core.hub import (
     workspace_sme,
 )
 from omnissiah.core.manifest import Model, TrackerScopeKind
+from omnissiah.core.merging import released_event
 from omnissiah.core.models import (
     Event,
     RuntimeConfig,
@@ -131,6 +134,7 @@ from omnissiah.core.qa_accounts import (
 from omnissiah.core.registry import (
     ADHOC_AGENT_ID,
     PauseOrigin,
+    RegistrySync,
     SmeStatus,
     effective_autonomy,
     sync_registry,
@@ -141,6 +145,7 @@ from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
+from omnissiah.core.team_scopes import derive_project_scopes, derived_scopes
 from omnissiah.core.tool_profiles import registry_grants
 from omnissiah.core.traffic import (
     ShapedLockQueue,
@@ -167,7 +172,8 @@ from omnissiah.local.config import (
 )
 from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.lock_queue import SqliteLockQueue
-from omnissiah.local.ownership_store import SqliteOwnershipStore
+from omnissiah.local.merge_store import SqliteMergeLedger
+from omnissiah.local.ownership_store import SqliteOwnershipStore, stored_config_problems
 from omnissiah.local.recovery import recover_after_restart
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.reload import (
@@ -183,6 +189,7 @@ from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
+from omnissiah.local.turn_stream import InterruptPoller, SqliteTurnStream, StreamObservers
 from omnissiah.observability import (
     JsonFormatter,
     Redactor,
@@ -218,10 +225,13 @@ if TYPE_CHECKING:
         Tracker,
         TurnResult,
     )
+    from omnissiah.core.ask import TurnObservers
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.manifest import Scope as ManifestScope
     from omnissiah.core.mentions import AliasProvider
+    from omnissiah.core.merging import MergeLedger
     from omnissiah.core.models import (
         Actor,
         AgentId,
@@ -233,7 +243,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.ownership import OwnershipConfig
     from omnissiah.core.qa_accounts import SecretRegistrar
-    from omnissiah.core.registry import Sme
+    from omnissiah.core.registry import Sme, TrackerProject
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.rules import RulesResolver
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
@@ -253,6 +263,7 @@ audit_logger = logging.getLogger("omnissiah.audit")
 
 LOG_FILE = Path("logs") / "omnissiah.jsonl"
 REGISTRY_SYNC_INTERVAL = timedelta(minutes=5)
+GITHUB_SOURCE_PREFIX = "github:"
 RELOAD_INTERVAL = timedelta(seconds=2)
 
 
@@ -907,6 +918,7 @@ class LocalRepos:
             workspace=clone,
             worktrees=worktrees,
             subagents=pool,
+            merge=self._manifest.merge_conventions(repo.full_name),
         )
 
 
@@ -932,6 +944,8 @@ class SmeTools:
         app_slug: str | None = None,
         repairs: RepairLedger | None = None,
         repair_policy: RepairPolicy | None = None,
+        merges: MergeLedger | None = None,
+        wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
     ) -> None:
         """Create the factory.
@@ -954,6 +968,10 @@ class SmeTools:
             repairs: Counts each SME's capped repair attempts on each pull request, or
                 None to cap none.
             repair_policy: The repair attempt cap, or None for the default.
+            merges: Where deferred merges wait and merge stops are kept, or None to keep
+                neither.
+            wakes: Durably delivers the wakes a merge releases, or None to send them with
+                the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
         """
@@ -962,6 +980,8 @@ class SmeTools:
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
         self._ledger = ledger
+        self._merges = merges
+        self._wake_sink = wakes
         self._app_slug = app_slug
         self._tickets: dict[AgentId, tuple[IssueKey, ...]] = {}
         self._repos = repos
@@ -1001,7 +1021,8 @@ class SmeTools:
         routable: frozenset[str] | None = None
         if sme.tracker.kind is TrackerScopeKind.WORKSPACE:
             config = None if self._areas is None else await self._areas()
-            routable = area_projects(config, sme_project_scopes(smes))
+            owners = {scope.id: scope.owner_id for scope in self._manifest.scopes}
+            routable = area_projects(config, sme_project_scopes(smes), owners)
         context = ToolContext(
             agent_id=agent_id,
             autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
@@ -1018,6 +1039,8 @@ class SmeTools:
             ledger=self._ledger,
             exhausted_repairs=limits.exhausted,
             escalated_repairs=limits.escalated,
+            merges=self._merges,
+            wakes=self._wake_sink,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -1166,6 +1189,7 @@ class RuntimeInputs:
         tools: Builds each turn's toolset.
         grants: Resolves what each SME's tool profile grants, or None for the minimal
             environment.
+        observers: Opens an observer for each turn that streams its events, if any.
     """
 
     config: RuntimeConfig
@@ -1175,6 +1199,7 @@ class RuntimeInputs:
     workdir: WorkdirResolver
     tools: SmeTools
     grants: GrantResolver | None = None
+    observers: TurnObservers | None = None
 
 
 type RuntimeFactory = Callable[[RuntimeInputs], Runtime]
@@ -1197,11 +1222,18 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
         workdir=inputs.workdir,
         tools=inputs.tools,
         grants=inputs.grants,
+        observers=inputs.observers,
     )
 
 
 class RegistrySyncPoller:
-    """Syncs the registry with the tracker and the manifest on an interval."""
+    """Syncs the registry with the tracker and the manifest on an interval.
+
+    When the project scopes the manifest's team scopes derive differ from the ones local
+    mode was wired with, such as when a project is added, completed, canceled, archived or
+    labelled out, the poller calls `on_rescoped` so local mode is wired again with the new
+    scopes.
+    """
 
     def __init__(
         self,
@@ -1209,19 +1241,23 @@ class RegistrySyncPoller:
         store: SqliteRegistryStore,
         manifest: Manifest,
         interval: timedelta = REGISTRY_SYNC_INTERVAL,
+        wired: tuple[ManifestScope, ...] = (),
     ) -> None:
         """Create the poller.
 
         Args:
             tracker: The tracker to list projects and initiatives from.
             store: The registry, without overrides, so an override is never a change.
-            manifest: The scope manifest.
+            manifest: The scope manifest, without derived scopes.
             interval: The wait between syncs.
+            wired: The derived project scopes local mode was wired with.
         """
         self._tracker = tracker
         self._store = store
         self._manifest = manifest
         self._interval = interval
+        self._wired = wired
+        self.on_rescoped: Callable[[], None] | None = None
 
     @property
     def interval(self) -> timedelta:
@@ -1229,17 +1265,27 @@ class RegistrySyncPoller:
         return self._interval
 
     async def poll_once(self) -> None:
-        """Sync once and log what changed."""
-        await sync_and_log(self._tracker, self._store, self._manifest)
+        """Sync once, log what changed, and report a change to the derived scopes."""
+        result = await sync_and_log(self._tracker, self._store, self._manifest)
+        if result.derived != self._wired and self.on_rescoped is not None:
+            logger.info(
+                "derived project scopes changed; rewiring",
+                extra={"scopes": [scope.id for scope in result.derived]},
+            )
+            self._wired = result.derived
+            self.on_rescoped()
 
 
-async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifest) -> None:
+async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifest) -> RegistrySync:
     """Sync the registry and log its changes and orphaned scopes.
 
     Args:
         tracker: The tracker to list projects and initiatives from.
         store: The registry to update.
         manifest: The scope manifest.
+
+    Returns:
+        The sync's outcome, including the project scopes team scopes derived.
     """
     result = await sync_registry(tracker, store, manifest)
     logger.info(
@@ -1248,8 +1294,10 @@ async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifes
             "smes": len(result.smes),
             "changes": [change.agent_id for change in result.changes],
             "orphaned_scopes": list(result.orphaned_scopes),
+            "derived_scopes": [scope.id for scope in result.derived],
         },
     )
+    return result
 
 
 def tracker_scopes(smes: Sequence[Sme]) -> dict[AgentId, Scope]:
@@ -1327,31 +1375,64 @@ def summons_owners(smes: Sequence[Sme]) -> list[tuple[AgentId, Scope]]:
 
 
 def area_default_owner(
-    config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme]
+    config: OwnershipConfig | None,
+    issue: Issue,
+    smes: Sequence[Sme],
+    manifest: Manifest | None = None,
 ) -> AgentId | None:
-    """Find the SME of the default scope of the area that owns an issue's team.
+    """Find the SME of the area scope that works an issue, by its project and then its team.
 
     Args:
         config: The ownership config in force, or None if there is none.
         issue: The issue, which sits in no enabled scope.
         smes: The registry's SMEs.
+        manifest: The scope manifest, so `OwnershipConfig.route_issue` can match the
+            issue's project to an area scope, or None to use the team's default scope.
 
     Returns:
-        The enabled SME serving the area's default scope, first by agent ID, or None when
-        no area owns the team or that scope has no enabled SME.
+        The enabled SME serving the scope `OwnershipConfig.route_issue` picks, first by
+        agent ID, or None when no area owns the issue or that scope has no enabled SME.
     """
     if config is None:
         return None
-    area = config.area_of_team(issue.team_key)
-    if area is None:
+    if manifest is None:
+        area = config.area_of_team(issue.team_key)
+        scope_id = None if area is None else area.default_scope
+    else:
+        scope_id = config.route_issue(issue.team_key, issue.project_id, manifest)
+    if scope_id is None:
         return None
     enabled = {agent_id for agent_id, _ in summons_owners(smes)}
     serving = sorted(
-        sme.agent_id
-        for sme in smes
-        if sme.agent_id in enabled and area.default_scope in sme.scope_ids
+        sme.agent_id for sme in smes if sme.agent_id in enabled and scope_id in sme.scope_ids
     )
     return serving[0] if serving else None
+
+
+def team_owner(issue: Issue, smes: Sequence[Sme]) -> AgentId | None:
+    """Find the team hub SME for an issue that belongs to no project.
+
+    Args:
+        issue: The issue, which sits in no enabled scope.
+        smes: The registry's SMEs.
+
+    Returns:
+        The SME of the opted-in team scope whose key is the issue's team, matched
+        case-insensitively, when the issue has no project and that SME is neither retired
+        nor paused by the manifest; otherwise None.
+    """
+    if issue.project_id is not None:
+        return None
+    key = issue.team_key.casefold()
+    candidates = sorted(
+        sme.agent_id
+        for sme in smes
+        if sme.tracker.kind is TrackerScopeKind.TEAM
+        and sme.tracker.id.casefold() == key
+        and sme.status is not SmeStatus.RETIRED
+        and sme.paused_by is not PauseOrigin.MANIFEST
+    )
+    return candidates[0] if candidates else None
 
 
 def hub_owner(
@@ -1384,21 +1465,26 @@ def summons_router(
     registry: RegistryStore,
     ledger: SummonsLedger,
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+    manifest: Manifest | None = None,
 ) -> SummonsRouter:
     """Route each summons to its scope SME, or to the ad-hoc SME, and remember it.
 
     The registry is read afresh for every summons, so a scope opted in or out applies to
     the next one. The issue is recorded against the SME it wakes, so that SME's tools may
     act on it and its follow-ups keep reaching it after the issue leaves every scope. An
-    issue in no enabled scope whose team an area owns, such as a triage ticket, wakes the
-    SME of that area's default scope instead of the ad-hoc SME. When the manifest
-    configures a workspace hub SME and an ownership config is in force, an issue that
-    spans areas, or that no area owns, wakes the hub instead (`hub_owner`).
+    issue in no enabled scope that an area owns wakes the SME of the area scope
+    `OwnershipConfig.route_issue` picks, by the issue's project and then its team's default
+    scope, instead of the ad-hoc SME. An issue in no project of a team that a team scope
+    opts in wakes that team's hub SME (`team_owner`). When the manifest configures a
+    workspace hub SME and an ownership config is in force, an issue that spans areas, or
+    that no area owns, wakes the hub instead (`hub_owner`).
 
     Args:
         registry: The SME registry.
         ledger: Where each summoned issue is recorded.
         areas: Reads the ownership config in force afresh, or None to route without areas.
+        manifest: The scope manifest area scopes are matched to projects through, or None
+            to route by the area's default scope alone.
 
     Returns:
         The router a tracker poller hands each summons to.
@@ -1415,12 +1501,15 @@ def summons_router(
         """
         smes = await registry.list_smes()
         event = route_summons(summons, summons_owners(smes))
+        team = team_owner(summons.issue, smes) if event.agent_id == ADHOC_AGENT_ID else None
+        if team is not None:
+            event = summons_event(summons, team)
         config = None if areas is None else await areas()
         hub = hub_owner(config, summons.issue, smes, event.agent_id)
         if hub is not None:
             event = summons_event(summons, hub)
         elif event.agent_id == ADHOC_AGENT_ID:
-            owner = area_default_owner(config, summons.issue, smes)
+            owner = area_default_owner(config, summons.issue, smes, manifest)
             if owner is not None:
                 event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
@@ -1593,8 +1682,9 @@ class PollerInputs:
         ledger: Where the tracker poller's summons router records each summoned issue,
             and where it reads the out-of-scope issues it keeps watching, or None.
         areas: Reads the ownership config in force, so a summons on an area team's issue
-            in no scope wakes the area's default SME and its mention aliases summon as
-            Omnissiah's own handle does, or None to route without areas or aliases.
+            in no scope wakes the area's default SME, its mention aliases summon as
+            Omnissiah's own handle does, and a pull request wakes the SMEs whose area
+            path rules own its files, or None to route without areas or aliases.
     """
 
     config: LocalConfig
@@ -1641,6 +1731,7 @@ def linear_source(
     registry: RegistryStore,
     ledger: SummonsLedger | None,
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+    manifest: Manifest | None = None,
 ) -> LinearEventSource:
     """Build the Linear poller, routing its summonses through the ledger when there is one.
 
@@ -1650,6 +1741,7 @@ def linear_source(
         ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
             None to route summonses by scope alone.
         areas: Reads the ownership config in force, or None to route without areas.
+        manifest: The scope manifest area scopes are matched to projects through, or None.
 
     Returns:
         The Linear event source.
@@ -1661,32 +1753,29 @@ def linear_source(
     return LinearEventSource(
         client,
         scopes,
-        summons=summons_router(registry, ledger, areas),
+        summons=summons_router(registry, ledger, areas, manifest),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
         aliases=aliases,
     )
 
 
-def standupless_source(
-    config: LocalConfig,
-    credentials: CredentialProvider,
-    registry: RegistryStore,
-    ledger: SummonsLedger | None,
-    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
-) -> StanduplessPoller:
+def standupless_source(inputs: PollerInputs) -> StanduplessPoller:
     """Build the Standupless poller, routing its summonses through the ledger when there is one.
 
     Args:
-        config: The local configuration, naming the workspace.
-        credentials: Resolves the Standupless API key.
-        registry: The SME registry, read for routing scopes and summons owners.
-        ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
-            None to route summonses by scope alone.
-        areas: Reads the ownership config in force, or None to route without areas.
+        inputs: The configuration and collaborators: the workspace config, the tracker
+            token's provider, the SME registry, the summons ledger, the ownership areas
+            and the scope manifest area scopes are matched to projects through.
 
     Returns:
         The Standupless poller.
     """
+    config = inputs.config
+    credentials = inputs.tracker_credentials
+    registry = inputs.registry
+    ledger = inputs.ledger
+    areas = inputs.areas
+    manifest = inputs.manifest
     scopes = registry_scopes(registry)
     aliases = mention_aliases(areas)
     if ledger is None:
@@ -1695,7 +1784,7 @@ def standupless_source(
         standupless_config(config),
         credentials,
         scopes,
-        router=summons_router(registry, ledger, areas),
+        router=summons_router(registry, ledger, areas, manifest),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
         aliases=aliases,
     )
@@ -1705,8 +1794,9 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     """Wire the tracker poller, and the GitHub poller when configured, to the queue.
 
     The GitHub poller watches the manifest's repositories and every repository the App is
-    installed on, and wakes the ad-hoc SME on a mention of the App on a pull request no
-    scope owns.
+    installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
+    with an ownership config in force, those whose area path rules own them. A mention of
+    the App on a pull request no scope owns wakes the ad-hoc SME.
 
     Args:
         inputs: The configuration and collaborators.
@@ -1724,13 +1814,13 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         sink = noticing_sink(sink, inputs.stop)
     pollers: list[Poller] = []
     if inputs.linear is not None:
-        source = linear_source(inputs.linear, inputs.registry, inputs.ledger, inputs.areas)
+        source = linear_source(
+            inputs.linear, inputs.registry, inputs.ledger, inputs.areas, inputs.manifest
+        )
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
-        poller = standupless_source(
-            config, inputs.tracker_credentials, inputs.registry, inputs.ledger, inputs.areas
-        )
+        poller = standupless_source(inputs)
         stack.push_async_callback(poller.aclose)
         cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
         pollers.append(standupless_poll_loop(poller, cursor, sink))
@@ -1748,10 +1838,53 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             discover=app.installed_repos,
             mention_fallback=ADHOC_AGENT_ID,
             aliases=mention_aliases(inputs.areas),
+            areas=None if inputs.areas is None else area_router(inputs.manifest, inputs.areas),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
     return pollers
+
+
+def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
+    """Wake the SMEs whose deferred pull requests waited on one a person merged or closed.
+
+    The merge tool releases the waits on a merge it makes itself, since the GitHub poller
+    drops the App's own changes; this releases them for every other merge or close. A
+    wait is dropped only after its event is handed to the sink, so a failure in between
+    wakes the SME twice, which the event's stable id lets the queue fold, rather than never.
+
+    Args:
+        merges: The merge ledger holding the waits.
+        sink: Where each released wait's `pr_mergeable` event is durably delivered.
+
+    Returns:
+        A sink for the GitHub poller's events.
+    """
+    finished = {WakeReason.PR_MERGED, WakeReason.PR_CLOSED}
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Release the waits on each merged or closed pull request.
+
+        Args:
+            events: Events from the GitHub poller.
+        """
+        for event in events:
+            repo = event.source.removeprefix(GITHUB_SOURCE_PREFIX)
+            if event.reason not in finished or event.pull_request is None or repo == event.source:
+                continue
+            waits = await merges.waiting_on(repo, event.pull_request)
+            if not waits:
+                continue
+            closed = event.reason is WakeReason.PR_CLOSED
+            await sink(
+                [
+                    released_event(wait, event.pull_request, event.occurred_at, closed=closed)
+                    for wait in waits
+                ]
+            )
+            await merges.forget(waits)
+
+    return deliver
 
 
 def tee_sink(first: EventSink, then: EventSink) -> EventSink:
@@ -2177,12 +2310,58 @@ def open_repairs(config: LocalConfig, stack: AsyncExitStack) -> SqliteRepairLedg
     return repairs
 
 
+class _Closeable(Protocol):
+    """A resource with a synchronous `close`."""
+
+    def close(self) -> None:
+        """Release the resource."""
+        ...
+
+
+def _closing[T: _Closeable](stack: AsyncExitStack, resource: T) -> T:
+    """Register a resource to close when local mode exits.
+
+    Args:
+        stack: Closes everything opened when local mode exits.
+        resource: The resource.
+
+    Returns:
+        The resource.
+    """
+    stack.callback(resource.close)
+    return resource
+
+
+async def _open_up_tracker(
+    inputs: UpInputs, stack: AsyncExitStack
+) -> tuple[Tracker, LinearClient | None, Sequence[TrackerProject]]:
+    """Open the tracker, warn when it acts as a human, and list its projects.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The tracker, its Linear client if it is Linear, and every project it holds.
+    """
+    config = inputs.config
+    tracker, linear = await inputs.tracker_opener(
+        config, inputs.tracker_token, stack, inputs.redactor
+    )
+    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    if warning is not None:
+        logger.warning(warning)
+    return tracker, linear, await tracker.list_projects()
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
     Everything is wired from the manifest's opted-in scopes only, so an opted-out scope
     gets no SME, owns no code, has its repositories polled only if another scope names
-    them, and a summons on its issues goes to the ad-hoc SME.
+    them, and a summons on its issues goes to the ad-hoc SME. A team scope's derived
+    project scopes are wired as if the manifest listed them; when the registry sync
+    finds they changed, the supervisor drains and local mode is wired again.
 
     Args:
         inputs: The configuration and collaborators.
@@ -2191,28 +2370,20 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     Returns:
         The supervisor, and how to swap its daily budgets.
     """
-    inputs = replace(inputs, manifest=inputs.manifest.opted_in())
+    listed = inputs.manifest.opted_in()
     config = inputs.config
-    manifest = inputs.manifest
-    store = SqliteRegistryStore(config.data_dir)
-    stack.callback(store.close)
-    stored_queue = SqliteLockQueue(config.data_dir)
-    stack.callback(stored_queue.close)
-    queue = TracedLockQueue(stored_queue)
-    traffic = SqliteTrafficStore(config.data_dir)
-    stack.callback(traffic.close)
-    ledger = SqliteSummonsLedger(config.data_dir)
-    stack.callback(ledger.close)
+    store = _closing(stack, SqliteRegistryStore(config.data_dir))
+    queue = TracedLockQueue(_closing(stack, SqliteLockQueue(config.data_dir)))
+    traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
+    ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
+    merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
-    tracker, linear = await inputs.tracker_opener(
-        config, inputs.tracker_token, stack, inputs.redactor
-    )
-    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
-    if warning is not None:
-        logger.warning(warning)
+    tracker, linear, projects = await _open_up_tracker(inputs, stack)
+    inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
+    manifest = inputs.manifest
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
-    await sync_and_log(tracker, store, manifest)
+    await sync_and_log(tracker, store, listed)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
@@ -2239,6 +2410,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     live = LiveSessions()
     mirror = TrackerAuditMirror(audit, tracker, live=live)
     stop = StopBoard()
+    turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     tools = SmeTools(
         store,
         tracker,
@@ -2252,6 +2424,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         app_slug=None if config.github is None else config.github.app_slug,
         repairs=open_repairs(config, stack),
         repair_policy=RepairPolicy(max_attempts=config.repair_max_attempts),
+        merges=merges,
+        wakes=lock_queue_sink(queue),
         areas=ownership.current,
     )
     workdir = local_workdir(config.data_dir)
@@ -2277,6 +2451,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             grants=registry_grants(
                 store, ownership.current, LocalCredentialSource(os.environ), inputs.redactor.add
             ),
+            observers=StreamObservers(turn_stream),
         )
     )
     poller_inputs = PollerInputs(
@@ -2291,12 +2466,16 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         inputs.redactor,
         app,
         stop=stop,
-        github_events=subagents.release_merged,
+        github_events=tee_sink(
+            subagents.release_merged, merge_release_sink(merges, lock_queue_sink(queue))
+        ),
         ledger=ledger,
         areas=ownership.current,
     )
+    registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
     pollers = [
-        RegistrySyncPoller(tracker, store, manifest),
+        registry_sync,
+        InterruptPoller(turn_stream, stop),
         *await build_pollers(poller_inputs, stack),
     ]
     shaped = ShapedLockQueue(queue, shaper)
@@ -2325,7 +2504,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=FollowUpRuntime(inner, tools, shaped),
+        runtime=OperatorReplyRuntime(FollowUpRuntime(inner, tools, shaped), audit, inputs.redactor),
         project_key=local_project_key(workdir),
         fenced=stored_sessions,
         pollers=pollers,
@@ -2339,6 +2518,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         progress=SessionProgress(tracker, live, inputs.redactor),
         turn_scope=mirror.turn,
     )
+    registry_sync.on_rescoped = supervisor.request_reload
 
     def swap_budgets(config: LocalConfig, manifest: Manifest) -> None:
         """Hand the supervisor the daily budgets a changed config and manifest set.
@@ -2347,7 +2527,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             config: The changed config.
             manifest: The changed manifest, opted-out scopes included.
         """
-        supervisor.replace_budget(*budgets(config, manifest.opted_in()))
+        supervisor.replace_budget(
+            *budgets(config, derive_project_scopes(manifest.opted_in(), projects))
+        )
 
     return Assembly(supervisor, swap_budgets)
 
@@ -2426,6 +2608,40 @@ def credential_problems_for(
         if claude_credentials(settings.config, environ, keychain).lookup() is None:
             return [NO_CLAUDE_CREDENTIAL]
         return []
+
+    return problems
+
+
+def rebuild_problems_for(
+    environ: Mapping[str, str], keychain: Keychain
+) -> Callable[[Settings], list[str]]:
+    """Build the check a rebuild's settings must pass before local mode is wired again.
+
+    A Claude credential must be found, and the stored ownership config must still hold
+    against the candidate manifest, as a proposed config is checked when written.
+
+    Args:
+        environ: The process environment.
+        keychain: The OS keychain.
+
+    Returns:
+        The check, which returns one line per problem.
+    """
+    credentials = credential_problems_for(environ, keychain)
+
+    def problems(settings: Settings) -> list[str]:
+        """Find what keeps these settings from running.
+
+        Args:
+            settings: The candidate settings.
+
+        Returns:
+            One line per problem, or nothing.
+        """
+        return [
+            *credentials(settings),
+            *stored_config_problems(settings.config.data_dir, settings.manifest),
+        ]
 
     return problems
 
@@ -2530,7 +2746,7 @@ async def run_up(  # noqa: PLR0913
     )
     inputs = build(settings)
     watching = WatcherInputs(
-        environ, credential_problems_for(environ, keychain), interval=reload_interval
+        environ, rebuild_problems_for(environ, keychain), interval=reload_interval
     )
     handlers = start_logging(config.data_dir, redactor, echo)
     configure_tracing(LOCAL_SERVICE_NAME, exporter)

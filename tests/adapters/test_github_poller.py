@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -22,6 +22,7 @@ from omnissiah.adapters.github import (
     GitHubPoller,
     PollPolicy,
     RepoRef,
+    area_router,
     change_events,
     manifest_router,
 )
@@ -30,16 +31,25 @@ from omnissiah.adapters.github.normalize import (
     check_run_change,
     closed_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
     review_comment_change,
 )
 from omnissiah.core.events import event_key
-from omnissiah.core.manifest import parse_manifest
+from omnissiah.core.manifest import Manifest, TrackerScope, TrackerScopeKind, parse_manifest
 from omnissiah.core.models import ActorKind, AgentId, AuthMode, Secret, WakeReason
+from omnissiah.core.ownership import OwnershipConfig, parse_ownership
 from tests.fakes import EPOCH, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterator,
+        Sequence,
+    )
 
     from omnissiah.adapters.github.poller import Discover
     from omnissiah.core.interfaces import EventSource
@@ -85,6 +95,39 @@ SHARED_MANIFEST = (
 """
 )
 CO_OWNER = AgentId("project-WEB")
+AREAS = """
+version: 1
+owner: alice
+areas:
+  - id: web
+    teams: [WEB]
+    scopes: [web, ghost]
+    default_scope: web
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["docs/**"]
+      - repo: WebbPulse/omnissiah
+        paths: ["ghost/**"]
+        scope: ghost
+"""
+
+
+def _areas(text: str | None) -> Callable[[], Awaitable[OwnershipConfig | None]]:
+    """Serve a fixed ownership config to an area router.
+
+    Args:
+        text: The config's YAML text, or None for no config.
+
+    Returns:
+        A reader that returns the parsed config.
+    """
+    config = None if text is None else parse_ownership(text)
+
+    async def read() -> OwnershipConfig | None:
+        """Return the fixed config."""
+        return config
+
+    return read
 
 
 @pytest.fixture(scope="module")
@@ -153,13 +196,14 @@ async def poller(private_pem: str, clock: ManualClock) -> AsyncIterator[GitHubPo
         )
 
 
-def _pull(
+def _pull(  # noqa: PLR0913
     number: int = 5,
     *,
     state: str = "open",
     merged_at: str | None = None,
     mergeable: bool | None = True,
     head_sha: str = HEAD,
+    mergeable_state: str | None = None,
 ) -> dict[str, object]:
     """Build a GitHub pull request payload.
 
@@ -169,10 +213,14 @@ def _pull(
         merged_at: When it merged, or None.
         mergeable: GitHub's mergeability, or None while it computes it.
         head_sha: The head commit.
+        mergeable_state: GitHub's `mergeable_state`, or None for `dirty` when it cannot
+            merge, `unknown` while computing, and `blocked` by pending checks otherwise.
 
     Returns:
         The payload.
     """
+    if mergeable_state is None:
+        mergeable_state = {False: "dirty", None: "unknown"}.get(mergeable, "blocked")
     return {
         "number": number,
         "state": state,
@@ -181,7 +229,7 @@ def _pull(
         "merged_by": HUMAN_USER if merged_at else None,
         "updated_at": "2026-01-01T00:05:00Z",
         "mergeable": mergeable,
-        "mergeable_state": "dirty" if mergeable is False else "clean",
+        "mergeable_state": mergeable_state,
         "user": APP_USER,
         "head": {"ref": "tw/x", "sha": head_sha},
         "base": {"ref": "staging", "sha": BASE_SHA},
@@ -393,6 +441,83 @@ async def test_a_new_head_commit_reports_its_checks_afresh(
     assert [event.event_id for event in second.events] == [
         event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 41)
     ]
+
+
+async def test_a_pull_request_turning_mergeable_wakes_the_owner_once_per_head(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """Mergeability turning clean wakes the owner once; a new head that turns clean again."""
+    _serve(github)
+    blocked = await poller.poll(None)
+    assert blocked.events == ()
+    _serve(github, Served(pull=_pull(mergeable_state="clean")))
+
+    clean = await poller.poll(blocked.cursor)
+    again = await poller.poll(clean.cursor)
+    moved = "b" * 40
+    _serve(github, Served(head_sha=moved, pull=_pull(head_sha=moved, mergeable_state="unstable")))
+    pushed = await poller.poll(again.cursor)
+
+    (event,) = clean.events
+    assert event.reason is WakeReason.PR_MERGEABLE
+    assert event.agent_id == OWNER
+    assert event.pull_request == 5
+    assert event.event_id == event_key(
+        WakeReason.PR_MERGEABLE, SOURCE, "WebbPulse/omnissiah", 5, HEAD
+    )
+    assert again.events == ()
+    assert [event.event_id for event in pushed.events] == [
+        event_key(WakeReason.PR_MERGEABLE, SOURCE, "WebbPulse/omnissiah", 5, moved)
+    ]
+    assert pushed.cursor is not None
+    assert (
+        json.loads(pushed.cursor)["repos"]["WebbPulse/omnissiah"]["pulls"]["5"]["mergeable"]
+        == moved
+    )
+
+
+@pytest.mark.parametrize("state", ["blocked", "behind", "dirty", "draft", "unknown"])
+def test_a_pull_request_the_forge_would_not_merge_is_not_mergeable(state: str) -> None:
+    """Only `clean`, `has_hooks` and `unstable` count as turning mergeable."""
+    assert mergeable_change(REPO, _pull(mergeable_state=state)) is None
+
+
+def test_a_draft_or_closed_pull_request_is_not_mergeable() -> None:
+    """A draft or closed pull request never wakes anyone as mergeable."""
+    draft = {**_pull(mergeable_state="clean"), "draft": True}
+    closed = _pull(state="closed", mergeable_state="clean")
+    assert mergeable_change(REPO, draft) is None
+    assert mergeable_change(REPO, closed) is None
+
+
+async def test_a_cursor_written_before_mergeability_still_reads(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A cursor without the `mergeable` field reads as nothing reported mergeable yet."""
+    _serve(github, Served(pull=_pull(mergeable_state="clean")))
+    cursor = json.dumps(
+        {
+            "version": 1,
+            "repos": {
+                "WebbPulse/omnissiah": {
+                    "etag": None,
+                    "pulls": {
+                        "5": {
+                            "head_sha": HEAD,
+                            "review_mark": 0,
+                            "comment_mark": 0,
+                            "checks": [],
+                            "conflict": None,
+                            "etags": {},
+                        }
+                    },
+                }
+            },
+        }
+    )
+    page = await poller.poll(cursor)
+
+    assert [event.reason for event in page.events] == [WakeReason.PR_MERGEABLE]
 
 
 async def test_a_merged_pull_request_wakes_the_owner_and_is_dropped_from_the_cursor(
@@ -668,6 +793,133 @@ async def test_passes_merges_and_closes_reach_every_owning_sme(
         (CO_OWNER, reason),
     ]
     assert len({event.event_id for event in page.events}) == 1
+
+
+async def test_area_path_rules_route_to_the_owning_scopes_sme() -> None:
+    """A path an area scope owns routes to that scope's SME, and unwired scopes to no one."""
+    route = area_router(parse_manifest(SHARED_MANIFEST), _areas(AREAS))
+
+    assert await route(REPO, ["docs/guide.md"]) == {CO_OWNER}
+    assert await route(REPO, ["ghost/x.py", "README.md"]) == frozenset()
+    assert await route(REPO, []) == frozenset()
+
+
+async def test_area_routing_without_a_config_routes_to_no_one() -> None:
+    """With no ownership config in force, the area router adds no owners."""
+    route = area_router(parse_manifest(SHARED_MANIFEST), _areas(None))
+
+    assert await route(REPO, ["docs/guide.md"]) == frozenset()
+
+
+TEAM_AREAS = """
+version: 1
+owner: alice
+areas:
+  - id: web
+    teams: [WEB]
+    scopes: [web, web--proj-site, web--proj-gone]
+    default_scope: web
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["docs/**"]
+      - repo: WebbPulse/omnissiah
+        paths: ["ghost/**"]
+        scope: web--proj-site
+      - repo: WebbPulse/omnissiah
+        paths: ["gone/**"]
+        scope: web--proj-gone
+"""
+TEAM_HUB = AgentId("team-WEB")
+SITE = AgentId("project-proj-site")
+
+
+def _team_manifest(*, completed: bool = False) -> Manifest:
+    """Build a manifest with a team scope and one project scope derived from it.
+
+    Args:
+        completed: Whether the derived project is completed.
+
+    Returns:
+        The manifest, with the derived scope after the team scope.
+    """
+    manifest = parse_manifest(SHARED_MANIFEST)
+    web = next(scope for scope in manifest.scopes if scope.id == "web")
+    team = replace(web, tracker=TrackerScope(TrackerScopeKind.TEAM, "WEB"))
+    derived = replace(
+        web,
+        id="web--proj-site",
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "proj-site"),
+        derived_from="web",
+        completed=completed,
+    )
+    return replace(manifest, scopes=(manifest.scopes[0], team, derived))
+
+
+async def test_a_path_a_derived_project_owns_wakes_that_projects_sme() -> None:
+    """A derived project's own paths wake its SME directly, completed or not."""
+    for manifest in (_team_manifest(), _team_manifest(completed=True)):
+        route = area_router(manifest, _areas(TEAM_AREAS))
+
+        assert await route(REPO, ["ghost/x.py"]) == {SITE}
+        assert await route(REPO, ["ghost/x.py", "docs/guide.md"]) == {SITE, TEAM_HUB}
+
+
+async def test_paths_no_project_owns_go_to_the_team_hub() -> None:
+    """Team-owned paths, and paths of a project with no SME, wake the team hub SME."""
+    route = area_router(_team_manifest(), _areas(TEAM_AREAS))
+
+    assert await route(REPO, ["docs/guide.md"]) == {TEAM_HUB}
+    assert await route(REPO, ["gone/x.py"]) == {TEAM_HUB}
+
+
+async def test_a_pull_request_on_a_project_path_wakes_the_project_and_the_hub(
+    private_pem: str, github: respx.MockRouter
+) -> None:
+    """A pull request wakes the owning project SME alongside the manifest's team hub."""
+    _serve(github, Served(files=["web/index.ts", "ghost/x.py"], reviews=[_review(11, HUMAN_USER)]))
+    manifest = _team_manifest(completed=True)
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(TEAM_AREAS)),
+        )
+        page = await routed.poll(None)
+
+    assert {event.agent_id for event in page.events} == {SITE, TEAM_HUB}
+
+
+async def test_a_pull_request_on_an_area_owned_path_wakes_that_scopes_sme(
+    private_pem: str, github: respx.MockRouter
+) -> None:
+    """A pull request touching only an area-owned path wakes that area scope's SME."""
+    _serve(github, Served(files=["docs/guide.md"], reviews=[_review(11, HUMAN_USER)]))
+    manifest = parse_manifest(SHARED_MANIFEST)
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(AREAS)),
+        )
+        page = await routed.poll(None)
+
+    assert [event.agent_id for event in page.events] == [CO_OWNER]
 
 
 def test_the_apps_own_passing_checks_wake_no_one() -> None:

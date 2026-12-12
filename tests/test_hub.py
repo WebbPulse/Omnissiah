@@ -230,6 +230,14 @@ def test_the_hub_routes_into_the_projects_an_area_owns() -> None:
     assert area_projects(platform_only, projects) == {"P1"}
 
 
+def test_the_hub_routes_into_projects_derived_from_an_area_scope() -> None:
+    """A project scope derived from a scope an area lists is a route target."""
+    projects = {**PROJECTS, "P7": frozenset({"platform--p7"}), "P8": frozenset({"loose--p8"})}
+    owners = {"platform--p7": "platform", "loose--p8": "loose"}
+    assert area_projects(AREAS, projects, owners) == {"P1", "P2", "P7"}
+    assert area_projects(AREAS, projects) == {"P1", "P2"}
+
+
 def test_without_an_ownership_config_the_hub_routes_into_every_project() -> None:
     """With no areas declared, every live project SME's project is a route target."""
     projects = {**PROJECTS, "P9": frozenset({"loose"})}

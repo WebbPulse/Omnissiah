@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
@@ -19,6 +19,7 @@ from omnissiah.core.manifest import Autonomy, ManifestError
 from omnissiah.core.models import AgentId
 from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path
+from omnissiah.local.ask import AskRefusedError, OperatorChannel, ReplyTimeoutError
 from omnissiah.local.config import (
     ConfigError,
     LocalConfig,
@@ -116,6 +117,27 @@ class WakeReport(Report):
     agent_id: str
     note: str
     queued_at: datetime
+
+
+class AskReport(Report):
+    """An SME's reply to the operator's ask.
+
+    Attributes:
+        agent_id: The SME asked.
+        message: What was asked.
+        thread_id: The conversation thread; pass it to the next ask to continue it.
+        ok: Whether the turn completed, so `reply` is the SME's final message rather than
+            why the turn ended without one.
+        reply: The reply, redacted.
+        replied_at: When the turn ended.
+    """
+
+    agent_id: str
+    message: str
+    thread_id: str
+    ok: bool
+    reply: str
+    replied_at: datetime
 
 
 class PauseReport(Report):
@@ -276,6 +298,22 @@ class ControlBackend(Protocol):
 
         Returns:
             The wake queued.
+        """
+        ...
+
+    async def ask(
+        self, sme: str, message: str, timeout_seconds: int, thread_id: str | None = None
+    ) -> AskReport:
+        """Ask an SME something through its normal turn and wait for the reply.
+
+        Args:
+            sme: The SME's agent ID.
+            message: What to ask.
+            timeout_seconds: How long to wait for the reply.
+            thread_id: The conversation thread to continue; a new one if omitted.
+
+        Returns:
+            The reply.
         """
         ...
 
@@ -470,6 +508,40 @@ class LocalBackend:
         with _reported():
             event = await self._service.wake(AgentId(sme), note)
         return WakeReport(agent_id=sme, note=note, queued_at=event.occurred_at)
+
+    async def ask(
+        self, sme: str, message: str, timeout_seconds: int, thread_id: str | None = None
+    ) -> AskReport:
+        """Ask an SME something through its normal turn and wait for the reply.
+
+        Args:
+            sme: The SME's agent ID.
+            message: What to ask.
+            timeout_seconds: How long to wait for the reply.
+            thread_id: The conversation thread to continue; a new one if omitted.
+
+        Returns:
+            The reply.
+
+        Raises:
+            ControlError: If the SME is unknown or cannot take the turn now, or no reply
+                arrives in time.
+        """
+        channel = OperatorChannel(self._service)
+        with _reported():
+            try:
+                sent = await channel.send(AgentId(sme), message, thread_id=thread_id)
+                reply = await channel.reply(sent, wait=timedelta(seconds=timeout_seconds))
+            except (AskRefusedError, ReplyTimeoutError) as error:
+                raise ControlError(str(error)) from None
+        return AskReport(
+            agent_id=sme,
+            message=message,
+            thread_id=sent.thread_id,
+            ok=reply.ok,
+            reply=reply.text,
+            replied_at=reply.at,
+        )
 
     async def set_paused(self, target: str, *, paused: bool) -> PauseReport:
         """Pause or resume one SME or all of them.

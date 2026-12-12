@@ -29,11 +29,19 @@ or for a scope with no profile, the turn runs in the minimal environment. Grante
 pre-approved, so the guard decides each call, and Omnissiah's own server always wins its
 name. A PostToolUse hook masks the turn's credential values and known token shapes in
 every Bash and granted server result before the model sees it, and every transcript entry
-is mirrored with the same masking.
+is mirrored with the same masking. The SME's system prompt names the granted programs and
+servers in place of its no-shell sentence, so it uses what it was given.
+
+When the runtime is given turn observers, a turn whose observer opens also streams the
+model's text as it is written, each tool call, the policy's decision on it and each tool
+result, all masked like the transcript. Built-in calls report the guard's own decision;
+Omnissiah's own and pre-approved tools report as allowed, since their handlers check
+autonomy themselves and a refusal comes back as an error result.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import warnings
@@ -52,10 +60,15 @@ from claude_agent_sdk import (
     PermissionResultDeny,
     RateLimitEvent,
     ResultMessage,
+    StreamEvent,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
     project_key_for_directory,
 )
 from claude_agent_sdk import SessionStore as SdkSessionStore
 
+from omnissiah.core.ask import TurnEvent, TurnEventKind, emit_safely
 from omnissiah.core.models import (
     RateLimit,
     RateLimitStatus,
@@ -64,10 +77,11 @@ from omnissiah.core.models import (
     TurnOutcome,
     TurnResult,
 )
+from omnissiah.core.prompt import describe_grant
 from omnissiah.core.sessions import agent_workdir
 from omnissiah.core.tool_profiles import ResolvedGrant, ToolProfileError
 from omnissiah.core.turn import render_wake
-from omnissiah.observability.redaction import Redactor, redact_tokens_deep
+from omnissiah.observability.redaction import Redactor, redact_text, redact_tokens_deep
 from omnissiah.tools import SERVER_NAME, BuiltinGuard, no_builtins
 from omnissiah.tools.builtins import SHELL_TOOL
 from omnissiah.tools.program_arguments import confined_git_environment
@@ -93,6 +107,7 @@ if TYPE_CHECKING:
     )
     from claude_agent_sdk.types import HookEvent
 
+    from omnissiah.core.ask import TurnObserver, TurnObservers
     from omnissiah.core.interfaces import CredentialProvider, SessionStore
     from omnissiah.core.models import AgentId, RuntimeConfig, SdkEnv, Wake
     from omnissiah.core.tool_profiles import GrantResolver, ToolGrant
@@ -109,6 +124,8 @@ AGENT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 DEFAULT_MAX_TURNS = 100
+STREAMED_TEXT_LIMIT = 4_000
+PREAPPROVED_REASON = "pre-approved; the tool checks the SME's autonomy itself"
 ENV_ALLOWLIST = frozenset(
     {
         "HOME",
@@ -458,6 +475,156 @@ def shell_environment(guard: BuiltinGuard) -> dict[str, str]:
     return confined_git_environment() if SHELL_TOOL in guard.policy.tools else {}
 
 
+def _streamed(text: str, known: Redactor) -> str:
+    """Mask and clip text a turn streams to its observer.
+
+    Args:
+        text: The text.
+        known: The turn's credential values.
+
+    Returns:
+        The masked text, cut to `STREAMED_TEXT_LIMIT` characters.
+    """
+    masked = redact_text(text, known)
+    if len(masked) <= STREAMED_TEXT_LIMIT:
+        return masked
+    return masked[:STREAMED_TEXT_LIMIT] + "..."
+
+
+def _result_text(block: ToolResultBlock) -> str:
+    """Flatten a tool result's content to text.
+
+    Args:
+        block: The result block.
+
+    Returns:
+        Its text, with any non-text parts named by type.
+    """
+    if block.content is None or isinstance(block.content, str):
+        return block.content or ""
+    parts = [
+        str(part.get("text", "")) if part.get("type") == "text" else f"[{part.get('type')}]"
+        for part in block.content
+    ]
+    return "\n".join(parts)
+
+
+def _text_delta(message: StreamEvent) -> str:
+    """Read the text a partial-message event adds to the model's reply.
+
+    Args:
+        message: The stream event.
+
+    Returns:
+        The added text, or an empty string for any other event or a subagent's text.
+    """
+    if message.parent_tool_use_id is not None:
+        return ""
+    event = message.event
+    delta = event.get("delta")
+    if event.get("type") != "content_block_delta" or not isinstance(delta, dict):
+        return ""
+    fields = cast("dict[str, Any]", delta)
+    if fields.get("type") != "text_delta":
+        return ""
+    return str(fields.get("text", ""))
+
+
+def turn_events(
+    message: Message, known: Redactor, preapproved: frozenset[str] = frozenset()
+) -> list[TurnEvent]:
+    """Translate one SDK message into the events a turn streams.
+
+    Args:
+        message: The message.
+        known: The turn's credential values, masked in every event.
+        preapproved: Tools the SDK never asks about, reported as allowed when called.
+
+    Returns:
+        The events, in order; empty for a message that streams nothing.
+    """
+    if isinstance(message, StreamEvent):
+        text = _text_delta(message)
+        return [TurnEvent(kind=TurnEventKind.TEXT, text=redact_text(text, known))] if text else []
+    events: list[TurnEvent] = []
+    if isinstance(message, AssistantMessage):
+        for block in message.content:
+            if not isinstance(block, ToolUseBlock):
+                continue
+            events.append(
+                TurnEvent(
+                    kind=TurnEventKind.TOOL_CALL,
+                    text=_streamed(json.dumps(block.input, ensure_ascii=False), known),
+                    tool=block.name,
+                    tool_use_id=block.id,
+                )
+            )
+            if block.name in preapproved:
+                events.append(
+                    TurnEvent(
+                        kind=TurnEventKind.TOOL_DECISION,
+                        text=PREAPPROVED_REASON,
+                        tool=block.name,
+                        tool_use_id=block.id,
+                        allowed=True,
+                    )
+                )
+    elif isinstance(message, UserMessage) and not isinstance(message.content, str):
+        events.extend(
+            TurnEvent(
+                kind=TurnEventKind.TOOL_RESULT,
+                text=_streamed(_result_text(block), known),
+                tool_use_id=block.tool_use_id,
+                is_error=bool(block.is_error),
+            )
+            for block in message.content
+            if isinstance(block, ToolResultBlock)
+        )
+    return events
+
+
+def observed_check(check: CanUseTool, observer: TurnObserver, known: Redactor) -> CanUseTool:
+    """Wrap a `can_use_tool` callback so the observer sees each decision.
+
+    Args:
+        check: The callback that decides.
+        observer: The turn's observer.
+        known: The turn's credential values.
+
+    Returns:
+        A callback that decides as `check` does and streams the decision.
+    """
+
+    async def can_use_tool(
+        tool: str, arguments: dict[str, Any], context: ToolPermissionContext
+    ) -> PermissionResult:
+        """Decide one tool call, then stream the decision.
+
+        Args:
+            tool: The tool's name.
+            arguments: The call's input.
+            context: The CLI's context for the call.
+
+        Returns:
+            What `check` decided.
+        """
+        decision = await check(tool, arguments, context)
+        denied = isinstance(decision, PermissionResultDeny)
+        await emit_safely(
+            observer,
+            TurnEvent(
+                kind=TurnEventKind.TOOL_DECISION,
+                text=redact_text(decision.message, known) if denied else "",
+                tool=tool,
+                tool_use_id=context.tool_use_id or "",
+                allowed=not denied,
+            ),
+        )
+        return decision
+
+    return can_use_tool
+
+
 def masking_hooks(guard: BuiltinGuard, known: Redactor) -> dict[HookEvent, list[HookMatcher]]:
     """Build the PostToolUse hook that masks credentials in granted tools' results.
 
@@ -649,6 +816,7 @@ class AgentSdkRuntime:
         max_turns: int | None = DEFAULT_MAX_TURNS,
         inbox: TurnInbox | None = None,
         grants: GrantResolver | None = None,
+        observers: TurnObservers | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -668,6 +836,8 @@ class AgentSdkRuntime:
                 answers them in this turn. None ends the turn at its first result.
             grants: Resolves what each SME's tool profile grants at the start of its
                 turn, or None to run every turn in the minimal environment.
+            observers: Opens an observer for each turn that streams what it does, or
+                None to stream nothing.
         """
         self._config = config
         self._credentials = credentials
@@ -681,6 +851,7 @@ class AgentSdkRuntime:
         silence_own_tools_shadowing()
         self._inbox = inbox
         self._grants = grants
+        self._observers = observers
 
     def project_key(self, agent_id: AgentId) -> str:
         """Name the store scope an agent's sessions live under.
@@ -765,9 +936,18 @@ class AgentSdkRuntime:
         known = Redactor(granted.secret_values())
         guard = base.granted(granted.grant, known)
         own = {} if toolset is None else {SERVER_NAME: toolset.server()}
+        observer = None if self._observers is None else await self._observers(wake)
+        guarded = guarded_options(guard, self._max_turns)
+        if observer is not None:
+            guarded["can_use_tool"] = observed_check(guarded["can_use_tool"], observer, known)
+        preapproved = frozenset[str]() if toolset is None else frozenset(toolset.allowed_tools)
         options = ClaudeAgentOptions(
             model=profile.model,
-            system_prompt=profile.system_prompt,
+            system_prompt=describe_grant(
+                profile.system_prompt,
+                guard.policy.commands if SHELL_TOOL in guard.policy.tools else (),
+                (server.name for server in granted.grant.mcp_servers if server.name != SERVER_NAME),
+            ),
             cwd=workdir,
             resume=None if session is None else session.session_id,
             env=await self._env() | granted.environment() | shell_environment(guard),
@@ -777,8 +957,9 @@ class AgentSdkRuntime:
             mcp_servers=granted_servers(granted.grant) | own,
             allowed_tools=[] if toolset is None else list(toolset.allowed_tools),
             hooks=masking_hooks(guard, known),
-            **guarded_options(guard, self._max_turns),
+            **guarded,
             max_budget_usd=profile.limits.max_budget_usd,
+            include_partial_messages=observer is not None,
             stderr=log_cli_stderr,
         )
         client = self._client_factory(options)
@@ -790,6 +971,9 @@ class AgentSdkRuntime:
                     await client.query(render_wake(prompt))
                     async for message in client.receive_response():
                         state.observe(message)
+                        if observer is not None:
+                            for event in turn_events(message, known, preapproved):
+                                await emit_safely(observer, event)
                     prompt = await self._follow_up(agent_id, state)
             finally:
                 await client.disconnect()
