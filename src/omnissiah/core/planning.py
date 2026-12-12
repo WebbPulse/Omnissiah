@@ -4,8 +4,9 @@ Planning writes (moving or pulling an issue between projects, creating a project
 initiative) are not held to the SME's own tracker scope. They are allowed in any team the
 workspace has opted in, unless a project the write touches is marked `omni:off`, and only
 for an SME at `propose` autonomy or higher. A shadow SME reaches `propose`, since its
-writes are only recorded. The caller supplies the opted-in teams and the opted-out
-projects, and turns a refusal into its own denial error.
+writes are only recorded. The caller supplies the opted-out projects and turns a refusal
+into its own denial error. `PlanningPolicy.for_manifest` opts in the teams the manifest's
+opted-in team scopes name, by key, unless the caller names the opted-in teams itself.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from omnissiah.core.registry import AUTONOMY_ORDER
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from omnissiah.core.manifest import Manifest
 
 PLANNING_AUTONOMY = Autonomy.PROPOSE
 PLANNING_CREATE_KINDS = frozenset({TrackerScopeKind.PROJECT, TrackerScopeKind.INITIATIVE})
@@ -41,6 +44,22 @@ class PlanningDecision:
 ALLOWED = PlanningDecision(allowed=True)
 
 
+def team_scope_keys(manifest: Manifest) -> frozenset[str]:
+    """List the keys of the teams the manifest's opted-in team scopes report to.
+
+    Args:
+        manifest: The scope manifest.
+
+    Returns:
+        Each team key as the manifest writes it.
+    """
+    return frozenset(
+        scope.tracker.id
+        for scope in manifest.opted_in().scopes
+        if scope.tracker.kind is TrackerScopeKind.TEAM
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PlanningPolicy:
     """Decide planning writes from the opted-in teams and the projects marked `omni:off`.
@@ -52,6 +71,29 @@ class PlanningPolicy:
 
     opted_in_teams: frozenset[str]
     opted_out_projects: frozenset[str] = frozenset()
+
+    @classmethod
+    def for_manifest(
+        cls,
+        manifest: Manifest,
+        *,
+        opted_in_teams: frozenset[str] | None = None,
+        opted_out_projects: frozenset[str] = frozenset(),
+    ) -> PlanningPolicy:
+        """Build the policy for a manifest, opting in its team-scoped teams by default.
+
+        Args:
+            manifest: The scope manifest.
+            opted_in_teams: The opted-in teams, or None for the key of every team an
+                opted-in team scope reports to.
+            opted_out_projects: The tracker IDs of the projects marked `omni:off`.
+
+        Returns:
+            The policy.
+        """
+        if opted_in_teams is None:
+            opted_in_teams = team_scope_keys(manifest)
+        return cls(opted_in_teams=opted_in_teams, opted_out_projects=opted_out_projects)
 
     def move(
         self, autonomy: Autonomy, team_id: str, projects: Iterable[str | None]

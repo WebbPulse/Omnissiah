@@ -297,8 +297,8 @@ def test_labelling_a_project_out_pauses_its_sme_and_unlabelling_resumes_it() -> 
     assert third.sme(p1).status is SmeStatus.DORMANT
 
 
-def test_a_second_team_scope_is_refused_and_one_parses() -> None:
-    """A manifest takes a team scope, and refuses a second one."""
+def test_a_second_team_parses_and_a_second_scope_on_one_team_is_refused() -> None:
+    """A manifest takes a scope per team, and refuses a second scope on the same team."""
     text = """
 version: 1
 scopes:
@@ -311,13 +311,15 @@ scopes:
     model: claude-opus-5-5
 """
     assert parse_manifest(text).scope("omni").tracker == TEAM
-    second = text + (
-        "  - id: web\n    tracker: {kind: team, id: WEB}\n    repos:\n"
+    entry = (
+        "  - id: web\n    tracker: {kind: team, id: KEY}\n    repos:\n"
         '      - repo: acme/web\n        paths: ["**"]\n'
         "    checks: []\n    model: claude-opus-5-5\n"
     )
-    with pytest.raises(ManifestError, match="a manifest holds one team scope"):
-        parse_manifest(second)
+    second = parse_manifest(text + entry.replace("KEY", "WEB"))
+    assert second.scope("web").tracker.id == "WEB"
+    with pytest.raises(ManifestError, match="a manifest holds one team scope per team"):
+        parse_manifest(text + entry.replace("KEY", "OMNI"))
 
 
 def test_a_team_family_owns_its_repositories_together() -> None:
