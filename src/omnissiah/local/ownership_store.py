@@ -17,6 +17,7 @@ API, so a reload can refuse a manifest the stored config no longer holds against
 
 A version stored before area `scopes`, `default_scope` and rule `scope` were removed is read
 as if they were gone, and `migrate` stores it again without them as the next version.
+`revert` to such a version stores it without them too.
 """
 
 from __future__ import annotations
@@ -324,6 +325,9 @@ class SqliteOwnershipStore:
     ) -> OwnershipVersion:
         """Restore an earlier version by storing it again as the next version.
 
+        A version stored before keys were removed from the config format is restored
+        without them, as `migrate` would store it.
+
         Args:
             version: The version to restore.
             principal: Who is restoring it.
@@ -340,7 +344,9 @@ class SqliteOwnershipStore:
         """
         for stored in await self.history():
             if stored.version == version:
-                return await self._append(stored.text, principal, manifest, restores=version)
+                return await self._append(
+                    _in_force(stored.text), principal, manifest, restores=version
+                )
         raise KeyError(version)
 
     async def _append(
