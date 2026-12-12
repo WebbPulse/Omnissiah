@@ -187,20 +187,20 @@ class LocalDelegator:
         return event.event_id
 
     async def answer(
-        self, target: AgentId, ask_id: str, timeout: timedelta
+        self, target: AgentId, ask_id: str, max_wait: timedelta
     ) -> DelegationAnswer | None:
         """Wait for the target's reply to an ask, freeing the caller's turn slot meanwhile.
 
         Args:
             target: The SME asked.
             ask_id: The ask's event ID.
-            timeout: How long to wait.
+            max_wait: How long to wait.
 
         Returns:
             The reply, or None if none arrived in time.
         """
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout.total_seconds()
+        deadline = loop.time() + max_wait.total_seconds()
         if self._waiting is not None:
             self._waiting.enter()
         try:

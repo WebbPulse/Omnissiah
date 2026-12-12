@@ -372,14 +372,14 @@ class Delegator(Protocol):
         ...
 
     async def answer(
-        self, target: AgentId, ask_id: str, timeout: timedelta
+        self, target: AgentId, ask_id: str, max_wait: timedelta
     ) -> DelegationAnswer | None:
         """Wait for the target's answer to an ask.
 
         Args:
             target: The SME asked.
             ask_id: The ask's event ID.
-            timeout: How long to wait.
+            max_wait: How long to wait.
 
         Returns:
             The answer, or None if none arrived in time.
