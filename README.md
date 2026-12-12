@@ -205,6 +205,16 @@ security add-generic-password -s omnissiah -a standupless-staging-agent-token -w
 
 Its manifest names the staging project by a `PENDING-STAGING-PROTOTYPE-SANDBOX-PROJECT-ID` placeholder until the "Prototype sandbox" project exists in the staging workspace. Until then `omnissiah plan` reports the scope as not an open project. Replace the placeholder with that project's ID in `manifest-standupless-staging.yaml`.
 
+## Commit hook
+
+`.githooks/pre-commit` formats staged files on commit. Turn it on once per clone:
+
+```
+git config core.hooksPath .githooks
+```
+
+It runs `ruff format` and `ruff check --fix` on staged Python files (from `saas/` for the SaaS layer) and the frontend's `prettier --write` on staged files under `frontend/`, then re-stages what it changed. A partially staged file is left alone with a notice, so unstaged hunks never ride along. A missing `uv` or `frontend/node_modules` skips that tool, and remaining lint errors never block the commit; CI enforces them.
+
 ## Branches
 
 `main` is production and `staging` is pre-production. Feature branches open PRs into `staging`, and a release is a merge-commit PR from `staging` into `main`.
