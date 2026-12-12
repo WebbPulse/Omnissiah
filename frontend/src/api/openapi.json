@@ -483,8 +483,19 @@
       },
       "ChatMessage": {
         "additionalProperties": false,
-        "description": "One item of a thread's history.\n\nAttributes:\n    id: The message ID.\n    role: Who wrote it.\n    text: What it says; empty for a tool call or delegation.\n    tool: The tool call, for a `tool` message.\n    delegation: The delegation, for a `delegation` message.\n    delegation_id: The delegation it happened inside, or None for the root's own.\n    created_at: When it was added.\n    turn_id: The turn it belongs to.\n    usage: The turn's token counts, on a final assistant message, where known.\n    cost_usd: The turn's cost, on a final assistant message, where known.",
+        "description": "One item of a thread's history.\n\nAttributes:\n    id: The message ID.\n    role: Who wrote it.\n    text: What it says; empty for a tool call or delegation.\n    tool: The tool call, for a `tool` message.\n    delegation: The delegation, for a `delegation` message.\n    delegation_id: The delegation it happened inside, or None for the root's own.\n    created_at: When it was added.\n    turn_id: The turn it belongs to.\n    agent_id: The SME whose turn wrote it, on a reply or a turn's failure; None for\n        the person's own messages and for messages recorded before it was kept.\n    usage: The turn's token counts, on a final assistant message, where known.\n    cost_usd: The turn's cost, on a final assistant message, where known.",
         "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
           "cost_usd": {
             "anyOf": [
               {

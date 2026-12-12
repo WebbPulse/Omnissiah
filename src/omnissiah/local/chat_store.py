@@ -286,6 +286,8 @@ class ChatMessage(View):
         delegation_id: The delegation it happened inside, or None for the root's own.
         created_at: When it was added.
         turn_id: The turn it belongs to.
+        agent_id: The SME whose turn wrote it, on a reply or a turn's failure; None for
+            the person's own messages and for messages recorded before it was kept.
         usage: The turn's token counts, on a final assistant message, where known.
         cost_usd: The turn's cost, on a final assistant message, where known.
     """
@@ -298,6 +300,7 @@ class ChatMessage(View):
     delegation_id: str | None = None
     created_at: datetime
     turn_id: str
+    agent_id: str | None = None
     usage: TurnUsage | None = None
     cost_usd: float | None = None
 

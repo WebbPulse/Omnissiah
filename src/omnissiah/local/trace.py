@@ -22,6 +22,7 @@ from typing import Final, cast
 
 from omnissiah.core.models import AuditOutcome, TurnOutcome, WakeReason
 from omnissiah.local.audit_store import AuditEntry, AuditReader
+from omnissiah.local.chat_chain import reach
 from omnissiah.local.chat_store import ChatMessage, SqliteChatStore
 from omnissiah.local.config_service import View
 from omnissiah.local.delegation_store import DelegationEntry, SqliteDelegationStore
@@ -248,15 +249,7 @@ async def expand(sources: TraceSources, seeds: Iterable[str]) -> frozenset[str]:
     Returns:
         The seeds and every event and delegation reached from them.
     """
-    known = set(seeds)
-    frontier = set(known)
-    while frontier:
-        found = {entry.delegation_id for entry in await sources.delegations.involving(frontier)}
-        found.update(await sources.delegations.reply_events(frontier))
-        found.update(await sources.chat.follow_ups_of(frontier))
-        frontier = found - known
-        known |= frontier
-    return frozenset(known)
+    return await reach(sources.chat, sources.delegations, seeds)
 
 
 def _chat_items(
@@ -266,7 +259,8 @@ def _chat_items(
 
     Args:
         messages: The thread's history.
-        agents: The SME each ask went to, by turn ID.
+        agents: The SME each ask went to, and the SME each wake woke, by turn or event ID;
+            a reply that names its SME is credited to it instead.
         since: Drop messages older than this, if given.
 
     Returns:
@@ -291,7 +285,7 @@ def _chat_items(
                 TraceItem(
                     at=message.created_at,
                     kind=TraceKind.CHAT_REPLIED,
-                    agent_id=agents.get(message.turn_id, "?"),
+                    agent_id=message.agent_id or agents.get(message.turn_id, "?"),
                     text=f"{_clip(message.text)}{cost}",
                 )
             )
@@ -485,6 +479,7 @@ async def trace(sources: TraceSources, target: str, *, since: datetime | None = 
     items: list[TraceItem] = []
     journal: list[JournalEntry] = []
     audit: list[AuditEntry] = []
+    agents: dict[str, str] = {}
     if kind is TargetKind.AGENT:
         journal.extend(await sources.journal.entries(since=since, agent=target))
         audit.extend(await sources.audit.search(since=since, agent=target))
@@ -493,8 +488,7 @@ async def trace(sources: TraceSources, target: str, *, since: datetime | None = 
         if kind is TargetKind.THREAD:
             turns = await sources.chat.turns_of(target)
             seeds: set[str] = {turn.turn_id for turn in turns}
-            agents = {turn.turn_id: turn.agent_id for turn in turns}
-            items.extend(_chat_items(await sources.chat.messages(target), agents, since))
+            agents.update((turn.turn_id, turn.agent_id) for turn in turns)
         else:
             journal.extend(await sources.journal.entries(since=since, issue=target))
             audit.extend(await sources.audit.search(since=since, issue=target))
@@ -504,6 +498,11 @@ async def trace(sources: TraceSources, target: str, *, since: datetime | None = 
         journal.extend(await sources.journal.entries(since=since, events=events))
         audit.extend(await sources.audit.search(since=since, causes=events))
         delegations = await sources.delegations.involving(events)
+        if kind is TargetKind.THREAD:
+            for entry in journal:
+                for event_id in entry.event_ids:
+                    agents.setdefault(event_id, entry.agent_id)
+            items.extend(_chat_items(await sources.chat.messages(target), agents, since))
     items.extend(_delegation_items(delegations, since))
     items.extend(_journal_item(entry) for entry in _unique(journal, lambda entry: entry.seq))
     items.extend(_audit_item(entry) for entry in _unique(audit, lambda entry: entry.seq))

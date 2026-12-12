@@ -331,7 +331,7 @@ async def test_a_message_streams_its_turn_into_the_thread(tmp_path: Path) -> Non
         messages = (await chat.messages(thread.id)).messages
         assert [message.role for message in messages] == ["user", "tool", "tool", "assistant"]
         assert messages[0].text == "what changed?"
-        assert messages[-1].text == "All clear."
+        assert (messages[-1].text, messages[-1].agent_id) == ("All clear.", ROOT)
         read, bash = messages[1].tool, messages[2].tool
         assert read is not None
         assert (read.name, read.decision, read.result_summary) == ("Read", "allowed", "file body")

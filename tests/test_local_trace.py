@@ -374,6 +374,32 @@ async def test_a_thread_trace_follows_its_delegations_in_time_order(
     assert result.items[5].issue == ISSUE
 
 
+async def test_a_follow_up_reply_names_its_sme(world: World, tmp_path: Path) -> None:
+    """A reply posted by a wake rather than a chat turn is credited to the SME it woke."""
+    await _populate(world)
+    for message in (
+        ChatMessage(
+            id="m3",
+            role="assistant",
+            text="the team sent more",
+            created_at=_at(14),
+            turn_id="r2",
+            agent_id=ROOT,
+        ),
+        ChatMessage(
+            id="m4", role="assistant", text="relayed earlier", created_at=_at(15), turn_id="r1"
+        ),
+    ):
+        await world.chat.add_message(world.thread_id, message)
+    result = await trace(world.sources(tmp_path), world.thread_id)
+    replies = [item for item in result.items if item.kind is TraceKind.CHAT_REPLIED]
+    assert [(item.agent_id, item.text) for item in replies] == [
+        (ROOT, "v2 is out ($0.5000)"),
+        (ROOT, "the team sent more"),
+        (ROOT, "relayed earlier"),
+    ]
+
+
 async def test_a_trace_since_a_time_drops_earlier_steps(world: World, tmp_path: Path) -> None:
     """A trace from a time keeps only the steps at or after it."""
     await _populate(world)
