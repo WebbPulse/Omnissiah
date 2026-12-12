@@ -1,7 +1,7 @@
 package: @webbpulse/tsconfig
 version: 0.13.0
-source: https://github.com/WebbPulse/webbpulse-typescript/tree/v0.50.0/packages/tsconfig
-tag: v0.50.0
-commit: 7ba063c1c64c491c77aca4decba4bd60a73398e6
+source: https://github.com/WebbPulse/webbpulse-typescript/tree/v0.58.0/packages/tsconfig
+tag: v0.58.0
+commit: 0849786539f10728a482ff0c360389d91a21698b
 copied: package.json, base.json, library.json, node.json, vite-app.json
 omitted: README.md, CHANGELOG.md
