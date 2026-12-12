@@ -17,7 +17,9 @@ keys:
 - `mention` or `comment` for a new comment on a watched issue, as
   `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
   own comments are dropped. Sign-off and advice requests never come from comment text;
-  the SME tools deliver them as events.
+  the SME tools deliver them as events. A comment that names one of the installation's
+  mention aliases as text is a `mention` too, even where Standupless did not resolve the
+  alias to the agent; where it did (STUP-970), the alias arrives as an ordinary mention.
 
 A watched issue is an open issue inside an agent's scope, or one an SME was summoned to:
 every scope SME holding it, and every SME summoned to it, gets its own copy of each
@@ -91,6 +93,7 @@ from omnissiah.adapters.standupless.tracker import (
     StanduplessTracker,
 )
 from omnissiah.core.events import comment_reason, event_key
+from omnissiah.core.mentions import mentions_any
 from omnissiah.core.models import (
     Actor,
     AgentId,
@@ -111,6 +114,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.polling import CursorFile, EventSink, PollSchedule, PollTiming
     from omnissiah.adapters.standupless.tracker import StanduplessConfig
     from omnissiah.core.interfaces import CredentialProvider, EventSource
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import Comment, Scope
     from omnissiah.core.summons import SummonsRouter
 
@@ -278,6 +282,7 @@ class StanduplessPoller:
         *,
         router: SummonsRouter | None = None,
         summoned: SummonedProvider | None = None,
+        aliases: AliasProvider | None = None,
         settle: timedelta = DEFAULT_SETTLE,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -293,6 +298,9 @@ class StanduplessPoller:
             summoned: Returns the issues the ad-hoc SME was summoned to, read again on
                 every poll, whose comments keep waking it; or None for only those this
                 poller's cursor remembers.
+            aliases: Returns the installation's mention aliases, read again on every
+                poll, whose mention in a watched issue's comment is a `mention`; or None
+                for none.
             settle: How long before a poll each issue's comments, and the agent's mention
                 notifications, are read again on the next one, so a change Standupless
                 stamped earlier but showed late is still seen.
@@ -306,6 +314,7 @@ class StanduplessPoller:
         self._scopes = scopes
         self._router = router
         self._summoned = summoned
+        self._aliases = aliases
         self._settle = settle
         self._clock = clock
         self._issues_path = f"{self._http.workspace_path}/issues"
@@ -387,7 +396,8 @@ class StanduplessPoller:
         for summoned in routed:
             tracked[summoned.issue_id] = _follow(tracked.get(summoned.issue_id), summoned, previous)
         flat = [summoned.event for summoned in routed]
-        flat.extend(await self._watched_comments(tracked, horizon, me))
+        aliases = await self._aliases() if self._aliases is not None else frozenset[str]()
+        flat.extend(await self._watched_comments(tracked, horizon, me, aliases))
         state = _State(synced_at=synced_at, scopes=digests, issues=tracked, held=held, inbox=inbox)
         self._started_at = None
         return EventPage(
@@ -453,7 +463,11 @@ class StanduplessPoller:
         )
 
     async def _watched_comments(
-        self, tracked: dict[str, _Tracked], horizon: datetime, me: Actor
+        self,
+        tracked: dict[str, _Tracked],
+        horizon: datetime,
+        me: Actor,
+        aliases: frozenset[str],
     ) -> list[Event]:
         """Read the new comments on every watched issue, advancing their marks in place.
 
@@ -461,6 +475,7 @@ class StanduplessPoller:
             tracked: The watched issues, by ID; an issue found gone is dropped.
             horizon: The latest time a comment mark may move to.
             me: The actor Omnissiah acts as.
+            aliases: The installation's mention aliases.
 
         Returns:
             One event per new comment for each agent watching its issue.
@@ -474,7 +489,7 @@ class StanduplessPoller:
             found, tracked[issue_id] = _new_comments(entry, comments, horizon)
             if not entry.baseline:
                 for comment in found:
-                    events.extend(_flatten(_comment_events(entry, comment, me)))
+                    events.extend(_flatten(_comment_events(entry, comment, me, aliases)))
         return events
 
     async def _read_delta(
@@ -801,7 +816,10 @@ def _unique(events: Iterable[Event]) -> list[Event]:
 
 
 def _comment_events(
-    entry: _Tracked, found: tuple[Comment, JsonObject], me: Actor
+    entry: _Tracked,
+    found: tuple[Comment, JsonObject],
+    me: Actor,
+    aliases: frozenset[str] = frozenset(),
 ) -> _Pending | None:
     """Describe a new comment, or drop it.
 
@@ -809,12 +827,16 @@ def _comment_events(
         entry: The watched issue the comment is on.
         found: The comment and its raw row.
         me: The actor Omnissiah acts as.
+        aliases: The installation's mention aliases, which mention the agent as text.
 
     Returns:
         The change, or None for Omnissiah's own comment.
     """
     comment, row = found
-    reason = comment_reason(comment, strings(row, "mentions"), me)
+    mentioned = strings(row, "mentions")
+    if mentions_any(comment.body, aliases):
+        mentioned = (*mentioned, me.actor_id)
+    reason = comment_reason(comment, mentioned, me)
     if reason is None:
         return None
     return _Pending(

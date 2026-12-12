@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import (
         Actor,
         AgentId,
@@ -1408,6 +1409,33 @@ def summons_router(
     return route
 
 
+def mention_aliases(
+    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None,
+) -> AliasProvider | None:
+    """Read the installation's mention aliases from the ownership config in force.
+
+    Args:
+        areas: Reads the ownership config in force afresh, or None when there is none.
+
+    Returns:
+        The provider a poller reads the aliases from on every poll, or None for none.
+    """
+    if areas is None:
+        return None
+    read = areas
+
+    async def aliases() -> frozenset[str]:
+        """Read the aliases now.
+
+        Returns:
+            The configured aliases, or none when no ownership config is stored.
+        """
+        config = await read()
+        return frozenset() if config is None else frozenset(config.mention_aliases)
+
+    return aliases
+
+
 def summons_only_sink(sink: EventSink) -> EventSink:
     """Drop the events that say an issue entered a scope, since entering wakes nothing.
 
@@ -1545,7 +1573,8 @@ class PollerInputs:
         ledger: Where the tracker poller's summons router records each summoned issue,
             and where it reads the out-of-scope issues it keeps watching, or None.
         areas: Reads the ownership config in force, so a summons on an area team's issue
-            in no scope wakes the area's default SME, or None to route without areas.
+            in no scope wakes the area's default SME and its mention aliases summon as
+            Omnissiah's own handle does, or None to route without areas or aliases.
     """
 
     config: LocalConfig
@@ -1606,13 +1635,15 @@ def linear_source(
         The Linear event source.
     """
     scopes = registry_scopes(registry)
+    aliases = mention_aliases(areas)
     if ledger is None:
-        return LinearEventSource(client, scopes)
+        return LinearEventSource(client, scopes, aliases=aliases)
     return LinearEventSource(
         client,
         scopes,
         summons=summons_router(registry, ledger, areas),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
+        aliases=aliases,
     )
 
 
@@ -1637,14 +1668,16 @@ def standupless_source(
         The Standupless poller.
     """
     scopes = registry_scopes(registry)
+    aliases = mention_aliases(areas)
     if ledger is None:
-        return StanduplessPoller(standupless_config(config), credentials, scopes)
+        return StanduplessPoller(standupless_config(config), credentials, scopes, aliases=aliases)
     return StanduplessPoller(
         standupless_config(config),
         credentials,
         scopes,
         router=summons_router(registry, ledger, areas),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
+        aliases=aliases,
     )
 
 
@@ -1694,6 +1727,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             client=inputs.http,
             discover=app.installed_repos,
             mention_fallback=ADHOC_AGENT_ID,
+            aliases=mention_aliases(inputs.areas),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
