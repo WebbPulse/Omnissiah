@@ -126,6 +126,7 @@ from omnissiah.core.models import (
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
 from omnissiah.core.progress import LiveSessions, SessionProgress
+from omnissiah.core.pull_wakes import FinishedPullQueue, FinishedPulls, owner_narrower
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
     RoutingProvisioner,
@@ -1800,6 +1801,8 @@ class PollerInputs:
             project that works it, or None to ignore linked issues.
         watches: The SMEs' interest watches, which consult each watcher once per pull
             request head, or None to consult no one.
+        finished: Records each pull request the GitHub poller sees merged or closed, so
+            no other event about it reaches the queue, or None to keep them all.
     """
 
     config: LocalConfig
@@ -1819,6 +1822,7 @@ class PollerInputs:
     footprints: FootprintStore | None = None
     issues: IssueLookup | None = None
     watches: WatchStore | None = None
+    finished: FinishedPulls | None = None
 
 
 def root_input_sink(sink: EventSink, registry: RegistryStore) -> EventSink:
@@ -1940,9 +1944,11 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     The GitHub poller watches the manifest's repositories and every repository the App is
     installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
     with an ownership config in force, the SME of each owning area's linked or footprint
-    project, else its team. A mention of the App on a pull request no scope owns wakes
-    the ad-hoc SME. A comment, mention or delegation a person makes wakes the root SME
-    instead, when there is one.
+    project, else its team, never a team's hub alongside its own project SME. A pull
+    request another App opened wakes no owner. A mention of the App on a pull request no
+    scope owns wakes the ad-hoc SME. A comment, mention or delegation a person makes wakes
+    the root SME instead, when there is one. Once a pull request merges or closes, only
+    its merge or close reaches the queue, and only when this App opened it.
 
     Args:
         inputs: The configuration and collaborators.
@@ -1987,8 +1993,13 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             aliases=mention_aliases(inputs.areas),
             areas=pull_area_router(inputs),
             consults=pull_consulter(inputs),
+            narrow=owner_narrower(inputs.manifest),
+            finished=inputs.finished,
         )
-        github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
+        queued = sink if inputs.finished is None else finished_sink(inputs.finished, sink)
+        github_sink = (
+            queued if inputs.github_events is None else tee_sink(inputs.github_events, queued)
+        )
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
     return pollers
 
@@ -2073,6 +2084,30 @@ def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
                 ]
             )
             await merges.forget(waits)
+
+    return deliver
+
+
+def finished_sink(finished: FinishedPulls, sink: EventSink) -> EventSink:
+    """Drop events about pull requests that already merged or closed.
+
+    Args:
+        finished: The pull requests seen merged or closed.
+        sink: Receives the events that may still wake their agents.
+
+    Returns:
+        A sink that keeps only the events `FinishedPulls.live` keeps.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Forward the live events.
+
+        Args:
+            events: The batch.
+        """
+        live = finished.live(events)
+        if live:
+            await sink(live)
 
     return deliver
 
@@ -2749,6 +2784,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             inbox=OpeningInbox(inbox, tools),
         )
     )
+    finished = FinishedPulls()
     poller_inputs = PollerInputs(
         config,
         manifest,
@@ -2769,6 +2805,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         footprints=_closing(stack, SqliteFootprintStore(config.data_dir)),
         issues=tracker.get_issue,
         watches=watches,
+        finished=finished,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
     pollers = [
@@ -2776,7 +2813,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         InterruptPoller(turn_stream, stop),
         *await build_pollers(poller_inputs, stack),
     ]
-    shaped = ShapedLockQueue(queue, shaper)
+    shaped = ShapedLockQueue(FinishedPullQueue(queue, finished), shaper)
 
     def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
         """Open the daily budgets a config and manifest set, warning of uncovered scopes.

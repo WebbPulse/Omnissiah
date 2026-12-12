@@ -379,10 +379,48 @@ def authored_by_app(change: GitHubChange, app_slug: str) -> bool:
     Returns:
         True when the actor is the App or its bot user.
     """
-    actor = change.actor
+    return is_app(change.actor, app_slug)
+
+
+def is_app(actor: Actor | None, app_slug: str) -> bool:
+    """Report whether an actor is the App.
+
+    Args:
+        actor: The actor, or None when GitHub names none.
+        app_slug: The App's slug, whose bot user is `<slug>[bot]`.
+
+    Returns:
+        True when the actor is the App or its bot user.
+    """
     if actor is None or actor.kind is not ActorKind.APP:
         return False
     return actor.name.casefold() in {app_slug.casefold(), f"{app_slug}[bot]".casefold()}
+
+
+def pull_author(pull: Mapping[str, object]) -> Actor | None:
+    """Read who opened a pull request.
+
+    Args:
+        pull: The pull request object.
+
+    Returns:
+        The author, or None when GitHub names none, as for a deleted account.
+    """
+    return _optional_actor(pull, "user")
+
+
+def opened_by_other_app(pull: Mapping[str, object], app_slug: str) -> bool:
+    """Report whether another App opened a pull request, such as a second install's.
+
+    Args:
+        pull: The pull request object.
+        app_slug: This App's slug.
+
+    Returns:
+        True when the author is an App other than this one.
+    """
+    author = pull_author(pull)
+    return author is not None and author.kind is ActorKind.APP and not is_app(author, app_slug)
 
 
 def change_events(
