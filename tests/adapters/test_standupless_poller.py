@@ -173,6 +173,10 @@ class FakeWorkspace:
         inbox_status: The status every inbox read answers when it is not 200.
         inbox_reads: The query of every inbox read.
         members: The workspace's members.
+        sessions: The agent's sessions.
+        session_activities: The activities of each session, oldest first, by session ID.
+        session_status: The status every session list read answers when it is not 200.
+        session_reads: The query of every session list read.
     """
 
     issues: dict[str, Json] = field(default_factory=dict[str, Json])
@@ -191,6 +195,10 @@ class FakeWorkspace:
     inbox_status: int = 200
     inbox_reads: list[dict[str, list[str]]] = field(default_factory=list[dict[str, list[str]]])
     members: list[Json] = field(default_factory=list[Json])
+    sessions: list[Json] = field(default_factory=list[Json])
+    session_activities: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    session_status: int = 200
+    session_reads: list[dict[str, list[str]]] = field(default_factory=list[dict[str, list[str]]])
 
     def add(self, issue: Json) -> None:
         """Put an issue in the open list.
@@ -302,6 +310,37 @@ class FakeWorkspace:
         rows = [row for row in self.inbox if not kinds or row["kind"] in kinds]
         return httpx.Response(200, json={"notifications": rows, "next_cursor": None})
 
+    def serve_sessions(self, request: httpx.Request) -> httpx.Response:
+        """Answer a read of the agent's sessions, most recently updated first.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        self.session_reads.append(parse_qs(request.url.query.decode()))
+        if self.session_status != 200:
+            return httpx.Response(self.session_status, json={"detail": "refused"})
+        rows = sorted(self.sessions, key=lambda row: str(row["updated_at"]), reverse=True)
+        return httpx.Response(200, json={"items": rows, "next_cursor": None})
+
+    def serve_session_activities(self, request: httpx.Request) -> httpx.Response:
+        """Answer a read of one session's activities.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        session_id = request.url.path.split("/")[-2]
+        if session_id not in self.session_activities:
+            return httpx.Response(404, json={"detail": "gone"})
+        return httpx.Response(
+            200, json={"items": self.session_activities[session_id], "next_cursor": None}
+        )
+
     def serve_comments(self, request: httpx.Request) -> httpx.Response:
         """Answer a comment list read.
 
@@ -377,6 +416,12 @@ def api(workspace: FakeWorkspace) -> Iterator[respx.MockRouter]:
         )
         router.get(path__regex=rf"^{BASE}/issues/[^/]+/comments$", name="comments").mock(
             side_effect=workspace.serve_comments
+        )
+        router.get(f"{BASE}/agent-sessions", name="sessions").mock(
+            side_effect=workspace.serve_sessions
+        )
+        router.get(path__regex=rf"^{BASE}/agent-sessions/[^/]+/activities$").mock(
+            side_effect=workspace.serve_session_activities
         )
         yield router
 
@@ -1646,3 +1691,288 @@ async def test_the_alias_in_a_description_wakes_the_sme_through_the_inbox(
     assert reasons(page.events) == [
         (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "n-1"), OMNI_SME)
     ]
+
+
+def session_json(  # noqa: PLR0913
+    session_id: str,
+    key: str,
+    *,
+    creator: str = "u-ada",
+    source_comment: str | None = None,
+    created: int = 19,
+    updated: int | None = None,
+) -> Json:
+    """Build one of the agent's sessions as the Standupless API returns it.
+
+    Args:
+        session_id: The session's ID.
+        key: The key of the issue it is on.
+        creator: Who opened it.
+        source_comment: The root comment of its thread, if any.
+        created: Its `created_at`, in minutes after `T0`.
+        updated: Its `updated_at`, in minutes after `T0`, or None for `created`.
+
+    Returns:
+        The session.
+    """
+    return {
+        "id": session_id,
+        "workspace_id": WS,
+        "issue_id": f"id-{key}",
+        "agent_id": ME,
+        "creator_id": creator,
+        "source_comment_id": source_comment,
+        "state": "pending",
+        "plan": [],
+        "external_urls": [],
+        "created_at": at(created),
+        "updated_at": at(created if updated is None else updated),
+        "started_at": None,
+        "ended_at": None,
+    }
+
+
+def prompt_json(  # noqa: PLR0913
+    activity_id: str,
+    session_id: str,
+    key: str,
+    *,
+    author: str = "u-ada",
+    body: str = "Please look\nat the logs",
+    signal: str | None = None,
+    source_comment: str | None = None,
+    created: int = 19,
+    actor_kind: str = "user",
+    kind: str = "prompt",
+) -> Json:
+    """Build a session activity as the Standupless API returns it.
+
+    Args:
+        activity_id: The activity's ID.
+        session_id: The session's ID.
+        key: The key of the issue the session is on.
+        author: Who recorded it.
+        body: What it says.
+        signal: Its signal, if any.
+        source_comment: The comment it came from, if any.
+        created: Its `created_at`, in minutes after `T0`.
+        actor_kind: Whether a person or an app recorded it.
+        kind: Its content type.
+
+    Returns:
+        The activity.
+    """
+    return {
+        "id": activity_id,
+        "session_id": session_id,
+        "issue_id": f"id-{key}",
+        "author_id": author,
+        "actor_kind": actor_kind,
+        "content": {"type": kind, "body": body},
+        "signal": signal,
+        "ephemeral": False,
+        "source_comment_id": source_comment,
+        "created_at": at(created),
+    }
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_session_opened_without_a_comment_wakes_the_owner_with_the_session(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A session a person opens for the agent is a delegation keyed by the session, once."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.members = [{"user_id": "u-ada", "display_name": "Ada"}]
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.sessions = [session_json("s-1", "OMNI-1")]
+        page = await subject.poll(cursor)
+        settle_clock.advance(timedelta(minutes=5))
+        again = await subject.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.DELEGATION, event_key(WakeReason.DELEGATION, SOURCE, "s-1"), OMNI_SME)
+    ]
+    event = page.events[0]
+    assert event.agent_session_id == "s-1"
+    assert event.actor == Actor("u-ada", "Ada", ActorKind.HUMAN)
+    assert event.occurred_at == T0 + timedelta(minutes=19)
+    assert event.issue == "OMNI-1"
+    assert again.events == ()
+    assert workspace.session_reads[0]["agent_id"] == [ME]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_session_opened_from_a_comment_and_the_comment_wake_once(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A comment-opened session is a mention keyed by the comment, with the session's ID."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment(
+            "OMNI-1",
+            {**stamped_comment("c-1", T0 + timedelta(minutes=19)), "mentions": [ME]},
+        )
+        workspace.sessions = [session_json("s-1", "OMNI-1", source_comment="c-1")]
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), OMNI_SME)
+    ]
+    assert page.events[0].agent_session_id == "s-1"
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_session_on_an_issue_summoned_this_poll_wakes_once(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """The session a delegation opens is left to the delegation, so it wakes once."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.add(issue_json("OMNI-1", updated=19, delegate_id=ME))
+        workspace.activity["id-OMNI-1"] = [handed("a-1", created=19)]
+        workspace.changed = ["OMNI-1"]
+        workspace.sessions = [session_json("s-1", "OMNI-1")]
+        page = await subject.poll(cursor)
+
+    assert comment_keys(page.events) == [
+        event_key(WakeReason.DELEGATION, SOURCE, f"OMNI-1@{at(19)}")
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_session_the_agent_opened_or_one_from_before_the_first_poll_wakes_nobody(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """Sessions already there on the first poll are history; the agent's own wake nobody."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.add(issue_json("OMNI-2"))
+    workspace.sessions = [session_json("s-old", "OMNI-1", created=5)]
+    workspace.session_activities["s-old"] = [prompt_json("p-old", "s-old", "OMNI-1", created=5)]
+    async with poller_for(scopes, settle_clock) as subject:
+        first = await subject.poll(None)
+        workspace.sessions.append(session_json("s-own", "OMNI-2", creator=ME))
+        page = await subject.poll(first.cursor)
+
+    assert first.events == ()
+    assert page.events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_session_on_an_issue_out_of_scope_wakes_the_adhoc_sme(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A session on an issue no SME owns summons the ad-hoc SME."""
+    workspace.add(issue_json("OMNI-9", labels=[]))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.sessions = [session_json("s-9", "OMNI-9")]
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.DELEGATION, event_key(WakeReason.DELEGATION, SOURCE, "s-9"), ADHOC_AGENT_ID)
+    ]
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_prompt_in_a_session_wakes_the_owner_once_with_the_session(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A person's direct prompt is a comment keyed by the activity; app activities wake nobody."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.sessions = [session_json("s-1", "OMNI-1", created=5)]
+    workspace.session_activities["s-1"] = [
+        prompt_json("p-0", "s-1", "OMNI-1", created=5),
+        prompt_json("r-0", "s-1", "OMNI-1", created=6, author=ME, actor_kind="app", kind="thought"),
+    ]
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.sessions = [session_json("s-1", "OMNI-1", created=5, updated=19)]
+        workspace.session_activities["s-1"] += [
+            prompt_json("p-1", "s-1", "OMNI-1", created=19),
+            prompt_json(
+                "r-1", "s-1", "OMNI-1", created=19, author=ME, actor_kind="app", kind="response"
+            ),
+            prompt_json("p-own", "s-1", "OMNI-1", created=19, author=ME),
+        ]
+        page = await subject.poll(cursor)
+        settle_clock.advance(timedelta(minutes=5))
+        again = await subject.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "p-1"), OMNI_SME)
+    ]
+    event = page.events[0]
+    assert event.agent_session_id == "s-1"
+    assert event.subject == "Please look"
+    assert event.issue == "OMNI-1"
+    assert again.events == ()
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_prompt_from_a_reply_and_the_reply_wake_once(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A prompt from a comment shares the comment's key, and the session's copy is kept."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.sessions = [session_json("s-1", "OMNI-1", created=5)]
+    workspace.session_activities["s-1"] = []
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-1", stamped_comment("c-2", T0 + timedelta(minutes=19)))
+        workspace.sessions = [session_json("s-1", "OMNI-1", created=5, updated=19)]
+        workspace.session_activities["s-1"] = [
+            prompt_json("p-2", "s-1", "OMNI-1", source_comment="c-2")
+        ]
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-2"), OMNI_SME)
+    ]
+    assert page.events[0].agent_session_id == "s-1"
+
+
+@pytest.mark.usefixtures("api")
+async def test_a_stop_prompt_wakes_a_stop_keyed_by_the_activity(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A `/stop` reply in a session is a stop, keyed by its activity."""
+    workspace.add(issue_json("OMNI-1"))
+    workspace.sessions = [session_json("s-1", "OMNI-1", created=5)]
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.sessions = [session_json("s-1", "OMNI-1", created=5, updated=19)]
+        workspace.session_activities["s-1"] = [
+            prompt_json("p-3", "s-1", "OMNI-1", body="/stop", signal="stop", source_comment="c-3")
+        ]
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events)[0] == (
+        WakeReason.STOP,
+        event_key(WakeReason.STOP, SOURCE, "p-3"),
+        OMNI_SME,
+    )
+    assert page.events[0].agent_session_id == "s-1"
+
+
+@pytest.mark.usefixtures("api")
+async def test_sessions_the_key_cannot_read_fall_back_to_the_other_streams(
+    workspace: FakeWorkspace,
+    scopes: Scopes,
+    settle_clock: ManualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 403 on the session list is logged; watched comments still wake."""
+    workspace.session_status = 403
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment("OMNI-1", comment_json("c-1", created=19))
+        page = await subject.poll(cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "c-1"), OMNI_SME)
+    ]
+    assert "cannot read its agent sessions" in caplog.text

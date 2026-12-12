@@ -53,6 +53,8 @@ from omnissiah.core.models import (
     Document,
     Issue,
     IssueKey,
+    IssueSummary,
+    ProjectStatus,
     Status,
     StatusCategory,
     TrackerCapability,
@@ -75,7 +77,9 @@ if TYPE_CHECKING:
         Directive,
         FileUpload,
         IssueDraft,
+        IssuePriority,
         PlanStep,
+        ProjectDraft,
         RelationKind,
         Scope,
         SessionLink,
@@ -99,6 +103,17 @@ CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.va
 CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
 CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
 NEW_LABEL_COLOR = "#8b5cf6"
+SEARCH_QUERY_MIN = 2
+SEARCH_QUERY_MAX = 128
+SEARCH_LIMIT = 50
+PROJECT_STATUSES = {
+    ProjectStatus.BACKLOG: "backlog",
+    ProjectStatus.PLANNED: "planned",
+    ProjectStatus.STARTED: "in_progress",
+    ProjectStatus.PAUSED: "paused",
+    ProjectStatus.COMPLETED: "completed",
+    ProjectStatus.CANCELLED: "canceled",
+}
 
 
 class AgentSessionsUnavailableError(StanduplessError):
@@ -392,12 +407,15 @@ class StanduplessTracker:
         moved = await self._http.request("PATCH", path, json={"status_id": status_id}, missing=key)
         return await self.issue_from_wire(moved)
 
-    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
-        """Move an issue into another project its team is on.
+    async def move_to_project(
+        self, key: IssueKey, project_id: str, *, milestone_id: str | None = None
+    ) -> Issue:
+        """Move an issue into a project its team is on, and into one of its milestones.
 
         Args:
             key: The issue to move.
             project_id: The project to move it into.
+            milestone_id: The project milestone to put it in, or None to set none.
 
         Returns:
             The issue after the move.
@@ -409,10 +427,131 @@ class StanduplessTracker:
         """
         raw = await self._read_issue(key)
         path = f"{self._workspace_path}/issues/{quote(identifier(raw, 'id'), safe='')}"
-        moved = await self._http.request(
-            "PATCH", path, json={"project_id": project_id}, missing=key
-        )
+        payload: JsonObject = {"project_id": project_id}
+        if milestone_id is not None:
+            payload["project_milestone_id"] = milestone_id
+        moved = await self._http.request("PATCH", path, json=payload, missing=key)
         return await self.issue_from_wire(moved)
+
+    async def update_issue(  # noqa: PLR0913
+        self,
+        key: IssueKey,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        priority: IssuePriority | None = None,
+        labels: Sequence[str] | None = None,
+        estimate: str | None = None,
+    ) -> Issue:
+        """Edit an issue, sending only the fields given, and creating labels the team lacks.
+
+        Args:
+            key: The issue to edit.
+            title: The new title, or None to keep it.
+            body: The new description, as Markdown, or None to keep it.
+            priority: The new priority, or None to keep it.
+            labels: The label names to replace the issue's labels with, or None to keep.
+            estimate: The new estimate in the team's scale, such as "M", or None to keep.
+
+        Returns:
+            The issue after the edit.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses a request, such as for an estimate
+                outside the team's scale.
+        """
+        raw = await self._read_issue(key)
+        payload: JsonObject = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        if priority is not None:
+            payload["priority"] = priority.value
+        if labels is not None:
+            team_id = identifier(raw, "team_id")
+            payload["label_ids"] = list(await self._label_ids(team_id, labels))
+        if estimate is not None:
+            payload["estimate"] = estimate
+        if not payload:
+            return await self.issue_from_wire(raw)
+        path = f"{self._workspace_path}/issues/{quote(identifier(raw, 'id'), safe='')}"
+        edited = await self._http.request("PATCH", path, json=payload, missing=key)
+        return await self.issue_from_wire(edited)
+
+    async def search_issues(self, team_key: str, query: str) -> Sequence[IssueSummary]:
+        """Search a team's issues through the workspace search, best match first.
+
+        Args:
+            team_key: The key prefix of the team to search.
+            query: The words to search for; the API takes 2 to 128 characters, so a
+                shorter query finds nothing and a longer one is cut.
+
+        Returns:
+            The matching issues, at most a page of them.
+
+        Raises:
+            KeyError: If the workspace has no such team.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        text = query.strip()[:SEARCH_QUERY_MAX]
+        team_id = await self._team_id(team_key)
+        if len(text) < SEARCH_QUERY_MIN:
+            return ()
+        body = await self._http.request(
+            "GET",
+            f"{self._workspace_path}/search",
+            params={"q": text, "team_id": team_id, "type": "issues", "limit": SEARCH_LIMIT},
+            missing=team_key,
+        )
+        return [
+            IssueSummary(
+                key=IssueKey(identifier(row, "key")),
+                title=string(row, "title"),
+                status=await self._status_of(row),
+                url=await self._issue_url(identifier(row, "key")),
+            )
+            for row in objects(body, "results")
+        ]
+
+    async def archive_issue(self, key: IssueKey) -> None:
+        """Archive an issue; Standupless keeps it searchable and restorable.
+
+        Args:
+            key: The issue to archive.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        await self._issue_action(key, "archive")
+
+    async def unarchive_issue(self, key: IssueKey) -> None:
+        """Restore an archived issue to its lists and board.
+
+        Args:
+            key: The issue to restore.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        await self._issue_action(key, "unarchive")
+
+    async def _issue_action(self, key: IssueKey, action: str) -> None:
+        """Post an issue action, such as archive, that takes no body.
+
+        Args:
+            key: The issue.
+            action: The action's path segment.
+
+        Raises:
+            KeyError: If the workspace has no such issue.
+        """
+        issue_id = quote(identifier(await self._read_issue(key), "id"), safe="")
+        path = f"{self._workspace_path}/issues/{issue_id}/{action}"
+        await self._http.request("POST", path, missing=key)
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a URL to an issue unless the issue already carries it.
@@ -737,33 +876,7 @@ class StanduplessTracker:
             "projects",
             {"include_archived": True, "limit": PAGE_LIMIT},
         )
-        team_keys: dict[str, str] = {}
-        if any(strings(row, "team_ids") for row in rows):
-            team_keys = {
-                team_id: key for key, team_id in (await self._team_ids_by_key_map()).items()
-            }
-        label_names: dict[str, str] = {}
-        if any(strings(row, "label_ids") for row in rows):
-            label_names = await self._project_label_names()
-        return [
-            TrackerProject(
-                project_id=identifier(row, "project_id"),
-                name=string(row, "name"),
-                state=_project_state(row),
-                phase=project_phase(string(row, "status")),
-                team_keys=frozenset(
-                    team_keys[team_id]
-                    for team_id in strings(row, "team_ids")
-                    if team_id in team_keys
-                ),
-                labels=frozenset(
-                    label_names[label_id]
-                    for label_id in strings(row, "label_ids")
-                    if label_id in label_names
-                ),
-            )
-            for row in rows
-        ]
+        return await self._projects_from_wire(rows)
 
     async def _project_label_names(self) -> dict[str, str]:
         """Read the workspace's project labels and every team's, by id.
@@ -792,6 +905,182 @@ class StanduplessTracker:
         rows = await self._http.pages(
             f"{self._workspace_path}/initiatives", "initiatives", {"limit": PAGE_LIMIT}
         )
+        return await self._initiatives_from_wire(rows)
+
+    async def create_project(self, draft: ProjectDraft) -> TrackerProject:
+        """Create a project on the draft's teams, in the draft's initiative if it names one.
+
+        Args:
+            draft: What to create.
+
+        Returns:
+            The created project.
+
+        Raises:
+            KeyError: If the workspace has no team with one of the draft's keys, or no
+                such initiative.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        team_ids = [await self._team_id(team_key) for team_key in draft.team_keys]
+        payload: JsonObject = {
+            "team_ids": list(dict.fromkeys(team_ids)),
+            "name": draft.name,
+            "description": draft.description,
+            "status": PROJECT_STATUSES[draft.status],
+        }
+        if draft.initiative_id is not None:
+            payload["initiative_ids"] = [draft.initiative_id]
+        created = await self._http.request(
+            "POST", f"{self._workspace_path}/projects", json=payload, missing=draft.name
+        )
+        return (await self._projects_from_wire([created]))[0]
+
+    async def update_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: ProjectStatus | None = None,
+        initiative_id: str | None = None,
+    ) -> TrackerProject:
+        """Edit a project in one request, sending only the fields given.
+
+        Adding an initiative sends the project's whole initiative set, read first, with
+        the initiative added, so the project stays in the initiatives it was in.
+
+        Args:
+            project_id: The project to edit.
+            name: The new name, or None to keep it.
+            description: The new description, as Markdown, or None to keep it.
+            status: The new stage, or None to keep it.
+            initiative_id: An initiative to add the project to, or None.
+
+        Returns:
+            The project after the edit.
+
+        Raises:
+            KeyError: If the workspace has no such project or initiative.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}"
+        payload: JsonObject = {}
+        if name is not None:
+            payload["name"] = name
+        if description is not None:
+            payload["description"] = description
+        if status is not None:
+            payload["status"] = PROJECT_STATUSES[status]
+        current: JsonObject | None = None
+        if initiative_id is not None:
+            current = await self._http.request("GET", path, missing=project_id)
+            held = list(strings(current, "initiative_ids"))
+            if initiative_id not in held:
+                payload["initiative_ids"] = [*held, initiative_id]
+        if not payload:
+            if current is None:
+                current = await self._http.request("GET", path, missing=project_id)
+            return (await self._projects_from_wire([current]))[0]
+        edited = await self._http.request("PATCH", path, json=payload, missing=project_id)
+        return (await self._projects_from_wire([edited]))[0]
+
+    async def archive_project(self, project_id: str) -> None:
+        """Archive a project; Standupless keeps it readable and restorable.
+
+        Args:
+            project_id: The project to archive.
+
+        Raises:
+            KeyError: If the workspace has no such project.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/archive"
+        await self._http.request("POST", path, missing=project_id)
+
+    async def unarchive_project(self, project_id: str) -> None:
+        """Restore an archived project to the projects list.
+
+        Args:
+            project_id: The project to restore.
+
+        Raises:
+            KeyError: If the workspace has no such project.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/unarchive"
+        await self._http.request("POST", path, missing=project_id)
+
+    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+        """Create a planned initiative with no projects.
+
+        Args:
+            name: The initiative's name.
+            description: The initiative's description, as Markdown.
+
+        Returns:
+            The created initiative.
+
+        Raises:
+            ValueError: If the name is blank.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        if not name.strip():
+            msg = "an initiative needs a name"
+            raise ValueError(msg)
+        created = await self._http.request(
+            "POST",
+            f"{self._workspace_path}/initiatives",
+            json={"name": name, "description": description},
+            missing=name,
+        )
+        return (await self._initiatives_from_wire([created]))[0]
+
+    async def _projects_from_wire(self, rows: Sequence[JsonObject]) -> list[TrackerProject]:
+        """Convert the API's projects, resolving team ids to keys and label ids to names.
+
+        Args:
+            rows: The projects as the API returns them.
+
+        Returns:
+            The projects, in order, each with its phase, team keys and label names.
+        """
+        team_keys: dict[str, str] = {}
+        if any(strings(row, "team_ids") for row in rows):
+            team_keys = {
+                team_id: key for key, team_id in (await self._team_ids_by_key_map()).items()
+            }
+        label_names: dict[str, str] = {}
+        if any(strings(row, "label_ids") for row in rows):
+            label_names = await self._project_label_names()
+        return [
+            TrackerProject(
+                project_id=identifier(row, "project_id"),
+                name=string(row, "name"),
+                state=_project_state(row),
+                phase=project_phase(string(row, "status")),
+                team_keys=frozenset(
+                    team_keys[team_id]
+                    for team_id in strings(row, "team_ids")
+                    if team_id in team_keys
+                ),
+                labels=frozenset(
+                    label_names[label_id]
+                    for label_id in strings(row, "label_ids")
+                    if label_id in label_names
+                ),
+            )
+            for row in rows
+        ]
+
+    async def _initiatives_from_wire(self, rows: Sequence[JsonObject]) -> list[TrackerInitiative]:
+        """Convert the API's initiatives, resolving each lead team's id to its key.
+
+        Args:
+            rows: The initiatives as the API returns them.
+
+        Returns:
+            The initiatives, in order, completed ones as closed.
+        """
         team_keys: dict[str, str] = {}
         if any(optional_identifier(row, "team_id") for row in rows):
             team_keys = {

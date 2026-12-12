@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
     from pathlib import Path
 
+    from omnissiah.core.delegation import Delegation
     from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.merging import MergeLedger, RuleSuite
@@ -440,6 +441,8 @@ class ToolContext:
             requests, which a crash before the turn ends loses.
         watches: Where the SME keeps its interest watches. With None, it gets no watch
             tools and is consulted on nothing.
+        delegation: What `delegate` hands requests to other SMEs through and waits for
+            their answers by. With None, the SME gets no `delegate` tool.
     """
 
     agent_id: AgentId
@@ -464,6 +467,7 @@ class ToolContext:
     merges: MergeLedger | None = None
     wakes: WakeSink | None = None
     watches: WatchStore | None = None
+    delegation: Delegation | None = None
 
     @property
     def coordinates(self) -> bool:

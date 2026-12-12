@@ -14,7 +14,9 @@ so every agent gets an explicit list of them and a permission check over each ca
   one plain command whose program is one of them: no shell operators, substitutions,
   redirections or paths to a program, so a granted `gh` cannot chain into anything else.
   A granted `git` or `gh` is further held to an argument allowlist, so neither can run
-  another program through its own options, configuration, aliases or extensions.
+  another program through its own options, configuration, aliases or extensions, and to
+  the same roots as the file tools: it writes only inside the worktrees, and reads or
+  uploads only inside the directories Read may reach.
 - An SME may call the tools of an MCP server its tool profile grants, and no other.
 - No file tool may reach a `.git` directory or file, or name one in a pattern, so an
   agent can neither read a repository's credentials and config nor rewrite its hooks.
@@ -42,7 +44,7 @@ from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import AuditEvent, AuditOutcome
 from omnissiah.core.tool_profiles import runs_programs
 from omnissiah.observability.redaction import redact_text
-from omnissiah.tools.program_arguments import argument_refusal
+from omnissiah.tools.program_arguments import PathRoots, argument_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -135,7 +137,11 @@ class BuiltinPolicy:
         if tool not in self.tools:
             return f"{tool} is not available to this agent"
         reason = (
-            command_refusal(arguments.get("command"), self.commands)
+            command_refusal(
+                arguments.get("command"),
+                self.commands,
+                PathRoots(self.read_roots[0], self.read_roots, self.write_roots),
+            )
             if tool == SHELL_TOOL
             else _spelling_refusal(tool, arguments)
         )
@@ -196,17 +202,20 @@ class BuiltinPolicy:
         return tuple(found)
 
 
-def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
+def command_refusal(
+    command: object, allowed: frozenset[str], roots: PathRoots | None = None
+) -> str | None:
     """Decide whether a Bash command runs only a granted program.
 
     Args:
         command: The call's `command` argument.
         allowed: The programs the agent's tool profile grants, by bare name.
+        roots: Where the agent may read and write, or None to skip the path checks.
 
     Returns:
         Why the command is refused, or None if it is one plain call of a granted program
         that neither runs another program, directly or through its own arguments, nor
-        prints a credential.
+        prints a credential, nor names a path outside the roots.
     """
     if not isinstance(command, str) or not command.strip():
         return "Bash needs a command"
@@ -226,7 +235,7 @@ def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
         return f"Bash may not run {program!r}: this agent's tool profile grants {granted}"
     if _prints_token(words):
         return f"Bash may not run {program!r} to print a credential"
-    return argument_refusal(words)
+    return argument_refusal(words, roots)
 
 
 def _prints_token(words: list[str]) -> bool:
