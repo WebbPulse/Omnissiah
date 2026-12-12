@@ -4,7 +4,12 @@
  * Collapsed, it narrows to an icon rail.
  */
 
-import { useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement } from 'react';
+import {
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactElement,
+} from 'react';
 import { FiChevronsLeft, FiChevronsRight, FiEdit2, FiPlus } from 'react-icons/fi';
 import { NavLink, useMatch } from 'react-router-dom';
 
@@ -94,15 +99,21 @@ function ConversationRow({ thread, active, running }: ConversationRowProps): Rea
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(thread.title);
   const [failed, setFailed] = useState(false);
+  const settled = useRef(false);
   const title = thread.title === '' ? 'Untitled conversation' : thread.title;
 
   const startEditing = (): void => {
     setValue(thread.title);
     setFailed(false);
+    settled.current = false;
     setEditing(true);
   };
 
   const commit = (): void => {
+    if (settled.current) {
+      return;
+    }
+    settled.current = true;
     const next = value.trim();
     setEditing(false);
     if (next === '' || next === thread.title) {
@@ -125,6 +136,7 @@ function ConversationRow({ thread, active, running }: ConversationRowProps): Rea
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      settled.current = true;
       setEditing(false);
     }
   };
