@@ -426,11 +426,10 @@ def choose_target(
     """
     valid = directory.valid_for(caller)
     matches = directory.resolve(target)
-    if not matches:
-        raise DelegationRefusedError(_unknown(target, valid))
-    if len(matches) > 1:
-        raise DelegationRefusedError(_ambiguous(target, matches))
-    found = matches[0]
+    if len(matches) != 1:
+        reason = _ambiguous(target, matches) if matches else _unknown(target, valid)
+        raise DelegationRefusedError(reason)
+    (found,) = matches
     if found.agent_id == caller:
         msg = f"{target!r} is this SME; answer it yourself. {_listing(valid)}"
         raise DelegationRefusedError(msg)
