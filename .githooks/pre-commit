@@ -45,7 +45,13 @@ format_group() {
     done <<EOF
 $list
 EOF
-    (cd "$dir" && "$tool" "$@") || printf 'pre-commit: %s reported errors; CI will catch what remains\n' "$tool" >&2
+    (
+        cd "$dir" || exit 1
+        case $tool in
+            ruff) run_ruff "$@" ;;
+            prettier) run_prettier "$@" ;;
+        esac
+    ) || printf 'pre-commit: %s reported errors; CI will catch what remains\n' "$tool" >&2
     while IFS= read -r path; do
         git add -- "$path" || printf 'pre-commit: could not re-stage %s\n' "$path" >&2
     done <<EOF
@@ -54,14 +60,14 @@ EOF
 }
 
 if command -v uv >/dev/null 2>&1; then
-    format_group python . run_ruff
-    format_group saas saas run_ruff
+    format_group python . ruff
+    format_group saas saas ruff
 else
     printf 'pre-commit: uv not found; skipping ruff\n' >&2
 fi
 
 if [ -d frontend/node_modules ] && command -v npx >/dev/null 2>&1; then
-    format_group frontend frontend run_prettier
+    format_group frontend frontend prettier
 else
     printf 'pre-commit: frontend/node_modules or npx missing; skipping prettier\n' >&2
 fi
