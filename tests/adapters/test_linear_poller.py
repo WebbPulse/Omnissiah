@@ -44,7 +44,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.scheduling import coalesce
-from omnissiah.core.summons import SummonsKind, route_summons
+from omnissiah.core.summons import SummonsKind, route_summons, summons_event
 from tests.fakes import ManualClock
 
 if TYPE_CHECKING:
@@ -1359,3 +1359,74 @@ async def test_cursor_keeps_only_the_ids_inside_the_settle_window(
     for stream, prefix in streams.items():
         assert ids(first.cursor, stream) == [f"{prefix}-{s}" for s in range(10, 60, 10)]
         assert ids(later.cursor, stream) == [f"{prefix}-50"]
+
+
+HUB = AgentId("workspace-acme")
+
+
+async def _to_hub(summons: Summons) -> Event:
+    """Route every summons to the hub SME, as a cross-area @mention is."""
+    return summons_event(summons, HUB)
+
+
+async def test_a_mention_rerouted_to_the_hub_wakes_no_scope_sme_for_its_comment(
+    linear: FakeLinear, client: LinearClient, routing: Routing, clock: ManualClock
+) -> None:
+    """The comment a hub-routed @mention session started is not also a scope SME's comment."""
+    source = LinearEventSource(client, routing, summons=_to_hub, clock=clock)
+    issue = linear.add_issue("ENG-1", labels=["ops"])
+    cursor = await _settled(source, clock)
+    at = NOW + timedelta(seconds=30)
+    linear.add_comment("comment-1", issue, at, "@Omnissiah who owns this?")
+    linear.add_session("session-1", "ENG-1", at, labels=("ops",), comment_id="comment-1")
+
+    page = await source.poll(cursor)
+    clock.advance(timedelta(minutes=1))
+    linear.add_comment("comment-2", issue, clock.now, "Plain follow-up")
+    later = await source.poll(page.cursor)
+
+    assert [(e.agent_id, e.reason, e.event_id) for e in page.events] == [
+        (HUB, WakeReason.MENTION, _comment_key("comment-1", WakeReason.MENTION))
+    ]
+    assert sorted((e.agent_id, e.reason, e.event_id) for e in later.events) == [
+        (ENG, WakeReason.COMMENT, _comment_key("comment-2")),
+        (OPS, WakeReason.COMMENT, _comment_key("comment-2")),
+    ]
+
+
+async def test_a_hub_routed_mention_comment_read_on_a_later_poll_wakes_no_scope_sme(
+    linear: FakeLinear, client: LinearClient, routing: Routing, clock: ManualClock
+) -> None:
+    """A comment shown after its hub-routed session was read still wakes no scope SME."""
+    source = LinearEventSource(client, routing, summons=_to_hub, clock=clock)
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    at = NOW + timedelta(seconds=30)
+    linear.add_session("session-1", "ENG-1", at, comment_id="comment-1")
+    first = await source.poll(cursor)
+    linear.add_comment("comment-1", issue, at, "@Omnissiah who owns this?")
+    clock.advance(timedelta(seconds=30))
+
+    second = await source.poll(first.cursor)
+
+    assert [(e.agent_id, e.reason) for e in first.events] == [(HUB, WakeReason.MENTION)]
+    assert second.events == ()
+
+
+async def test_a_mention_kept_in_scope_leaves_plain_comments_to_the_scope(
+    linear: FakeLinear, summoning: LinearEventSource, clock: ManualClock
+) -> None:
+    """A summons its scope SME answers changes nothing for the scope's comment wakes."""
+    issue = linear.add_issue("ENG-1", labels=["ops"])
+    cursor = await _settled(summoning, clock)
+    at = NOW + timedelta(seconds=30)
+    linear.add_comment("comment-1", issue, at, "@Omnissiah have a look")
+    linear.add_session("session-1", "ENG-1", at, labels=("ops",), comment_id="comment-1")
+
+    page = await summoning.poll(cursor)
+
+    assert sorted((e.agent_id, e.reason) for e in page.events) == [
+        (ENG, WakeReason.COMMENT),
+        (ENG, WakeReason.MENTION),
+        (OPS, WakeReason.COMMENT),
+    ]

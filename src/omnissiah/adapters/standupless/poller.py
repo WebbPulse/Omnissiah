@@ -14,6 +14,9 @@ keys:
   issue's activity names who made a delegation or an assignment, and one made by the
   agent itself summons nobody. Either is keyed by the issue's key and its `updated_at`,
   as the cloud webhook keys it, never by the activity row the webhook cannot see.
+- A summons routed away from its issue's scope SMEs, as a cross-area @mention goes to
+  the hub SME, wakes that SME alone: the watched comment it came in wakes no scope SME,
+  on this poll or a later one (`omnissiah.core.summons.Reroutes`).
 - `mention` or `comment` for a new comment on a watched issue, as
   `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
   own comments are dropped. Sign-off and advice requests never come from comment text;
@@ -102,7 +105,7 @@ from omnissiah.core.models import (
 )
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.scheduling import event_order
-from omnissiah.core.summons import Summons, SummonsKind, route_summons
+from omnissiah.core.summons import Reroutes, Summons, SummonsKind, route_summons
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -313,6 +316,7 @@ class StanduplessPoller:
         self._members_path = f"{self._http.workspace_path}/members"
         self._names: dict[str, str] | None = None
         self._started_at: datetime | None = _utc(clock())
+        self._reroutes = Reroutes()
 
     async def __aenter__(self) -> Self:
         """Enter the poller's context.
@@ -385,9 +389,10 @@ class StanduplessPoller:
             if summons is not None:
                 routed.append(_Summoned(notice.issue_id, summons.issue, await router(summons)))
         for summoned in routed:
+            self._reroutes.note(summoned.event, _agents_holding(summoned.issue, scopes))
             tracked[summoned.issue_id] = _follow(tracked.get(summoned.issue_id), summoned, previous)
         flat = [summoned.event for summoned in routed]
-        flat.extend(await self._watched_comments(tracked, horizon, me))
+        flat.extend(self._reroutes.keep(await self._watched_comments(tracked, horizon, me)))
         state = _State(synced_at=synced_at, scopes=digests, issues=tracked, held=held, inbox=inbox)
         self._started_at = None
         return EventPage(
