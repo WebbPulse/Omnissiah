@@ -64,6 +64,7 @@ from omnissiah.adapters.github.normalize import (
 )
 from omnissiah.adapters.polling import exponential_backoff
 from omnissiah.core.footprints import (
+    Change,
     change_owners,
     learn_footprint,
     linked_issue_keys,
@@ -206,7 +207,8 @@ def area_router(
         if footprints is not None:
             await learn_footprint(footprints, manifest, repo.full_name, paths, working)
             known = await footprints.footprints(repo.full_name)
-        owners = change_owners(config, manifest, repo.full_name, paths, working, known)
+        change = Change(repo.full_name, paths, working)
+        owners = change_owners(config, manifest, change, known)
         return frozenset(sme_id(scopes[scope_id].tracker) for scope_id in owners)
 
     return route

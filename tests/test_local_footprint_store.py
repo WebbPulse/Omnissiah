@@ -1,11 +1,17 @@
 """Tests for the local SQLite footprint store: growth, persistence and repository matching."""
 
-from pathlib import Path
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import pytest
 
-from omnissiah.core.footprints import FootprintStore
 from omnissiah.local.footprint_store import DATABASE_NAME, SqliteFootprintStore
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from omnissiah.core.footprints import FootprintStore
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 

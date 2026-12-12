@@ -3,6 +3,7 @@
 import pytest
 
 from omnissiah.core.footprints import (
+    Change,
     change_owners,
     footprint_winner,
     learn_footprint,
@@ -145,8 +146,8 @@ async def test_a_change_with_no_linked_issue_routes_by_footprint_overlap() -> No
     known = await store.footprints(REPO)
 
     paths = ["src/auth/login.py", "src/auth/token.py", "src/billing/x.py"]
-    assert change_owners(CONFIG, MANIFEST, REPO, paths, frozenset(), known) == {"plat--auth"}
-    owners = change_owners(CONFIG, MANIFEST, REPO, ["src/billing/x.py"], frozenset(), known)
+    assert change_owners(CONFIG, MANIFEST, Change(REPO, paths), known) == {"plat--auth"}
+    owners = change_owners(CONFIG, MANIFEST, Change(REPO, ["src/billing/x.py"]), known)
     assert owners == {"plat--billing"}
 
 
@@ -157,9 +158,9 @@ async def test_a_change_no_footprint_overlaps_goes_to_the_team_scope() -> None:
     await learn_footprint(store, MANIFEST, REPO, ["src/billing/x.py"], {"plat--billing"})
     known = await store.footprints(REPO)
 
-    assert change_owners(CONFIG, MANIFEST, REPO, ["README.md"], frozenset(), known) == {"plat"}
+    assert change_owners(CONFIG, MANIFEST, Change(REPO, ["README.md"]), known) == {"plat"}
     tie = ["src/auth/login.py", "src/billing/x.py"]
-    assert change_owners(CONFIG, MANIFEST, REPO, tie, frozenset(), known) == {"plat"}
+    assert change_owners(CONFIG, MANIFEST, Change(REPO, tie), known) == {"plat"}
 
 
 def test_a_linked_issue_beats_the_footprint() -> None:
@@ -167,13 +168,15 @@ def test_a_linked_issue_beats_the_footprint() -> None:
     known = {"plat--auth": frozenset({"src/a.py", "src/b.py"})}
     paths = ["src/a.py", "src/b.py"]
 
-    owners = change_owners(CONFIG, MANIFEST, REPO, paths, frozenset({"plat--billing"}), known)
+    change = Change(REPO, paths, frozenset({"plat--billing"}))
+    owners = change_owners(CONFIG, MANIFEST, change, known)
     assert owners == {"plat--billing"}
 
 
 def test_a_link_outside_the_area_does_not_steer_it() -> None:
     """A linked scope from another area leaves the owning area to its footprint or team."""
-    owners = change_owners(CONFIG, MANIFEST, REPO, ["src/a.py"], frozenset({"prod--shop"}), {})
+    change = Change(REPO, ["src/a.py"], frozenset({"prod--shop"}))
+    owners = change_owners(CONFIG, MANIFEST, change, {})
 
     assert owners == {"plat"}
 
@@ -183,9 +186,9 @@ def test_a_change_across_two_areas_routes_once_in_each() -> None:
     known = {"prod--shop": frozenset({"app/cart.ts"})}
     paths = ["infra/main.tf", "app/cart.ts", "README.md"]
 
-    owners = change_owners(CONFIG, MANIFEST, SHARED, paths, frozenset(), known)
+    owners = change_owners(CONFIG, MANIFEST, Change(SHARED, paths), known)
     assert owners == {"plat", "prod--shop"}
-    assert change_owners(CONFIG, MANIFEST, SHARED, ["README.md"], frozenset(), known) == set()
+    assert change_owners(CONFIG, MANIFEST, Change(SHARED, ["README.md"]), known) == set()
 
 
 def test_the_footprint_winner_needs_a_unique_positive_overlap() -> None:

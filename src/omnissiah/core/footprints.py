@@ -16,6 +16,7 @@ otherwise the area's team scope. A tie on overlap also goes to the team scope.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from omnissiah.core.manifest import TrackerScopeKind, normalize_path
@@ -140,12 +141,25 @@ def footprint_winner(
     return winners[0] if len(winners) == 1 else None
 
 
+@dataclass(frozen=True, slots=True)
+class Change:
+    """A change to route: its repository, touched paths and linked scopes.
+
+    Attributes:
+        repo: The repository as `owner/name`.
+        paths: The paths the change touches.
+        linked: The scope ids the change's linked issues route to, from `linked_scopes`.
+    """
+
+    repo: str
+    paths: Sequence[str]
+    linked: frozenset[str] = field(default_factory=frozenset)
+
+
 def change_owners(
     config: OwnershipConfig,
     manifest: Manifest,
-    repo: str,
-    paths: Sequence[str],
-    linked: frozenset[str],
+    change: Change,
     footprints: Mapping[str, frozenset[str]],
 ) -> frozenset[str]:
     """Route a change to one scope in each area that owns its paths.
@@ -153,9 +167,7 @@ def change_owners(
     Args:
         config: The ownership config.
         manifest: The scope manifest, with any derived scopes.
-        repo: The repository as `owner/name`.
-        paths: The paths the change touches.
-        linked: The scope ids the change's linked issues route to, from `linked_scopes`.
+        change: The change, with its repository, paths and linked scopes.
         footprints: Each scope's footprint in the repository.
 
     Returns:
@@ -163,15 +175,15 @@ def change_owners(
         its team scope. An area with none of these routes nowhere.
     """
     owners: set[str] = set()
-    for area_id in sorted(config.path_areas(repo, paths)):
+    for area_id in sorted(config.path_areas(change.repo, change.paths)):
         area = config.area(area_id)
         scopes = config.area_scopes(area, manifest)
-        own_linked = linked & {scope.id for scope in scopes}
+        own_linked = change.linked & {scope.id for scope in scopes}
         if own_linked:
             owners |= own_linked
             continue
         projects = [scope for scope in scopes if scope.tracker.kind is not TrackerScopeKind.TEAM]
-        winner = footprint_winner(projects, footprints, paths)
+        winner = footprint_winner(projects, footprints, change.paths)
         if winner is not None:
             owners.add(winner)
             continue
