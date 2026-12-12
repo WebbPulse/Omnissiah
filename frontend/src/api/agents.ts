@@ -52,6 +52,7 @@ const STATUSES = [
 const KINDS = [
   'project',
   'initiative',
+  'team',
   'workspace',
   'adhoc',
 ] as const satisfies readonly Agent['kind'][];

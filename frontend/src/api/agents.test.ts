@@ -109,6 +109,15 @@ describe('parseAgentList', () => {
     expect(parseAgentList(body)).toEqual(body);
   });
 
+  it.each(['project', 'initiative', 'team', 'workspace', 'adhoc'] as const)(
+    'accepts a %s agent',
+    (kind) => {
+      const body = { as_of: AS_OF, kill_switch: null, agents: [{ ...agent(), kind }] };
+
+      expect(parseAgentList(body).agents[0]?.kind).toBe(kind);
+    },
+  );
+
   it.each([
     ['an unknown status', { ...agent(), status: 'sleeping' }, 'agents[0].status'],
     ['a missing name', { ...agent(), name: undefined }, 'agents[0].name'],
