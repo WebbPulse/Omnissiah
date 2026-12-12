@@ -244,6 +244,4 @@ def test_known_teams_come_from_team_scopes_and_area_teams() -> None:
     """The known teams are the manifest's team scopes and the config's area teams."""
     assert known_teams(CONFIG, MANIFEST) == {"PLAT", "PROD"}
     assert known_teams(None, MANIFEST) == {"PLAT", "PROD"}
-    assert known_team_issue_keys(["UTF-8", "PLAT-1"], known_teams(None, MANIFEST)) == (
-        "PLAT-1",
-    )
+    assert known_team_issue_keys(["UTF-8", "PLAT-1"], known_teams(None, MANIFEST)) == ("PLAT-1",)

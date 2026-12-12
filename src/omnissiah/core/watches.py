@@ -446,4 +446,3 @@ def watch_consulter(
         return consult_events(enriched, front_line, found, clock())
 
     return consult
-

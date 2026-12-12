@@ -899,7 +899,8 @@ async def test_linked_changes_grow_a_footprint_that_routes_unlinked_ones() -> No
     assert await route(REPO, ["ghost/b.py"], ["WEB-1"]) == {SITE}
     assert store.paths == {("web--proj-site", "webbpulse/omnissiah"): {"docs/a.md", "ghost/b.py"}}
     assert await route(REPO, ["ghost/b.py", "docs/new.md"], []) == {SITE}
-    assert await route(REPO, ["docs/new.md"], []) == {TEAM_HUB}
+    assert await route(REPO, ["docs/new.md"], []) == {SITE}
+    assert await route(REPO, ["docs/guides/new.md"], []) == {TEAM_HUB}
 
 
 async def test_a_pull_request_on_an_area_owned_path_wakes_the_team_sme(
