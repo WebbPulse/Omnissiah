@@ -7,13 +7,14 @@ the UI was not built, and the API still answers.
 
 import json
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 from starlette.types import Scope
@@ -26,11 +27,13 @@ from omnissiah.local.control import UnknownScopeError, UnknownSmeError
 from omnissiah.local.http.api import Problem, build_router
 from omnissiah.local.http.security import (
     API_PREFIX,
+    SESSION_NEXT,
     SESSION_PATH,
     SESSION_QUERY,
     SessionGuard,
     is_api_path,
     new_token,
+    safe_next,
 )
 
 BUNDLE_DIRECTORY: Final = Path(__file__).resolve().parent.parent / "ui_static"
@@ -50,6 +53,8 @@ INVALID_LINK_PAGE: Final = (
     "or restart it for a new one."
 )
 PROBLEM_JSON: Final = "application/problem+json"
+HTML_TYPE: Final = "text/html"
+NO_FALLBACK: Final = frozenset({"assets", "api"})
 type CallNext = Callable[[Request], Awaitable[Response]]
 
 
@@ -161,10 +166,11 @@ def _install_session(app: FastAPI, guard: SessionGuard) -> None:
 
     @app.get(SESSION_PATH, include_in_schema=False)
     async def start_session(request: Request) -> Response:
-        """Exchange the printed token for a session cookie and go to the UI."""
+        """Exchange the printed token for a session cookie and go to the UI page it names."""
         if not guard.token_matches(request.query_params.get(SESSION_QUERY)):
             return PlainTextResponse(INVALID_LINK_PAGE, status.HTTP_401_UNAUTHORIZED)
-        response = RedirectResponse("/", status.HTTP_303_SEE_OTHER)
+        target = safe_next(request.query_params.get(SESSION_NEXT))
+        response = RedirectResponse(target, status.HTTP_303_SEE_OTHER)
         response.set_cookie(
             guard.cookie_name, guard.token, path="/", httponly=True, samesite="strict"
         )
@@ -174,14 +180,17 @@ def _install_session(app: FastAPI, guard: SessionGuard) -> None:
 
 
 class _SinglePageFiles(StaticFiles):
-    """Static files that answer an unknown extensionless path with the app's index page.
+    """Static files that answer an unknown page path with the app's index page.
 
-    The UI's sections live at client-side paths such as `/scopes`, so a full page load of
-    one must get the bundle's `index.html`. Paths with a file extension still 404.
+    The UI's pages live at client-side paths such as `/scopes` or `/scopes/omni.core`, so a
+    full page load of one must get the bundle's `index.html`. An extensionless path always
+    does. A path whose last segment has a dot does only when the browser asks for HTML,
+    so a missing script or stylesheet still 404s. Nothing under `/assets` or `/api` ever
+    falls back.
     """
 
     async def get_response(self, path: str, scope: Scope) -> Response:
-        """Serve the file at a path, or the index page for a missing section path.
+        """Serve the file at a path, or the index page for a missing page path.
 
         Args:
             path: The requested path, relative to the bundle.
@@ -191,14 +200,33 @@ class _SinglePageFiles(StaticFiles):
             The response.
 
         Raises:
-            HTTPException: 404 for a missing path that names a file.
+            HTTPException: 404 for a missing path that is not a page.
         """
         try:
             return await super().get_response(path, scope)
         except HTTPException as error:
-            if error.status_code != status.HTTP_404_NOT_FOUND or Path(path).suffix:
+            if error.status_code != status.HTTP_404_NOT_FOUND or not _is_page(path, scope):
                 raise
             return await super().get_response("index.html", scope)
+
+
+def _is_page(path: str, scope: Scope) -> bool:
+    """Whether a missing path is a UI page, to answer with the index page.
+
+    Args:
+        path: The requested path, relative to the bundle.
+        scope: The ASGI request scope.
+
+    Returns:
+        False under `/assets` or `/api`; otherwise True for an extensionless path, and
+        for any other path only when the request accepts HTML.
+    """
+    parts = PurePosixPath(path).parts
+    if parts and parts[0] in NO_FALLBACK:
+        return False
+    if not PurePosixPath(path).suffix:
+        return True
+    return HTML_TYPE in Headers(scope=scope).get("accept", "")
 
 
 def _install_bundle(app: FastAPI, bundle: Path) -> None:

@@ -299,8 +299,9 @@ class Scope:
             or None to be bounded by the global daily ceiling only.
         derived_from: The id of the team scope this scope was derived from, or None for
             a scope the manifest lists.
-        completed: Whether the tracker project a derived scope reports to is completed,
-            so its SME acts as a consultant. Always False for a scope the manifest lists.
+        completed: Whether the tracker project the scope reports to is completed and a team
+            scope covers it, so its SME acts as a consultant. Set only by
+            `derive_project_scopes`, so always False as the manifest is read.
     """
 
     id: str

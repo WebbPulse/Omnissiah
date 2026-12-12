@@ -43,13 +43,14 @@ from omnissiah.core.models import (
     TurnOutcome,
     TurnResult,
 )
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus, TrackerProject
 from omnissiah.local import control
 from omnissiah.local.audit_store import SqliteAuditSink
 from omnissiah.local.budget_store import SqliteBudget
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.http import bind_loopback, create_app, new_token, serve, session_url
 from omnissiah.local.http.routes.scopes import directive_reader
+from omnissiah.local.http.routes.tree import TrackerState, tracker_reader
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from tests.fakes import InMemoryTracker, ScriptedRuntime, StaticCredentialProvider
@@ -59,8 +60,10 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from omnissiah.core.directive import EffectiveDirective
+    from omnissiah.core.manifest import Manifest
     from omnissiah.local.config import LocalConfig
     from omnissiah.local.http.routes.scopes import DirectiveReader
+    from omnissiah.local.http.routes.tree import TrackerReader
 
 HOME_VARIABLE: Final = "OMNISSIAH_E2E_HOME"
 PORT_VARIABLE: Final = "OMNISSIAH_E2E_PORT"
@@ -116,6 +119,10 @@ EDIT_URL: Final = "https://tracker.invalid/projects/OMNI"
 SEEDED_AT: Final = datetime(2026, 12, 1, tzinfo=UTC)
 FIRST_TURN_CAUSE: Final = ("evt-omni-1",)
 SECOND_TURN_CAUSE: Final = ("evt-omni-2",)
+TRACKER_PROJECTS: Final = (
+    TrackerProject("OMNI", "Omnissiah", team_keys=frozenset({"OMNI"})),
+    TrackerProject("WEB", "Website", team_keys=frozenset({"WEB"})),
+)
 
 
 class Evidence(TypedDict):
@@ -449,6 +456,29 @@ def recording_reader(fixture: Fixture) -> DirectiveReader:
     return read
 
 
+def seeded_tree_reader() -> TrackerReader:
+    """Answer the SME tree's tracker reads with the seeded projects.
+
+    Returns:
+        The tracker reader the tree route calls.
+    """
+
+    async def read(config: LocalConfig, manifest: Manifest) -> TrackerState:
+        """Return the seeded tracker projects.
+
+        Args:
+            config: The local configuration, unused.
+            manifest: The manifest, unused.
+
+        Returns:
+            The seeded projects, with no initiatives.
+        """
+        del config, manifest
+        return TrackerState(projects=TRACKER_PROJECTS)
+
+    return read
+
+
 def prepare(home: Path) -> Fixture:
     """Write, seed and guard a fresh install.
 
@@ -467,7 +497,7 @@ def prepare(home: Path) -> Fixture:
 
 
 def build_app(fixture: Fixture, *, token: str, port: int) -> FastAPI:
-    """Build the application `omnissiah ui` serves, with directive reads on the fake tracker.
+    """Build the application `omnissiah ui` serves, with tracker reads on seeded fakes.
 
     Args:
         fixture: The prepared install.
@@ -481,6 +511,8 @@ def build_app(fixture: Fixture, *, token: str, port: int) -> FastAPI:
     app = create_app(service, token=token, port=port)
     reader = recording_reader(fixture)
     app.dependency_overrides[directive_reader] = lambda: reader
+    tree = seeded_tree_reader()
+    app.dependency_overrides[tracker_reader] = lambda: tree
     return app
 
 

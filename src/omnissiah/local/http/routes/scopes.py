@@ -1,6 +1,5 @@
 """The scopes section's routes: listing scopes, autonomy, opt-in, pause and directives."""
 
-import os
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from datetime import datetime
@@ -17,8 +16,8 @@ from omnissiah.core.directive import (
 from omnissiah.core.manifest import Autonomy, Manifest, TrackerScope
 from omnissiah.core.registry import Sme, SmeStatus
 from omnissiah.core.turn import sme_scope
-from omnissiah.local.app import open_tracker, tracker_credentials
-from omnissiah.local.config import LocalConfig, SystemKeychain, TrackerKind
+from omnissiah.local.app import held_tracker_credentials, open_tracker
+from omnissiah.local.config import LocalConfig, TrackerKind
 from omnissiah.local.config_service import (
     AutonomySetting,
     LocalConfigService,
@@ -155,7 +154,7 @@ async def read_tracker_directive(
     Raises:
         DirectiveUnavailableError: If the tracker cannot be opened or read.
     """
-    credentials = tracker_credentials(config, os.environ, SystemKeychain())
+    credentials = held_tracker_credentials(config)
     secret = credentials.lookup()
     redactor = Redactor(() if secret is None else (secret.reveal(),))
     try:

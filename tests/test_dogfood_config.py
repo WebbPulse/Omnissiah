@@ -59,18 +59,17 @@ def test_dogfood_config_loads_against_the_standupless_workspace() -> None:
     assert config.github is not None
 
 
-def test_dogfood_manifest_maps_omni_projects_at_propose() -> None:
-    """Every scope is a Standupless project ULID, starts at propose, and gates on CI."""
+def test_dogfood_manifest_roots_at_the_workspace_and_derives_omni_projects() -> None:
+    """The manifest holds the workspace root and the OMNI team hub, both at propose on CI."""
     manifest = load_manifest(DOGFOOD / "manifest.yaml")
-    assert len(manifest.scopes) >= 1
-    ids = [scope.tracker.id for scope in manifest.scopes]
-    assert len(ids) == len(set(ids))
+    kinds = {scope.tracker.kind: scope for scope in manifest.scopes}
+    assert set(kinds) == {TrackerScopeKind.WORKSPACE, TrackerScopeKind.TEAM}
+    assert kinds[TrackerScopeKind.TEAM].tracker.id == "OMNI"
+    assert {rule.repo for rule in kinds[TrackerScopeKind.TEAM].repos} == {REPO}
+    assert kinds[TrackerScopeKind.WORKSPACE].repos == ()
     for scope in manifest.scopes:
-        assert scope.tracker.kind is TrackerScopeKind.PROJECT
-        assert ULID.match(scope.tracker.id), scope.id
         assert scope.autonomy.value == "propose", scope.id
         assert scope.checks == ("all-checks-passed",), scope.id
-        assert {rule.repo for rule in scope.repos} == {REPO}, scope.id
 
 
 def test_dogfood_manifest_squashes_features_and_merges_releases() -> None:

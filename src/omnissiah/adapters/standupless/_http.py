@@ -1,8 +1,10 @@
 """The authenticated HTTP client that the Standupless tracker and poller share.
 
-The API key is resolved from a `CredentialProvider` before every request, so a rotated
-key is picked up without a restart. It travels only in the request's `Authorization`
-header and never appears in a log, error or repr.
+The API key is resolved from a `CredentialProvider` before every request. A provider that
+holds its key (`RenewableCredential`) is told to forget it when the API answers 401, and
+the request is sent once more, so a rotated key is picked up without a restart. The key
+travels only in the request's `Authorization` header and never appears in a log, error
+or repr.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from omnissiah.adapters.standupless._wire import (
     objects,
     optional_string,
 )
+from omnissiah.core.interfaces import RenewableCredential
 from omnissiah.observability import SpanName, api_span
 
 if TYPE_CHECKING:
@@ -79,7 +82,9 @@ class StanduplessHttp:
 
     A request the API answers 429 is sent again after the wait its `Retry-After` header
     asks for, measured on the injected clock, up to a bound. A 429 means the API did not
-    act on the request, so resending a write cannot duplicate it.
+    act on the request, so resending a write cannot duplicate it. A request the API answers
+    401 is sent once more after a `RenewableCredential` forgets its key, for the same
+    reason.
 
     Attributes:
         workspace_path: The path of the workspace's API, under the base URL.
@@ -167,9 +172,11 @@ class StanduplessHttp:
             KeyError: If the API answers 404.
             MissingCredentialError: If the credential provider returns no key.
             StanduplessRateLimitError: If the API still answers 429 after every retry.
-            StanduplessAPIError: If the API answers any other non-success status.
+            StanduplessAPIError: If the API answers any other non-success status, or 401
+                again after the key was renewed.
         """
         attempt = 0
+        renewed = False
         while True:
             try:
                 return await self._send(method, path, missing=missing, params=params, json=json)
@@ -178,6 +185,27 @@ class StanduplessHttp:
                     raise
                 await self._timing.sleep(self._retry_delay(error, attempt))
                 attempt += 1
+            except StanduplessAPIError as error:
+                if renewed or not self._renew(error):
+                    raise
+                renewed = True
+
+    def _renew(self, error: StanduplessAPIError) -> bool:
+        """Have a held API key read afresh when the API refused it.
+
+        Args:
+            error: What the API answered.
+
+        Returns:
+            True if the answer was 401 and the provider forgot its key, so a resend may
+            succeed.
+        """
+        if error.status_code != HTTPStatus.UNAUTHORIZED:
+            return False
+        if not isinstance(self._credentials, RenewableCredential):
+            return False
+        self._credentials.invalidate()
+        return True
 
     def _retry_delay(self, error: StanduplessRateLimitError, attempt: int) -> float:
         """Work out how long to wait before resending a rate-limited request.

@@ -414,7 +414,11 @@ async def test_a_paused_root_or_engaged_kill_switch_locks_the_chat(tmp_path: Pat
         with pytest.raises(ChatError) as paused:
             await chat.post(thread.id, "hi")
         assert paused.value.problem.status == 423
-        assert (await chat.messages(thread.id)).messages == ()
+        messages = (await chat.messages(thread.id)).messages
+        assert [message.role for message in messages] == ["user", "system"]
+        assert messages[0].text == "hi"
+        assert messages[1].text.startswith("Turn blocked: ")
+        assert await chat.resume_point(thread.id, None) == 0
     finally:
         await chat.aclose()
     other = tmp_path / "killed"
@@ -452,11 +456,50 @@ async def test_messages_without_a_root_runtime_or_text_are_refused(
         with pytest.raises(ChatError) as refused:
             await chat.post(thread.id, text)
         assert refused.value.problem.status == expected
+        messages = (await chat.messages(thread.id)).messages
+        if expected == 422:
+            assert messages == ()
+        else:
+            assert [message.role for message in messages] == ["user", "system"]
+            assert messages[1].text.endswith(refused.value.problem.detail)
         with pytest.raises(ChatError) as missing:
             await chat.post("nope", "hi")
         assert missing.value.problem.status == 404
     finally:
         await chat.aclose()
+
+
+async def test_a_message_refused_for_want_of_a_root_stays_in_the_thread(
+    tmp_path: Path,
+) -> None:
+    """A refused message and its reason survive a reload, and a later message still runs."""
+    service = await install(tmp_path, status=None)
+    chat = fast_chat(service)
+    try:
+        thread = await chat.create_thread(None)
+        with pytest.raises(ChatError) as refused:
+            await chat.post(thread.id, "what changed?")
+        assert refused.value.problem.title == "No root SME"
+    finally:
+        await chat.aclose()
+    reloaded = fast_chat(service)
+    try:
+        messages = (await reloaded.messages(thread.id)).messages
+        assert [message.role for message in messages] == ["user", "system"]
+        assert messages[0].text == "what changed?"
+        assert messages[1].text == f"No root SME: {refused.value.problem.detail}"
+        assert messages[0].turn_id == messages[1].turn_id
+        [listed] = (await reloaded.threads()).threads
+        assert listed.title == "what changed?"
+        await register_root(tmp_path / "data")
+        accepted = await reloaded.post(thread.id, "and now?")
+        await serve(tmp_path / "data", (), "Done.")
+        await reloaded.drain()
+        roles = [message.role for message in (await reloaded.messages(thread.id)).messages]
+        assert roles == ["user", "system", "user", "assistant"]
+        assert accepted.turn_id != messages[0].turn_id
+    finally:
+        await reloaded.aclose()
 
 
 async def test_a_restarted_chat_picks_up_a_running_turn(tmp_path: Path) -> None:

@@ -111,6 +111,9 @@ def test_a_paused_root_locks_the_chat(tmp_path: Path) -> None:
         assert response.status_code == 423
         assert response.headers["content-type"].startswith(PROBLEM_JSON)
         assert "is paused" in response.json()["detail"]
+        messages = client.get(f"/api/chat/threads/{thread_id}/messages").json()["messages"]
+        assert [message["role"] for message in messages] == ["user", "system"]
+        assert "is paused" in messages[1]["text"]
 
 
 def test_a_message_streams_its_turn_as_server_sent_events(tmp_path: Path) -> None:

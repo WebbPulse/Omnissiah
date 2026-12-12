@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -887,6 +887,19 @@ class CredentialProvider(Protocol):
             The OAuth token or API key, or None for Bedrock, which uses the AWS
             credential chain.
         """
+        ...
+
+
+@runtime_checkable
+class RenewableCredential(Protocol):
+    """A credential provider that holds what it resolved until told the value went stale.
+
+    A client that sees its credential refused, such as an HTTP 401, calls `invalidate` and
+    resolves again, so a rotated credential is read once more instead of on every request.
+    """
+
+    def invalidate(self) -> None:
+        """Forget the held credential, so the next resolve reads it afresh."""
         ...
 
 

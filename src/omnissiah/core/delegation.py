@@ -10,7 +10,9 @@ Delegation down the tree goes one level at a time: an SME below the caller is re
 through the caller's child that stands over it, so the root hands a team's work to the team
 hub, the team hub to the initiative or project SME under it, and so on down. Naming an SME
 further below is refused with the child to go through, unless no SME between them takes
-work. SMEs outside the caller's subtree stay open to it for consults.
+work. SMEs outside the caller's subtree stay open to it for consults. Read with the
+registry, the directory lists only the SMEs that are registered and could take a turn, so
+a hub never offers or names a target that has no SME running.
 
 Every delegation carries its chain: the SMEs upstream whose turns wait on it. Delegating
 to the caller itself, to an SME already in the chain, or past `MAX_DELEGATION_DEPTH` is
@@ -35,15 +37,16 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from omnissiah.core.ask import TurnEvent, TurnEventKind, emit_safely, is_ask
 from omnissiah.core.models import Actor, ActorKind, AgentId
-from omnissiah.core.registry import sme_id
+from omnissiah.core.registry import SmeStatus, sme_id
 from omnissiah.core.sme_tree import NodeKind, NodeState
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from omnissiah.core.ask import TurnObserver
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import Event, Wake
+    from omnissiah.core.registry import Sme
     from omnissiah.core.sme_tree import SmeNode, SmeTree
 
 DELEGATE_TOOL: Final = "delegate"
@@ -52,6 +55,7 @@ DEFAULT_DELEGATION_TIMEOUT: Final = timedelta(minutes=10)
 DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
 MAX_LISTED_TARGETS: Final = 25
+TURNLESS: Final = frozenset({SmeStatus.RETIRED, SmeStatus.PAUSED})
 MAX_EVENT_TEXT: Final = 4_000
 DELEGATION_HEADING: Final = (
     "Another SME delegated a request to you in the events whose source is `omnissiah:ask` "
@@ -219,16 +223,24 @@ class DelegationDirectory:
 type DirectoryReader = Callable[[], Awaitable[DelegationDirectory]]
 
 
-def delegation_directory(tree: SmeTree, manifest: Manifest) -> DelegationDirectory:
+def delegation_directory(
+    tree: SmeTree, manifest: Manifest, smes: Iterable[Sme] | None = None
+) -> DelegationDirectory:
     """List the SMEs of a tree with the agent ID each runs as.
 
     Args:
         tree: The SME tree.
         manifest: The manifest the tree was built from, which maps scopes to SMEs.
+        smes: The registry's SMEs, or None to list every node without checking them.
 
     Returns:
-        Every node a manifest scope's SME serves, depth first from the root.
+        Every node a manifest scope's SME serves, depth first from the root. With the
+        registry's SMEs, a node whose SME is not registered, is retired or is paused is
+        left out, since it could not take a turn.
     """
+    running: set[AgentId] | None = None
+    if smes is not None:
+        running = {sme.agent_id for sme in smes if sme.status not in TURNLESS}
     found: list[DelegationTarget] = []
     pending: list[SmeNode] = [tree.root]
     while pending:
@@ -240,9 +252,12 @@ def delegation_directory(tree: SmeTree, manifest: Manifest) -> DelegationDirecto
             scope = manifest.scope(node.scope_id)
         except KeyError:
             continue
+        agent_id = sme_id(scope.tracker)
+        if running is not None and agent_id not in running:
+            continue
         found.append(
             DelegationTarget(
-                agent_id=sme_id(scope.tracker),
+                agent_id=agent_id,
                 scope_id=node.scope_id,
                 name=node.name,
                 kind=node.kind,

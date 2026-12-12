@@ -25,8 +25,10 @@ Everything lives in the data directory:
 - `work/<agent_id>/`: each SME's working directory, which names its session scope.
 - `logs/omnissiah.jsonl`: the structured log, tool audit events included.
 
-Credentials are read from the keychain first and then the environment, before every
-request, so a rotated token needs no restart. Local mode never runs on Bedrock.
+Credentials are read from the keychain first and then the environment. The Claude
+credential is read before every turn, so a rotated token needs no restart. The tracker
+token is read once each time local mode is wired and held after that; a tracker that
+answers 401 makes it be read again. Local mode never runs on Bedrock.
 
 Config and manifest edits apply without a restart (`omnissiah.local.reload`): a
 `ConfigWatcher` checks both files every `RELOAD_INTERVAL` while `up` runs. A change to
@@ -44,6 +46,7 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
@@ -151,7 +154,7 @@ from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
-from omnissiah.core.team_scopes import derive_project_scopes, derived_scopes
+from omnissiah.core.team_scopes import covered_scopes, derive_project_scopes
 from omnissiah.core.tool_profiles import registry_grants
 from omnissiah.core.traffic import (
     ShapedLockQueue,
@@ -174,6 +177,7 @@ from omnissiah.local.config import (
     OAUTH_VAR,
     AuthMode,
     LinearAuth,
+    SystemKeychain,
     TrackerKind,
     linear_app,
     lookup_secret,
@@ -389,9 +393,57 @@ def local_project_key(workdir: WorkdirResolver) -> ProjectKeyResolver:
     return lambda agent_id: project_key_for_directory(str(workdir(agent_id)))
 
 
+type CredentialKey = tuple[str, str | None, str]
+
+
+class CredentialCache:
+    """Holds each credential found, so a process reads its keychain item once.
+
+    A credential is held under its keychain service, account and variable until it is
+    forgotten. A credential that was not found is not held, so storing it later needs no
+    restart. Reads are serialized, so concurrent first reads ask the keychain once.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty cache."""
+        self._held: dict[CredentialKey, CoreSecret] = {}
+        self._lock = threading.Lock()
+
+    def read(self, key: CredentialKey, load: Callable[[], CoreSecret | None]) -> CoreSecret | None:
+        """Return the held credential, loading and holding it on the first read.
+
+        Args:
+            key: The keychain service, account and variable.
+            load: Reads the credential from the keychain and environment.
+
+        Returns:
+            The credential, or None if it was not found.
+        """
+        with self._lock:
+            held = self._held.get(key)
+            if held is not None:
+                return held
+            found = load()
+            if found is not None:
+                self._held[key] = found
+            return found
+
+    def forget(self, key: CredentialKey) -> None:
+        """Drop a held credential, so the next read loads it afresh.
+
+        Args:
+            key: The keychain service, account and variable.
+        """
+        with self._lock:
+            self._held.pop(key, None)
+
+
 @dataclass(frozen=True, slots=True)
 class KeychainCredentials:
-    """A `CredentialProvider` that reads a keychain entry, then a variable, on every resolve.
+    """A `CredentialProvider` that reads a keychain entry, then a variable.
+
+    Without a cache it reads on every resolve. With one it reads once and holds what it
+    found until `invalidate`, which a tracker calls when it answers 401.
 
     Attributes:
         mode: How the credential authenticates.
@@ -400,6 +452,7 @@ class KeychainCredentials:
         account: The keychain account, or None to read only the variable.
         variable: The environment variable to fall back to.
         environ: The process environment.
+        cache: Where a found credential is held, or None to read on every resolve.
     """
 
     mode: CoreAuthMode
@@ -408,6 +461,7 @@ class KeychainCredentials:
     account: str | None
     variable: str
     environ: Mapping[str, str]
+    cache: CredentialCache | None = None
 
     @property
     def auth_mode(self) -> CoreAuthMode:
@@ -415,7 +469,22 @@ class KeychainCredentials:
         return self.mode
 
     def lookup(self) -> CoreSecret | None:
-        """Read the credential now.
+        """Read the credential, or return the one held in the cache.
+
+        Returns:
+            The credential, or None if neither the keychain nor the variable has it.
+        """
+        if self.cache is None:
+            return self._read()
+        return self.cache.read((self.service, self.account, self.variable), self._read)
+
+    def invalidate(self) -> None:
+        """Forget the held credential, so the next resolve reads the keychain again."""
+        if self.cache is not None:
+            self.cache.forget((self.service, self.account, self.variable))
+
+    def _read(self) -> CoreSecret | None:
+        """Read the credential from the keychain, then the variable.
 
         Returns:
             The credential, or None if neither the keychain nor the variable has it.
@@ -473,7 +542,10 @@ def claude_credentials(
 
 
 def tracker_credentials(
-    config: LocalConfig, environ: Mapping[str, str], keychain: Keychain
+    config: LocalConfig,
+    environ: Mapping[str, str],
+    keychain: Keychain,
+    cache: CredentialCache | None = None,
 ) -> KeychainCredentials:
     """Build the tracker token's provider.
 
@@ -481,6 +553,7 @@ def tracker_credentials(
         config: The local configuration.
         environ: The process environment.
         keychain: The OS keychain.
+        cache: Where the token is held once found, or None to read it on every resolve.
 
     Returns:
         The provider: `tracker.keychain_account` first, then `tracker.credential_env`.
@@ -492,7 +565,26 @@ def tracker_credentials(
         config.tracker.keychain_account,
         config.tracker.credential_env,
         environ,
+        cache,
     )
+
+
+PROCESS_CREDENTIALS = CredentialCache()
+
+
+def held_tracker_credentials(config: LocalConfig) -> KeychainCredentials:
+    """Build the tracker token's provider over the OS keychain, held for the process.
+
+    A long-running reader such as `omnissiah ui` opens a tracker per request; through
+    this provider every one of them shares one keychain read, until a 401 forgets it.
+
+    Args:
+        config: The local configuration.
+
+    Returns:
+        The provider, holding its token in `PROCESS_CREDENTIALS`.
+    """
+    return tracker_credentials(config, os.environ, SystemKeychain(), PROCESS_CREDENTIALS)
 
 
 def agent_identity_problem(config: LocalConfig, me: Actor) -> str | None:
@@ -757,6 +849,13 @@ class LocalSubagents:
                 subject=f"Subagent {report.name} in {repo.full_name} is {report.status}",
                 source=SUBAGENT_SOURCE,
             )
+            logger.info(
+                "subagent %s of %s in %s finished: %s",
+                report.name,
+                agent_id,
+                repo.full_name,
+                report.status,
+            )
             try:
                 await self._sink([event])
             except Exception:
@@ -790,11 +889,82 @@ class LocalSubagents:
                     error,
                 )
 
+    @property
+    def busy(self) -> int:
+        """How many subagents across every pool have not finished, queued ones included."""
+        return sum(pool.busy for pool, _ in self._pools.values())
+
+    async def idle(self) -> None:
+        """Wait until no pool holds an unfinished subagent, including any spawned meanwhile."""
+        while self.busy:
+            for pool, _ in list(self._pools.values()):
+                await pool.idle()
+
     async def close(self) -> None:
         """Stop every pool's unfinished subagents."""
         for pool, _ in self._pools.values():
             await pool.close()
         self._pools.clear()
+
+
+class SubagentActivity(Protocol):
+    """Subagents a rebuild would stop, such as `LocalSubagents` or one `SubagentPool`."""
+
+    @property
+    def busy(self) -> int:
+        """How many subagents have not finished yet."""
+        ...
+
+    async def idle(self) -> None:
+        """Wait until every subagent has finished."""
+        ...
+
+
+class DeferredReload:
+    """Requests a rebuild of local mode once no subagent is left running.
+
+    A rebuild stops every unfinished subagent and loses its uncommitted work, so a reload
+    asked for while subagents run waits for them to finish first. Turns keep being served
+    from the current settings meanwhile.
+    """
+
+    def __init__(self, reload: Callable[[], None], subagents: SubagentActivity) -> None:
+        """Wire the reload to the subagents it waits for.
+
+        Args:
+            reload: Requests the rebuild, such as the supervisor's `request_reload`.
+            subagents: The subagents a rebuild would stop.
+        """
+        self._reload = reload
+        self._subagents = subagents
+        self._waiting: asyncio.Task[None] | None = None
+
+    @property
+    def deferred(self) -> bool:
+        """Whether a reload is waiting for subagents to finish."""
+        return self._waiting is not None and not self._waiting.done()
+
+    def __call__(self) -> None:
+        """Request the rebuild now, or once every unfinished subagent finishes."""
+        if self.deferred:
+            return
+        busy = self._subagents.busy
+        if not busy:
+            self._reload()
+            return
+        logger.info("reloading once %d unfinished subagent(s) finish", busy)
+        self._waiting = asyncio.create_task(self._after_idle(), name="deferred-reload")
+
+    async def close(self) -> None:
+        """Drop a reload still waiting for subagents."""
+        if self._waiting is not None:
+            self._waiting.cancel()
+            await asyncio.gather(self._waiting, return_exceptions=True)
+
+    async def _after_idle(self) -> None:
+        """Wait for every unfinished subagent, then request the rebuild."""
+        await self._subagents.idle()
+        self._reload()
 
 
 class LocalRepos:
@@ -1388,10 +1558,10 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
 class RegistrySyncPoller:
     """Syncs the registry with the tracker and the manifest on an interval.
 
-    When the project scopes the manifest's team scopes derive differ from the ones local
-    mode was wired with, such as when a project is added, completed, canceled, archived or
-    labelled out, the poller calls `on_rescoped` so local mode is wired again with the new
-    scopes.
+    When the project scopes the manifest's team scopes derive or mark completed differ from
+    the ones local mode was wired with, such as when a project is added, completed,
+    canceled, archived or labelled out, the poller calls `on_rescoped` so local mode is
+    wired again with the new scopes.
     """
 
     def __init__(
@@ -1409,7 +1579,8 @@ class RegistrySyncPoller:
             store: The registry, without overrides, so an override is never a change.
             manifest: The scope manifest, without derived scopes.
             interval: The wait between syncs.
-            wired: The derived project scopes local mode was wired with.
+            wired: The derived and completed-marked project scopes local mode was wired
+                with, as `covered_scopes` lists them.
         """
         self._tracker = tracker
         self._store = store
@@ -1426,12 +1597,12 @@ class RegistrySyncPoller:
     async def poll_once(self) -> None:
         """Sync once, log what changed, and report a change to the derived scopes."""
         result = await sync_and_log(self._tracker, self._store, self._manifest)
-        if result.derived != self._wired and self.on_rescoped is not None:
+        if result.covered != self._wired and self.on_rescoped is not None:
             logger.info(
                 "derived project scopes changed; rewiring",
-                extra={"scopes": [scope.id for scope in result.derived]},
+                extra={"scopes": [scope.id for scope in result.covered]},
             )
-            self._wired = result.derived
+            self._wired = result.covered
             self.on_rescoped()
 
 
@@ -2530,10 +2701,12 @@ class Assembly:
         supervisor: The supervisor, ready to serve.
         swap_budgets: Opens the daily budgets a changed config and manifest set and hands
             them to the supervisor for the next reservation.
+        reload: Requests a rebuild once no subagent is left running.
     """
 
     supervisor: Supervisor
     swap_budgets: BudgetSwap
+    reload: Callable[[], None]
 
 
 async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
@@ -2781,6 +2954,24 @@ async def _open_up_ownership(
     return audit, ownership
 
 
+def _deferred_reload(
+    stack: AsyncExitStack, supervisor: Supervisor, subagents: SubagentActivity
+) -> DeferredReload:
+    """Wire the supervisor's reload to wait for unfinished subagents.
+
+    Args:
+        stack: Drops a reload still waiting when local mode exits.
+        supervisor: The supervisor whose reload is requested.
+        subagents: The subagents a rebuild would stop.
+
+    Returns:
+        The reload to call for a config or scope change.
+    """
+    reload = DeferredReload(supervisor.request_reload, subagents)
+    stack.push_async_callback(reload.close)
+    return reload
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2838,7 +3029,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     observers = StreamObservers(turn_stream)
     delegator, waiting = _local_delegator(config.data_dir, store, queue, turn_stream, audit)
-    tree = TreeDirectory(manifest, tracker)
+    tree = TreeDirectory(manifest, tracker, registry=store)
     tools = SmeTools(
         store,
         tracker,
@@ -2912,7 +3103,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         issues=tracker.get_issue,
         watches=watches,
     )
-    registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
+    registry_sync = RegistrySyncPoller(tracker, store, listed, wired=covered_scopes(manifest))
     pollers, shaped = await _open_up_pollers(
         poller_inputs, (registry_sync, InterruptPoller(turn_stream, stop)), shaper, stack
     )
@@ -2959,7 +3150,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         turn_leases=inbox,
         waiting=waiting,
     )
-    registry_sync.on_rescoped = supervisor.request_reload
+    reload = _deferred_reload(stack, supervisor, subagents)
+    registry_sync.on_rescoped = reload
 
     def swap_budgets(config: LocalConfig, manifest: Manifest) -> None:
         """Hand the supervisor the daily budgets a changed config and manifest set.
@@ -2972,7 +3164,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             *budgets(config, derive_project_scopes(manifest.opted_in(), projects))
         )
 
-    return Assembly(supervisor, swap_budgets)
+    return Assembly(supervisor, swap_budgets, reload)
 
 
 def up_inputs(  # noqa: PLR0913
@@ -3004,7 +3196,7 @@ def up_inputs(  # noqa: PLR0913
     """
     config = settings.config
     claude = claude_credentials(config, environ, keychain)
-    tracker_token = tracker_credentials(config, environ, keychain)
+    tracker_token = tracker_credentials(config, environ, keychain, CredentialCache())
     claude_secret = claude.lookup()
     if claude_secret is None:
         raise UpError(NO_CLAUDE_CREDENTIAL)
@@ -3129,7 +3321,7 @@ async def serve_until_reload(
             settings,
             environ=watcher_inputs.environ,
             on_budgets=lambda new: assembly.swap_budgets(new.config, new.manifest),
-            on_rebuild=lambda _new: supervisor.request_reload(),
+            on_rebuild=lambda _new: assembly.reload(),
             clock=system_clock,
             problems=watcher_inputs.problems,
         )
