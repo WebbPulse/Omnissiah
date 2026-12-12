@@ -2426,6 +2426,19 @@ async def _open_up_tracker(
     return tracker, linear, await tracker.list_projects()
 
 
+def _local_sessions(data_dir: Path) -> tuple[LocalSessionStore, LeaseFencedSessionStore]:
+    """Open the stored agent sessions, and the view of them fenced by each turn's lease.
+
+    Args:
+        data_dir: The data directory that holds the sessions.
+
+    Returns:
+        The stored sessions, and the lease-fenced store over them.
+    """
+    stored = LocalSessionStore(data_dir)
+    return stored, LeaseFencedSessionStore(stored, system_clock)
+
+
 def _local_delegator(
     data_dir: Path,
     store: SqliteRegistryStore,
@@ -2482,8 +2495,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
-    stored_sessions = LocalSessionStore(config.data_dir)
-    sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
+    stored_sessions, sessions = _local_sessions(config.data_dir)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
     inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
     manifest = inputs.manifest
