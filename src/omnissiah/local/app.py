@@ -6,9 +6,9 @@ SME toolset, the configured pollers and a periodic registry sync until it is sig
 
 Only a summons wakes an SME for an issue: an issue entering a scope wakes nothing, so the
 pollers' `issue_entered_scope` events are dropped before they reach the queue. A summons
-goes to the scope SME that owns its issue, or to the ad-hoc SME when no enabled scope
-does, through `summons_router`. Only the manifest's opted-in scopes are wired; an
-opted-out scope runs as if it were not listed.
+goes to the scope SME that owns its issue, or when no enabled scope does to the workspace
+hub SME, or the ad-hoc SME without one, through `summons_router`. Only the manifest's
+opted-in scopes are wired; an opted-out scope runs as if it were not listed.
 
 Everything lives in the data directory:
 
@@ -124,6 +124,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.models import Secret as CoreSecret
+from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
 from omnissiah.core.progress import LiveSessions, SessionProgress
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
@@ -959,6 +960,7 @@ class SmeTools:
         wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
         delegations: Callable[[Wake | None], Awaitable[Delegation]] | None = None,
+        planning: PlanningPolicy | None = None,
     ) -> None:
         """Create the factory.
 
@@ -988,7 +990,13 @@ class SmeTools:
                 may route into, or None to let it route into every live project.
             delegations: Gives each turn what its `delegate` tool hands requests to other
                 SMEs through, from the turn's wake, or None to offer no `delegate` tool.
+            planning: The workspace's planning policy, which each SME's planning tools
+                are narrowed from by `planning_reach`, or None for the manifest's
+                team-scoped teams with no project marked `omni:off`.
         """
+        self._planning = (
+            planning if planning is not None else PlanningPolicy.for_manifest(manifest)
+        )
         self._delegations = delegations
         self._areas = areas
         self._repairs = repairs
@@ -1015,7 +1023,8 @@ class SmeTools:
         The repairs the turn's wake asks for are counted here, once per wake, and every
         pull request past the cap is closed to further pushes and rebases, whatever woke
         the turn. An issue the wake asks the SME to sign off or advise on is open to its
-        tracker tools for the turn, and the hub SME may route into every area project.
+        tracker tools for the turn, and the hub SME may route into every area project. The
+        planning tools reach what `planning_reach` gives the SME.
 
         Args:
             agent_id: The SME.
@@ -1056,6 +1065,7 @@ class SmeTools:
             merges=self._merges,
             wakes=self._wake_sink,
             delegation=None if self._delegations is None else await self._delegations(wake),
+            planning=planning_reach(self._planning, sme.tracker, scopes.get(agent_id)),
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -1490,7 +1500,10 @@ def summons_router(
     instead of the ad-hoc SME. An issue in no project of a team that a team scope
     opts in wakes that team's hub SME (`team_owner`). When the manifest configures a
     workspace hub SME and an ownership config is in force, an issue that spans areas, or
-    that no area owns, wakes the hub instead (`hub_owner`).
+    that no area owns, wakes the hub instead (`hub_owner`). Any summons still headed for
+    the ad-hoc SME, on an issue in no project or in a project no SME owns, wakes the
+    workspace hub when one is enabled, with or without an ownership config, so the hub
+    can plan it.
 
     Args:
         registry: The SME registry.
@@ -1524,6 +1537,8 @@ def summons_router(
             event = summons_event(summons, hub)
         elif event.agent_id == ADHOC_AGENT_ID:
             owner = area_default_owner(config, summons.issue, smes, known)
+            if owner is None:
+                owner = workspace_sme(smes)
             if owner is not None:
                 event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
@@ -2518,6 +2533,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
         delegations=LocalDelegations(delegator, TreeDirectory(manifest, tracker), observers),
+        planning=PlanningPolicy.for_manifest(
+            manifest, opted_out_projects=opted_out_projects(projects)
+        ),
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(

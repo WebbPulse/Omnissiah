@@ -25,7 +25,6 @@ from omnissiah.core.models import (
 from omnissiah.core.planning import PlanningPolicy, team_scope_keys
 from omnissiah.core.prompt import build_sme_prompt
 from omnissiah.core.registry import (
-    ADHOC_AGENT_ID,
     SmeStatus,
     TrackerProject,
     sme_id,
@@ -44,6 +43,7 @@ PERSON = Actor("user-1", "tyler", ActorKind.HUMAN)
 TODO = Status("Todo", StatusCategory.UNSTARTED)
 OMNI_HUB = sme_id(TrackerScope(TrackerScopeKind.TEAM, "OMNI"))
 CAR_HUB = sme_id(TrackerScope(TrackerScopeKind.TEAM, "CAR"))
+WORKSPACE_HUB = sme_id(TrackerScope(TrackerScopeKind.WORKSPACE, "acme"))
 
 TEAMS_TEXT = """
 version: 1
@@ -158,14 +158,14 @@ async def test_the_sync_opens_a_hub_and_project_smes_per_team() -> None:
         ("CAR-2", "shop", _project_sme("shop")),
         ("OMNI-3", None, OMNI_HUB),
         ("CAR-4", None, CAR_HUB),
-        ("WEB-5", None, ADHOC_AGENT_ID),
-        ("WEB-6", "web", ADHOC_AGENT_ID),
+        ("WEB-5", None, WORKSPACE_HUB),
+        ("WEB-6", "web", WORKSPACE_HUB),
     ],
 )
 async def test_summonses_route_by_project_then_team_then_fall_back(
     key: str, project_id: str | None, expected: AgentId
 ) -> None:
-    """A project issue wakes its SME, a loose team issue its hub, an unscoped team the ad-hoc."""
+    """A project issue wakes its SME, a loose team issue its hub, the rest the workspace hub."""
     route = summons_router(await _synced(), InMemorySummonsLedger())
     assert (await route(_summons(key, project_id))).agent_id == expected
 

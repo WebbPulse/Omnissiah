@@ -7,21 +7,30 @@ for an SME at `propose` autonomy or higher. A shadow SME reaches `propose`, sinc
 writes are only recorded. Searching a team's issues needs only the team opted in. The
 caller supplies the opted-out projects and turns a refusal into its own denial error.
 `PlanningPolicy.for_manifest` opts in the teams the manifest's opted-in team scopes name,
-by key, unless the caller names the opted-in teams itself.
+by key, unless the caller names the opted-in teams itself, and `opted_out_projects` reads
+the projects marked `omni:off` from the tracker's listing.
+
+`planning_reach` narrows the policy to one SME. The workspace hub plans anywhere in it, a
+team hub only in its own team, and any other SME only into its own projects: an issue it
+touches must sit in one of them, an issue it moves or pulls must land in one, and it
+creates no project or initiative.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.registry import AUTONOMY_ORDER
+from omnissiah.core.team_scopes import OPT_OUT_LABEL
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from omnissiah.core.manifest import Manifest
+    from omnissiah.core.manifest import Manifest, TrackerScope
+    from omnissiah.core.models import Scope
+    from omnissiah.core.registry import TrackerProject
 
 PLANNING_AUTONOMY = Autonomy.PROPOSE
 PLANNING_CREATE_KINDS = frozenset({TrackerScopeKind.PROJECT, TrackerScopeKind.INITIATIVE})
@@ -77,6 +86,22 @@ def team_scope_keys(manifest: Manifest) -> frozenset[str]:
     )
 
 
+def opted_out_projects(projects: Iterable[TrackerProject]) -> frozenset[str]:
+    """List the projects marked `omni:off`, matching the label case-insensitively.
+
+    Args:
+        projects: The tracker's projects.
+
+    Returns:
+        The IDs of the projects that carry the opt-out label.
+    """
+    return frozenset(
+        project.project_id
+        for project in projects
+        if OPT_OUT_LABEL in {label.casefold() for label in project.labels}
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PlanningPolicy:
     """Decide planning writes from the opted-in teams and the projects marked `omni:off`.
@@ -84,10 +109,13 @@ class PlanningPolicy:
     Attributes:
         opted_in_teams: The tracker IDs of the teams opted in to Omnissiah.
         opted_out_projects: The tracker IDs of the projects marked `omni:off`.
+        projects: The projects an issue may be touched in or moved into, or None for
+            any. With a set, no project or initiative may be created either.
     """
 
     opted_in_teams: frozenset[str]
     opted_out_projects: frozenset[str] = frozenset()
+    projects: frozenset[str] | None = None
 
     @classmethod
     def for_manifest(
@@ -120,7 +148,8 @@ class PlanningPolicy:
         Args:
             autonomy: The acting SME's autonomy.
             team_id: The tracker ID of the issue's team.
-            projects: The source and target project IDs; None stands for no project.
+            projects: The source and target project IDs, the last being where the issue
+                ends up; None stands for no project.
 
         Returns:
             The decision, naming the team or project that blocked a refusal.
@@ -128,14 +157,33 @@ class PlanningPolicy:
         decision = self._team(autonomy, team_id)
         if not decision.allowed:
             return decision
-        for project_id in projects:
+        named = tuple(projects)
+        for project_id in named:
             if project_id is not None and project_id in self.opted_out_projects:
                 return PlanningDecision(
                     allowed=False,
                     reason=f"project {project_id} is marked omni:off",
                     blocker=project_id,
                 )
-        return ALLOWED
+        return self._within(named[-1]) if named else ALLOWED
+
+    def _within(self, project_id: str | None) -> PlanningDecision:
+        """Check an issue ends up in a project this policy reaches.
+
+        Args:
+            project_id: Where the issue ends up, or None for no project.
+
+        Returns:
+            The decision, naming the project that blocked a refusal.
+        """
+        if self.projects is None or project_id in self.projects:
+            return ALLOWED
+        where = "no project" if project_id is None else f"project {project_id}"
+        return PlanningDecision(
+            allowed=False,
+            reason=f"{where} is outside this SME's own projects; ask the hub SME to plan it",
+            blocker=project_id,
+        )
 
     def search(self, team_id: str) -> PlanningDecision:
         """Decide a search of a team's issues, a read that needs only the team opted in.
@@ -167,6 +215,11 @@ class PlanningPolicy:
         if kind not in PLANNING_CREATE_KINDS:
             msg = f"cannot plan the creation of a {kind} scope"
             raise ValueError(msg)
+        if self.projects is not None:
+            return PlanningDecision(
+                allowed=False,
+                reason=f"only a hub SME creates a {kind}; ask the hub SME to plan it",
+            )
         return self._team(autonomy, team_id)
 
     def _team(self, autonomy: Autonomy, team_id: str) -> PlanningDecision:
@@ -188,3 +241,26 @@ class PlanningPolicy:
         if team_id not in self.opted_in_teams:
             return _not_opted_in(team_id)
         return ALLOWED
+
+
+def planning_reach(
+    policy: PlanningPolicy, tracker: TrackerScope, scope: Scope | None
+) -> PlanningPolicy:
+    """Narrow the planning policy to what one SME may plan.
+
+    Args:
+        policy: The workspace's planning policy.
+        tracker: The SME's tracker scope.
+        scope: The issues the SME owns, or None when it owns none.
+
+    Returns:
+        The policy unchanged for the workspace hub, limited to its own team for a team
+        hub, and limited to the projects it owns for every other SME.
+    """
+    if tracker.kind is TrackerScopeKind.WORKSPACE:
+        return policy
+    if tracker.kind is TrackerScopeKind.TEAM:
+        key = tracker.id.casefold()
+        teams = frozenset(team for team in policy.opted_in_teams if team.casefold() == key)
+        return replace(policy, opted_in_teams=teams)
+    return replace(policy, projects=frozenset() if scope is None else scope.project_ids)

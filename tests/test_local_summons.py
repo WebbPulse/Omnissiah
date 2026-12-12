@@ -281,12 +281,22 @@ async def test_router_keeps_single_area_tickets_with_their_area() -> None:
     assert (await route(_summons("PLAT-4", None))).agent_id == OMNI
 
 
-async def test_router_without_an_area_config_never_wakes_the_hub() -> None:
-    """With no ownership config, routing is as before the hub existed."""
+async def test_router_without_an_area_config_sends_unowned_work_to_the_hub() -> None:
+    """With no ownership config, an issue no scope owns goes to the hub, not ad-hoc."""
     store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
+    ledger = InMemorySummonsLedger()
+    route = summons_router(store, ledger)
+    assert (await route(_summons("CAR-4", None))).agent_id == HUB
+    assert (await route(_summons("CAR-5", "NOBODY"))).agent_id == HUB
+    assert (await route(_summons("SHOP-5", "OMNI"))).agent_id == OMNI
+    assert await ledger.summoned(HUB) == frozenset({IssueKey("CAR-4"), IssueKey("CAR-5")})
+
+
+async def test_router_without_a_hub_leaves_unowned_work_to_the_adhoc_sme() -> None:
+    """With no workspace hub, an issue no scope owns still goes to the ad-hoc SME."""
+    store = await _registry(_sme(OMNI))
     route = summons_router(store, InMemorySummonsLedger())
     assert (await route(_summons("CAR-4", None))).agent_id == ADHOC_AGENT_ID
-    assert (await route(_summons("SHOP-5", "OMNI"))).agent_id == OMNI
 
 
 async def test_router_skips_a_hub_the_manifest_paused() -> None:
