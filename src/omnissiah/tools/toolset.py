@@ -2059,8 +2059,7 @@ class SmeToolset:
                         "team_keys": {
                             **names,
                             "minItems": 1,
-                            "description": "The teams it belongs to; the issue's team if "
-                            "omitted",
+                            "description": "The teams it belongs to; the issue's team if omitted",
                         },
                         "initiative_id": _string("An existing initiative to put it under"),
                     },
