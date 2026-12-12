@@ -93,6 +93,9 @@ settle what an SME escalates.
 `planning` configures restructures that touch another SME's projects (see
 `omnissiah.core.restructure`): `consult_minutes` is how long the acting SME waits for the
 owning SMEs to answer its plan before their silence counts as consent, 15 unless set.
+`opted_out_teams` lists the keys of teams whose backlog no SME re-plans: their SMEs still
+answer, but every planning and restructure write into them is refused (see
+`omnissiah.core.planning`).
 
 `daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
 global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
@@ -337,14 +340,16 @@ class AdhocSettings:
 
 @dataclass(frozen=True, slots=True)
 class PlanningSettings:
-    """How a restructure that touches other SMEs' projects is consulted on.
+    """How a restructure that touches other SMEs' projects is consulted on, and where not.
 
     Attributes:
         consult_timeout: How long the owning SMEs have to answer a plan before their
             silence counts as consent.
+        opted_out_teams: The keys of the teams that opted out of SME planning writes.
     """
 
     consult_timeout: timedelta = DEFAULT_CONSULT_TIMEOUT
+    opted_out_teams: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1096,9 +1101,10 @@ def _planning(settings: dict[str, Any]) -> PlanningSettings:
         The settings, with the defaults for every setting left out.
     """
     minutes = settings.get("consult_minutes")
+    teams = frozenset(str(team) for team in settings.get("opted_out_teams", ()))
     if minutes is None:
-        return PlanningSettings()
-    return PlanningSettings(consult_timeout=timedelta(minutes=int(minutes)))
+        return PlanningSettings(opted_out_teams=teams)
+    return PlanningSettings(consult_timeout=timedelta(minutes=int(minutes)), opted_out_teams=teams)
 
 
 def _merge(settings: dict[str, Any]) -> tuple[tuple[str, MergeConventions], ...]:

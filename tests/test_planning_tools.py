@@ -112,16 +112,16 @@ async def test_file_into_project_moves_the_issue_and_says_so() -> None:
     _, error = await world.call(
         "file_into_project",
         issue=ISSUE,
-        project_id="WEB",
+        project_id="LAB",
         milestone_id="m-1",
-        reason="It is web work.",
+        reason="It is lab work.",
     )
     assert not error
-    assert world.tracker.issues[ISSUE].project_id == "WEB"
+    assert world.tracker.issues[ISSUE].project_id == "LAB"
     assert world.tracker.milestones[ISSUE] == "m-1"
     assert _last_note(world, ISSUE) == (
-        f"**Filed** by `{SME}` from project `OMNI` into project `WEB`, milestone `m-1`"
-        "\n\nIt is web work."
+        f"**Filed** by `{SME}` from project `OMNI` into project `LAB`, milestone `m-1`"
+        "\n\nIt is lab work."
     )
     assert world.outcomes == [("file_into_project", AuditOutcome.DONE)]
 
@@ -136,9 +136,9 @@ async def test_file_into_project_refuses_a_move_that_changes_nothing() -> None:
 
 
 async def test_planning_writes_reach_issues_outside_the_smes_own_scope() -> None:
-    """A planning tool may touch any opted-in team's issue, not only the SME's own."""
+    """A planning tool may touch any opted-in team's issue in a project no other SME owns."""
     world = _planning(Autonomy.PROPOSE)
-    web = _add(world, "WEB-1", "WEB")
+    web = _add(world, "WEB-1", "LAB")
     _, error = await world.call("file_into_project", issue=web, project_id="OMNI")
     assert not error
     assert world.tracker.issues[web].project_id == "OMNI"
@@ -191,7 +191,7 @@ async def test_planning_writes_need_propose(tool: str, arguments: dict[str, obje
 async def test_shadow_records_a_planning_write_without_performing_it() -> None:
     """A shadow SME's allowed planning write is recorded, and nothing moves."""
     world = _planning(Autonomy.SHADOW)
-    result, error = await world.call("file_into_project", issue=ISSUE, project_id="WEB")
+    result, error = await world.call("file_into_project", issue=ISSUE, project_id="LAB")
     assert not error
     assert result.startswith("shadow: file_into_project was recorded, not performed.")
     assert world.tracker.issues[ISSUE].project_id == "OMNI"
