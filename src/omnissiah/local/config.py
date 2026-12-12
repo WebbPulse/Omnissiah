@@ -705,6 +705,22 @@ def _choice[E: StrEnum](enum: type[E], key: str, value: str, problems: list[str]
         return None
 
 
+def _tracker_kind(value: str | None, problems: list[str]) -> TrackerKind | None:
+    """Validate the required tracker kind.
+
+    Args:
+        value: The configured `tracker.kind`, or None if it is not set.
+        problems: Collects a message when it is missing or invalid.
+
+    Returns:
+        The tracker kind, or None if it is missing or invalid.
+    """
+    if value is None:
+        problems.append(f"tracker.kind: required (or set {override_variable('tracker.kind')})")
+        return None
+    return _choice(TrackerKind, "tracker.kind", value, problems)
+
+
 def load_config(path: Path | None = None, environ: Mapping[str, str] | None = None) -> LocalConfig:
     """Load the config file and apply environment overrides.
 
@@ -766,12 +782,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
         entry = settings.get(key)
         return _resolve_path(key, *entry, problems) if entry else None
 
-    kind_value = value_of("tracker.kind")
-    kind = None
-    if kind_value is None:
-        problems.append(f"tracker.kind: required (or set {override_variable('tracker.kind')})")
-    else:
-        kind = _choice(TrackerKind, "tracker.kind", kind_value, problems)
+    kind = _tracker_kind(value_of("tracker.kind"), problems)
     mode = _choice(AuthMode, "auth.mode", value_of("auth.mode") or AuthMode.OAUTH, problems)
     manifest = path_of("manifest")
     if value_of("manifest") is None:

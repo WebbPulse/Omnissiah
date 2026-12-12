@@ -1707,7 +1707,7 @@ async def test_up_refuses_a_person_key_when_an_agent_is_required(tmp_path: Path)
         tracker_opener=opener,
     )
     async with AsyncExitStack() as stack:
-        with pytest.raises(UpError, match="tracker.require_agent"):
+        with pytest.raises(UpError, match=r"tracker\.require_agent"):
             await assemble(inputs, stack)
 
 
