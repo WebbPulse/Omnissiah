@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatRelative, formatUsd, statusLabel } from './format';
+import {
+  agentFromHash,
+  formatCountdown,
+  formatRelative,
+  formatUsd,
+  kindLabel,
+  statusLabel,
+  treeKind,
+} from './format';
 
 describe('formatUsd', () => {
   it('rounds to the cent', () => {
@@ -30,5 +38,38 @@ describe('formatRelative', () => {
 describe('statusLabel', () => {
   it('capitalises a status', () => {
     expect(statusLabel('running')).toBe('Running');
+  });
+});
+
+describe('kindLabel and treeKind', () => {
+  it('names a kind and maps it onto the tree', () => {
+    expect(kindLabel('adhoc')).toBe('Ad hoc');
+    expect(treeKind('workspace')).toBe('root');
+    expect(treeKind('project')).toBe('project');
+  });
+});
+
+describe('formatCountdown', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+
+  it.each([
+    ['2026-12-10T12:00:42Z', '42s left'],
+    ['2026-12-10T12:04:05Z', '4m 05s left'],
+    ['2026-12-10T14:03:00Z', '2h 03m left'],
+    ['2026-12-10T11:59:00Z', 'Expired'],
+    ['not a time', 'Unknown'],
+  ])('describes a lease ending %s as %s', (at, expected) => {
+    expect(formatCountdown(at, now)).toBe(expected);
+  });
+});
+
+describe('agentFromHash', () => {
+  it('reads the agent from an older link and ignores other fragments', () => {
+    expect(agentFromHash('#agent-project-OMNI')).toBe('project-OMNI');
+    expect(agentFromHash('agent-project%2DWEB')).toBe('project-WEB');
+    expect(agentFromHash('#spend')).toBeNull();
+    expect(agentFromHash('#agent-')).toBeNull();
+    expect(agentFromHash('#%E0%A4%A')).toBeNull();
+    expect(agentFromHash('')).toBeNull();
   });
 });
