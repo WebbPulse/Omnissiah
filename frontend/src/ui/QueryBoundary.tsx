@@ -6,10 +6,10 @@
 import type { ReactElement, ReactNode } from 'react';
 import { FiWifiOff } from 'react-icons/fi';
 
-import { describeError, type ApiQueryResult } from '../../data/apiQuery';
-import { PageSkeleton } from '../../ui';
-import { Button, EmptyState, LoadError } from '../../vendor/webbpulse-ui/src';
-import { useOnline } from '../../vendor/webbpulse-api-client/src/react';
+import { describeError, type ApiQueryResult } from '../data/apiQuery';
+import { PageSkeleton } from './layout';
+import { Button, EmptyState, LoadError } from '../vendor/webbpulse-ui/src';
+import { useOnline } from '../vendor/webbpulse-api-client/src/react';
 
 /** Props for {@link QueryBoundary}. */
 export interface QueryBoundaryProps<T> {

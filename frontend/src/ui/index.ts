@@ -19,6 +19,7 @@ export {
   type SplitPaneProps,
 } from './layout';
 export { Logo, Wordmark, type LogoProps, type WordmarkProps } from './Logo';
+export { QueryBoundary, type QueryBoundaryProps } from './QueryBoundary';
 export {
   AgentStatusBadge,
   AutonomyMeter,
