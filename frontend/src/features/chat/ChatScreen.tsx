@@ -18,8 +18,6 @@ import { noticeFrom, useThreadSession, type Notice } from './useThreadSession';
 import { useThreads } from './useThreads';
 import { useTree } from './useTree';
 
-const THREAD_PARAM = 'thread';
-
 const LOCKED_STATUSES: ReadonlySet<number> = new Set([409, 423]);
 
 /** Props for {@link ChatScreen}. */
@@ -30,34 +28,10 @@ export interface ChatScreenProps {
   assistantName: string;
   /** How often the tree is re-read, in milliseconds. */
   treePollMs?: number;
-}
-
-/**
- * Reads the thread named in the address bar.
- *
- * @returns The thread id, or null.
- */
-function threadFromLocation(): string | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-  const value = new URLSearchParams(window.location.search).get(THREAD_PARAM);
-  return value === null || value === '' ? null : value;
-}
-
-/**
- * Writes the open thread into the address bar without adding a history entry.
- *
- * @param threadId - The thread, or null to clear it.
- */
-function writeLocation(threadId: string | null): void {
-  const url = new URL(window.location.href);
-  if (threadId === null) {
-    url.searchParams.delete(THREAD_PARAM);
-  } else {
-    url.searchParams.set(THREAD_PARAM, threadId);
-  }
-  window.history.replaceState(window.history.state, '', url);
+  /** The open thread, or null for a new conversation. */
+  threadId: string | null;
+  /** Called with the thread to open, or null to start a new conversation. */
+  onThreadChange: (threadId: string | null) => void;
 }
 
 /**
@@ -114,13 +88,18 @@ function NoticeBanner({ notice, onDismiss }: NoticeBannerProps): ReactElement {
 /**
  * Renders the chat screen.
  *
- * @param props - The client, the assistant's name and the tree polling interval.
+ * @param props - The client, the assistant's name, the tree polling interval and the open thread.
  * @returns The screen.
  */
-export function ChatScreen({ api, assistantName, treePollMs }: ChatScreenProps): ReactElement {
+export function ChatScreen({
+  api,
+  assistantName,
+  treePollMs,
+  threadId,
+  onThreadChange,
+}: ChatScreenProps): ReactElement {
   const threads = useThreads(api);
   const tree = useTree(api, treePollMs);
-  const [threadId, setThreadId] = useState<string | null>(threadFromLocation);
   const [draft, setDraft] = useState('');
   const [treeOpen, setTreeOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -153,18 +132,17 @@ export function ChatScreen({ api, assistantName, treePollMs }: ChatScreenProps):
     }
   }, [firstMessage, threadId, submit]);
 
-  useEffect(() => {
-    writeLocation(threadId);
-  }, [threadId]);
-
   const running = activeTurn(session.transcript) !== undefined;
   const lockedReason = lockReason(tree.tree, assistantName);
 
-  const openThread = useCallback((next: string | null): void => {
-    setThreadId(next);
-    setCreateNotice(null);
-    setDraft('');
-  }, []);
+  const openThread = useCallback(
+    (next: string | null): void => {
+      onThreadChange(next);
+      setCreateNotice(null);
+      setDraft('');
+    },
+    [onThreadChange],
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -198,7 +176,7 @@ export function ChatScreen({ api, assistantName, treePollMs }: ChatScreenProps):
       .then((created) => {
         threads.upsert(created);
         setFirstMessage({ threadId: created.id, text });
-        setThreadId(created.id);
+        onThreadChange(created.id);
       })
       .catch((failure: unknown) => {
         setDraft(text);

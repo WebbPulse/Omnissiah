@@ -4,12 +4,11 @@
  * same local config service the CLI uses.
  */
 
-import { useMemo, type ReactElement } from 'react';
+import type { ReactElement } from 'react';
 
-import { loadOmnissiahConfig } from '../../config';
+import { useApis } from '../../data/apis';
 import { Spinner } from '../../vendor/webbpulse-ui/src';
-import type { PageProps } from '../../pages/PageProps';
-import { createBudgetsApi, type BudgetsApi } from '../../api/budgets';
+import type { BudgetsApi } from '../../api/budgets';
 import { CeilingPanel } from './CeilingPanel';
 import { formatUtc } from './format';
 import { ScopeBudgetsTable } from './ScopeBudgetsTable';
@@ -17,8 +16,8 @@ import { CEILING_KEY, useBudgets, type WriteKey } from './useBudgets';
 import './budgets.css';
 
 /** Props for {@link BudgetsPage}. */
-export interface BudgetsPageProps extends PageProps {
-  /** The client to call. Defaults to one over the configured API root. */
+export interface BudgetsPageProps {
+  /** The client to call. Defaults to the provider's. */
   api?: BudgetsApi;
 }
 
@@ -55,10 +54,8 @@ function scopeKeys(keys: ReadonlySet<WriteKey>): ReadonlySet<string> {
  * @returns The page.
  */
 export default function BudgetsPage({ api }: BudgetsPageProps): ReactElement {
-  const client = useMemo(
-    () => api ?? createBudgetsApi({ baseUrl: loadOmnissiahConfig(import.meta.env).apiBaseUrl }),
-    [api],
-  );
+  const apis = useApis();
+  const client = api ?? apis.budgets;
   const state = useBudgets(client);
   const { budgets } = state;
   return (

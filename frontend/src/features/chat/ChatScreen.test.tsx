@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState, type ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ChatApiError, type ChatEvent } from '../../api/chat';
@@ -9,9 +10,12 @@ const PAYMENTS = { id: 'team-pay', name: 'Payments', kind: 'team' as const };
 const CHECKOUT = { id: 'proj-checkout', name: 'Checkout API', kind: 'project' as const };
 
 let api: FakeChatApi;
+let startThread: string | null;
+let openThreadId: string | null;
 
 beforeEach(() => {
-  window.history.replaceState(null, '', '/');
+  startThread = null;
+  openThreadId = null;
   api = new FakeChatApi();
 });
 
@@ -19,8 +23,22 @@ afterEach(() => {
   cleanup();
 });
 
+function Harness(): ReactElement {
+  const [threadId, setThreadId] = useState<string | null>(startThread);
+  openThreadId = threadId;
+  return (
+    <ChatScreen
+      api={api}
+      assistantName="Omnissiah"
+      treePollMs={60_000}
+      threadId={threadId}
+      onThreadChange={setThreadId}
+    />
+  );
+}
+
 function show(): void {
-  render(<ChatScreen api={api} assistantName="Omnissiah" treePollMs={60_000} />);
+  render(<Harness />);
 }
 
 function input(): HTMLTextAreaElement {
@@ -46,7 +64,7 @@ function emit(threadId: string, ...events: ChatEvent[]): void {
 
 async function openThread(id: string): Promise<void> {
   api.threads = [thread(id, 'Refunds')];
-  window.history.replaceState(null, '', `/?thread=${id}`);
+  startThread = id;
   show();
   await screen.findByRole('heading', { name: 'Refunds' });
   await waitFor(() => {
@@ -81,7 +99,7 @@ describe('ChatScreen', () => {
     await waitFor(() => {
       expect(api.callsTo('sendMessage')).toEqual([['t-new-1', 'Fix the refund bug']]);
     });
-    expect(window.location.search).toBe('?thread=t-new-1');
+    expect(openThreadId).toBe('t-new-1');
     expect(input().value).toBe('');
   });
 
@@ -339,6 +357,6 @@ describe('ChatScreen', () => {
     await openThread('t1');
     fireEvent.keyDown(window, { key: 'n', code: 'KeyN', altKey: true });
     expect(await screen.findByRole('heading', { name: 'New thread' })).toBeTruthy();
-    expect(window.location.search).toBe('');
+    expect(openThreadId).toBeNull();
   });
 });

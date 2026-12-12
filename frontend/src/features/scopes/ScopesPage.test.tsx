@@ -136,7 +136,7 @@ class FakeScopesApi implements ScopesApi {
  * @returns The scopes table.
  */
 async function renderPage(api: FakeScopesApi): Promise<HTMLElement> {
-  render(<ScopesPage mode="local" api={api} />);
+  render(<ScopesPage api={api} />);
   return screen.findByRole('table');
 }
 
@@ -296,7 +296,7 @@ describe('ScopesPage', () => {
   it('reports a listing that fails to load', async () => {
     const api = new FakeScopesApi([]);
     api.listScopes = () => Promise.reject(new ScopeRequestError('manifest is invalid', 422, []));
-    render(<ScopesPage mode="local" api={api} />);
+    render(<ScopesPage api={api} />);
 
     expect((await screen.findByRole('alert')).textContent).toBe(
       'Could not load the scopes: manifest is invalid',

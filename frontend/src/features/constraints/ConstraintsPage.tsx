@@ -4,13 +4,12 @@
  * and designated writers to add and lift them.
  */
 
-import { useMemo, useState, type ReactElement } from 'react';
+import { useState, type ReactElement } from 'react';
 
-import { loadOmnissiahConfig } from '../../config';
+import { useApis } from '../../data/apis';
 import { Badge, Button, Spinner } from '../../vendor/webbpulse-ui/src';
-import type { PageProps } from '../../pages/PageProps';
 import { formatUtc } from '../budgets/format';
-import { createConstraintsApi, type ConstraintView, type ConstraintsApi } from '../../api/constraints';
+import type { ConstraintView, ConstraintsApi } from '../../api/constraints';
 import { ConstraintForm } from './ConstraintForm';
 import { useConstraints } from './useConstraints';
 import './constraints.css';
@@ -19,8 +18,8 @@ const INTRO =
   'The workspace hub records constraints, such as a freeze on a branch, and the merge gate refuses any merge an active one forbids. The CLI manages the same records with omnissiah constraints.';
 
 /** Props for {@link ConstraintsPage}. */
-export interface ConstraintsPageProps extends PageProps {
-  /** The client to call. Defaults to one over the configured API root. */
+export interface ConstraintsPageProps {
+  /** The client to call. Defaults to the provider's. */
   api?: ConstraintsApi;
 }
 
@@ -57,22 +56,14 @@ function readOnlyNote(principal: string): string {
 }
 
 /**
- * Builds the client over the configured API root.
- *
- * @returns The client.
- */
-function defaultApi(): ConstraintsApi {
-  return createConstraintsApi({ baseUrl: loadOmnissiahConfig(import.meta.env).apiBaseUrl });
-}
-
-/**
  * Renders the constraints page.
  *
  * @param props - The page's props.
  * @returns The page.
  */
 export default function ConstraintsPage({ api }: ConstraintsPageProps): ReactElement {
-  const client = useMemo(() => api ?? defaultApi(), [api]);
+  const apis = useApis();
+  const client = api ?? apis.constraints;
   const state = useConstraints(client);
   const [showInactive, setShowInactive] = useState(false);
   const view = state.constraints;

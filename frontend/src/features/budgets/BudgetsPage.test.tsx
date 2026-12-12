@@ -126,7 +126,7 @@ class FakeBudgetsApi implements BudgetsApi {
  * @returns The scope budgets table.
  */
 async function renderPage(api: FakeBudgetsApi): Promise<HTMLElement> {
-  render(<BudgetsPage mode="local" api={api} />);
+  render(<BudgetsPage api={api} />);
   return screen.findByRole('table', { name: 'Scope daily budgets' });
 }
 
@@ -349,7 +349,7 @@ describe('BudgetsPage', () => {
   it('reports a failed load', async () => {
     const api = new FakeBudgetsApi(view());
     api.getBudgets = () => Promise.reject(new Error('HTTP 500'));
-    render(<BudgetsPage mode="local" api={api} />);
+    render(<BudgetsPage api={api} />);
 
     expect((await screen.findByRole('alert')).textContent).toBe(
       'Could not load the budgets: HTTP 500',

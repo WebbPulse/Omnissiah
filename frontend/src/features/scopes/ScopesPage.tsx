@@ -3,19 +3,18 @@
  * state, editable through the same local config service the CLI uses.
  */
 
-import { useMemo, type ReactElement } from 'react';
+import type { ReactElement } from 'react';
 
-import { loadOmnissiahConfig } from '../../config';
+import { useApis } from '../../data/apis';
 import { Spinner } from '../../vendor/webbpulse-ui/src';
-import type { PageProps } from '../../pages/PageProps';
-import { createScopesApi, type ScopesApi } from '../../api/scopes';
+import type { ScopesApi } from '../../api/scopes';
 import { ScopesTable } from './ScopesTable';
 import { useScopes } from './useScopes';
 import './scopes.css';
 
 /** Props for {@link ScopesPage}. */
-export interface ScopesPageProps extends PageProps {
-  /** The client to call. Defaults to one over the configured API root. */
+export interface ScopesPageProps {
+  /** The client to call. Defaults to the provider's. */
   api?: ScopesApi;
 }
 
@@ -26,10 +25,8 @@ export interface ScopesPageProps extends PageProps {
  * @returns The page.
  */
 export default function ScopesPage({ api }: ScopesPageProps): ReactElement {
-  const client = useMemo(
-    () => api ?? createScopesApi({ baseUrl: loadOmnissiahConfig(import.meta.env).apiBaseUrl }),
-    [api],
-  );
+  const apis = useApis();
+  const client = api ?? apis.scopes;
   const state = useScopes(client);
   return (
     <section aria-labelledby="scopes-heading">

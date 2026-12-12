@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import AuditPage from './AuditPage';
@@ -57,7 +58,6 @@ function turnBody(name: string): HTMLElement {
 
 describe('AuditPage', () => {
   it('reads the filters from the URL and keeps them there', async () => {
-    window.history.replaceState(null, '', '/audit?agent=project-CAR');
     const fetch = vi.fn((input: string) => {
       const body = input.includes('agent=project-CAR')
         ? { entries: [ENTRIES[0]], next_before: null }
@@ -71,7 +71,10 @@ describe('AuditPage', () => {
     });
     vi.stubGlobal('fetch', fetch);
 
-    render(<AuditPage />);
+    const router = createMemoryRouter([{ path: '/activity', element: <AuditPage /> }], {
+      initialEntries: ['/activity?agent=project-CAR'],
+    });
+    render(<RouterProvider router={router} />);
 
     expect(
       await screen.findByRole('rowgroup', { name: 'project-CAR turn bbbbbbbbbbbb' }),
@@ -83,8 +86,8 @@ describe('AuditPage', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
 
-    expect(window.location.pathname + window.location.search).toBe(
-      '/audit?agent=project-CAR&issue=CAR-3',
+    expect(router.state.location.pathname + router.state.location.search).toBe(
+      '/activity?agent=project-CAR&issue=CAR-3',
     );
   });
 });

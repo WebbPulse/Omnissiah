@@ -119,7 +119,7 @@ function view(overrides: Partial<ConstraintsView> = {}): ConstraintsView {
 
 describe('ConstraintsPage', () => {
   it('lists the active constraints with what they constrain and who recorded them', async () => {
-    render(<ConstraintsPage mode="local" api={new FakeConstraintsApi(view())} />);
+    render(<ConstraintsPage api={new FakeConstraintsApi(view())} />);
 
     const table = await screen.findByRole('table', { name: 'Recorded constraints' });
     expect(table.textContent).toContain('Freeze on webbpulse/omnissiah main until lifted');
@@ -131,7 +131,7 @@ describe('ConstraintsPage', () => {
     const api = new FakeConstraintsApi(
       view({ constraints: [freeze({ active: false, lifted_by: 'alice' })] }),
     );
-    render(<ConstraintsPage mode="local" api={api} />);
+    render(<ConstraintsPage api={api} />);
 
     expect(await screen.findByText('No constraints hold now.')).toBeTruthy();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Show lifted and expired constraints' }));
@@ -141,7 +141,7 @@ describe('ConstraintsPage', () => {
 
   it('lifts a constraint and reloads the list', async () => {
     const api = new FakeConstraintsApi(view());
-    render(<ConstraintsPage mode="local" api={api} />);
+    render(<ConstraintsPage api={api} />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Lift c1' }));
 
@@ -151,7 +151,7 @@ describe('ConstraintsPage', () => {
 
   it('records a release freeze from the form', async () => {
     const api = new FakeConstraintsApi(view({ constraints: [] }));
-    render(<ConstraintsPage mode="local" api={api} />);
+    render(<ConstraintsPage api={api} />);
 
     fireEvent.change(await screen.findByRole('textbox', { name: 'Repository' }), {
       target: { value: 'webbpulse/site' },
@@ -180,7 +180,7 @@ describe('ConstraintsPage', () => {
 
   it('records a same-release tie from the form', async () => {
     const api = new FakeConstraintsApi(view({ constraints: [] }));
-    render(<ConstraintsPage mode="local" api={api} />);
+    render(<ConstraintsPage api={api} />);
 
     fireEvent.change(await screen.findByRole('combobox', { name: 'Kind' }), {
       target: { value: 'same_release' },
@@ -203,7 +203,7 @@ describe('ConstraintsPage', () => {
   it("shows the server's refusal", async () => {
     const api = new FakeConstraintsApi(view());
     api.refuseNext = 'alice may not change constraints';
-    render(<ConstraintsPage mode="local" api={api} />);
+    render(<ConstraintsPage api={api} />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Lift c1' }));
 
@@ -212,7 +212,7 @@ describe('ConstraintsPage', () => {
 
   it('offers no writes to a person who may not change constraints', async () => {
     render(
-      <ConstraintsPage mode="local" api={new FakeConstraintsApi(view({ may_write: false }))} />,
+      <ConstraintsPage api={new FakeConstraintsApi(view({ may_write: false }))} />,
     );
 
     expect(await screen.findByText(/You are alice\./)).toBeTruthy();
@@ -223,7 +223,7 @@ describe('ConstraintsPage', () => {
   it('reports a load failure', async () => {
     const api = new FakeConstraintsApi(view());
     api.getConstraints = () => Promise.reject(new Error('offline'));
-    render(<ConstraintsPage mode="local" api={api} />);
+    render(<ConstraintsPage api={api} />);
 
     expect((await screen.findByRole('alert')).textContent).toBe(
       'Could not load the constraints: offline',

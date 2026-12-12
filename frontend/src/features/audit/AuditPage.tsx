@@ -1,34 +1,36 @@
 /**
- * The audit page: every agent's recorded actions, grouped by turn and filterable.
+ * The activity page: every agent's recorded actions, grouped by turn and
+ * filterable, with the filters kept in the query string.
  */
 
-import { useMemo, type ReactElement } from 'react';
+import { useCallback, useState, type ReactElement } from 'react';
+import { useLocation, useSearchParams } from 'react-router-dom';
 
-import { loadOmnissiahConfig } from '../../config';
-import { createAuditApi } from '../../api/audit';
+import { useApis } from '../../data/apis';
 import { AuditScreen } from './AuditScreen';
 import { filtersFromSearch } from './links';
 import './audit.css';
 
 /**
- * Replaces the current history entry's path, so a reload keeps the filters.
- *
- * @param path - The audit path with its query string.
- */
-function replacePath(path: string): void {
-  window.history.replaceState(window.history.state, '', path);
-}
-
-/**
- * Renders the audit screen against the configured API, with the filters the URL carries.
+ * Renders the audit screen with the filters the URL carries.
  *
  * @returns The page.
  */
 export default function AuditPage(): ReactElement {
-  const api = useMemo(
-    () => createAuditApi({ baseUrl: loadOmnissiahConfig(import.meta.env).apiBaseUrl }),
-    [],
+  const { audit } = useApis();
+  const location = useLocation();
+  const [, setSearchParams] = useSearchParams();
+  const [initialFilters] = useState(() => filtersFromSearch(location.search));
+  const onFiltersChange = useCallback(
+    (path: string) => {
+      const start = path.indexOf('?');
+      setSearchParams(new URLSearchParams(start < 0 ? '' : path.slice(start + 1)), {
+        replace: true,
+      });
+    },
+    [setSearchParams],
   );
-  const initialFilters = useMemo(() => filtersFromSearch(window.location.search), []);
-  return <AuditScreen api={api} initialFilters={initialFilters} onFiltersChange={replacePath} />;
+  return (
+    <AuditScreen api={audit} initialFilters={initialFilters} onFiltersChange={onFiltersChange} />
+  );
 }
