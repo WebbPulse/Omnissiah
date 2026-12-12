@@ -2,12 +2,12 @@
  * Renders a Markdown reply as React elements, with code blocks that copy.
  */
 
-import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from 'react';
+import { useMemo, type ReactElement, type ReactNode } from 'react';
 
-import { Icon } from './icons';
+import { CopyButton } from '../../vendor/webbpulse-ui/src';
 import { parseMarkdown, type Inline, type MdBlock } from './mdparse';
 
-const COPIED_MS = 1500;
+const HEADING_CLASS = 'mt-4 mb-1.5 font-semibold text-text first:mt-0';
 
 /** Props for {@link CodeBlock}. */
 export interface CodeBlockProps {
@@ -24,47 +24,13 @@ export interface CodeBlockProps {
  * @returns The block.
  */
 export function CodeBlock({ code, lang }: CodeBlockProps): ReactElement {
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    if (!copied) {
-      return undefined;
-    }
-    const timer = setTimeout(() => {
-      setCopied(false);
-    }, COPIED_MS);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [copied]);
-
-  const copy = (): void => {
-    if (typeof navigator === 'undefined' || navigator.clipboard === undefined) {
-      return;
-    }
-    navigator.clipboard
-      .writeText(code)
-      .then(() => {
-        setCopied(true);
-      })
-      .catch(() => undefined);
-  };
-
   return (
-    <div className="chat-code">
-      <div className="chat-code-bar">
-        <span className="chat-code-lang">{lang ?? 'text'}</span>
-        <button
-          type="button"
-          className="chat-code-copy"
-          onClick={copy}
-          aria-label={copied ? 'Copied' : 'Copy code'}
-        >
-          <Icon name={copied ? 'check' : 'copy'} size={14} />
-          <span>{copied ? 'Copied' : 'Copy'}</span>
-        </button>
+    <div className="my-3 overflow-hidden rounded-md border border-line bg-raised">
+      <div className="flex items-center justify-between border-b border-line py-1 pr-1 pl-3">
+        <span className="font-mono text-2xs text-text-faint">{lang ?? 'text'}</span>
+        <CopyButton value={code} subject="code" variant="ghost" size="sm" />
       </div>
-      <pre>
+      <pre className="m-0 overflow-x-auto p-3 font-mono text-xs leading-relaxed text-text">
         <code>{code}</code>
       </pre>
     </div>
@@ -83,16 +49,33 @@ function renderInline(runs: readonly Inline[]): ReactNode[] {
       case 'text':
         return run.text;
       case 'code':
-        return <code key={index}>{run.text}</code>;
+        return (
+          <code
+            key={index}
+            className="rounded-xs bg-raised px-1 py-px font-mono text-[0.9em] text-text"
+          >
+            {run.text}
+          </code>
+        );
       case 'strong':
-        return <strong key={index}>{renderInline(run.children)}</strong>;
+        return (
+          <strong key={index} className="font-semibold text-text">
+            {renderInline(run.children)}
+          </strong>
+        );
       case 'em':
         return <em key={index}>{renderInline(run.children)}</em>;
       case 'del':
         return <del key={index}>{renderInline(run.children)}</del>;
       case 'link':
         return (
-          <a key={index} href={run.href} target="_blank" rel="noreferrer noopener">
+          <a
+            key={index}
+            href={run.href}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-accent underline underline-offset-2 hover:text-accent-strong"
+          >
             {renderInline(run.children)}
           </a>
         );
@@ -112,36 +95,64 @@ function renderBlocks(blocks: readonly MdBlock[]): ReactNode[] {
   return blocks.map((block, index) => {
     switch (block.kind) {
       case 'paragraph':
-        return <p key={index}>{renderInline(block.children)}</p>;
+        return (
+          <p key={index} className="my-2 first:mt-0 last:mb-0">
+            {renderInline(block.children)}
+          </p>
+        );
       case 'heading': {
         const level = Math.min(Math.max(block.level + 2, 3), 6);
         const Tag = level === 3 ? 'h3' : level === 4 ? 'h4' : level === 5 ? 'h5' : 'h6';
-        return <Tag key={index}>{renderInline(block.children)}</Tag>;
+        const size = level === 3 ? 'text-xl' : level === 4 ? 'text-lg' : 'text-base';
+        return (
+          <Tag key={index} className={`${HEADING_CLASS} ${size}`}>
+            {renderInline(block.children)}
+          </Tag>
+        );
       }
       case 'code':
         return <CodeBlock key={index} code={block.text} lang={block.lang} />;
       case 'quote':
-        return <blockquote key={index}>{renderBlocks(block.children)}</blockquote>;
+        return (
+          <blockquote
+            key={index}
+            className="my-3 border-l-2 border-line-strong pl-3 text-text-muted"
+          >
+            {renderBlocks(block.children)}
+          </blockquote>
+        );
       case 'list': {
         const items = block.items.map((item, itemIndex) => (
-          <li key={itemIndex}>{renderBlocks(item.children)}</li>
+          <li key={itemIndex} className="my-1 pl-1">
+            {renderBlocks(item.children)}
+          </li>
         ));
         return block.ordered ? (
-          <ol key={index} start={block.start === 1 ? undefined : block.start}>
+          <ol
+            key={index}
+            start={block.start === 1 ? undefined : block.start}
+            className="my-2 list-decimal pl-5"
+          >
             {items}
           </ol>
         ) : (
-          <ul key={index}>{items}</ul>
+          <ul key={index} className="my-2 list-disc pl-5">
+            {items}
+          </ul>
         );
       }
       case 'table':
         return (
-          <div key={index} className="chat-table">
-            <table>
-              <thead>
+          <div key={index} className="my-3 overflow-x-auto rounded-md border border-line">
+            <table className="w-full border-collapse text-sm">
+              <thead className="bg-raised">
                 <tr>
                   {block.header.map((cell, column) => (
-                    <th key={column} style={{ textAlign: block.align[column] ?? undefined }}>
+                    <th
+                      key={column}
+                      className="border-b border-line px-3 py-1.5 text-left font-medium"
+                      style={{ textAlign: block.align[column] ?? undefined }}
+                    >
                       {renderInline(cell)}
                     </th>
                   ))}
@@ -149,9 +160,13 @@ function renderBlocks(blocks: readonly MdBlock[]): ReactNode[] {
               </thead>
               <tbody>
                 {block.rows.map((row, rowIndex) => (
-                  <tr key={rowIndex}>
+                  <tr key={rowIndex} className="border-b border-line last:border-b-0">
                     {row.map((cell, column) => (
-                      <td key={column} style={{ textAlign: block.align[column] ?? undefined }}>
+                      <td
+                        key={column}
+                        className="px-3 py-1.5"
+                        style={{ textAlign: block.align[column] ?? undefined }}
+                      >
                         {renderInline(cell)}
                       </td>
                     ))}
@@ -162,7 +177,7 @@ function renderBlocks(blocks: readonly MdBlock[]): ReactNode[] {
           </div>
         );
       case 'rule':
-        return <hr key={index} />;
+        return <hr key={index} className="my-4 border-line" />;
     }
   });
 }
@@ -182,5 +197,5 @@ export interface MarkdownProps {
  */
 export function Markdown({ source }: MarkdownProps): ReactElement {
   const blocks = useMemo(() => parseMarkdown(source), [source]);
-  return <div className="chat-markdown">{renderBlocks(blocks)}</div>;
+  return <div className="text-base leading-relaxed text-text">{renderBlocks(blocks)}</div>;
 }

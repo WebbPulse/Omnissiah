@@ -1,44 +1,74 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState, type ReactElement } from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ChatApiError, type ChatEvent } from '../../api/chat';
+import { createApis, defaultAppConfig } from '../../data/apis';
+import { ApiProvider } from '../../data/ApiProvider';
+import { ShellSlotsContext, type ShellSlotsValue } from '../../shell/shellSlots';
+import { jsonFetch } from '../../test/renderWithApp';
+import { clearPolledQueryCache } from '../../vendor/webbpulse-api-client/src/react';
 import { ChatScreen } from './ChatScreen';
 import { FakeChatApi, node, thread } from './fixtures';
 
 const PAYMENTS = { id: 'team-pay', name: 'Payments', kind: 'team' as const };
 const CHECKOUT = { id: 'proj-checkout', name: 'Checkout API', kind: 'project' as const };
+const AGENTS = { as_of: '2026-12-10T12:00:00Z', kill_switch: null, agents: [] };
 
 let api: FakeChatApi;
 let startThread: string | null;
 let openThreadId: string | null;
+let inspectorTarget: HTMLElement;
 
 beforeEach(() => {
+  clearPolledQueryCache();
   startThread = null;
   openThreadId = null;
   api = new FakeChatApi();
+  inspectorTarget = document.createElement('aside');
+  inspectorTarget.setAttribute('aria-label', 'Inspector');
+  document.body.append(inspectorTarget);
 });
 
 afterEach(() => {
   cleanup();
+  inspectorTarget.remove();
 });
 
 function Harness(): ReactElement {
   const [threadId, setThreadId] = useState<string | null>(startThread);
+  const [inspectOpen, setInspectOpen] = useState(false);
   openThreadId = threadId;
   return (
     <ChatScreen
       api={api}
       assistantName="Omnissiah"
-      treePollMs={60_000}
       threadId={threadId}
       onThreadChange={setThreadId}
+      inspectOpen={inspectOpen}
+      onInspectChange={setInspectOpen}
     />
   );
 }
 
 function show(): void {
-  render(<Harness />);
+  const apis = { ...createApis('/api', jsonFetch({ '/agents': AGENTS }).fetch), chat: api };
+  const slots: ShellSlotsValue = {
+    actionsTarget: null,
+    inspectorTarget,
+    claimInspector: () => () => undefined,
+    setBreadcrumbs: () => undefined,
+  };
+  render(
+    <ApiProvider apis={apis} config={defaultAppConfig()}>
+      <ShellSlotsContext value={slots}>
+        <MemoryRouter>
+          <Harness />
+        </MemoryRouter>
+      </ShellSlotsContext>
+    </ApiProvider>,
+  );
 }
 
 function input(): HTMLTextAreaElement {
@@ -323,40 +353,118 @@ describe('ChatScreen', () => {
     expect(document.body.textContent).not.toMatch(/\bhub\b|\broot\b/i);
   });
 
-  it('keeps the expert tree hidden until asked', async () => {
+  it('offers a retry when no root agent is serving', async () => {
+    api.sendFailure = new ChatApiError('Omnissiah is not running.', 503, {
+      type: null,
+      title: 'Not running',
+      status: 503,
+      detail: 'Start omnissiah up first.',
+    });
+    await openThread('t1');
+    type('Are you up?');
+
+    const notice = (await screen.findByText('Not running')).closest('[role="alert"]');
+    expect(notice?.textContent).toContain('Start omnissiah up first.');
+    expect(input().value).toBe('Are you up?');
+
+    api.sendFailure = null;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(api.callsTo('sendMessage')).toHaveLength(2);
+    });
+    expect(screen.queryByText('Not running')).toBeNull();
+  });
+
+  it('links a budget refusal to the budgets page', async () => {
+    api.sendFailure = new ChatApiError('Turn blocked', 423, {
+      type: null,
+      title: 'Turn blocked',
+      status: 423,
+      detail: 'The daily budget for this scope is spent.',
+    });
+    await openThread('t1');
+    type('One more thing');
+
+    const notice = (await screen.findByText('Turn blocked')).closest('[role="alert"]');
+    if (!(notice instanceof HTMLElement)) {
+      throw new Error('the notice is not an alert');
+    }
+    const link = within(notice).getByRole('link', { name: 'Review budgets' });
+    expect(link.getAttribute('href')).toBe('/budgets');
+  });
+
+  it('keeps the inspector closed until asked', async () => {
     show();
     await waitFor(() => {
       expect(api.callsTo('getTree')).toHaveLength(1);
     });
     expect(screen.queryByRole('tree')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Show experts' }));
-    const panel = screen.getByRole('complementary', { name: 'Who Omnissiah can consult' });
-    expect(within(panel).getByRole('treeitem', { name: 'Payments' })).toBeTruthy();
-    expect(within(panel).getByText('Paused')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+    const tree = await within(inspectorTarget).findByRole('tree', { name: 'Experts' });
+    expect(within(tree).getByRole('treeitem', { name: 'Omnissiah' })).toBeTruthy();
+    expect(within(tree).getByRole('treeitem', { name: 'Payments' })).toBeTruthy();
+    expect(within(tree).getByText('Paused')).toBeTruthy();
+    expect(
+      within(inspectorTarget).getByText('Omnissiah answered without asking anyone.'),
+    ).toBeTruthy();
 
-    fireEvent.click(within(panel).getByRole('button', { name: 'Hide experts' }));
+    fireEvent.click(within(inspectorTarget).getByRole('button', { name: 'Hide inspector' }));
     expect(screen.queryByRole('tree')).toBeNull();
+  });
+
+  it("shows the running turn's delegations in the inspector", async () => {
+    await openThread('t1');
+    await sendAndStart('t1', 'Why do refunds fail?');
+    fireEvent.click(screen.getByRole('button', { name: 'Show inspector' }));
+    const turn = await within(inspectorTarget).findByRole('region', { name: 'This turn' });
+    expect(within(turn).getByText('Omnissiah has not asked anyone yet.')).toBeTruthy();
+
+    emit('t1', {
+      type: 'delegation.started',
+      turn_id: 'turn-1',
+      delegation_id: 'del-1',
+      parent_delegation_id: null,
+      sme: PAYMENTS,
+      task: 'Find why refunds fail',
+    });
+    const payments = within(turn).getByRole('listitem', { name: 'Payments' });
+    expect(within(payments).getByText('Working')).toBeTruthy();
+    expect(within(payments).getByText('Find why refunds fail')).toBeTruthy();
   });
 
   it('renames a thread', async () => {
     api.threads = [thread('t1', 'Old name')];
+    startThread = 't1';
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'Rename Old name' }));
     const field = screen.getByLabelText('Thread title');
     fireEvent.change(field, { target: { value: 'Refund bug' } });
-    fireEvent.submit(field);
+    fireEvent.keyDown(field, { key: 'Enter' });
 
     await waitFor(() => {
       expect(api.callsTo('renameThread')).toEqual([['t1', 'Refund bug']]);
     });
-    expect(await screen.findByText('Refund bug')).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'Refund bug' })).toBeTruthy();
+  });
+
+  it('cancels a rename with Escape', async () => {
+    api.threads = [thread('t1', 'Old name')];
+    startThread = 't1';
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Rename Old name' }));
+    const field = screen.getByLabelText('Thread title');
+    fireEvent.change(field, { target: { value: 'Something else' } });
+    fireEvent.keyDown(field, { key: 'Escape' });
+
+    expect(screen.getByRole('heading', { name: 'Old name' })).toBeTruthy();
+    expect(api.callsTo('renameThread')).toEqual([]);
   });
 
   it('opens a new thread with Alt+N', async () => {
     await openThread('t1');
     fireEvent.keyDown(window, { key: 'n', code: 'KeyN', altKey: true });
-    expect(await screen.findByRole('heading', { name: 'New thread' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'New conversation' })).toBeTruthy();
     expect(openThreadId).toBeNull();
   });
 });
