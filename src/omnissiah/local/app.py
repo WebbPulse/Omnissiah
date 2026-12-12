@@ -1758,6 +1758,7 @@ def standupless_source(
     credentials: CredentialProvider,
     registry: RegistryStore,
     ledger: SummonsLedger | None,
+    *,
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
     manifest: Manifest | None = None,
 ) -> StanduplessPoller:
@@ -1824,8 +1825,8 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             inputs.tracker_credentials,
             inputs.registry,
             inputs.ledger,
-            inputs.areas,
-            inputs.manifest,
+            areas=inputs.areas,
+            manifest=inputs.manifest,
         )
         stack.push_async_callback(poller.aclose)
         cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
