@@ -1048,9 +1048,7 @@ def _majority_team_key(
     Returns:
         The team's key, or None when no project has a team or the lead is tied.
     """
-    counts = Counter(
-        key for project_id in project_ids for key in project_teams.get(project_id, ())
-    )
+    counts = Counter(key for project_id in project_ids for key in project_teams.get(project_id, ()))
     ranked = counts.most_common(2)
     if not ranked:
         return None

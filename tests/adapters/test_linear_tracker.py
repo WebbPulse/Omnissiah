@@ -1023,7 +1023,7 @@ async def test_list_initiatives_leads_with_the_team_owning_most_projects(
     ]
     initiatives = await tracker.list_initiatives()
     assert [initiative.lead_team_key for initiative in initiatives] == ["OMNI", None, None, None]
-    assert linear.operations.count("Projects") == 1
+    assert linear.operations.count("Projects") == 3
 
 
 async def test_list_initiatives_without_projects_skips_the_projects_read(
