@@ -172,9 +172,15 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
 
 
 @pytest.mark.parametrize("scope_id", ["omnissiah", "shared-ui", "watcher"])
-def test_v3_without_a_directive_renders_v2(manifest: Manifest, scope_id: str) -> None:
-    """Without a tracker directive, v3 renders exactly the v2 prompt."""
-    assert build_sme_prompt(manifest, scope_id) == build_sme_prompt(
+def test_v3_without_a_directive_renders_v2_plus_delegation(
+    manifest: Manifest, scope_id: str
+) -> None:
+    """Without a tracker directive, v3 renders the v2 prompt plus the delegation section."""
+    latest = build_sme_prompt(manifest, scope_id)
+    start = latest.index("## Delegate to the SME that owns it\n")
+    end = latest.index("## When to do nothing\n", start)
+    assert "`delegate` tool" in latest[start:end]
+    assert latest[:start] + latest[end:] == build_sme_prompt(
         manifest, scope_id, PromptVersion.V2
     )
 

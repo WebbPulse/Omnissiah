@@ -12,7 +12,8 @@ change, SMEs fan work out to subagents, and a wake that needs nothing ends witho
 
 From v3, an SME prompt can carry its scope's standing directive, read from the tracker each
 turn (see `omnissiah.core.directive`), as its own `Directive` section. It replaces the
-manifest description in the scope section; without one, v3 renders exactly what v2 does.
+manifest description in the scope section; without one, v3 renders what v2 does plus a
+`Delegate to the SME that owns it` section in the ethos (see `omnissiah.core.delegation`).
 
 From v3, an SME prompt can also carry the operator's operating rules (see
 `omnissiah.core.rules`): workspace rules, then area rules, then operational gotchas, each

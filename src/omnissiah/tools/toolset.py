@@ -132,6 +132,12 @@ import anyio
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.check_logs import filter_log
+from omnissiah.core.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATION_DEPTH,
+    DelegationRefusedError,
+    delegate,
+)
 from omnissiah.core.escalation import (
     TRACKER_CHANNEL,
     DecisionOption,
@@ -140,12 +146,6 @@ from omnissiah.core.escalation import (
     EscalationReceipt,
     HumanActionRequest,
     TrackerNotifier,
-)
-from omnissiah.core.delegation import (
-    DELEGATE_TOOL,
-    MAX_DELEGATION_DEPTH,
-    DelegationRefusedError,
-    delegate,
 )
 from omnissiah.core.events import event_key
 from omnissiah.core.linking import link_issue, open_linked_pull_request

@@ -158,19 +158,19 @@ class _Delegator:
         return f"ask-{len(self.sends)}"
 
     async def answer(
-        self, target: AgentId, ask_id: str, timeout: timedelta
+        self, target: AgentId, ask_id: str, max_wait: timedelta
     ) -> DelegationAnswer | None:
         """Give the target's scripted answer.
 
         Args:
             target: The SME asked.
             ask_id: The ask's ID.
-            timeout: How long to wait.
+            max_wait: How long to wait.
 
         Returns:
             The scripted answer, or a completed default.
         """
-        self.waited.append((target, ask_id, timeout))
+        self.waited.append((target, ask_id, max_wait))
         return self.answers.get(target, DelegationAnswer(ok=True, text=f"{target} answers"))
 
 
