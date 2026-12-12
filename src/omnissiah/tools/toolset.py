@@ -28,8 +28,10 @@ An initiative SME coordinates its project SMEs rather than writing code. It gets
 `route_issue`, which moves an issue between its child projects so the child project's SME
 owns it, and by default none of the tools in `CODE_TOOLS`; `ToolContext.code_tools`
 overrides that either way. The workspace hub SME coordinates the same way, and routes an
-issue into the project of any area scope, as `ToolContext.area_projects` lists them. A
-project SME gets every code tool and no `route_issue`.
+issue into the project of any area, as `ToolContext.area_projects` lists them. It names the
+target by project id, by the agent id of the project's SME or by a scope reporting to it,
+and a refusal lists the projects it may route into. A project SME gets every code tool and
+no `route_issue`.
 
 Pushing a branch, opening a pull request, marking one ready, signing one off and merging
 one are held to scope ownership, as `omnissiah.tools.ownership` describes. A push or pull
@@ -401,6 +403,7 @@ INITIATIVE_TOOLS = frozenset({"set_initiative_lead_team"})
 LINK_KINDS = (RelationKind.BLOCKS, RelationKind.BLOCKED_BY, RelationKind.RELATES_TO)
 MAX_SUB_ISSUES = 20
 MAX_PLAN_STEPS = 20
+MAX_ROUTE_CHOICES = 20
 WATCH_TOOLS = frozenset({"add_watch", "list_watches", "remove_watch"})
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -1525,13 +1528,17 @@ class SmeToolset:
                 "route_issue",
                 "Move an issue into another project you route to, so that project's SME "
                 "owns it, and post why on the issue: one of your child projects, or for "
-                "the workspace hub, the project of any area scope. This is how the "
-                "workspace hub moves a ticket of any team into the owning area's project. "
-                "That SME is woken when the issue enters its scope.",
+                "the workspace hub, the project of any area in the ownership config. This "
+                "is how the workspace hub moves a ticket of any team into the owning "
+                "area's project. That SME is woken when the issue enters its scope. A "
+                "refusal lists the projects you may route into.",
                 _schema(
                     {
                         "issue": ISSUE,
-                        "project_id": _string("The project to move it into"),
+                        "project_id": _string(
+                            "The project to move it into: its id, its SME's agent id "
+                            "(`project-<id>`) or the id of a scope that reports to it"
+                        ),
                         "reason": _string("Why that project's SME should own it"),
                     },
                     "issue",
@@ -2856,11 +2863,7 @@ class SmeToolset:
                 scope, or the issue is already in the project.
         """
         issue = await self._issue(IssueKey(text(arguments, "issue")))
-        project_id = text(arguments, "project_id")
-        if project_id not in self._context.route_projects:
-            kind = "area projects" if self._context.hub else "child projects"
-            msg = f"project {project_id} is not one of this SME's {kind}"
-            raise ToolDeniedError(msg)
+        project_id = self._route_target(text(arguments, "project_id"))
         if issue.project_id == project_id:
             msg = f"issue {issue.key} is already in project {project_id}"
             raise ToolDeniedError(msg)
@@ -2873,6 +2876,46 @@ class SmeToolset:
         )
         comment = await self._context.tracker.comment(issue.key, note)
         return render({"issue": moved, "comment": comment, "owner": owner})
+
+    def _route_target(self, target: str) -> str:
+        """Resolve the project `route_issue` names to one the SME may route into.
+
+        Args:
+            target: A project id, the agent id of its SME, such as `project-<id>`, or the
+                id of a manifest scope that reports to it; ids match case-insensitively.
+
+        Returns:
+            The project id, as the SME's route projects spell it.
+
+        Raises:
+            ToolDeniedError: If the target names none of the SME's route projects. The
+                message lists them.
+        """
+        routable = self._context.route_projects
+        by_id = {project.casefold(): project for project in routable}
+        candidates = [target]
+        tracker = sme_tracker(AgentId(target))
+        if tracker is not None and tracker.kind is TrackerScopeKind.PROJECT:
+            candidates.append(tracker.id)
+        candidates.extend(
+            scope.tracker.id
+            for scope in self._context.manifest.scopes
+            if scope.id.casefold() == target.casefold()
+            and scope.tracker.kind is TrackerScopeKind.PROJECT
+        )
+        for candidate in candidates:
+            found = by_id.get(candidate.casefold())
+            if found is not None:
+                return found
+        kind = "area projects" if self._context.hub else "child projects"
+        if not routable:
+            msg = f"project {target} is not one of this SME's {kind}: it has none"
+            raise ToolDeniedError(msg)
+        listed = ", ".join(sorted(routable)[:MAX_ROUTE_CHOICES])
+        more = len(routable) - MAX_ROUTE_CHOICES
+        tail = f" and {more} more" if more > 0 else ""
+        msg = f"project {target} is not one of this SME's {kind}; route to one of: {listed}{tail}"
+        raise ToolDeniedError(msg)
 
     async def _attach_link(self, arguments: Arguments) -> str:
         """Attach a link to an issue.
