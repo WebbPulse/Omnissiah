@@ -299,9 +299,8 @@ class TreeDirectory:
         for project in projects:
             if project.team_keys or project.project_id not in scoped:
                 continue
-            issues = await self._tracker.list_scope(
-                Scope(project_ids=frozenset({project.project_id}))
-            )
+            scope = Scope(project_ids=frozenset({project.project_id}))
+            issues = await self._tracker.list_scope(scope)
             issue_teams[project.project_id] = {issue.team_key for issue in issues}
         return with_issue_teams(projects, issue_teams)
 

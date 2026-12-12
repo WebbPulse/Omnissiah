@@ -557,12 +557,12 @@ def with_issue_teams(
         The projects in the same order, a project without teams carrying the teams its
         issues belong to, and every other project unchanged.
     """
-    return [
-        replace(project, team_keys=frozenset(issue_teams.get(project.project_id, ())))
-        if not project.team_keys and issue_teams.get(project.project_id)
-        else project
-        for project in projects
-    ]
+    filled: list[TrackerProject] = []
+    for project in projects:
+        teams = frozenset(issue_teams.get(project.project_id, ()))
+        teamless = bool(teams) and not project.team_keys
+        filled.append(replace(project, team_keys=teams) if teamless else project)
+    return filled
 
 
 def build_sme_tree(

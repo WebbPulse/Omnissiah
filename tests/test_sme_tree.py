@@ -86,12 +86,12 @@ def _parents(tree: SmeTree) -> dict[str, str | None]:
 
 @pytest.mark.anyio
 async def test_every_scope_resolves_a_parent_from_tracker_state() -> None:
-    """Projects go under initiatives, then teams; initiatives under lead teams; teams the hub."""
+    """Projects go under initiatives, then teams; initiatives under a team; teams the hub."""
     tree = await _tracker_tree()
     assert _parents(tree) == {
         "hub": None,
         "omni-team": "hub",
-        "platform-init": "hub",
+        "platform-init": "omni-team",
         "chat-init": "omni-team",
         "modules": "platform-init",
         "shop": "hub",
@@ -133,24 +133,24 @@ async def test_the_view_is_plain_nested_data_ordered_by_level_then_name() -> Non
     view = (await _tracker_tree()).view()
     assert set(view) == {"id", "name", "kind", "state", "children"}
     assert (view["id"], view["kind"], view["state"]) == ("hub", "root", "active")
-    assert [child["id"] for child in view["children"]] == [
-        "omni-team",
-        "platform-init",
-        "legacy",
-        "shop",
-    ]
+    assert [child["id"] for child in view["children"]] == ["omni-team", "legacy", "shop"]
     team = view["children"][0]
-    assert [child["name"] for child in team["children"]] == ["Chat", "Old UI", "Search"]
-    initiative = view["children"][1]
+    assert [child["name"] for child in team["children"]] == [
+        "Chat",
+        "Platform",
+        "Old UI",
+        "Search",
+    ]
+    initiative = team["children"][1]
     assert [child["name"] for child in initiative["children"]] == ["Chat UI", "Modules"]
 
 
 @pytest.mark.anyio
 async def test_ancestors_climb_nearest_first_to_the_root() -> None:
-    """A project's ancestors run through its initiative and lead team to the hub."""
+    """A project's ancestors run through its initiative and team to the hub."""
     tree = await _tracker_tree()
     assert [node.id for node in tree.ancestors("chat")] == ["chat-init", "omni-team", "hub"]
-    assert [node.id for node in tree.ancestors("modules")] == ["platform-init", "hub"]
+    assert [node.id for node in tree.ancestors("modules")] == ["platform-init", "omni-team", "hub"]
     assert tree.ancestors("hub") == ()
     with pytest.raises(KeyError):
         tree.ancestors("missing")
