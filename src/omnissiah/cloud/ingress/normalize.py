@@ -13,8 +13,10 @@ Nothing wakes because an issue entered a scope (Tyler, 2026-12-09). A Standuples
 create or update becomes an `issue` change only when it newly delegates or assigns the
 issue: a `delegation` summons naming the new delegate, or else the new assignee, as
 `app_user_id`, for the router to route to the SME whose scope holds the issue. It is keyed
-as the poller keys the summons when the issue's activity does not name the change: a
-delegation by `<key>@<updatedAt>`, an assignment by `assigned`, the key and `updatedAt`.
+as the poller keys the summons, by `handover_upstream_id`: a delegation by
+`<key>@<updatedAt>`, an assignment by `assigned`, the key and `updatedAt`. When the body
+names its `actor`, as Linear's do, the change carries it, and a handover the new holder
+made to itself is dropped, as the poller drops the agent's own.
 A Linear issue change is dropped: Linear opens an agent session when it delegates an
 issue to the app, and that session's change summons the SME.
 Every other event is acknowledged and dropped.
@@ -39,12 +41,13 @@ from omnissiah.adapters.github.normalize import (
     source_of,
 )
 from omnissiah.adapters.linear.normalize import LINEAR_SOURCE, STOP_SIGNAL
+from omnissiah.adapters.standupless._summons import handover_upstream_id
 from omnissiah.adapters.standupless.poller import SOURCE_PREFIX
 from omnissiah.cloud.ingress.changes import ChangeKind, IngressChange, Origin, clip
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.core.events import event_key
 from omnissiah.core.models import Actor, ActorKind, WakeReason
-from omnissiah.core.summons import ASSIGNMENT_KEY_PART
+from omnissiah.core.summons import ASSIGNMENT_KEY_PART, SummonsKind
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -54,6 +57,7 @@ if TYPE_CHECKING:
 _ISSUE_ACTIONS: Final = frozenset({"create", "update"})
 _DELEGATE: Final = "delegateId"
 _HANDOVER_FIELDS: Final = (_DELEGATE, "assigneeId")
+_APP_ACTOR_TYPES: Final = frozenset({"agent", "app"})
 
 
 class PayloadError(ValueError):
@@ -436,15 +440,46 @@ def _handover(origin: Origin, payload: Mapping[str, object]) -> list[IngressChan
     previous = _opt_obj(payload, "updatedFrom")
     if payload.get("action") == "update" and previous is None:
         return []
+    actor = _standupless_actor(payload)
     for field in _HANDOVER_FIELDS:
         holder = _opt_str(data, field)
         if holder and (previous is None or (field in previous and previous[field] != holder)):
-            return [_summons(origin, data, holder=holder, delegated=field == _DELEGATE)]
+            if actor is not None and actor.actor_id == holder:
+                return []
+            return [
+                _summons(origin, data, holder=holder, delegated=field == _DELEGATE, actor=actor)
+            ]
     return []
 
 
+def _standupless_actor(payload: Mapping[str, object]) -> Actor | None:
+    """Read who made a Standupless change, from the body's Linear-shaped `actor`.
+
+    Args:
+        payload: The webhook body.
+
+    Returns:
+        The actor, an app for an `agent` or `app` type, or None when the body names none.
+
+    Raises:
+        PayloadError: If the actor is malformed.
+    """
+    actor = _opt_obj(payload, "actor")
+    if actor is None:
+        return None
+    actor_id = _str(actor, "id")
+    name = _opt_str(actor, "name") or actor_id
+    kind = ActorKind.APP if _opt_str(actor, "type") in _APP_ACTOR_TYPES else ActorKind.HUMAN
+    return Actor(actor_id, name, kind)
+
+
 def _summons(
-    origin: Origin, data: Mapping[str, object], *, holder: str, delegated: bool
+    origin: Origin,
+    data: Mapping[str, object],
+    *,
+    holder: str,
+    delegated: bool,
+    actor: Actor | None,
 ) -> IngressChange:
     """Build the summons of an issue newly delegated or assigned to `holder`.
 
@@ -453,6 +488,7 @@ def _summons(
         data: The `Issue` webhook's `data`.
         holder: The new delegate or assignee.
         delegated: Whether the issue was delegated rather than assigned.
+        actor: Who made the change, if the body names them.
 
     Returns:
         A `delegation` issue change, keyed as the poller keys the summons by the issue's
@@ -464,8 +500,9 @@ def _summons(
     key = _str(data, "identifier")
     source = _standupless_source(key)
     at = _time(data, "updatedAt")
-    stamp = at.isoformat()
-    parts = (f"{key}@{stamp}",) if delegated else (ASSIGNMENT_KEY_PART, key, stamp)
+    kind = SummonsKind.DELEGATION if delegated else SummonsKind.ASSIGNMENT
+    upstream_id = handover_upstream_id(kind, key, at)
+    parts = (upstream_id,) if delegated else (ASSIGNMENT_KEY_PART, key, upstream_id)
     return IngressChange(
         origin=origin,
         kind=ChangeKind.ISSUE,
@@ -476,6 +513,7 @@ def _summons(
         subject=_opt_str(data, "title") or "",
         issue=key,
         upstream_issue_id=_opt_str(data, "id"),
+        actor=actor,
         app_user_id=holder,
     )
 
