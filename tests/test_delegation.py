@@ -82,7 +82,12 @@ from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.turn_stream import SqliteTurnStream
 from omnissiah.tools import SmeToolset, ToolContext
-from tests.fakes import InMemoryAuditSink, InMemoryRegistryStore, InMemoryTracker
+from tests.fakes import (
+    InMemoryAuditSink,
+    InMemoryAutonomyOverrides,
+    InMemoryRegistryStore,
+    InMemoryTracker,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -276,7 +281,9 @@ async def test_a_delegation_returns_its_handle_at_once_without_waiting() -> None
     """By default the request is sent under the caller's chain and only its handle returns."""
     delegator = _Delegator(answers={MODULES: DelegationAnswer(ok=True, text="v2 ships Friday")})
     result = await delegate(_delegation(delegator), ROOT, "modules", "when does v2 ship?")
-    assert result.handle == DelegationHandle("ask-1", MODULES, DelegationKind.DELEGATE)
+    assert result.handle == DelegationHandle(
+        "ask-1", MODULES, DelegationKind.DELEGATE, Autonomy.OBSERVE
+    )
     assert result.answer is None
     assert delegator.sends == [(ROOT, MODULES, "when does v2 ship?", DelegationChain((ROOT,)))]
     assert delegator.kinds == [DelegationKind.DELEGATE]
@@ -292,7 +299,8 @@ async def test_a_short_wait_returns_an_answer_that_arrives_in_time() -> None:
     delegation = _delegation(delegator)
     result = await delegate(delegation, ROOT, "modules", "when?", wait=timedelta(seconds=5))
     assert result.answer == DelegationAnswer(ok=True, text="v2 ships Friday")
-    assert result.describe() == "v2 ships Friday"
+    assert result.describe().startswith("v2 ships Friday\n\n")
+    assert f"{MODULES} runs at autonomy observe" in result.describe()
     assert delegator.waited == [(MODULES, "ask-1", timedelta(seconds=5))]
 
 
@@ -542,7 +550,8 @@ async def test_a_completed_listed_project_under_a_team_is_offered_as_a_consultan
     assert directory.find("old-shop") is None
     prompt = build_sme_prompt(manifest, "hub", delegates=directory)
     tree = _section(prompt, "The SMEs below you")
-    assert f"foundations ({foundations}, project: Foundations), consultant" in tree
+    line = f"foundations ({foundations}, project: Foundations, autonomy observe), consultant"
+    assert line in tree
     assert "old-shop" not in tree
     hubs = _section(prompt, "# Team hubs")
     assert f"- {TEAM}: team OMNI, configured by scope omni-team" in hubs
@@ -876,7 +885,9 @@ async def test_the_tool_returns_an_answer_that_arrives_within_its_wait() -> None
     delegator = _Delegator(answers={CHAT: DelegationAnswer(ok=True, text="chat is green")})
     toolset = _toolset(_delegation(delegator), TEAM)
     text, error = await _call(toolset, target="chat", request="health?", wait_seconds=5)
-    assert (text, error) == ("chat is green", False)
+    assert not error
+    assert text.startswith("chat is green\n\n")
+    assert "runs at autonomy observe" in text
     assert delegator.waited == [(CHAT, "ask-1", timedelta(seconds=5))]
 
 
@@ -1257,3 +1268,103 @@ def test_a_reply_event_keys_a_first_reply_once_and_further_ones_by_time() -> Non
         at=NOW,
     )
     assert "question d-1 ended without a reply" in failed.subject
+
+
+AUTONOMY_TEXT: Final = "version: 1\nscopes:\n" + "".join(
+    [
+        _scope("hub", "workspace", "acme", "    autonomy: propose\n"),
+        _scope("omni-team", "team", "OMNI", "    autonomy: act\n"),
+        _scope("watch", "project", "P2", "    autonomy: observe\n"),
+    ]
+)
+AUTONOMY_PROJECTS: Final = (
+    TrackerProject("P12", "Chat backend", team_keys=frozenset({"OMNI"})),
+    TrackerProject("P2", "Shop", team_keys=frozenset({"SHOP"})),
+)
+AUTONOMY_MANIFEST: Final = derive_project_scopes(parse_manifest(AUTONOMY_TEXT), AUTONOMY_PROJECTS)
+AUTONOMY_DIRECTORY: Final = delegation_directory(
+    build_sme_tree(AUTONOMY_MANIFEST, AUTONOMY_PROJECTS), AUTONOMY_MANIFEST
+)
+
+
+def _level(directory: DelegationDirectory, agent_id: AgentId) -> Autonomy | None:
+    """Read the autonomy a directory lists for one SME."""
+    found = directory.find(agent_id)
+    assert found is not None
+    return found.autonomy
+
+
+def test_the_directory_lists_each_sme_at_its_own_autonomy() -> None:
+    """Each SME carries its own scope's level, a derived project its team's, not the root's."""
+    assert _level(AUTONOMY_DIRECTORY, ROOT) is Autonomy.PROPOSE
+    assert _level(AUTONOMY_DIRECTORY, TEAM) is Autonomy.ACT
+    assert _level(AUTONOMY_DIRECTORY, CHAT) is Autonomy.ACT
+    assert _level(AUTONOMY_DIRECTORY, SHOP) is Autonomy.OBSERVE
+
+
+def test_the_directory_applies_runtime_overrides() -> None:
+    """An operator's override replaces a scope's manifest level in the directory."""
+    tree = build_sme_tree(AUTONOMY_MANIFEST, AUTONOMY_PROJECTS)
+    directory = delegation_directory(
+        tree, AUTONOMY_MANIFEST, overrides={"omni-team": Autonomy.PROPOSE}
+    )
+    assert _level(directory, TEAM) is Autonomy.PROPOSE
+    assert _level(directory, CHAT) is Autonomy.ACT
+
+
+async def test_the_tree_directory_reads_the_overrides_on_each_refresh() -> None:
+    """The local tree directory lists each SME at the level its tools enforce now."""
+    tracker = InMemoryTracker(BOT)
+    for project in AUTONOMY_PROJECTS:
+        tracker.add_project(project)
+    overrides = InMemoryAutonomyOverrides()
+    await overrides.set_level("omni-team", Autonomy.OBSERVE)
+    directory = await TreeDirectory(AUTONOMY_MANIFEST, tracker, overrides=overrides)()
+    assert _level(directory, TEAM) is Autonomy.OBSERVE
+    assert _level(directory, ROOT) is Autonomy.PROPOSE
+
+
+def test_the_root_prompt_lists_each_delegate_s_autonomy_apart_from_its_own() -> None:
+    """The root reads every SME's own level and what it means for merging."""
+    prompt = build_sme_prompt(AUTONOMY_MANIFEST, "hub", delegates=AUTONOMY_DIRECTORY)
+    tree = _section(prompt, "The SMEs below you")
+    assert f"({TEAM}, team: OMNI, autonomy act)" in tree
+    assert f"({CHAT}, project: Chat backend, autonomy act)" in tree
+    assert f"({SHOP}, project: Shop, autonomy observe)" in tree
+    assert "yours does not carry down the tree" in tree
+    assert "- act: it merges its own pull requests once the required checks pass" in tree
+    assert "- observe: it reads and comments" in tree
+    assert "- propose:" not in tree
+    hubs = _section(prompt, "# Team hubs")
+    assert f"- {TEAM}: team OMNI, configured by scope omni-team, autonomy act" in hubs
+    assert "Autonomy: propose" in prompt
+    assert "This limit is yours alone" in prompt
+
+
+async def test_the_delegate_result_names_the_target_s_autonomy() -> None:
+    """A propose root delegating to an act project is told the project merges its own work."""
+    result = await delegate(
+        _over(AUTONOMY_DIRECTORY, _Delegator()), ROOT, "Chat backend", "ship the fix"
+    )
+    assert result.handle.autonomy is Autonomy.ACT
+    described = result.describe()
+    assert f"{CHAT} runs at autonomy act: it merges its own pull requests" in described
+    assert "waits for that scope's sign-off first" in described
+    assert "not yours" in described
+
+
+async def test_an_ask_result_names_the_target_s_autonomy_too() -> None:
+    """An ask's handle carries the target's level like a delegation's."""
+    result = await delegate(
+        _over(AUTONOMY_DIRECTORY, _Delegator()),
+        ROOT,
+        "Shop",
+        "who merges?",
+        kind=DelegationKind.ASK,
+    )
+    assert f"{SHOP} runs at autonomy observe" in result.describe()
+
+
+def test_a_delegated_wake_keeps_the_caller_s_autonomy_apart() -> None:
+    """The target is told its own autonomy, not the caller's, decides whether it merges."""
+    assert "not the caller's" in DELEGATION_HEADING

@@ -28,6 +28,10 @@ From v3, the workspace hub SME's prompt also gets a `Team hubs` section listing 
 hub SME of every opted-in team scope, so it can delegate to or consult them. Without team
 scopes it renders as before; earlier versions leave the section out.
 
+From v3, the root SME's tree lists each SME with the autonomy its tools enforce, and says
+what each level listed means for merging, so the root never reads its own level onto the
+SMEs it delegates to.
+
 A scope's tool profile can grant an SME programs it runs with the shell tool and extra MCP
 servers. `describe_grant` rewrites the prompt's no-shell sentence to name exactly what was
 granted and that every other program is refused; with nothing granted the prompt is
@@ -48,9 +52,9 @@ from importlib import resources
 from string import Template
 from typing import TYPE_CHECKING
 
-from omnissiah.core.delegation import DELEGATABLE
+from omnissiah.core.delegation import DELEGATABLE, describe_autonomy
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
-from omnissiah.core.registry import sme_id
+from omnissiah.core.registry import AUTONOMY_ORDER, sme_id
 from omnissiah.core.rules import RuleLayer
 from omnissiah.core.sme_tree import NodeState
 from omnissiah.core.tool_profiles import runs_programs
@@ -336,10 +340,27 @@ def _team_hub_sections(
     if not teams:
         return ()
     hubs = "\n".join(
-        f"- {sme_id(team.tracker)}: team {team.tracker.id}, configured by scope {team.id}"
+        f"- {sme_id(team.tracker)}: team {team.tracker.id}, configured by scope {team.id}, "
+        f"autonomy {_hub_autonomy(team, delegates).value}"
         for team in teams
     )
     return (_render(version, "team_hubs", hubs=hubs),)
+
+
+def _hub_autonomy(scope: Scope, delegates: DelegationDirectory | None) -> Autonomy:
+    """Find the autonomy a team hub's tools enforce.
+
+    Args:
+        scope: The team scope.
+        delegates: The SME tree's SMEs, or None when the tree was not read.
+
+    Returns:
+        The level the tree lists for it, or its manifest level.
+    """
+    found = None if delegates is None else delegates.find(scope.id)
+    if found is None or found.autonomy is None:
+        return scope.autonomy
+    return found.autonomy
 
 
 def _hub_routing_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]:
@@ -428,6 +449,26 @@ def _tree_lines(scope: Scope, delegates: DelegationDirectory) -> str:
     return "\n".join(lines) if lines else "None yet: answer everything yourself."
 
 
+def _autonomy_levels(scope: Scope, delegates: DelegationDirectory) -> str:
+    """Say what each autonomy level the tree lists means for merging.
+
+    Args:
+        scope: The root SME's scope.
+        delegates: Every SME of the tree.
+
+    Returns:
+        One line per level an SME below the root runs at, least first, or one per level
+        when none is known.
+    """
+    listed = {
+        target.autonomy
+        for target in delegates.targets
+        if target.scope_id != scope.id and target.autonomy is not None
+    }
+    levels = [level for level in AUTONOMY_ORDER if level in listed] or list(AUTONOMY_ORDER)
+    return "\n".join(f"- {describe_autonomy(level)}" for level in levels)
+
+
 def _root_sections(
     scope: Scope, version: PromptVersion, delegates: DelegationDirectory | None
 ) -> tuple[str, ...]:
@@ -448,7 +489,14 @@ def _root_sections(
         or version not in ROOT_TREE_VERSIONS
     ):
         return ()
-    return (_render(version, "root_tree", tree=_tree_lines(scope, delegates)),)
+    return (
+        _render(
+            version,
+            "root_tree",
+            tree=_tree_lines(scope, delegates),
+            levels=_autonomy_levels(scope, delegates),
+        ),
+    )
 
 
 def build_sme_prompt(  # noqa: PLR0913

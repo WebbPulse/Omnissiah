@@ -45,7 +45,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from omnissiah.core.ask import TurnObservers
-    from omnissiah.core.interfaces import AuditSink, KillSwitch, LockQueue, RegistryStore, Tracker
+    from omnissiah.core.interfaces import (
+        AuditSink,
+        AutonomyOverrides,
+        KillSwitch,
+        LockQueue,
+        RegistryStore,
+        Tracker,
+    )
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import AgentId, TurnResult
     from omnissiah.core.registry import TrackerProject
@@ -404,12 +411,13 @@ class _TurnDelegator:
 class TreeDirectory:
     """Reads the SME tree from the manifest and the tracker, at most once per interval."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         manifest: Manifest,
         tracker: Tracker,
         *,
         registry: RegistryStore | None = None,
+        overrides: AutonomyOverrides | None = None,
         ttl: timedelta = DIRECTORY_TTL,
         clock: Callable[[], datetime] = _now,
     ) -> None:
@@ -420,12 +428,15 @@ class TreeDirectory:
             tracker: The tracker, read for projects and initiatives.
             registry: The SME registry, read so the directory lists only the SMEs that
                 could take a turn, or None to list every node of the tree.
+            overrides: The runtime autonomy overrides, read so each SME is listed at the
+                autonomy its tools enforce, or None for the manifest's levels.
             ttl: How long a tree read stays fresh.
             clock: Returns the current time.
         """
         self._manifest = manifest
         self._tracker = tracker
         self._registry = registry
+        self._overrides = overrides
         self._ttl = ttl
         self._clock = clock
         self._cached: tuple[datetime, DelegationDirectory] | None = None
@@ -443,7 +454,8 @@ class TreeDirectory:
         initiatives = await self._tracker.list_initiatives()
         tree = build_sme_tree(self._manifest, projects, initiatives)
         smes = None if self._registry is None else await self._registry.list_smes()
-        directory = delegation_directory(tree, self._manifest, smes)
+        levels = None if self._overrides is None else await self._overrides.levels()
+        directory = delegation_directory(tree, self._manifest, smes, levels)
         self._cached = (now, directory)
         return directory
 
