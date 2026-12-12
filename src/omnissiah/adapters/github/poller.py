@@ -1,9 +1,10 @@
 """A polling `EventSource` over GitHub pull requests: reviews, comments, CI, mergeability, closes.
 
 Each poll walks the open pull requests of the watched repositories and turns what changed
-since the last poll into `Event`s, including check runs that passed or failed and a pull
-request being merged or closed, with `omnissiah.adapters.github.normalize`, the same
-normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
+since the last poll into `Event`s, including a head commit whose checks failed or all
+passed, once each per head, and a pull request being merged or closed, with
+`omnissiah.adapters.github.normalize`, the same normalization webhook ingress uses, so a
+change seen both ways carries one `event_id`.
 Events go to the agents that own the files a pull request changes, as `Router` says, and
 to those an `AreaRouter` finds through the ownership config's areas and the project
 footprints learned from linked pull requests, narrowed by an `OwnerNarrower` to the most
@@ -23,7 +24,7 @@ limit. A list that spans more than one page keeps no ETag, because a new item la
 last page and leaves the first unchanged.
 
 The cursor is the poller's durable state, encoded as JSON: per pull request the ETags, the
-highest review and comment IDs already reported, the check runs already reported for the
+highest review and comment IDs already reported, the CI outcomes already reported for the
 head commit, the conflict last reported and the head last reported mergeable. The caller
 persists it once the page's events are enqueued, which makes delivery at least once.
 
@@ -58,9 +59,9 @@ from omnissiah.adapters.github.normalize import (
     ChangeKind,
     GitHubChange,
     change_events,
-    check_run_change,
     closed_change,
     conflict_change,
+    head_checks_change,
     is_app,
     issue_comment_change,
     mergeable_change,
@@ -254,7 +255,8 @@ class _PullState:
         head_sha: The head commit last seen, or an empty string before the first fetch.
         review_mark: The highest review ID already reported.
         comment_mark: The highest conversation comment ID already reported.
-        checks: The check run IDs already reported for the head commit.
+        ci: The CI outcomes, `ci_failed` or `ci_passed`, already reported for the head
+            commit.
         conflict: The key parts of the conflict last reported, joined, or None.
         mergeable: The head last reported mergeable, or None.
         etags: The ETag last returned for each resource.
@@ -265,7 +267,7 @@ class _PullState:
     head_sha: str = ""
     review_mark: int = 0
     comment_mark: int = 0
-    checks: set[int] = field(default_factory=set[int])
+    ci: set[str] = field(default_factory=set[str])
     conflict: str | None = None
     mergeable: str | None = None
     etags: dict[str, str] = field(default_factory=dict[str, str])
@@ -495,7 +497,7 @@ class GitHubPoller:
             )
             if head_sha != pull_state.head_sha:
                 pull_state.head_sha = head_sha
-                pull_state.checks = set()
+                pull_state.ci = set()
                 pull_state.etags.pop("checks", None)
             pull_state.opener = self._opener(pull)
             owners = await self._pull_owners(repo, number, pull_state)
@@ -689,7 +691,7 @@ class GitHubPoller:
         owners: frozenset[AgentId],
         events: list[Event],
     ) -> None:
-        """Report check runs on the head commit that completed since the last poll.
+        """Report the head commit's CI outcome once, when a check fails or all have passed.
 
         Args:
             repo: The repository.
@@ -706,16 +708,11 @@ class GitHubPoller:
         )
         if fetched is None:
             return
-        for item in as_list(fetched.body, "check runs"):
-            run = as_object(item, "check run")
-            run_id = get_int(run, "id")
-            if run_id in state.checks:
-                continue
-            change = check_run_change(repo, number, run)
-            if change is None:
-                continue
+        runs = [as_object(item, "check run") for item in as_list(fetched.body, "check runs")]
+        change = head_checks_change(repo, number, state.head_sha, runs)
+        if change is not None and change.kind.value not in state.ci:
             self._emit(change, owners, events)
-            state.checks.add(run_id)
+            state.ci.add(change.kind.value)
         _set_etag(state, "checks", fetched.etag)
 
     def _opener(self, pull: Mapping[str, object]) -> _Opener:
@@ -1068,7 +1065,7 @@ def _encode_cursor(state: Mapping[str, _RepoState]) -> str:
                     "head_sha": pull.head_sha,
                     "review_mark": pull.review_mark,
                     "comment_mark": pull.comment_mark,
-                    "checks": sorted(pull.checks),
+                    "ci": sorted(pull.ci),
                     "conflict": pull.conflict,
                     "mergeable": pull.mergeable,
                     "etags": dict(sorted(pull.etags.items())),
@@ -1147,17 +1144,18 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
     mergeable = raw.get("mergeable")
     opener = raw.get("opener")
     etags = get_object(raw, "etags")
-    checks: set[int] = set()
-    for check in as_list(raw.get("checks"), "checks"):
-        if not isinstance(check, int):
-            msg = "expected checks to be integers"
+    ci: set[str] = set()
+    stored = raw.get("ci")
+    for outcome in () if stored is None else as_list(stored, "ci"):
+        if not isinstance(outcome, str):
+            msg = "expected CI outcomes to be strings"
             raise GitHubApiError(msg)
-        checks.add(check)
+        ci.add(outcome)
     return _PullState(
         head_sha=get_str(raw, "head_sha"),
         review_mark=get_int(raw, "review_mark"),
         comment_mark=get_int(raw, "comment_mark"),
-        checks=checks,
+        ci=ci,
         conflict=conflict if isinstance(conflict, str) else None,
         mergeable=mergeable if isinstance(mergeable, str) else None,
         etags={name: value for name, value in etags.items() if isinstance(value, str)},

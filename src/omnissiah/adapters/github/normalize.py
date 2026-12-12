@@ -13,12 +13,20 @@ produce the same `event_id`:
 | conversation comment | `comment` | comment ID |
 | conversation comment that mentions the App | `mention` | comment ID |
 | review whose body mentions the App | `mention` | repository, review ID |
-| failed check run | `ci_failed` | repository, check run ID |
-| passed check run | `ci_passed` | repository, check run ID |
+| a check failed on the head | `ci_failed` | repository, pull request number, head SHA |
+| every check on the head passed | `ci_passed` | repository, pull request number, head SHA |
 | merge conflict | `merge_conflict` | repository, pull request number, head SHA, base SHA |
 | turned mergeable | `pr_mergeable` | repository, pull request number, head SHA |
 | merged | `pr_merged` | repository, pull request number |
 | closed unmerged | `pr_closed` | repository, pull request number |
+
+CI wakes a pull request at most once per head commit and outcome, however many check runs
+the head has: `head_checks_change` reads the head's whole check list and reports a failure
+as soon as any check fails, naming the failing checks, and a pass once every check has
+completed green. The reason is part of the key, so a head that fails and is then re-run
+green yields one `ci_failed` and one `ci_passed`, and re-polls of either dedupe. A single
+check run, as a webhook delivers it, can only show a failure: `check_run_failure` keys it
+as `head_checks_change` keys the head's failure, so both paths coalesce.
 
 A review comment always belongs to a review, so it shares the review's key and the two
 coalesce into one event. A mention shares the comment key family, so a comment seen once
@@ -54,7 +62,7 @@ from omnissiah.core.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
     from datetime import datetime
 
     from omnissiah.adapters.github.auth import RepoRef
@@ -88,6 +96,7 @@ CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
 }
 
 _IGNORED_CONCLUSIONS = frozenset({CheckConclusion.STALE})
+_NAMED_FAILURES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,7 +248,7 @@ def issue_comment_change(
 def check_run_change(
     repo: RepoRef, number: int, check_run: Mapping[str, object]
 ) -> GitHubChange | None:
-    """Normalize a check run's completion.
+    """Normalize one check run's completion, keyed by the head commit it checked.
 
     Args:
         repo: The repository.
@@ -250,29 +259,174 @@ def check_run_change(
         A passed or failed change, or None while the run is unfinished or when it went
         stale.
     """
+    run = _finished_run(check_run)
+    if run is None:
+        return None
+    head_sha = get_str(check_run, "head_sha")
+    return GitHubChange(
+        kind=ChangeKind.CI_PASSED if run.passed else ChangeKind.CI_FAILED,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, number, head_sha),
+        occurred_at=run.completed_at,
+        subject=f"check {run.name} {run.conclusion} on {repo.full_name}#{number}",
+        actor=run.actor,
+    )
+
+
+def check_run_failure(
+    repo: RepoRef, number: int, check_run: Mapping[str, object]
+) -> GitHubChange | None:
+    """Normalize one check run's completion only when it failed.
+
+    A lone passing run says nothing about the rest of the head's checks, so it is not a
+    change; the head's pass comes from `head_checks_change`.
+
+    Args:
+        repo: The repository.
+        number: The pull request number whose head the run checked.
+        check_run: The check run object.
+
+    Returns:
+        The failed change, keyed as the head's failure, or None when the run passed, is
+        unfinished or went stale.
+    """
+    change = check_run_change(repo, number, check_run)
+    if change is None or change.kind is not ChangeKind.CI_FAILED:
+        return None
+    return change
+
+
+def head_checks_change(
+    repo: RepoRef, number: int, head_sha: str, check_runs: Iterable[Mapping[str, object]]
+) -> GitHubChange | None:
+    """Coalesce every check run on a pull request's head into at most one change.
+
+    Args:
+        repo: The repository.
+        number: The pull request number.
+        head_sha: The head commit the runs checked.
+        check_runs: The check run objects on the head.
+
+    Returns:
+        A failed change naming the failing checks when any finished check failed, even
+        while others still run; a passed change once every check finished green; or None
+        while checks are still running or when the head has none. Stale runs are skipped.
+    """
+    finished: list[_FinishedRun] = []
+    pending = False
+    for check_run in check_runs:
+        run = _finished_run(check_run)
+        if run is not None:
+            finished.append(run)
+        elif _unfinished(check_run):
+            pending = True
+    failed = [run for run in finished if not run.passed]
+    if failed:
+        return _head_change(repo, number, head_sha, failed, passed=False)
+    if pending or not finished:
+        return None
+    return _head_change(repo, number, head_sha, finished, passed=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _FinishedRun:
+    """A check run that finished with a conclusion that counts.
+
+    Attributes:
+        name: The check's name.
+        conclusion: GitHub's conclusion, as it wrote it.
+        passed: Whether the conclusion passes.
+        completed_at: When the run finished.
+        actor: The App that ran it, if GitHub says.
+    """
+
+    name: str
+    conclusion: str
+    passed: bool
+    completed_at: datetime
+    actor: Actor | None
+
+
+def _unfinished(check_run: Mapping[str, object]) -> bool:
+    """Report whether a check run has not finished yet.
+
+    Args:
+        check_run: The check run object.
+
+    Returns:
+        True while the run is queued or in progress, or completed with no conclusion.
+    """
     if get_str(check_run, "status") != "completed":
+        return True
+    return get_optional_str(check_run, "conclusion") is None
+
+
+def _finished_run(check_run: Mapping[str, object]) -> _FinishedRun | None:
+    """Read a finished check run.
+
+    Args:
+        check_run: The check run object.
+
+    Returns:
+        The run, or None while it is unfinished or when it went stale. An unknown
+        conclusion counts as a failure.
+    """
+    if _unfinished(check_run):
         return None
-    raw = get_optional_str(check_run, "conclusion")
-    if raw is None:
-        return None
+    raw = get_str(check_run, "conclusion")
     try:
         conclusion = CheckConclusion(raw)
     except ValueError:
         conclusion = CheckConclusion.FAILURE
     if conclusion in _IGNORED_CONCLUSIONS:
         return None
-    passed = conclusion in PASSING_CONCLUSIONS
     app = get_optional_object(check_run, "app")
+    return _FinishedRun(
+        name=get_str(check_run, "name"),
+        conclusion=raw,
+        passed=conclusion in PASSING_CONCLUSIONS,
+        completed_at=get_datetime(check_run, "completed_at"),
+        actor=None
+        if app is None
+        else Actor(str(get_int(app, "id")), get_id(app, "slug"), ActorKind.APP),
+    )
+
+
+def _head_change(
+    repo: RepoRef, number: int, head_sha: str, runs: Sequence[_FinishedRun], *, passed: bool
+) -> GitHubChange:
+    """Build the one CI change for a head from the runs that decide it.
+
+    Args:
+        repo: The repository.
+        number: The pull request number.
+        head_sha: The head commit.
+        runs: The failing runs for a failure, or every run for a pass; never empty.
+        passed: Whether every check passed.
+
+    Returns:
+        The change, acted by the App that ran the runs when only one App did, so the App's
+        own checks wake no one.
+    """
+    actors = {run.actor for run in runs}
+    target = f"{repo.full_name}#{number}"
+    if passed:
+        subject = f"all {len(runs)} checks passed on {target}"
+    else:
+        names = sorted({run.name for run in runs})
+        named = ", ".join(names[:_NAMED_FAILURES])
+        more = len(names) - _NAMED_FAILURES
+        extra = f" and {more} more" if more > 0 else ""
+        subject = f"checks failed on {target}: {named}{extra}"
     return GitHubChange(
         kind=ChangeKind.CI_PASSED if passed else ChangeKind.CI_FAILED,
         repo=repo,
         pull_request=number,
-        key_parts=(repo.full_name, get_int(check_run, "id")),
-        occurred_at=get_datetime(check_run, "completed_at"),
-        subject=f"check {get_str(check_run, 'name')} {raw} on {repo.full_name}#{number}",
-        actor=None
-        if app is None
-        else Actor(str(get_int(app, "id")), get_id(app, "slug"), ActorKind.APP),
+        key_parts=(repo.full_name, number, head_sha),
+        occurred_at=max(run.completed_at for run in runs),
+        subject=subject,
+        actor=next(iter(actors)) if len(actors) == 1 else None,
     )
 
 

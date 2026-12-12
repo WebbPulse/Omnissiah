@@ -17,7 +17,7 @@ The key recipe for each reason, as the parts passed to `event_key`:
 | `delegation` | agent session ID |
 | `delegation`, from an assignment summons | `assigned`, issue key, the assignment's upstream ID |
 | `pr_review` | repository, review ID |
-| `ci_failed`, `ci_passed` | repository, check run ID |
+| `ci_failed`, `ci_passed` | repository, pull request number, head SHA |
 | `merge_conflict` | repository, pull request number, head SHA, base SHA |
 | `pr_mergeable`, from the forge | repository, pull request number, head SHA |
 | `pr_mergeable`, from a released merge wait | repository, waiting and merged pull request numbers |
@@ -32,9 +32,10 @@ The key recipe for each reason, as the parts passed to `event_key`:
 
 A comment can be seen once as a comment and once as a mention, for example by an issue
 poller and by a notifications feed, so mentions share the comment key family and
-`coalesce` keeps the mention. A check run concludes once and a pull request closes once
-per number, so `ci_failed` and `ci_passed`, and `pr_merged` and `pr_closed`, stay separate
-families: the reason is part of the key.
+`coalesce` keeps the mention. A head commit fails CI at most once and passes at most once,
+however many check runs it has, and a pull request closes once per number, so `ci_failed`
+and `ci_passed`, and `pr_merged` and `pr_closed`, stay separate families: the reason is
+part of the key, and stands for the outcome.
 
 Every tracker poller classifies a new comment the same way, through `comment_reason`: a
 comment by Omnissiah's own actor is dropped, a comment mentioning that actor is a

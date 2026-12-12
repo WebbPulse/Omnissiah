@@ -3,7 +3,10 @@
 Each change's `event_id` is derived the way the matching poller derives it:
 
 - GitHub reuses `omnissiah.adapters.github.normalize`'s change builders on the REST
-  objects a webhook embeds, and keys them as `change_events` does.
+  objects a webhook embeds, and keys them as `change_events` does. A completed check run
+  is a `ci_failed` keyed by the pull request's head, as the poller keys the head's
+  failure, so every failing run on one head coalesces into one event; a passing run is
+  dropped, since one run cannot show that every check on the head passed.
 - Linear keys a session's creation by its comment (a mention) or its ID (a delegation), a
   prompt by its activity ID, and a comment by its ID, as `change_key` and `comment_events`
   do.
@@ -37,7 +40,7 @@ from omnissiah.adapters.github.auth import RepoRef
 from omnissiah.adapters.github.normalize import (
     CHANGE_REASONS,
     GitHubChange,
-    check_run_change,
+    check_run_failure,
     closed_change,
     conflict_change,
     issue_comment_change,
@@ -139,7 +142,7 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
         case "check_run", "completed":
             check_run = _obj(payload, "check_run")
             found.extend(
-                (check_run_change(repo, _int(pull, "number"), check_run), _head_sha(pull))
+                (check_run_failure(repo, _int(pull, "number"), check_run), _head_sha(pull))
                 for pull in _objs(check_run, "pull_requests")
             )
         case "pull_request", "closed":

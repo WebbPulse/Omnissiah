@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import asynccontextmanager
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -29,7 +30,9 @@ from omnissiah.adapters.github import (
 from omnissiah.adapters.github.auth import GitHubAuthError
 from omnissiah.adapters.github.normalize import (
     check_run_change,
+    check_run_failure,
     closed_change,
+    head_checks_change,
     issue_comment_change,
     mergeable_change,
     opened_by_other_app,
@@ -275,7 +278,7 @@ def _review(
 
 
 def _check(
-    run_id: int, conclusion: str | None, app: dict[str, object] = CI_APP
+    run_id: int, conclusion: str | None, app: dict[str, object] = CI_APP, head_sha: str = HEAD
 ) -> dict[str, object]:
     """Build a check run payload.
 
@@ -283,6 +286,7 @@ def _check(
         run_id: The check run ID.
         conclusion: Its conclusion, or None while it runs.
         app: The App that runs it.
+        head_sha: The commit it checks.
 
     Returns:
         The payload.
@@ -290,6 +294,7 @@ def _check(
     return {
         "id": run_id,
         "name": f"check-{run_id}",
+        "head_sha": head_sha,
         "status": "in_progress" if conclusion is None else "completed",
         "conclusion": conclusion,
         "completed_at": None if conclusion is None else "2026-01-01T00:03:00Z",
@@ -360,7 +365,7 @@ async def test_poller_satisfies_the_protocol(poller: GitHubPoller) -> None:
 async def test_first_poll_reports_reviews_comments_checks_and_conflicts(
     poller: GitHubPoller, github: respx.MockRouter
 ) -> None:
-    """Human reviews, comments, finished checks and conflicts wake the owner, oldest first."""
+    """Human reviews, comments, a failed head and conflicts wake the owner, oldest first."""
     _serve(
         github,
         Served(
@@ -377,7 +382,6 @@ async def test_first_poll_reports_reviews_comments_checks_and_conflicts(
     assert reasons == [
         WakeReason.PR_REVIEW,
         WakeReason.CI_FAILED,
-        WakeReason.CI_PASSED,
         WakeReason.COMMENT,
         WakeReason.MERGE_CONFLICT,
     ]
@@ -389,10 +393,11 @@ async def test_first_poll_reports_reviews_comments_checks_and_conflicts(
     assert review.actor is not None
     assert review.actor.name == "T-Webb1"
     failed = page.events[1]
-    assert failed.event_id == event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 31)
-    passed = page.events[2]
-    assert passed.event_id == event_key(WakeReason.CI_PASSED, SOURCE, "WebbPulse/omnissiah", 32)
-    conflict = page.events[4]
+    assert failed.event_id == event_key(
+        WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 5, HEAD
+    )
+    assert "check-31" in failed.subject
+    conflict = page.events[3]
     assert conflict.event_id == event_key(
         WakeReason.MERGE_CONFLICT, SOURCE, "WebbPulse/omnissiah", 5, HEAD, BASE_SHA
     )
@@ -449,12 +454,12 @@ async def test_a_new_head_commit_reports_its_checks_afresh(
     _serve(github, Served(checks=[_check(31, "failure")]))
     first = await poller.poll(None)
     moved = "b" * 40
-    _serve(github, Served(head_sha=moved, checks=[_check(41, "timed_out")]))
+    _serve(github, Served(head_sha=moved, checks=[_check(41, "timed_out", head_sha=moved)]))
 
     second = await poller.poll(first.cursor)
 
     assert [event.event_id for event in second.events] == [
-        event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 41)
+        event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 5, moved)
     ]
 
 
@@ -1342,3 +1347,126 @@ async def test_the_narrower_wakes_the_project_sme_without_its_teams_hub(
         page = await routed.poll(None)
 
     assert {event.agent_id for event in page.events} == owners
+
+
+RUNS = 30
+
+
+def _replayed(completed: int, failing: frozenset[int]) -> list[dict[str, object]]:
+    """Build the head's 30 check runs with the first few completed.
+
+    Args:
+        completed: How many runs have completed, in ID order.
+        failing: The IDs of the runs that fail once they complete.
+
+    Returns:
+        The check run payloads.
+    """
+    runs: list[dict[str, object]] = []
+    for run_id in range(1, RUNS + 1):
+        conclusion = "failure" if run_id in failing else "success"
+        runs.append(_check(run_id, conclusion if run_id <= completed else None))
+    return runs
+
+
+@pytest.mark.parametrize(
+    ("failing", "reason"),
+    [(frozenset[int](), WakeReason.CI_PASSED), (frozenset({7, 19, 23}), WakeReason.CI_FAILED)],
+)
+async def test_thirty_check_runs_on_one_head_wake_each_narrowed_owner_once(
+    private_pem: str, github: respx.MockRouter, failing: frozenset[int], reason: WakeReason
+) -> None:
+    """Replaying 30 check runs completing one by one yields one CI event per narrowed owner."""
+    pull: dict[str, object] = {**_pull(), "title": "WEB-1: fix the site"}
+    files = ["src/omnissiah/x.py", "docs/guide.md", "web/x.py"]
+    manifest = _team_manifest()
+    events: list[Event] = []
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(AREAS), issues=_lookup),
+            narrow=owner_narrower(manifest),
+        )
+        cursor: str | None = None
+        for completed in range(RUNS + 1):
+            _serve(github, Served(pull=pull, files=files, checks=_replayed(completed, failing)))
+            page = await routed.poll(cursor)
+            events.extend(page.events)
+            cursor = page.cursor
+        reordered = list(reversed(_replayed(RUNS, failing)))
+        _serve(github, Served(pull=pull, files=files, checks=reordered))
+        replay = await routed.poll(cursor)
+
+    ci = [event for event in events if event.reason in {WakeReason.CI_FAILED, WakeReason.CI_PASSED}]
+    assert Counter(event.agent_id for event in ci) == {OWNER: 1, SITE: 1}
+    assert {event.reason for event in ci} == {reason}
+    assert {event.event_id for event in ci} == {
+        event_key(reason, SOURCE, "WebbPulse/omnissiah", 5, HEAD)
+    }
+    assert replay.events == ()
+
+
+def test_a_failure_wakes_while_other_checks_still_run_and_names_the_failures() -> None:
+    """A head with a failed check fails at once, naming its failing checks and no others."""
+    runs = [_check(1, "failure"), _check(2, None), _check(3, "timed_out"), _check(4, "success")]
+
+    change = head_checks_change(REPO, 5, HEAD, runs)
+
+    assert change is not None
+    assert change.kind is ChangeKind.CI_FAILED
+    assert change.key_parts == ("WebbPulse/omnissiah", 5, HEAD)
+    assert "check-1" in change.subject
+    assert "check-3" in change.subject
+    assert "check-4" not in change.subject
+
+
+def test_a_head_passes_only_once_every_check_completed_green() -> None:
+    """Running checks hold the pass back, stale runs do not count, and no checks is no pass."""
+    assert head_checks_change(REPO, 5, HEAD, [_check(1, "success"), _check(2, None)]) is None
+    assert head_checks_change(REPO, 5, HEAD, []) is None
+    assert head_checks_change(REPO, 5, HEAD, [_check(1, "stale")]) is None
+
+    change = head_checks_change(REPO, 5, HEAD, [_check(1, "success"), _check(2, "stale")])
+
+    assert change is not None
+    assert change.kind is ChangeKind.CI_PASSED
+
+
+def test_a_long_list_of_failures_is_cut_short() -> None:
+    """A head with many failing checks names a few and counts the rest."""
+    runs = [_check(run_id, "failure") for run_id in range(10, 22)]
+
+    change = head_checks_change(REPO, 5, HEAD, runs)
+
+    assert change is not None
+    assert change.subject.endswith("and 7 more")
+
+
+def test_the_apps_own_checks_on_a_head_wake_no_one() -> None:
+    """A head whose only checks the App ran itself wakes no one when they pass."""
+    change = head_checks_change(REPO, 5, HEAD, [_check(1, "success", APP)])
+
+    assert change is not None
+    assert change_events(change, [OWNER], app_slug=SLUG) == ()
+
+
+def test_a_single_failed_run_keys_as_its_heads_failure() -> None:
+    """One failing run, as a webhook carries it, keys as the poller keys the head's failure."""
+    single = check_run_failure(REPO, 5, _check(1, "failure"))
+    head = head_checks_change(REPO, 5, HEAD, [_check(1, "failure"), _check(2, "failure")])
+
+    assert single is not None
+    assert head is not None
+    (single_event,) = change_events(single, [OWNER], app_slug=SLUG)
+    (head_event,) = change_events(head, [OWNER], app_slug=SLUG)
+    assert single_event.event_id == head_event.event_id
+    assert check_run_failure(REPO, 5, _check(2, "success")) is None
