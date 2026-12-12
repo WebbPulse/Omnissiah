@@ -128,7 +128,10 @@ it. The plan and its answers live as records in the issue's comments, as
 `omnissiah.core.restructure` describes, and no write may carry their tag.
 
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
-issue's project or another project in the SME's scope. The SME may touch the new issue for
+issue's project or another project in the SME's scope. A project SME files a standalone
+issue with `create_issue`, only into one of its own projects and one of that project's
+teams; another SME's project is refused and pointed to `propose_restructure`, as the
+planning gates are. The SME may touch the new issue for
 the rest of the turn, and `ToolContext.ledger` records it as summoned to the SME so later
 turns may too. The audit event of the call that created it names its key.
 
@@ -351,6 +354,7 @@ CODE_TOOLS = frozenset(
     }
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
+OWN_PROJECT_TOOLS = frozenset({"create_issue"})
 PLANNING_TOOLS = frozenset(
     {
         "search_issues",
@@ -1288,7 +1292,7 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, for a planning or restructure tool when
+            when the SME coordinates no projects, for `create_issue` when it does, for a planning or restructure tool when
             its policy reaches no team, for a watch tool when no watch store is wired, for a
             constraint tool unless the SME is the workspace hub with a constraint store,
             and for `delegate` when the turn has nothing to delegate
@@ -1303,6 +1307,7 @@ class SmeToolset:
             ),
             (WATCH_TOOLS, lambda: context.watches is not None),
             (COORDINATION_TOOLS, lambda: context.coordinates),
+            (OWN_PROJECT_TOOLS, lambda: not context.coordinates),
             (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
             (frozenset({DELEGATE_TOOL}), lambda: context.delegation is not None),
         )
@@ -1404,6 +1409,27 @@ class SmeToolset:
                 ),
                 propose,
                 self._attach_link,
+            ),
+            _Tool(
+                "create_issue",
+                "File a standalone issue in a project you own. It lands in the project's "
+                "team unless you name another of its teams. You may keep working it "
+                "afterwards. Another SME's project is refused: file it in your own and move "
+                "it with propose_restructure, or ask the hub SME.",
+                _schema(
+                    {
+                        "project_id": _string("The project you own to file it in"),
+                        "title": _string("The issue's title"),
+                        "body": BODY,
+                        "priority": _enum("The issue's priority", priorities),
+                        "team": _string("One of the project's team keys; needed if it has more"),
+                    },
+                    "project_id",
+                    "title",
+                ),
+                propose,
+                self._create_issue,
+                check=self._check_create_issue,
             ),
             _Tool(
                 "create_sub_issue",
@@ -2625,6 +2651,73 @@ class SmeToolset:
             key, text(arguments, "url"), text(arguments, "title")
         )
         return render({"attached": key})
+
+    async def _check_create_issue(self, arguments: Arguments) -> None:
+        """Refuse filing an issue outside the SME's own projects or the project's teams.
+
+        Args:
+            arguments: `project_id`, and optionally `team`.
+        """
+        await self._own_project_team(arguments)
+
+    async def _own_project_team(self, arguments: Arguments) -> tuple[str, str]:
+        """Resolve the own project and team a standalone issue is filed in.
+
+        Args:
+            arguments: `project_id`, and optionally `team`.
+
+        Returns:
+            The project's ID and the team key to file in.
+
+        Raises:
+            ToolDeniedError: If the project is not one of the SME's own, or the team is not
+                one of the project's, or none is named and the project has several.
+        """
+        project_id = text(arguments, "project_id")
+        scope = self._context.issue_scope
+        if scope is None or project_id not in scope.project_ids:
+            msg = (
+                f"project {project_id} is not one of this SME's projects; file the issue in "
+                "your own project and move it with propose_restructure, or ask the hub SME"
+            )
+            raise ToolDeniedError(msg)
+        teams = (await self._project(project_id)).team_keys
+        team = optional_text(arguments, "team")
+        if team is None:
+            if len(teams) != 1:
+                msg = f"project {project_id} has teams {_ids(teams)}; name one with team"
+                raise ToolDeniedError(msg)
+            team = next(iter(teams))
+        elif team not in teams:
+            msg = f"team {team} is not one of project {project_id}'s teams {_ids(teams)}"
+            raise ToolDeniedError(msg)
+        return project_id, team
+
+    async def _create_issue(self, arguments: Arguments) -> str:
+        """File a standalone issue in one of the SME's own projects.
+
+        Args:
+            arguments: `project_id`, `title`, and optionally `body`, `priority` and `team`.
+
+        Returns:
+            The created issue.
+        """
+        project_id, team = await self._own_project_team(arguments)
+        priority = (
+            choice(arguments, "priority", IssuePriority)
+            if "priority" in arguments
+            else IssuePriority.NONE
+        )
+        draft = IssueDraft(
+            team_key=team,
+            title=text(arguments, "title"),
+            body=optional_text(arguments, "body") or "",
+            priority=priority,
+            project_id=project_id,
+        )
+        created = await self._context.tracker.create_issue(draft)
+        await self._adopt(created.key)
+        return render(created)
 
     async def _create_sub_issue(self, arguments: Arguments) -> str:
         """File a sub-issue under an issue.
