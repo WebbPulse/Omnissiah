@@ -49,7 +49,7 @@ class ChatFollowUps:
             await self._store.link_follow_ups(linked, origins)
         if not inherited:
             return
-        answered = set(await self._store.threads_of(asks)) if asks else set()
+        answered: set[str] = set(await self._store.threads_of(asks)) if asks else set()
         threads = [
             thread for thread in await self._store.threads_of(inherited) if thread not in answered
         ]

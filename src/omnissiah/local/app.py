@@ -2763,6 +2763,24 @@ async def _open_up_pollers(
     return [*head, *built], ShapedLockQueue(FinishedPullQueue(inputs.queue, finished), shaper)
 
 
+async def _open_up_ownership(
+    config: LocalConfig, stack: AsyncExitStack
+) -> tuple[FanOutAuditSink, SqliteOwnershipStore]:
+    """Open the audit sink and the ownership store, migrating stored ownership forward.
+
+    Args:
+        config: The local configuration.
+        stack: Closes both when local mode exits.
+
+    Returns:
+        The audit sink, and the ownership store it records to.
+    """
+    audit = open_audit(config, stack)
+    ownership = open_ownership(config, stack, audit)
+    await migrate_ownership(ownership)
+    return audit, ownership
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2799,9 +2817,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     )
     http, app = await _open_up_http(inputs, stack)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
-    audit = open_audit(config, stack)
-    ownership = open_ownership(config, stack, audit)
-    await migrate_ownership(ownership)
+    audit, ownership = await _open_up_ownership(config, stack)
     subagents = LocalSubagents(
         inputs.launcher_factory,
         LauncherInputs(runtime_config, inputs.claude, manifest, audit),

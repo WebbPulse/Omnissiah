@@ -156,7 +156,7 @@ async def test_a_plan_on_an_archived_anchor_is_refused_with_a_clear_reason(
     assert error
     assert result.startswith(f"denied: {ISSUE} takes no comments, most likely because it is")
     assert "anchor the plan on an open issue" in result
-    assert world.toolset.requests == []
+    assert world.toolset.requests == ()
     assert world.outcomes[-1] == ("propose_restructure", AuditOutcome.DENIED)
 
 
