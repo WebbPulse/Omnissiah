@@ -113,6 +113,8 @@ class TrackerInitiative:
         project_ids: The projects the initiative contains.
         lead_team_key: The key of the team that leads the initiative, or None when the
             tracker does not say.
+        parent_id: The initiative this one is a sub-initiative of, or None for a top-level
+            initiative or a tracker without sub-initiatives.
     """
 
     initiative_id: str
@@ -120,6 +122,7 @@ class TrackerInitiative:
     state: TrackerScopeState = TrackerScopeState.OPEN
     project_ids: frozenset[str] = frozenset()
     lead_team_key: str | None = None
+    parent_id: str | None = None
 
     @property
     def tracker_scope(self) -> TrackerScope:

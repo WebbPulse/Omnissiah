@@ -15,6 +15,7 @@ from omnissiah.core.sme_tree import (
     SmeTree,
     SmeTreeError,
     build_sme_tree,
+    with_issue_teams,
 )
 from omnissiah.core.team_scopes import ProjectPhase, derive_project_scopes
 from tests.fakes import InMemoryTracker
@@ -205,3 +206,104 @@ def test_the_tree_rejects_an_orphaned_derived_scope() -> None:
     with pytest.raises(SmeTreeError) as raised:
         build_sme_tree(replace(manifest, scopes=(*manifest.scopes, orphan)))
     assert raised.value.problems == ("gone--p2: parent 'gone' is not a scope",)
+
+
+def test_every_team_scope_parents_its_own_projects_and_initiatives() -> None:
+    """With several team scopes, each team's projects and initiatives sit under its own hub."""
+    text = "version: 1\nscopes:\n" + "".join(
+        [
+            _scope("hub", "workspace", "webbpulse"),
+            _scope("omni-team", "team", "OMNI"),
+            _scope("e2e-team", "team", "E2E"),
+            _scope("e2e-init", "initiative", "INIT-E2E"),
+            _scope("sandbox", "project", "baad74f1"),
+            _scope("other", "project", "P9"),
+        ]
+    )
+    projects = (
+        TrackerProject("baad74f1", "Sandbox", team_keys=frozenset({"E2E"})),
+        TrackerProject("P9", "Other", team_keys=frozenset({"e2e"})),
+    )
+    initiatives = (
+        TrackerInitiative(
+            "INIT-E2E", "Live", project_ids=frozenset({"baad74f1"}), lead_team_key="E2E"
+        ),
+    )
+    tree = build_sme_tree(parse_manifest(text), projects, initiatives)
+    assert tree.node("omni-team").parent_id == "hub"
+    assert tree.node("e2e-team").parent_id == "hub"
+    assert tree.node("e2e-init").parent_id == "e2e-team"
+    assert tree.node("sandbox").parent_id == "e2e-init"
+    assert tree.node("other").parent_id == "e2e-team"
+
+
+def test_a_loosely_organised_tree_skips_the_levels_it_lacks() -> None:
+    """Sub-initiatives nest under their parent; absent levels fall through to the team hub."""
+    text = "version: 1\nscopes:\n" + "".join(
+        [
+            _scope("hub", "workspace", "webbpulse"),
+            _scope("omni-team", "team", "OMNI"),
+            _scope("platform", "initiative", "INIT1"),
+            _scope("agents", "initiative", "INIT2"),
+            _scope("tools", "initiative", "INIT4"),
+            _scope("unled", "initiative", "INIT5"),
+            _scope("deep", "project", "P1"),
+            _scope("loose", "project", "P2"),
+            _scope("nested", "project", "P3"),
+        ]
+    )
+    projects = (
+        TrackerProject("P1", "Deep"),
+        TrackerProject("P2", "Loose", team_keys=frozenset({"OMNI"})),
+        TrackerProject("P3", "Nested"),
+        TrackerProject("P4", "Held", team_keys=frozenset({"omni"})),
+    )
+    initiatives = (
+        TrackerInitiative("INIT1", "Platform", lead_team_key="OMNI"),
+        TrackerInitiative("INIT2", "Agents", project_ids=frozenset({"P1"}), parent_id="INIT1"),
+        TrackerInitiative("INIT3", "Unscoped", lead_team_key="OMNI"),
+        TrackerInitiative("INIT4", "Tools", project_ids=frozenset({"P3"}), parent_id="INIT3"),
+        TrackerInitiative("INIT5", "Unled", project_ids=frozenset({"P4"})),
+    )
+    tree = build_sme_tree(parse_manifest(text), projects, initiatives)
+    assert tree.node("platform").parent_id == "omni-team"
+    assert tree.node("agents").parent_id == "platform"
+    assert tree.node("deep").parent_id == "agents"
+    assert tree.node("loose").parent_id == "omni-team"
+    assert tree.node("tools").parent_id == "omni-team"
+    assert tree.node("nested").parent_id == "tools"
+    assert tree.node("unled").parent_id == "omni-team"
+
+
+def test_a_looping_initiative_lineage_falls_back_to_the_team() -> None:
+    """Initiatives that name each other as parents never form a cycle in the tree."""
+    text = "version: 1\nscopes:\n" + "".join(
+        [
+            _scope("hub", "workspace", "webbpulse"),
+            _scope("omni-team", "team", "OMNI"),
+            _scope("first", "initiative", "INIT1"),
+            _scope("second", "initiative", "INIT2"),
+        ]
+    )
+    initiatives = (
+        TrackerInitiative("INIT1", "First", lead_team_key="OMNI", parent_id="INIT2"),
+        TrackerInitiative("INIT2", "Second", lead_team_key="OMNI", parent_id="INIT1"),
+    )
+    tree = build_sme_tree(parse_manifest(text), (), initiatives)
+    assert tree.node("first").parent_id == "omni-team"
+    assert tree.node("second").parent_id == "omni-team"
+
+
+def test_a_project_without_teams_takes_the_teams_of_its_issues() -> None:
+    """Only projects the tracker gives no team are filled from their issues."""
+    projects = (
+        TrackerProject("P1", "Teamless"),
+        TrackerProject("P2", "Teamed", team_keys=frozenset({"WEB"})),
+        TrackerProject("P3", "Empty"),
+    )
+    filled = with_issue_teams(projects, {"P1": {"OMNI"}, "P2": {"OMNI"}, "P3": set()})
+    assert [project.team_keys for project in filled] == [
+        frozenset({"OMNI"}),
+        frozenset({"WEB"}),
+        frozenset(),
+    ]

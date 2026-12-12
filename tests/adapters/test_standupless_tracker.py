@@ -1069,6 +1069,29 @@ async def test_list_initiatives_carries_direct_projects(
     ]
 
 
+async def test_list_initiatives_reads_the_parent_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A sub-initiative carries its parent initiative's id, and a top-level one none."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={
+            "initiatives": [
+                {"initiative_id": "i1", "name": "Top", "status": "active"},
+                {
+                    "initiative_id": "i2",
+                    "name": "Sub",
+                    "status": "active",
+                    "parent_initiative_id": "i1",
+                },
+            ]
+        }
+    )
+
+    initiatives = await tracker.list_initiatives()
+
+    assert [initiative.parent_id for initiative in initiatives] == [None, "i1"]
+
+
 async def test_list_initiatives_reads_the_lead_team_key(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:

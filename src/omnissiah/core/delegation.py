@@ -6,6 +6,12 @@ the same turn. A delegated request travels the ask path (`omnissiah.core.ask`): 
 ask from the calling SME, queued as a wake for the target, whose final message is the
 answer. A `Delegator` sends it and waits, for a bounded time, for that answer.
 
+Delegation down the tree goes one level at a time: an SME below the caller is reached
+through the caller's child that stands over it, so the root hands a team's work to the team
+hub, the team hub to the initiative or project SME under it, and so on down. Naming an SME
+further below is refused with the child to go through, unless no SME between them takes
+work. SMEs outside the caller's subtree stay open to it for consults.
+
 Every delegation carries its chain: the SMEs upstream whose turns wait on it. Delegating
 to the caller itself, to an SME already in the chain, or past `MAX_DELEGATION_DEPTH` is
 refused before anything is sent, so delegation never loops or runs away. Each delegation
@@ -41,7 +47,7 @@ if TYPE_CHECKING:
     from omnissiah.core.sme_tree import SmeNode, SmeTree
 
 DELEGATE_TOOL: Final = "delegate"
-MAX_DELEGATION_DEPTH: Final = 3
+MAX_DELEGATION_DEPTH: Final = 4
 DEFAULT_DELEGATION_TIMEOUT: Final = timedelta(minutes=10)
 DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
@@ -160,6 +166,32 @@ class DelegationDirectory:
                 return target
         return None
 
+    def via(self, caller: AgentId, target: DelegationTarget) -> DelegationTarget | None:
+        """Find the SME a target below the caller must be reached through.
+
+        Args:
+            caller: The delegating SME.
+            target: The SME it names.
+
+        Returns:
+            The SME nearest the caller that takes work and stands between the caller's node
+            and the target, or None when the target is not below the caller or no SME
+            between them takes work.
+        """
+        own = {item.scope_id for item in self.targets if item.agent_id == caller}
+        by_scope = {item.scope_id: item for item in self.targets}
+        between: list[DelegationTarget] = []
+        node_id = target.parent_id
+        while node_id is not None and node_id in by_scope and len(between) < len(by_scope):
+            if node_id in own:
+                return next(
+                    (item for item in reversed(between) if item.state in DELEGATABLE), None
+                )
+            node = by_scope[node_id]
+            between.append(node)
+            node_id = node.parent_id
+        return None
+
     def valid_for(self, caller: AgentId) -> tuple[DelegationTarget, ...]:
         """List what an SME may delegate to, its own children first.
 
@@ -167,14 +199,17 @@ class DelegationDirectory:
             caller: The delegating SME.
 
         Returns:
-            Every SME that takes work other than the caller, once each: those directly
-            below the caller's nodes first, then the rest in tree order.
+            Every SME that takes work other than the caller and is not reached through
+            another SME below the caller, once each: those directly below the caller's
+            nodes first, then the rest in tree order.
         """
         own = {target.scope_id for target in self.targets if target.agent_id == caller}
         open_ = [
             target
             for target in self.targets
-            if target.state in DELEGATABLE and target.agent_id != caller
+            if target.state in DELEGATABLE
+            and target.agent_id != caller
+            and self.via(caller, target) is None
         ]
         children = [target for target in open_ if target.parent_id in own]
         ordered: dict[AgentId, DelegationTarget] = {}
@@ -254,8 +289,8 @@ def choose_target(
 
     Raises:
         DelegationRefusedError: If the target is unknown, opted out or the caller itself,
-            already waits upstream in the chain, or the chain is already at
-            `MAX_DELEGATION_DEPTH`.
+            sits below an SME under the caller that must be asked instead, already waits
+            upstream in the chain, or the chain is already at `MAX_DELEGATION_DEPTH`.
     """
     valid = directory.valid_for(caller)
     found = directory.find(target)
@@ -267,6 +302,14 @@ def choose_target(
         raise DelegationRefusedError(msg)
     if found.state not in DELEGATABLE:
         msg = f"{target!r} is {found.state.value} and takes no requests. {_listing(valid)}"
+        raise DelegationRefusedError(msg)
+    through = directory.via(caller, found)
+    if through is not None:
+        msg = (
+            f"{target!r} sits below {through.scope_id} ({through.kind}: {through.name}), "
+            f"so delegate to {through.scope_id} and ask it to pass the request down. "
+            f"{_listing(valid)}"
+        )
         raise DelegationRefusedError(msg)
     if found.agent_id in chain.waiting:
         path = " -> ".join((*chain.waiting, caller))
