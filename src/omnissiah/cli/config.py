@@ -15,6 +15,7 @@ from omnissiah.adapters.standupless import StanduplessError
 from omnissiah.core.events import human_identity_warning
 from omnissiah.local.app import (
     UpError,
+    agent_identity_problem,
     standupless_config,
     tracker_credentials,
     tracker_identity,
@@ -47,7 +48,7 @@ set_app = typer.Typer(name="set", no_args_is_help=True, add_completion=False)
 CHECK_HELP = (
     "Validate the local config, the manifest it names and the credentials it needs, probe "
     "every Standupless scope the tracker key needs, and warn when the tracker credential "
-    "acts as a human member."
+    "acts as a human member, or fail when `tracker.require_agent` is set."
 )
 CONFIG_OPTION_HELP = (
     "Config file. Defaults to $OMNISSIAH_CONFIG, then ~/.config/omnissiah/config.toml."
@@ -167,6 +168,10 @@ def _report_identity(loaded: LocalConfig, keychain: Keychain) -> None:
     Args:
         loaded: The validated local configuration.
         keychain: The keychain the tracker token is read from.
+
+    Raises:
+        typer.Exit: With exit code 1 if the config requires an agent and the credential
+            acts as a person.
     """
     credentials = tracker_credentials(loaded, os.environ, keychain)
     try:
@@ -175,6 +180,9 @@ def _report_identity(loaded: LocalConfig, keychain: Keychain) -> None:
         typer.echo(f"  identity: not checked ({type(error).__name__})")
         return
     typer.echo(f"  identity: {me.name} ({me.kind})")
+    problem = agent_identity_problem(loaded, me)
+    if problem is not None:
+        _fail([problem])
     warning = human_identity_warning(me, loaded.tracker.kind)
     if warning is not None:
         typer.echo(f"warning: {warning}", err=True)

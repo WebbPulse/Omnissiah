@@ -533,6 +533,49 @@ def test_cli_config_check_flags_a_human_identity(
     assert "tracker-value" not in result.output
 
 
+def test_cli_config_check_fails_a_person_key_when_an_agent_is_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `tracker.require_agent`, a person's key fails the check and names its entry."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(PERSON))
+    path = _write(tmp_path, VALID + "require_agent = true\n")
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 1, result.output
+    assert "identity: Tyler (human)" in result.output
+    assert "error: tracker.require_agent:" in result.output
+    assert "omnissiah/standupless-api-token" in result.output
+    assert "tracker-value" not in result.output
+
+
+def test_cli_config_check_passes_an_agent_key_when_an_agent_is_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `tracker.require_agent`, an agent key passes the check."""
+    monkeypatch.setattr(config_cli, "tracker_identity", _identity(AGENT))
+    path = _write(tmp_path, VALID + "require_agent = true\n")
+    env = {**NULL_KEYRING, **TRACKER_ENV, OAUTH_VAR: SENTINEL}
+    result = CliRunner().invoke(app, ["config", "check", "--config", str(path)], env=env)
+    assert result.exit_code == 0, result.output
+    assert "identity: Omnissiah (app)" in result.output
+
+
+def test_require_agent_defaults_off_and_parses_a_flag(tmp_path: Path) -> None:
+    """`tracker.require_agent` is false unless set, and takes a TOML or override boolean."""
+    assert load_config(_write(tmp_path), {}).tracker.require_agent is False
+    config = load_config(_write(tmp_path, VALID + "require_agent = true\n"), {})
+    assert config.tracker.require_agent is True
+    override = {override_variable("tracker.require_agent"): "true"}
+    assert load_config(_write(tmp_path), override).tracker.require_agent is True
+
+
+def test_require_agent_rejects_a_non_boolean(tmp_path: Path) -> None:
+    """`tracker.require_agent` must be true or false."""
+    with pytest.raises(ConfigError) as raised:
+        load_config(_write(tmp_path, VALID + "require_agent = 1\n"), {})
+    assert "tracker.require_agent: must be true or false" in raised.value.problems
+
+
 def test_cli_config_check_reports_an_unreachable_tracker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
