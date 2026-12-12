@@ -16,6 +16,7 @@ produce the same `event_id`:
 | failed check run | `ci_failed` | repository, check run ID |
 | passed check run | `ci_passed` | repository, check run ID |
 | merge conflict | `merge_conflict` | repository, pull request number, head SHA, base SHA |
+| turned mergeable | `pr_mergeable` | repository, pull request number, head SHA |
 | merged | `pr_merged` | repository, pull request number |
 | closed unmerged | `pr_closed` | repository, pull request number |
 
@@ -41,8 +42,9 @@ from omnissiah.adapters.github._payload import (
     get_str,
 )
 from omnissiah.core.events import event_key
-from omnissiah.core.mentions import mentions
+from omnissiah.core.mentions import mentions_any
 from omnissiah.core.models import (
+    MERGEABLE_STATES,
     PASSING_CONCLUSIONS,
     Actor,
     ActorKind,
@@ -68,6 +70,7 @@ class ChangeKind(StrEnum):
     CI_FAILED = "ci_failed"
     CI_PASSED = "ci_passed"
     MERGE_CONFLICT = "merge_conflict"
+    MERGEABLE = "mergeable"
     MERGED = "merged"
     CLOSED = "closed"
 
@@ -78,6 +81,7 @@ CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
     ChangeKind.MENTION: WakeReason.MENTION,
     ChangeKind.CI_FAILED: WakeReason.CI_FAILED,
     ChangeKind.CI_PASSED: WakeReason.CI_PASSED,
+    ChangeKind.MERGEABLE: WakeReason.PR_MERGEABLE,
     ChangeKind.MERGE_CONFLICT: WakeReason.MERGE_CONFLICT,
     ChangeKind.MERGED: WakeReason.PR_MERGED,
     ChangeKind.CLOSED: WakeReason.PR_CLOSED,
@@ -135,7 +139,12 @@ def user_actor(payload: Mapping[str, object]) -> Actor:
 
 
 def review_change(
-    repo: RepoRef, number: int, review: Mapping[str, object], *, app_slug: str | None = None
+    repo: RepoRef,
+    number: int,
+    review: Mapping[str, object],
+    *,
+    app_slug: str | None = None,
+    aliases: Iterable[str] = (),
 ) -> GitHubChange | None:
     """Normalize a pull request review.
 
@@ -145,6 +154,8 @@ def review_change(
         review: The review object.
         app_slug: The App's slug, so a review whose body mentions it is a mention, or
             None to read every review as a review.
+        aliases: The installation's mention aliases, which mention the App as its slug
+            does when there is a slug.
 
     Returns:
         The change, or None for a pending review that was never submitted.
@@ -152,7 +163,7 @@ def review_change(
     state = get_str(review, "state")
     if state == "PENDING":
         return None
-    mentioned = _mentions_app(review, app_slug)
+    mentioned = _mentions_app(review, app_slug, aliases)
     return GitHubChange(
         kind=ChangeKind.MENTION if mentioned else ChangeKind.REVIEW,
         repo=repo,
@@ -192,7 +203,12 @@ def review_comment_change(
 
 
 def issue_comment_change(
-    repo: RepoRef, number: int, comment: Mapping[str, object], *, app_slug: str | None = None
+    repo: RepoRef,
+    number: int,
+    comment: Mapping[str, object],
+    *,
+    app_slug: str | None = None,
+    aliases: Iterable[str] = (),
 ) -> GitHubChange:
     """Normalize a conversation comment on a pull request.
 
@@ -202,11 +218,13 @@ def issue_comment_change(
         comment: The issue comment object.
         app_slug: The App's slug, so a comment that mentions it is a mention, or None to
             read every comment as a comment.
+        aliases: The installation's mention aliases, which mention the App as its slug
+            does when there is a slug.
 
     Returns:
         The change.
     """
-    mentioned = _mentions_app(comment, app_slug)
+    mentioned = _mentions_app(comment, app_slug, aliases)
     return GitHubChange(
         kind=ChangeKind.MENTION if mentioned else ChangeKind.COMMENT,
         repo=repo,
@@ -295,6 +313,37 @@ def conflict_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange |
     )
 
 
+def mergeable_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
+    """Normalize a pull request's mergeability into a turn to mergeable, if it has turned.
+
+    The key holds the head, so a pull request wakes its owner once per head that GitHub
+    reports mergeable, not again each time its base branch moves.
+
+    Args:
+        repo: The repository.
+        pull: The full pull request object, which carries `mergeable_state`.
+
+    Returns:
+        The change when the open, ready pull request is `clean`, `has_hooks` or `unstable`,
+        so the forge's rules would let it merge, or None otherwise, including while GitHub
+        has not finished computing mergeability.
+    """
+    if get_str(pull, "state") != "open" or pull.get("draft") is True:
+        return None
+    if pull.get("mergeable_state") not in MERGEABLE_STATES:
+        return None
+    number = get_int(pull, "number")
+    head_sha = get_str(get_object(pull, "head"), "sha")
+    return GitHubChange(
+        kind=ChangeKind.MERGEABLE,
+        repo=repo,
+        pull_request=number,
+        key_parts=(repo.full_name, number, head_sha),
+        occurred_at=get_datetime(pull, "updated_at"),
+        subject=f"{repo.full_name}#{number} is mergeable",
+    )
+
+
 def closed_change(repo: RepoRef, pull: Mapping[str, object]) -> GitHubChange | None:
     """Normalize a pull request being merged or closed.
 
@@ -370,20 +419,24 @@ def change_events(
     )
 
 
-def _mentions_app(payload: Mapping[str, object], app_slug: str | None) -> bool:
+def _mentions_app(
+    payload: Mapping[str, object], app_slug: str | None, aliases: Iterable[str]
+) -> bool:
     """Report whether a comment or review body mentions the App.
 
     Args:
         payload: The comment or review object.
         app_slug: The App's slug, or None.
+        aliases: The installation's mention aliases.
 
     Returns:
-        True when there is a slug and the body mentions it outside code.
+        True when there is a slug and the body mentions it, or one of the aliases,
+        outside code.
     """
     if app_slug is None:
         return False
     body = get_optional_str(payload, "body")
-    return body is not None and mentions(body, app_slug)
+    return body is not None and mentions_any(body, (app_slug, *aliases))
 
 
 def _optional_actor(payload: Mapping[str, object], key: str) -> Actor | None:

@@ -1,0 +1,4 @@
+# Team hubs
+
+Each of these tracker teams is opted in and has its own team hub SME, which takes the team's issues that belong to no project; each of the team's projects has its own SME. To delegate work to a team, file or move it into that team, in the project that owns it or in no project, and that project's SME or the team hub picks it up. To consult a team hub, ask on an issue in its team, and record its answer on the ticket you are routing.
+$hubs

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import itertools
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+
+import anyio.lowlevel
 
 from omnissiah.core import (
     MERGEABLE_STATES,
@@ -19,8 +22,10 @@ from omnissiah.core import (
     EventPage,
     Issue,
     IssueKey,
+    IssueSummary,
     Lease,
     LeaseLostError,
+    ProjectStatus,
     PullRequest,
     PullRequestState,
     Reservation,
@@ -41,14 +46,25 @@ from omnissiah.core import (
 from omnissiah.core.constraints import Constraint, authorize_lift
 from omnissiah.core.directive import directive_from_description
 from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
+from omnissiah.core.manifest import normalize_path
+from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import RebaseOutcome
-from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
+from omnissiah.core.registry import (
+    KillSwitchState,
+    TrackerInitiative,
+    TrackerProject,
+    TrackerScopeState,
+    merge_change,
+    with_status,
+    with_wake,
+)
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.core.verification import CheckEvidence, CheckStatus, VerificationRecord
+from omnissiah.core.watches import Watch
 from omnissiah.core.worktrees import WorktreeEntry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from omnissiah.core import (
@@ -66,6 +82,7 @@ if TYPE_CHECKING:
         IssuePriority,
         MergeMethod,
         PlanStep,
+        ProjectDraft,
         PullRequestDraft,
         RelationKind,
         RuntimeConfig,
@@ -83,23 +100,21 @@ if TYPE_CHECKING:
     from omnissiah.core.constraints import Rule
     from omnissiah.core.escalation import DecisionAnswer, Escalation
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
+    from omnissiah.core.merging import MergeHalt, MergeWait
     from omnissiah.core.models import CheckReport, ReviewThread
     from omnissiah.core.ownership import Principal
-    from omnissiah.core.registry import (
-        Sme,
-        SmeChange,
-        SmeStatus,
-        TrackerInitiative,
-        TrackerProject,
-    )
+    from omnissiah.core.registry import Sme, SmeChange, SmeStatus
     from omnissiah.core.repair import Repair, RepairKind
     from omnissiah.core.subagents import SubagentSpec
+    from omnissiah.core.watches import WatchDraft
     from omnissiah.core.worktrees import Worktree
     from omnissiah.tools import ReviewVerdict
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 BASE_SHA = "0" * 40
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
+CLOSED_PROJECT_STATUSES = frozenset({ProjectStatus.COMPLETED, ProjectStatus.CANCELLED})
+MIN_SEARCH_LENGTH = 2
 
 
 @dataclass(slots=True)
@@ -204,6 +219,12 @@ class InMemoryTracker:
         self.relations: dict[IssueKey, set[tuple[RelationKind, IssueKey]]] = {}
         self.uploads: dict[IssueKey, list[FileUpload]] = {}
         self.priorities: dict[IssueKey, IssuePriority] = {}
+        self.estimates: dict[IssueKey, str] = {}
+        self.milestones: dict[IssueKey, str | None] = {}
+        self.archived_issues: set[IssueKey] = set()
+        self.archived_projects: set[str] = set()
+        self.project_statuses: dict[str, ProjectStatus] = {}
+        self.descriptions: dict[str, str] = {}
         self.directives: dict[str, Directive | None] = {}
         self.directive_reads: list[str] = []
         self._ids = itertools.count(1)
@@ -279,7 +300,9 @@ class InMemoryTracker:
             (
                 issue
                 for issue in self.issues.values()
-                if scope.contains(issue) and issue.status.category not in CLOSED
+                if scope.contains(issue)
+                and issue.status.category not in CLOSED
+                and issue.key not in self.archived_issues
             ),
             key=lambda issue: issue.key,
         )
@@ -355,19 +378,110 @@ class InMemoryTracker:
         self.issues[key] = moved
         return moved
 
-    async def move_to_project(self, key: IssueKey, project_id: str) -> Issue:
-        """Move an issue into another project.
+    async def move_to_project(
+        self, key: IssueKey, project_id: str, *, milestone_id: str | None = None
+    ) -> Issue:
+        """Move an issue into a project, and into one of its milestones or none.
 
         Args:
             key: The issue to move.
             project_id: The project to move it into.
+            milestone_id: The milestone to put it in, or None for none.
 
         Returns:
             The moved issue.
         """
         moved = replace(self._issue(key), project_id=project_id)
         self.issues[key] = moved
+        self.milestones[key] = milestone_id
         return moved
+
+    async def update_issue(  # noqa: PLR0913
+        self,
+        key: IssueKey,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        priority: IssuePriority | None = None,
+        labels: Sequence[str] | None = None,
+        estimate: str | None = None,
+    ) -> Issue:
+        """Edit an issue, changing only the fields given.
+
+        Args:
+            key: The issue to edit.
+            title: The new title, or None to keep it.
+            body: The new description, or None to keep it.
+            priority: The new priority, or None to keep it.
+            labels: The label names to replace the issue's labels with, or None to keep.
+            estimate: The new estimate, or None to keep it.
+
+        Returns:
+            The edited issue.
+
+        Raises:
+            ValueError: If the estimate is blank.
+        """
+        issue = self._issue(key)
+        if estimate is not None and not estimate.strip():
+            msg = "an estimate must not be blank"
+            raise ValueError(msg)
+        edited = replace(
+            issue,
+            title=issue.title if title is None else title,
+            body=issue.body if body is None else body,
+            labels=issue.labels if labels is None else tuple(dict.fromkeys(labels)),
+        )
+        self.issues[key] = edited
+        if priority is not None:
+            self.priorities[key] = priority
+        if estimate is not None:
+            self.estimates[key] = estimate
+        return edited
+
+    async def search_issues(self, team_key: str, query: str) -> Sequence[IssueSummary]:
+        """Find a team's unarchived issues whose title or body holds every query word.
+
+        Args:
+            team_key: The team to search.
+            query: The words to search for, matched without regard to case.
+
+        Returns:
+            The matching issues, by key, or none for a query under two characters.
+
+        Raises:
+            KeyError: If `teams` is set and lacks the team.
+        """
+        if self.teams is not None and team_key not in self.teams:
+            raise KeyError(team_key)
+        words = query.casefold().split()
+        if len(query.strip()) < MIN_SEARCH_LENGTH or not words:
+            return ()
+        return [
+            IssueSummary(key=issue.key, title=issue.title, status=issue.status, url=issue.url)
+            for issue in sorted(self.issues.values(), key=lambda issue: issue.key)
+            if issue.team_key == team_key
+            and issue.key not in self.archived_issues
+            and all(word in f"{issue.title}\n{issue.body}".casefold() for word in words)
+        ]
+
+    async def archive_issue(self, key: IssueKey) -> None:
+        """Archive an issue, leaving it readable but out of scopes and searches.
+
+        Args:
+            key: The issue to archive.
+        """
+        self._issue(key)
+        self.archived_issues.add(key)
+
+    async def unarchive_issue(self, key: IssueKey) -> None:
+        """Restore an archived issue.
+
+        Args:
+            key: The issue to restore.
+        """
+        self._issue(key)
+        self.archived_issues.discard(key)
 
     async def attach_link(self, key: IssueKey, url: str, title: str) -> None:
         """Attach a link once.
@@ -578,12 +692,186 @@ class InMemoryTracker:
         """
         return tuple(self.initiatives.values())
 
+    async def create_project(self, draft: ProjectDraft) -> TrackerProject:
+        """Store a new project, and add it to the draft's initiative if it names one.
+
+        Args:
+            draft: What to create.
+
+        Returns:
+            The created project.
+
+        Raises:
+            KeyError: If `teams` is set and lacks one of the draft's teams, or the draft
+                names an initiative that is not stored.
+        """
+        if self.teams is not None:
+            for team_key in draft.team_keys:
+                if team_key not in self.teams:
+                    raise KeyError(team_key)
+        if draft.initiative_id is not None and draft.initiative_id not in self.initiatives:
+            raise KeyError(draft.initiative_id)
+        project_id = f"project-{next(self._ids)}"
+        self.project_statuses[project_id] = draft.status
+        self.descriptions[project_id] = draft.description
+        project = TrackerProject(
+            project_id=project_id,
+            name=draft.name,
+            state=self._project_state(project_id),
+            team_keys=frozenset(draft.team_keys),
+        )
+        self.add_project(project)
+        if draft.initiative_id is not None:
+            self._link(draft.initiative_id, project_id)
+        return project
+
+    async def update_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        status: ProjectStatus | None = None,
+        initiative_id: str | None = None,
+    ) -> TrackerProject:
+        """Edit a stored project, changing only the fields given.
+
+        Args:
+            project_id: The project to edit.
+            name: The new name, or None to keep it.
+            description: The new description, or None to keep it.
+            status: The new stage, or None to keep it.
+            initiative_id: An initiative to add the project to, or None.
+
+        Returns:
+            The edited project.
+
+        Raises:
+            KeyError: If there is no such project or initiative.
+        """
+        project = self.projects[project_id]
+        if initiative_id is not None:
+            self._link(initiative_id, project_id)
+        if description is not None:
+            self.descriptions[project_id] = description
+        if status is not None:
+            self.project_statuses[project_id] = status
+        edited = replace(
+            project,
+            name=project.name if name is None else name,
+            state=self._project_state(project_id),
+        )
+        self.add_project(edited)
+        return edited
+
+    async def archive_project(self, project_id: str) -> None:
+        """Archive a stored project.
+
+        Args:
+            project_id: The project to archive.
+
+        Raises:
+            KeyError: If there is no such project.
+        """
+        if project_id not in self.projects:
+            raise KeyError(project_id)
+        self.archived_projects.add(project_id)
+        self._restate(project_id)
+
+    async def unarchive_project(self, project_id: str) -> None:
+        """Restore an archived project to its stage's state.
+
+        Args:
+            project_id: The project to restore.
+
+        Raises:
+            KeyError: If there is no such project.
+        """
+        if project_id not in self.projects:
+            raise KeyError(project_id)
+        self.archived_projects.discard(project_id)
+        self._restate(project_id)
+
+    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+        """Store a new initiative with no projects.
+
+        Args:
+            name: The initiative's name.
+            description: The initiative's description.
+
+        Returns:
+            The created initiative.
+
+        Raises:
+            ValueError: If the name is blank.
+        """
+        if not name.strip():
+            msg = "an initiative needs a name"
+            raise ValueError(msg)
+        initiative = TrackerInitiative(initiative_id=f"initiative-{next(self._ids)}", name=name)
+        self.descriptions[initiative.initiative_id] = description
+        self.add_initiative(initiative)
+        return initiative
+
+    def _link(self, initiative_id: str, project_id: str) -> None:
+        """Add a project to a stored initiative, keeping its other projects.
+
+        Args:
+            initiative_id: The initiative.
+            project_id: The project to add.
+
+        Raises:
+            KeyError: If there is no such initiative.
+        """
+        initiative = self.initiatives[initiative_id]
+        self.add_initiative(replace(initiative, project_ids=initiative.project_ids | {project_id}))
+
+    def _project_state(self, project_id: str) -> TrackerScopeState:
+        """Work out a project's state from whether it is archived and its stage.
+
+        Args:
+            project_id: The project.
+
+        Returns:
+            Archived, closed for a completed or cancelled stage, or open. A project stored
+            without a stage keeps its stored open or closed state.
+        """
+        if project_id in self.archived_projects:
+            return TrackerScopeState.ARCHIVED
+        status = self.project_statuses.get(project_id)
+        if status is None:
+            stored = self.projects.get(project_id)
+            if stored is not None and stored.state is TrackerScopeState.CLOSED:
+                return TrackerScopeState.CLOSED
+            return TrackerScopeState.OPEN
+        if status in CLOSED_PROJECT_STATUSES:
+            return TrackerScopeState.CLOSED
+        return TrackerScopeState.OPEN
+
+    def _restate(self, project_id: str) -> None:
+        """Store a project again with the state its archive flag and stage give it.
+
+        Args:
+            project_id: The project.
+
+        Raises:
+            KeyError: If there is no such project.
+        """
+        project = self.projects[project_id]
+        self.add_project(replace(project, state=self._project_state(project_id)))
+
 
 class InMemoryForge:
     """A single-repository forge held in dictionaries.
 
     Attributes:
         readied: The numbers of the pull requests taken out of draft, in order.
+        actions: The writes that change branches, in order, such as `merge 2`,
+            `retarget 3 onto main` and `delete feature`.
+        review_threads: How many unresolved review threads each pull request has.
+        suites: The rule suites each branch reports, newest first.
+        suites_hidden: Whether reading rule suites is refused, as for an installation
+            without administration read.
     """
 
     def __init__(self, me: Actor, repo_id: int = 1) -> None:
@@ -609,7 +897,28 @@ class InMemoryForge:
         self.threads: dict[int, list[ReviewThread]] = {}
         self.replies: list[tuple[str, str]] = []
         self.resolved: list[str] = []
+        self.actions: list[str] = []
+        self.review_threads: dict[int, int] = {}
+        self.suites: dict[str, list[RuleSuite]] = {}
+        self.suites_hidden = False
+        self.broken: set[str] = set()
+        self.break_on_merge: set[str] = set()
+        self.suite_on_merge: RuleSuiteResult | None = RuleSuiteResult.PASS
+        self.yield_on_merge = False
         self._numbers = itertools.count(1)
+
+    def _fail_if_broken(self, operation: str) -> None:
+        """Fail an operation a test broke.
+
+        Args:
+            operation: The method's name.
+
+        Raises:
+            ConnectionError: If the operation is in `broken`.
+        """
+        if operation in self.broken:
+            msg = f"{operation} is broken"
+            raise ConnectionError(msg)
 
     def add_pull_request(self, pull_request: PullRequest) -> None:
         """Store or replace a pull request, such as one opened by someone else.
@@ -642,6 +951,7 @@ class InMemoryForge:
         Returns:
             The pull request.
         """
+        self._fail_if_broken("get_pull_request")
         return self._pull_request(number)
 
     async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
@@ -781,6 +1091,8 @@ class InMemoryForge:
             ValueError: If the head moved, the pull request is not open, or its merge
                 state says the forge would not merge it.
         """
+        if self.yield_on_merge:
+            await anyio.lowlevel.checkpoint()
         pull_request = self._pull_request(number)
         if pull_request.is_fork:
             msg = "refusing to merge a fork pull request"
@@ -796,8 +1108,99 @@ class InMemoryForge:
         ):
             msg = f"the forge reports {pull_request.merge_state}"
             raise ValueError(msg)
-        self.pull_requests[number] = replace(pull_request, state=PullRequestState.MERGED)
+        merge_sha = format(number, "040x")
+        self.pull_requests[number] = replace(
+            pull_request, state=PullRequestState.MERGED, merge_commit_sha=merge_sha
+        )
+        if self.suite_on_merge is not None:
+            self.suites.setdefault(pull_request.base_ref, []).append(
+                RuleSuite(
+                    ref=f"refs/heads/{pull_request.base_ref}",
+                    after_sha=merge_sha,
+                    result=self.suite_on_merge,
+                    actor_name=self.me.name,
+                )
+            )
+        self.broken |= self.break_on_merge
         self.merges.append((number, method))
+        self.actions.append(f"merge {number}")
+
+    async def list_pull_requests(
+        self, *, base_ref: str | None = None, head_ref: str | None = None
+    ) -> Sequence[PullRequest]:
+        """List the open pull requests, optionally by base or head branch.
+
+        Args:
+            base_ref: Only pull requests that merge into this branch, if given.
+            head_ref: Only pull requests from this branch, if given.
+
+        Returns:
+            The open pull requests, by number.
+        """
+        return [
+            replace(pull_request, merge_state=None)
+            for _, pull_request in sorted(self.pull_requests.items())
+            if pull_request.state is PullRequestState.OPEN
+            and base_ref in {None, pull_request.base_ref}
+            and head_ref in {None, pull_request.head_ref}
+        ]
+
+    async def unresolved_review_threads(self, number: int) -> int:
+        """Count a pull request's unresolved review threads.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The count set in `review_threads`, zero by default.
+        """
+        self._pull_request(number)
+        return self.review_threads.get(number, 0)
+
+    async def retarget(self, number: int, base_ref: str) -> PullRequest:
+        """Change the branch a pull request merges into.
+
+        Args:
+            number: The pull request number.
+            base_ref: The new base branch.
+
+        Returns:
+            The pull request afterwards.
+        """
+        retargeted = replace(self._pull_request(number), base_ref=base_ref)
+        self.pull_requests[number] = retargeted
+        self.actions.append(f"retarget {number} onto {base_ref}")
+        return retargeted
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch, closing every open pull request based on it as GitHub does.
+
+        Args:
+            branch: The branch's name.
+        """
+        self._fail_if_broken("delete_branch")
+        self.heads.pop(branch, None)
+        for number, pull_request in self.pull_requests.items():
+            if pull_request.state is PullRequestState.OPEN and pull_request.base_ref == branch:
+                self.pull_requests[number] = replace(pull_request, state=PullRequestState.CLOSED)
+        self.actions.append(f"delete {branch}")
+
+    async def rule_suites(self, branch: str) -> Sequence[RuleSuite]:
+        """Read the rule suites set for a branch.
+
+        Args:
+            branch: The branch's name.
+
+        Returns:
+            The suites in `suites`, none by default.
+
+        Raises:
+            PermissionError: If `suites_hidden` is set.
+        """
+        if self.suites_hidden:
+            msg = "administration read is not granted"
+            raise PermissionError(msg)
+        return list(self.suites.get(branch, ()))
 
     async def mark_ready_for_review(self, number: int) -> PullRequest:
         """Take a pull request out of draft.
@@ -1935,6 +2338,114 @@ class InMemoryTrafficStore:
         self.states[agent_id] = state
 
 
+class InMemoryMergeLedger:
+    """A merge ledger held in memory.
+
+    Attributes:
+        waits: The deferrals, oldest first.
+        stopped: Each stop on merging, by repository in lower case.
+        locked: The repositories whose merge lock is held, in lower case.
+        held_during: For each `halted` call, whether that repository's lock was held.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty ledger."""
+        self.waits: list[MergeWait] = []
+        self.stopped: dict[str, MergeHalt] = {}
+        self.locked: set[str] = set()
+        self.held_during: list[bool] = []
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def defer(self, wait: MergeWait) -> None:
+        """Record a deferral, replacing any earlier one for the same pull request and SME.
+
+        Args:
+            wait: The deferral.
+        """
+        self.waits = [
+            held
+            for held in self.waits
+            if (held.agent_id, held.repo.lower(), held.number)
+            != (wait.agent_id, wait.repo.lower(), wait.number)
+        ]
+        self.waits.append(wait)
+
+    async def waiting_on(self, repo: str, merged: int) -> Sequence[MergeWait]:
+        """Read every wait on a pull request, without dropping any.
+
+        Args:
+            repo: The repository as `owner/name`.
+            merged: The pull request that merged or closed.
+
+        Returns:
+            The waits, oldest first.
+        """
+        waiting = [
+            wait
+            for wait in self.waits
+            if wait.repo.lower() == repo.lower() and merged in wait.waiting_for
+        ]
+        return sorted(waiting, key=lambda wait: wait.deferred_at)
+
+    async def forget(self, waits: Sequence[MergeWait]) -> None:
+        """Drop waits whose wakes were delivered. A wait deferred again since is kept.
+
+        Args:
+            waits: The waits, as `waiting_on` returned them.
+        """
+        self.waits = [wait for wait in self.waits if wait not in waits]
+
+    async def halt(self, repo: str, halt: MergeHalt) -> None:
+        """Stop merging in a repository.
+
+        Args:
+            repo: The repository as `owner/name`.
+            halt: Why and after which merge.
+        """
+        self.stopped[repo.lower()] = halt
+
+    async def halted(self, repo: str) -> MergeHalt | None:
+        """Tell whether merging in a repository has stopped.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            The stop, or None.
+        """
+        self.held_during.append(repo.lower() in self.locked)
+        return self.stopped.get(repo.lower())
+
+    async def clear(self, repo: str) -> bool:
+        """Let SMEs merge in a repository again.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            Whether merging there had stopped.
+        """
+        return self.stopped.pop(repo.lower(), None) is not None
+
+    @contextlib.asynccontextmanager
+    async def lock(self, repo: str) -> AsyncGenerator[None]:
+        """Hold a repository's merge lock, recording that it is held.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Yields:
+            Nothing, while the lock is held.
+        """
+        key = repo.lower()
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            self.locked.add(key)
+            try:
+                yield
+            finally:
+                self.locked.discard(key)
+
+
 class InMemorySummonsLedger:
     """A summons ledger held in a dictionary.
 
@@ -2239,3 +2750,114 @@ class InMemoryConstraintStore:
             The constraints, oldest first.
         """
         return list(self._constraints)
+
+
+class InMemoryFootprintStore:
+    """A footprint store held in memory.
+
+    Attributes:
+        paths: Each footprint path, by scope id and repository in lower case.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.paths: dict[tuple[str, str], set[str]] = {}
+
+    async def record(self, scope_id: str, repo: str, paths: Iterable[str]) -> None:
+        """Add paths to a scope's footprint in one repository, keeping what it held.
+
+        Args:
+            scope_id: The project scope the paths were changed for.
+            repo: The repository as `owner/name`, matched case-insensitively.
+            paths: Repository-relative paths, normalized before they are kept.
+        """
+        held = self.paths.setdefault((scope_id, repo.casefold()), set())
+        held.update(normalize_path(path) for path in paths)
+
+    async def footprints(self, repo: str) -> Mapping[str, frozenset[str]]:
+        """Read every scope's footprint in one repository.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
+
+        Returns:
+            Each scope id with a footprint there, mapped to its normalized paths.
+        """
+        target = repo.casefold()
+        return {
+            scope_id: frozenset(paths)
+            for (scope_id, key), paths in self.paths.items()
+            if key == target and paths
+        }
+
+
+class InMemoryWatchStore:
+    """A watch store held in memory.
+
+    Attributes:
+        held: Every SME's watches, oldest first.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.held: list[Watch] = []
+        self._ids = itertools.count(1)
+
+    async def add(self, agent_id: AgentId, draft: WatchDraft, at: datetime) -> Watch:
+        """Add a watch for an SME, or return the same watch it already keeps.
+
+        Args:
+            agent_id: The SME that keeps the watch.
+            draft: The watch, already normalized.
+            at: When it is added.
+
+        Returns:
+            The stored watch.
+        """
+        repo = draft.repo.casefold() if draft.repo else None
+        for watch in self.held:
+            same_repo = (watch.repo.casefold() if watch.repo else None) == repo
+            if (
+                watch.agent_id == agent_id
+                and watch.kind is draft.kind
+                and watch.pattern == draft.pattern
+                and same_repo
+            ):
+                return watch
+        watch = Watch(
+            watch_id=f"w{next(self._ids)}",
+            agent_id=agent_id,
+            kind=draft.kind,
+            pattern=draft.pattern,
+            repo=draft.repo,
+            reason=draft.reason,
+            created_at=at,
+        )
+        self.held.append(watch)
+        return watch
+
+    async def remove(self, agent_id: AgentId, watch_id: str) -> bool:
+        """Remove one of an SME's watches.
+
+        Args:
+            agent_id: The SME that keeps the watch.
+            watch_id: The watch's identifier.
+
+        Returns:
+            True if the SME kept such a watch and it is gone.
+        """
+        kept = [w for w in self.held if not (w.agent_id == agent_id and w.watch_id == watch_id)]
+        removed = len(kept) < len(self.held)
+        self.held = kept
+        return removed
+
+    async def watches(self, agent_id: AgentId | None = None) -> Sequence[Watch]:
+        """List watches, oldest first.
+
+        Args:
+            agent_id: Only this SME's watches, or None for every SME's.
+
+        Returns:
+            The watches.
+        """
+        return [w for w in self.held if agent_id is None or w.agent_id == agent_id]

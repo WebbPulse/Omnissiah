@@ -26,7 +26,7 @@ from omnissiah.core.models import Event, WakeReason
 from omnissiah.core.registry import ADHOC_AGENT_ID
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
     from datetime import datetime
 
     from omnissiah.core.models import Actor, AgentId, Issue, IssueKey, Scope
@@ -183,6 +183,54 @@ def without_scope_entries(events: Iterable[Event]) -> tuple[Event, ...]:
         The other events, in the same order.
     """
     return tuple(event for event in events if event.reason is not WakeReason.ISSUE_ENTERED_SCOPE)
+
+
+class Reroutes:
+    """Remembers summonses routed away from their issue's scope SMEs, such as to the hub.
+
+    A summons that routing sends to an SME outside the issue's scope holders, as the hub
+    SME gets a cross-area @mention, wakes that SME alone: a poller's copies of the same
+    change, such as the comment the @mention is in, keyed alike, wake no other SME. The
+    newest `limit` reroutes are kept, so a copy read on a later poll is still dropped.
+    """
+
+    def __init__(self, limit: int = 1024) -> None:
+        """Create an empty memory.
+
+        Args:
+            limit: How many rerouted changes to remember.
+        """
+        self._limit = limit
+        self._owners: dict[str, AgentId] = {}
+
+    def note(self, event: Event, holders: Collection[AgentId]) -> None:
+        """Remember a routed summons if it went outside its issue's scope holders.
+
+        Args:
+            event: The event the summons router built.
+            holders: The SMEs whose scope holds the summoned issue.
+        """
+        if event.agent_id in holders:
+            return
+        self._owners.pop(event.event_id, None)
+        self._owners[event.event_id] = event.agent_id
+        while len(self._owners) > self._limit:
+            del self._owners[next(iter(self._owners))]
+
+    def keep(self, events: Iterable[Event]) -> tuple[Event, ...]:
+        """Drop the copies of a rerouted change that would wake an SME other than its own.
+
+        Args:
+            events: The events, in order.
+
+        Returns:
+            The other events, in the same order.
+        """
+        return tuple(
+            event
+            for event in events
+            if self._owners.get(event.event_id, event.agent_id) == event.agent_id
+        )
 
 
 class SummonsLedger(Protocol):

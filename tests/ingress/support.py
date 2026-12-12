@@ -258,7 +258,7 @@ def standupless_payload(kind: str) -> dict[str, Json]:
     """Build a Standupless webhook body.
 
     Args:
-        kind: `comment` or `issue`.
+        kind: `comment`, `issue`, `session` or `prompt`.
 
     Returns:
         The body.
@@ -287,6 +287,40 @@ def standupless_payload(kind: str) -> dict[str, Json]:
                 "title": "Ship it",
                 "updatedAt": "2026-01-01T00:00:00Z",
                 "delegateId": "app-user-1",
+            },
+        },
+        "session": {
+            "type": "AgentSessionEvent",
+            "action": "created",
+            "appUserId": "app-user-1",
+            "actor": {"id": "u-ada", "name": "Ada", "kind": "user"},
+            "agentSession": {
+                "id": "session-1",
+                "issueId": "issue-uuid",
+                "agentId": "app-user-1",
+                "issue": {"id": "issue-uuid", "identifier": "OMNI-1", "title": "Ship it"},
+                "comment": None,
+                "createdAt": "2026-01-01T00:00:00Z",
+            },
+        },
+        "prompt": {
+            "type": "AgentSessionEvent",
+            "action": "prompted",
+            "appUserId": "app-user-1",
+            "actor": {"id": "u-ada", "name": "Ada", "kind": "user"},
+            "agentSession": {
+                "id": "session-1",
+                "issueId": "issue-uuid",
+                "agentId": "app-user-1",
+                "issue": {"id": "issue-uuid", "identifier": "OMNI-1", "title": "Ship it"},
+                "createdAt": "2026-01-01T00:00:00Z",
+            },
+            "agentActivity": {
+                "id": "activity-1",
+                "sourceCommentId": None,
+                "signal": None,
+                "content": {"type": "prompt", "body": "Please look"},
+                "createdAt": "2026-01-01T00:01:00Z",
             },
         },
     }

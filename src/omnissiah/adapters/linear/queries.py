@@ -181,7 +181,11 @@ query InitiativeDocuments($id: String!, $after: String) {{
 PROJECTS: Final = f"""
 query Projects($after: String) {{
   projects(first: {PAGE_SIZE}, after: $after) {{
-    nodes {{ id name archivedAt status {{ type }} }}
+    nodes {{
+      id name archivedAt status {{ type }}
+      teams(first: {PAGE_SIZE}) {{ nodes {{ key }} }}
+      labels(first: {PAGE_SIZE}) {{ nodes {{ name }} }}
+    }}
     {_PAGE_INFO}
   }}
 }}
@@ -331,4 +335,87 @@ query DirectiveAuthors($ids: [ID!]) {{
     nodes {{ id app guest active }}
   }}
 }}
+"""
+
+ISSUE_FOR_EDIT: Final = """
+query IssueForEdit($id: String!, $labels: [String!]!) {
+  issue(id: $id) { id team { id } }
+  issueLabels(first: 100, filter: { name: { in: $labels } }) {
+    nodes { id name team { id } }
+  }
+}
+"""
+
+ISSUE_ARCHIVED: Final = "query IssueArchived($id: String!) { issue(id: $id) { id archivedAt } }"
+
+ISSUE_ARCHIVE: Final = "mutation IssueArchive($id: String!) { issueArchive(id: $id) { success } }"
+
+ISSUE_UNARCHIVE: Final = (
+    "mutation IssueUnarchive($id: String!) { issueUnarchive(id: $id) { success } }"
+)
+
+TEAMS_BY_KEY: Final = f"""
+query TeamsByKey($keys: [String!]!) {{
+  teams(first: {PAGE_SIZE}, filter: {{ key: {{ in: $keys }} }}) {{ nodes {{ id key }} }}
+}}
+"""
+
+SEARCH_ISSUES: Final = f"""
+query SearchIssues($term: String!, $filter: IssueFilter) {{
+  searchIssues(term: $term, filter: $filter, first: {PAGE_SIZE}) {{
+    nodes {{ identifier title url state {{ name type }} }}
+  }}
+}}
+"""
+
+_PROJECT_FIELDS: Final = "id name archivedAt status { type }"
+
+PROJECT_STATUSES: Final = f"""
+query ProjectStatuses {{ projectStatuses(first: {PAGE_SIZE}) {{ nodes {{ id type position }} }} }}
+"""
+
+PROJECT: Final = f"query Project($id: String!) {{ project(id: $id) {{ {_PROJECT_FIELDS} }} }}"
+
+PROJECT_INITIATIVES: Final = f"""
+query ProjectInitiatives($id: String!) {{
+  project(id: $id) {{ id initiatives(first: {PAGE_SIZE}) {{ nodes {{ id }} }} }}
+}}
+"""
+
+PROJECT_CREATE: Final = f"""
+mutation ProjectCreate($input: ProjectCreateInput!) {{
+  projectCreate(input: $input) {{ success project {{ {_PROJECT_FIELDS} }} }}
+}}
+"""
+
+PROJECT_UPDATE: Final = f"""
+mutation ProjectUpdate($id: String!, $input: ProjectUpdateInput!) {{
+  projectUpdate(id: $id, input: $input) {{ success project {{ {_PROJECT_FIELDS} }} }}
+}}
+"""
+
+PROJECT_ARCHIVED: Final = (
+    "query ProjectArchived($id: String!) { project(id: $id) { id archivedAt } }"
+)
+
+PROJECT_ARCHIVE: Final = (
+    "mutation ProjectArchive($id: String!) { projectArchive(id: $id) { success } }"
+)
+
+PROJECT_UNARCHIVE: Final = (
+    "mutation ProjectUnarchive($id: String!) { projectUnarchive(id: $id) { success } }"
+)
+
+INITIATIVE_ID: Final = "query InitiativeId($id: String!) { initiative(id: $id) { id } }"
+
+INITIATIVE_CREATE: Final = """
+mutation InitiativeCreate($input: InitiativeCreateInput!) {
+  initiativeCreate(input: $input) { success initiative { id name archivedAt status } }
+}
+"""
+
+INITIATIVE_TO_PROJECT_CREATE: Final = """
+mutation InitiativeToProjectCreate($input: InitiativeToProjectCreateInput!) {
+  initiativeToProjectCreate(input: $input) { success }
+}
 """

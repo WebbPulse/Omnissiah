@@ -164,6 +164,158 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/chat/threads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Threads
+         * @description List every chat thread, most recently updated first.
+         */
+        get: operations["listChatThreads"];
+        put?: never;
+        /**
+         * Create Thread
+         * @description Start a chat thread with the root SME.
+         */
+        post: operations["createChatThread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/chat/threads/{thread_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Rename Thread
+         * @description Retitle a chat thread.
+         */
+        patch: operations["renameChatThread"];
+        trace?: never;
+    };
+    "/api/chat/threads/{thread_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream Events
+         * @description Stream a thread's chat events past the resume point, then new ones as they come.
+         */
+        get: operations["streamChatEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/chat/threads/{thread_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Messages
+         * @description Read a thread's history, oldest first, tool calls and their decisions included.
+         */
+        get: operations["listChatMessages"];
+        put?: never;
+        /**
+         * Post Message
+         * @description Send a message to the root SME, starting a turn whose events the stream carries.
+         */
+        post: operations["postChatMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/chat/threads/{thread_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Turn
+         * @description Ask the thread's running turn to stop; it ends with a `turn.failed` event.
+         */
+        post: operations["stopChatTurn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/constraints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Constraints
+         * @description Read every constraint, lifted ones included, and whether you may change them.
+         */
+        get: operations["listConstraints"];
+        put?: never;
+        /**
+         * Add Constraint
+         * @description Record a release freeze or a same-release tie, as the owner or a writer.
+         */
+        post: operations["addConstraint"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/constraints/{constraint_id}/lift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lift Constraint
+         * @description Lift a standing constraint, as the owner or a writer.
+         */
+        post: operations["liftConstraint"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/global-cap": {
         parameters: {
             query?: never;
@@ -627,6 +779,209 @@ export interface components {
         /** @enum {string} */
         CapSource: "file" | "environment" | "unset";
         /**
+         * ChatMessage
+         * @description One item of a thread's history.
+         *
+         *     Attributes:
+         *         id: The message ID.
+         *         role: Who wrote it.
+         *         text: What it says; empty for a tool call or delegation.
+         *         tool: The tool call, for a `tool` message.
+         *         delegation: The delegation, for a `delegation` message.
+         *         delegation_id: The delegation it happened inside, or None for the root's own.
+         *         created_at: When it was added.
+         *         turn_id: The turn it belongs to.
+         *         usage: The turn's token counts, on a final assistant message, where known.
+         *         cost_usd: The turn's cost, on a final assistant message, where known.
+         */
+        ChatMessage: {
+            /** Cost Usd */
+            cost_usd?: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            delegation?: components["schemas"]["DelegationRecord"] | null;
+            /** Delegation Id */
+            delegation_id?: string | null;
+            /** Id */
+            id: string;
+            role: components["schemas"]["ChatRole"];
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+            tool?: components["schemas"]["ToolRecord"] | null;
+            /** Turn Id */
+            turn_id: string;
+            usage?: components["schemas"]["TurnUsage"] | null;
+        };
+        /**
+         * ChatProblem
+         * @description An RFC 9457 problem detail, as chat routes and failed turns report it.
+         *
+         *     Attributes:
+         *         type: A URI naming the kind of problem.
+         *         title: A short summary of the kind of problem.
+         *         status: The HTTP status it maps to.
+         *         detail: What went wrong this time, for a person to read.
+         *         problems: Every specific problem found, one line each; may be empty.
+         */
+        ChatProblem: {
+            /** Detail */
+            detail: string;
+            /**
+             * Problems
+             * @default []
+             */
+            problems: string[];
+            /** Status */
+            status: number;
+            /** Title */
+            title: string;
+            /**
+             * Type
+             * @default about:blank
+             */
+            type: string;
+        };
+        /** @enum {string} */
+        ChatRole: "user" | "assistant" | "tool" | "system" | "delegation";
+        /**
+         * ChatThread
+         * @description One conversation with the root SME.
+         *
+         *     Attributes:
+         *         id: The thread ID, also the ask path's thread ID.
+         *         title: Its title.
+         *         created_at: When it was started.
+         *         updated_at: When its last message was added or it was renamed.
+         *         last_message_preview: The start of its newest message, or None while empty.
+         */
+        ChatThread: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: string;
+            /** Last Message Preview */
+            last_message_preview: string | null;
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * ConstraintView
+         * @description One recorded constraint, as people read it.
+         *
+         *     Attributes:
+         *         id: The constraint's id.
+         *         kind: `release_freeze`, `same_release`, or `unreadable` for a row that no longer parses.
+         *         repo: The frozen repository, for a freeze.
+         *         branch: The frozen branch, or None for every branch or another kind.
+         *         until: When a freeze ends on its own, or None.
+         *         members: The pull requests a same-release constraint ties, as `owner/name#N`.
+         *         detail: Why an unreadable constraint cannot be read, or None.
+         *         reason: Why the constraint holds.
+         *         created_by: Who recorded it.
+         *         created_at: When it was recorded.
+         *         lifted_by: Who lifted it, or None while it stands.
+         *         lifted_at: When it was lifted, or None.
+         *         active: Whether it blocks merges now.
+         */
+        ConstraintView: {
+            /** Active */
+            active: boolean;
+            /** Branch */
+            branch?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Detail */
+            detail?: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "release_freeze" | "same_release" | "unreadable";
+            /** Lifted At */
+            lifted_at?: string | null;
+            /** Lifted By */
+            lifted_by?: string | null;
+            /**
+             * Members
+             * @default []
+             */
+            members: string[];
+            /** Reason */
+            reason: string;
+            /** Repo */
+            repo?: string | null;
+            /** Until */
+            until?: string | null;
+        };
+        /**
+         * ConstraintsView
+         * @description Every recorded constraint and whether the person asking may change them.
+         *
+         *     Attributes:
+         *         constraints: The constraints, oldest first, lifted ones included.
+         *         principal: The person the service acts as.
+         *         may_write: Whether that person may add and lift constraints.
+         */
+        ConstraintsView: {
+            /** Constraints */
+            constraints: components["schemas"]["ConstraintView"][];
+            /** May Write */
+            may_write: boolean;
+            /** Principal */
+            principal: string;
+        };
+        /** @enum {string} */
+        Decision: "allowed" | "denied";
+        /**
+         * DelegationRecord
+         * @description A delegation to another SME as the history records it.
+         *
+         *     Attributes:
+         *         delegation_id: The delegation.
+         *         parent_delegation_id: The delegation it was made from, or None for the root's own.
+         *         sme: Who it went to.
+         *         task: What was asked of it.
+         *         result_summary: What it answered, shortened, or None while it runs.
+         *         is_error: Whether it ended in an error.
+         */
+        DelegationRecord: {
+            /** Delegation Id */
+            delegation_id: string;
+            /**
+             * Is Error
+             * @default false
+             */
+            is_error: boolean;
+            /** Parent Delegation Id */
+            parent_delegation_id?: string | null;
+            /** Result Summary */
+            result_summary?: string | null;
+            sme: components["schemas"]["SmeRef"];
+            /** Task */
+            task: string;
+        };
+        /**
          * DirectiveSource
          * @description Where the directive a turn ran under came from.
          *
@@ -720,6 +1075,11 @@ export interface components {
         GlobalCapUpdate: {
             daily_budget_usd: components["schemas"]["PositiveUsd"] | null;
         };
+        /** HTTPValidationError */
+        HTTPValidationError: {
+            /** Detail */
+            detail?: components["schemas"]["ValidationError"][];
+        };
         /**
          * Health
          * @description The answer to a health check.
@@ -750,6 +1110,71 @@ export interface components {
             engaged_at: string;
             /** Reason */
             reason: string;
+        };
+        /**
+         * MessageList
+         * @description A thread's history, oldest first.
+         *
+         *     Attributes:
+         *         messages: The messages.
+         */
+        MessageList: {
+            /** Messages */
+            messages: components["schemas"]["ChatMessage"][];
+        };
+        /**
+         * NewConstraint
+         * @description A constraint to record.
+         *
+         *     Attributes:
+         *         kind: `release_freeze` or `same_release`.
+         *         reason: Why it holds, shown to every SME it blocks.
+         *         repo: For a freeze, the repository as `owner/name`.
+         *         branch: For a freeze, the frozen branch, or None for every branch.
+         *         until: For a freeze, when it ends on its own, with its offset; None to hold until lifted.
+         *         members: For a same-release tie, at least two pull requests as `owner/name#N`.
+         */
+        NewConstraint: {
+            /** Branch */
+            branch?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "release_freeze" | "same_release";
+            /**
+             * Members
+             * @default []
+             */
+            members: string[];
+            /** Reason */
+            reason: string;
+            /** Repo */
+            repo?: string | null;
+            /** Until */
+            until?: string | null;
+        };
+        /**
+         * NewMessage
+         * @description A message to send to the root SME.
+         *
+         *     Attributes:
+         *         text: What to say.
+         */
+        NewMessage: {
+            /** Text */
+            text: string;
+        };
+        /**
+         * NewThread
+         * @description A thread to start.
+         *
+         *     Attributes:
+         *         title: Its title; without one it is named after its first message.
+         */
+        NewThread: {
+            /** Title */
+            title?: string | null;
         };
         /**
          * PauseChange
@@ -932,6 +1357,24 @@ export interface components {
             /** Tracker */
             tracker: string;
         };
+        /** @enum {string} */
+        SmeKind: "root" | "team" | "initiative" | "project" | "area";
+        /**
+         * SmeRef
+         * @description The SME a delegation went to.
+         *
+         *     Attributes:
+         *         id: Its agent ID.
+         *         name: Its display name.
+         *         kind: Where it sits in the SME tree.
+         */
+        SmeRef: {
+            /** Id */
+            id: string;
+            kind: components["schemas"]["SmeKind"];
+            /** Name */
+            name: string;
+        };
         /**
          * SmeStatus
          * @description What an SME is doing.
@@ -981,6 +1424,67 @@ export interface components {
             spent_usd: number;
         };
         /**
+         * StopResult
+         * @description What a stop request reached.
+         *
+         *     Attributes:
+         *         turn_id: The turn asked to stop, or None when the thread had none running.
+         */
+        StopResult: {
+            /** Turn Id */
+            turn_id: string | null;
+        };
+        /**
+         * ThreadList
+         * @description Every chat thread, newest first.
+         *
+         *     Attributes:
+         *         threads: The threads.
+         */
+        ThreadList: {
+            /** Threads */
+            threads: components["schemas"]["ChatThread"][];
+        };
+        /**
+         * ThreadRename
+         * @description A thread's new title.
+         *
+         *     Attributes:
+         *         title: The title.
+         */
+        ThreadRename: {
+            /** Title */
+            title: string;
+        };
+        /**
+         * ToolRecord
+         * @description A tool call as the history records it.
+         *
+         *     Attributes:
+         *         name: The tool.
+         *         input_summary: Its input, shortened.
+         *         decision: The policy's answer, or None while it has not decided.
+         *         reason: Why it decided, for a denial or a pre-approval.
+         *         result_summary: The result, shortened, or None before it arrives.
+         *         is_error: Whether the tool reported an error.
+         */
+        ToolRecord: {
+            decision?: components["schemas"]["Decision"] | null;
+            /** Input Summary */
+            input_summary: string;
+            /**
+             * Is Error
+             * @default false
+             */
+            is_error: boolean;
+            /** Name */
+            name: string;
+            /** Reason */
+            reason?: string | null;
+            /** Result Summary */
+            result_summary?: string | null;
+        };
+        /**
          * TrackerKind
          * @description The issue trackers local mode can be pointed at: Linear, or Standupless for dogfooding.
          * @enum {string}
@@ -990,14 +1494,62 @@ export interface components {
          * TrackerScopeKind
          * @description The kinds of tracker scope an SME stands for.
          *
-         *     A manifest scope reports to a project, an initiative or the workspace. A `WORKSPACE`
-         *     scope configures the hub SME, which stands above every initiative: it routes work that
-         *     spans areas or that no area owns, and keeps the cross-area constraints. A manifest
-         *     holds at most one. `ADHOC` names the one ad-hoc SME that summonses outside every
-         *     enabled scope wake; the manifest schema does not accept it on a scope.
+         *     A manifest scope reports to a project, an initiative, a team or the workspace. A
+         *     `WORKSPACE` scope configures the hub SME, which stands above every initiative: it
+         *     routes work that spans areas or that no area owns, and keeps the cross-area
+         *     constraints. A manifest holds at most one. A `TEAM` scope opts a tracker team in, so
+         *     each of its projects that is not canceled, archived or opted out gets an SME, and
+         *     configures the team hub SME for the team's issues outside every project; a manifest
+         *     holds at most one per team, and any number of teams. `ADHOC` names the
+         *     one ad-hoc SME that summonses outside every enabled scope wake; the manifest schema
+         *     does not accept it on a scope.
          * @enum {string}
          */
-        TrackerScopeKind: "project" | "initiative" | "workspace" | "adhoc";
+        TrackerScopeKind: "project" | "initiative" | "workspace" | "team" | "adhoc";
+        /**
+         * TurnAccepted
+         * @description The turn a message started.
+         *
+         *     Attributes:
+         *         turn_id: The turn, named by every event it streams.
+         */
+        TurnAccepted: {
+            /** Turn Id */
+            turn_id: string;
+        };
+        /**
+         * TurnUsage
+         * @description Token counts for one turn, where known.
+         *
+         *     Attributes:
+         *         input_tokens: Input tokens.
+         *         output_tokens: Output tokens.
+         *         cache_read_input_tokens: Input tokens read from the prompt cache.
+         *         cache_creation_input_tokens: Input tokens written to the prompt cache.
+         */
+        TurnUsage: {
+            /** Cache Creation Input Tokens */
+            cache_creation_input_tokens?: number | null;
+            /** Cache Read Input Tokens */
+            cache_read_input_tokens?: number | null;
+            /** Input Tokens */
+            input_tokens?: number | null;
+            /** Output Tokens */
+            output_tokens?: number | null;
+        };
+        /** ValidationError */
+        ValidationError: {
+            /** Context */
+            ctx?: Record<string, never>;
+            /** Input */
+            input?: unknown;
+            /** Location */
+            loc: (string | number)[];
+            /** Message */
+            msg: string;
+            /** Error Type */
+            type: string;
+        };
         /**
          * WakeQueued
          * @description The manual wake that was queued.
@@ -1334,6 +1886,421 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listChatThreads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadList"];
+                };
+            };
+        };
+    };
+    createChatThread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["NewThread"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatThread"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    renameChatThread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThreadRename"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatThread"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    streamChatEvents: {
+        parameters: {
+            query?: {
+                /** @description Keep the stream open for new events once caught up. */
+                follow?: boolean;
+                /** @description The last event ID seen, as `Last-Event-ID` sends it. */
+                last_event_id?: string | null;
+            };
+            header?: {
+                "Last-Event-ID"?: string | null;
+            };
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    listChatMessages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageList"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    postChatMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewMessage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TurnAccepted"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Locked */
+            423: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    stopChatTurn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StopResult"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    listConstraints: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConstraintsView"];
+                };
+            };
+        };
+    };
+    addConstraint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewConstraint"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConstraintView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    liftConstraint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                constraint_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConstraintView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
+import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
 import typer
 
 from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
+from omnissiah.cli.constraints import CONSTRAINTS_HELP, constraints_app
 from omnissiah.cli.manifest import manifest_app
 from omnissiah.cli.mcp import MCP_HELP, mcp_command
 from omnissiah.cli.ownership import OWNERSHIP_HELP, ownership_app
@@ -25,11 +28,19 @@ from omnissiah.cli.routing import ROUTING_TABLE_HELP, routing_table_command
 from omnissiah.cli.service import SERVICE_HELP, service_app
 from omnissiah.cli.ui import UI_HELP, ui_command
 from omnissiah.cli.validate import VALIDATE_HELP, validate_command
+from omnissiah.core.ask import EXIT_COMMAND, TurnEventKind
 from omnissiah.core.manifest import Autonomy, ManifestError
 from omnissiah.core.models import AgentId
 from omnissiah.core.registry import PauseOrigin
 from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path, run_up
+from omnissiah.local.ask import (
+    DEFAULT_REPLY_TIMEOUT,
+    AskOptions,
+    AskRefusedError,
+    OperatorChannel,
+    ReplyTimeoutError,
+)
 from omnissiah.local.audit_store import AuditEntry, AuditReader
 from omnissiah.local.config import (
     ConfigError,
@@ -56,11 +67,13 @@ if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
 
     from omnissiah.local.config import Credentials, Keychain
+    from omnissiah.local.turn_stream import StreamedEvent
 
 app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
 app.add_typer(ownership_app, help=OWNERSHIP_HELP)
+app.add_typer(constraints_app, help=CONSTRAINTS_HELP)
 app.add_typer(service_app, help=SERVICE_HELP)
 app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)
@@ -88,6 +101,14 @@ PLAN_HELP = (
 )
 STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and last wake."
 WAKE_HELP = "Queue a manual wake for an SME."
+ASK_HELP = (
+    "Ask an SME something and print its reply. The turn runs through the running `omnissiah "
+    "up` in the SME's own session, under its tool profile, budget, pause state and the kill "
+    "switch. On a terminal, the turn's tool calls and policy decisions show on stderr as it "
+    "runs, and Ctrl-C stops it. With `--follow`, keep asking in the same session and thread, "
+    "one line at a time, until end of input or `/exit`."
+)
+FOLLOW_ASK_HELP = f"Keep asking, a line at a time, until end of input or `{EXIT_COMMAND}`."
 ATTACH_HELP = "Print how to resume an SME's latest session in an interactive Claude Code."
 LOGS_HELP = (
     "Show the structured log, optionally for one SME, optionally following it. With "
@@ -374,6 +395,116 @@ def wake(
     except (control.UnknownSmeError, ValueError) as error:
         _fail(str(error))
     typer.echo(f"Queued a wake for {sme}.")
+
+
+async def _show_activity(item: StreamedEvent) -> None:
+    """Print one streamed tool call, policy decision or tool result on stderr.
+
+    Args:
+        item: The streamed event. Text deltas are skipped; the reply prints whole.
+    """
+    event = item.event
+    if event.kind is TurnEventKind.TOOL_CALL:
+        typer.echo(f"  tool {event.tool}: {event.text}", err=True)
+    elif event.kind is TurnEventKind.TOOL_DECISION:
+        verdict = "allowed" if event.allowed else "denied"
+        reason = f" ({event.text})" if event.text else ""
+        typer.echo(f"  {verdict} {event.tool}{reason}", err=True)
+    elif event.kind is TurnEventKind.TOOL_RESULT and event.is_error:
+        typer.echo(f"  tool error: {event.text}", err=True)
+
+
+def _ask_once(
+    channel: OperatorChannel, sme: str, message: str, timeout: timedelta, thread_id: str
+) -> bool:
+    """Ask once and print the reply, or why there is none; Ctrl-C stops the turn.
+
+    Args:
+        channel: The operator channel.
+        sme: The SME to ask.
+        message: What to ask.
+        timeout: How long to wait for the reply.
+        thread_id: The conversation thread the ask belongs to.
+
+    Returns:
+        True if the SME replied from a completed turn.
+    """
+    on_event = _show_activity if sys.stderr.isatty() else None
+    try:
+        reply = _call(
+            channel.ask(
+                AgentId(sme),
+                message,
+                AskOptions(thread_id=thread_id, on_event=on_event, wait=timeout),
+            )
+        )
+    except (control.UnknownSmeError, AskRefusedError, ReplyTimeoutError, ValueError) as error:
+        typer.echo(f"error: {error}", err=True)
+        return False
+    except KeyboardInterrupt:
+        try:
+            _call(channel.interrupt(AgentId(sme)))
+        except (control.UnknownSmeError, AskRefusedError) as error:
+            typer.echo(f"error: {error}", err=True)
+            return False
+        typer.echo(f"Asked {sme} to stop its running turn.", err=True)
+        return False
+    if not reply.ok:
+        typer.echo(f"error: {reply.text}", err=True)
+        return False
+    typer.echo(reply.text)
+    return True
+
+
+@app.command(help=ASK_HELP)
+def ask(
+    sme: SmeArgument,
+    message: Annotated[
+        str | None,
+        typer.Argument(help="What to ask. Optional with `--follow`, which reads from input."),
+    ] = None,
+    *,
+    follow: Annotated[
+        bool,
+        typer.Option("--follow", "-f", help=FOLLOW_ASK_HELP),
+    ] = False,
+    timeout: Annotated[
+        int, typer.Option("--timeout", min=1, help="Seconds to wait for each reply.")
+    ] = int(DEFAULT_REPLY_TIMEOUT.total_seconds()),
+    config: ConfigOption = None,
+) -> None:
+    """Ask an SME and print its reply, or hold a conversation with it.
+
+    Args:
+        sme: The SME to ask.
+        message: What to ask first.
+        follow: Whether to keep reading messages from input.
+        timeout: Seconds to wait for each reply.
+        config: The config file, if not the default.
+
+    Raises:
+        typer.Exit: With exit code 1 if a single ask gets no reply from a completed turn.
+    """
+    if message is None and not follow:
+        _fail("give a message, or `--follow` to read messages from input")
+    channel = OperatorChannel(_service(config))
+    wait = timedelta(seconds=timeout)
+    thread_id = uuid.uuid4().hex
+    if not follow:
+        if not _ask_once(channel, sme, message or "", wait, thread_id):
+            raise typer.Exit(code=1)
+        return
+    if message is not None and message.strip():
+        _ask_once(channel, sme, message, wait, thread_id)
+    interactive = sys.stdin.isatty()
+    while True:
+        if interactive:
+            typer.echo(f"{sme}> ", nl=False, err=True)
+        line = sys.stdin.readline()
+        if not line or line.strip() == EXIT_COMMAND:
+            return
+        if line.strip():
+            _ask_once(channel, sme, line, wait, thread_id)
 
 
 @app.command(help=ATTACH_HELP)

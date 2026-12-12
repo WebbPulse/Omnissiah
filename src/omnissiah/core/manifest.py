@@ -49,6 +49,28 @@ work in a worktree before it opens a pull request. A repository rule may overrid
 definition for its own repository. A required check with no definition anywhere is
 verified on the forge only.
 
+A scope may report to a tracker team, `tracker: {kind: team, id: <TEAM KEY>}`
+(Decision, Tyler, 2026-12-11). It opts the whole team in: the team's own hub SME,
+`team-<KEY>`, takes the team's issues that belong to no project, and every project of the
+team gets its own SME through a scope derived from this one (`omnissiah.core.team_scopes`),
+whatever its status, unless the project is canceled, archived or labelled `omni:off`. A
+completed project keeps its SME as a consultant for the code it shipped. The derived scopes
+co-own the team scope's repositories and count as one owner with it, so they never need
+each other's sign-off. A manifest may opt in several teams with one team scope each, for
+example:
+
+    scopes:
+      - id: omni
+        tracker: {kind: team, id: OMNI}
+        repos: [{repo: acme/omni, paths: ["**"]}]
+      - id: car
+        tracker: {kind: team, id: CAR}
+        repos: [{repo: acme/car, paths: ["**"]}]
+
+Two scopes on the same team, its key matched case-insensitively, are rejected. Each team
+scope derives its own hub and project SMEs; an issue in a team no scope opts in goes to the
+workspace hub or the ad-hoc SME. The workspace hub's prompt lists every team hub.
+
 `qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
 
 `enabled` opts a scope in or out (Decision, Tyler, 2026-12-09: an agent goes on a project
@@ -68,12 +90,25 @@ from, so no workspace's own queue is built in. `answerers` names the tracker act
 whose replies answer a decision; left out, no reply does, so nobody but a named owner can
 settle what an SME escalates.
 
+`planning` configures restructures that touch another SME's projects (see
+`omnissiah.core.restructure`): `consult_minutes` is how long the acting SME waits for the
+owning SMEs to answer its plan before their silence counts as consent, 15 unless set.
+`opted_out_teams` lists the keys of teams whose backlog no SME re-plans: their SMEs still
+answer, but every planning and restructure write into them is refused (see
+`omnissiah.core.planning`).
+
 `daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
 global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
 several scopes reserves against each one's budget, so the strictest binds. A scope without
 one is bounded by the ceiling only, as is the ad-hoc SME, which has no budget of its own.
 `scope_budget_problems` finds budgets that cannot all be spent under the ceiling, which
 the local config treats as a warning or, if it says so, an error.
+
+`merge` sets each repository's merge conventions, by `owner/name`: the merge method, the
+release branches, and whether a merged head branch is deleted. A release pull request
+always merges with a merge commit. A repository left out merges with a merge commit, keeps
+its branches and treats `staging` as its release branch; `Manifest.merge_conventions`
+reads them.
 """
 
 from __future__ import annotations
@@ -104,7 +139,8 @@ from omnissiah.core.charter import (
     web_host,
 )
 from omnissiah.core.escalation import EscalationSettings, HumanActionQueue
-from omnissiah.core.models import IssuePriority, TurnLimits
+from omnissiah.core.merging import MergeConventions
+from omnissiah.core.models import IssuePriority, MergeMethod, TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 if TYPE_CHECKING:
@@ -146,6 +182,7 @@ class Autonomy(StrEnum):
 
 DEFAULT_AUTONOMY = Autonomy.OBSERVE
 DEFAULT_ADHOC_AUTONOMY = Autonomy.PROPOSE
+DEFAULT_CONSULT_TIMEOUT = timedelta(minutes=15)
 
 
 class Model(StrEnum):
@@ -158,16 +195,21 @@ class Model(StrEnum):
 class TrackerScopeKind(StrEnum):
     """The kinds of tracker scope an SME stands for.
 
-    A manifest scope reports to a project, an initiative or the workspace. A `WORKSPACE`
-    scope configures the hub SME, which stands above every initiative: it routes work that
-    spans areas or that no area owns, and keeps the cross-area constraints. A manifest
-    holds at most one. `ADHOC` names the one ad-hoc SME that summonses outside every
-    enabled scope wake; the manifest schema does not accept it on a scope.
+    A manifest scope reports to a project, an initiative, a team or the workspace. A
+    `WORKSPACE` scope configures the hub SME, which stands above every initiative: it
+    routes work that spans areas or that no area owns, and keeps the cross-area
+    constraints. A manifest holds at most one. A `TEAM` scope opts a tracker team in, so
+    each of its projects that is not canceled, archived or opted out gets an SME, and
+    configures the team hub SME for the team's issues outside every project; a manifest
+    holds at most one per team, and any number of teams. `ADHOC` names the
+    one ad-hoc SME that summonses outside every enabled scope wake; the manifest schema
+    does not accept it on a scope.
     """
 
     PROJECT = "project"
     INITIATIVE = "initiative"
     WORKSPACE = "workspace"
+    TEAM = "team"
     ADHOC = "adhoc"
 
 
@@ -254,6 +296,10 @@ class Scope:
         enabled: Whether the scope is opted in. True when the manifest leaves it out.
         daily_budget_usd: What the scope's SME may spend in one UTC day, in US dollars,
             or None to be bounded by the global daily ceiling only.
+        derived_from: The id of the team scope this scope was derived from, or None for
+            a scope the manifest lists.
+        completed: Whether the tracker project a derived scope reports to is completed,
+            so its SME acts as a consultant. Always False for a scope the manifest lists.
     """
 
     id: str
@@ -268,6 +314,13 @@ class Scope:
     qa_charter: QaCharter | None = None
     enabled: bool = True
     daily_budget_usd: float | None = None
+    derived_from: str | None = None
+    completed: bool = False
+
+    @property
+    def owner_id(self) -> str:
+        """The id this scope owns code under: its team scope's for a derived scope."""
+        return self.derived_from or self.id
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +339,20 @@ class AdhocSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanningSettings:
+    """How a restructure that touches other SMEs' projects is consulted on, and where not.
+
+    Attributes:
+        consult_timeout: How long the owning SMEs have to answer a plan before their
+            silence counts as consent.
+        opted_out_teams: The keys of the teams that opted out of SME planning writes.
+    """
+
+    consult_timeout: timedelta = DEFAULT_CONSULT_TIMEOUT
+    opted_out_teams: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
 class Manifest:
     """A validated scope manifest.
 
@@ -296,6 +363,9 @@ class Manifest:
         adhoc: How the ad-hoc SME runs. The defaults when the manifest leaves it out.
         escalation: How SMEs escalate to the owner. The defaults when the manifest
             leaves it out.
+        merge: Each repository's merge conventions, by `owner/name` in lower case.
+        planning: How restructures are consulted on. The defaults when the manifest
+            leaves it out.
     """
 
     version: int
@@ -303,6 +373,24 @@ class Manifest:
     verification: tuple[VerificationCheck, ...] = ()
     adhoc: AdhocSettings = AdhocSettings()
     escalation: EscalationSettings = field(default_factory=EscalationSettings)
+    merge: tuple[tuple[str, MergeConventions], ...] = ()
+    planning: PlanningSettings = PlanningSettings()
+
+    def merge_conventions(self, repo: str) -> MergeConventions:
+        """Read how a repository merges its pull requests.
+
+        Args:
+            repo: The repository as `owner/name`, in any case.
+
+        Returns:
+            The repository's conventions, or the neutral defaults when the manifest
+            sets none.
+        """
+        wanted = repo.lower()
+        for name, conventions in self.merge:
+            if name == wanted:
+                return conventions
+        return MergeConventions()
 
     def opted_in(self) -> Manifest:
         """View the manifest as runtime sees it: only the scopes that are opted in.
@@ -599,32 +687,62 @@ def _duplicate_problems(document: object) -> list[str]:
 
 
 def _workspace_problems(document: object) -> list[str]:
-    """Find every workspace scope after the first, since a workspace has one hub SME.
+    """Find every workspace scope after the first, and every team scope on a team taken.
+
+    A workspace has one hub SME, and a team has one team hub SME.
 
     Args:
         document: The parsed document, of any shape.
 
     Returns:
-        One line per extra workspace scope.
+        One line per extra workspace scope or repeated team scope.
     """
     root = _mapping(document)
     if root is None:
         return []
-    first: int | None = None
+    first: dict[tuple[str, str], int] = {}
     problems: list[str] = []
     for index, item in enumerate(_items(root.get("scopes"))):
-        scope = _mapping(item)
-        tracker = _mapping(scope.get("tracker")) if scope is not None else None
-        if tracker is None or tracker.get("kind") != TrackerScopeKind.WORKSPACE.value:
+        tracker = _tracker_of(item)
+        if tracker is None:
             continue
-        if first is None:
-            first = index
-        else:
+        kind, key = tracker
+        if (kind, key) not in first:
+            first[kind, key] = index
+        elif kind == TrackerScopeKind.WORKSPACE.value:
             problems.append(
                 f"scopes[{index}].tracker: the workspace is already configured by "
-                f"scopes[{first}]; a manifest holds one workspace scope"
+                f"scopes[{first[kind, key]}]; a manifest holds one workspace scope"
+            )
+        else:
+            problems.append(
+                f"scopes[{index}].tracker: team {key!r} is already opted in by "
+                f"scopes[{first[kind, key]}]; a manifest holds one team scope per team"
             )
     return problems
+
+
+def _tracker_of(item: object) -> tuple[str, str] | None:
+    """Read the singleton key of a workspace or team scope in a parsed document.
+
+    Args:
+        item: One parsed entry of `scopes`, of any shape.
+
+    Returns:
+        `("workspace", "")` for a workspace scope, `("team", <casefolded key>)` for a team
+        scope with a string id, and None for anything else.
+    """
+    scope = _mapping(item)
+    tracker = _mapping(scope.get("tracker")) if scope is not None else None
+    if tracker is None:
+        return None
+    kind = tracker.get("kind")
+    if kind == TrackerScopeKind.WORKSPACE.value:
+        return (TrackerScopeKind.WORKSPACE.value, "")
+    team = tracker.get("id")
+    if kind == TrackerScopeKind.TEAM.value and isinstance(team, str):
+        return (TrackerScopeKind.TEAM.value, team.casefold())
+    return None
 
 
 def _sort_key(error: ValidationError) -> tuple[tuple[str, ...], str]:
@@ -973,6 +1091,43 @@ def _escalation(settings: dict[str, Any]) -> EscalationSettings:
     )
 
 
+def _planning(settings: dict[str, Any]) -> PlanningSettings:
+    """Build the planning settings from their validated `planning` mapping.
+
+    Args:
+        settings: The mapping, empty if the manifest left it out.
+
+    Returns:
+        The settings, with the defaults for every setting left out.
+    """
+    minutes = settings.get("consult_minutes")
+    teams = frozenset(str(team) for team in settings.get("opted_out_teams", ()))
+    if minutes is None:
+        return PlanningSettings(opted_out_teams=teams)
+    return PlanningSettings(consult_timeout=timedelta(minutes=int(minutes)), opted_out_teams=teams)
+
+
+def _merge(settings: dict[str, Any]) -> tuple[tuple[str, MergeConventions], ...]:
+    """Build each repository's merge conventions from the `merge` block.
+
+    Args:
+        settings: The validated block, by repository.
+
+    Returns:
+        Each repository's conventions, by lower-case `owner/name`, in name order.
+    """
+    defaults = MergeConventions()
+    built = {
+        repo.lower(): MergeConventions(
+            method=MergeMethod(conventions.get("method", defaults.method)),
+            release_heads=frozenset(conventions.get("release_heads", defaults.release_heads)),
+            delete_branch=bool(conventions.get("delete_branch", defaults.delete_branch)),
+        )
+        for repo, conventions in settings.items()
+    }
+    return tuple(sorted(built.items()))
+
+
 def _build(document: dict[str, Any]) -> Manifest:
     """Build a manifest from a document that has passed `validate`.
 
@@ -988,6 +1143,8 @@ def _build(document: dict[str, Any]) -> Manifest:
         verification=_verification(document.get("verification")),
         adhoc=_adhoc(document.get("adhoc", {})),
         escalation=_escalation(document.get("escalation", {})),
+        merge=_merge(document.get("merge", {})),
+        planning=_planning(document.get("planning", {})),
     )
 
 

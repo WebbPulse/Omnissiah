@@ -8,7 +8,9 @@ by agent ID, so a session's change goes to the most specific scope that holds it
 - its tracker scope: a project SME owns its project's issues, and an initiative SME the
   issues of its live child projects;
 - the org's tracker apps' user IDs, whose agent sessions it answers, and the apps' and
-  the GitHub App's handles, by which a comment mentions it.
+  the GitHub App's handles, by which a comment mentions it. The org's mention aliases,
+  such as `omni`, are handles too, on every provider the org has an app on, so an alias
+  wakes exactly the agents the app's own handle does.
 
 The ad-hoc SME, when the registry holds it and it is not retired, gets a route last, with
 the tracker apps' user IDs and handles and no repository or scope, so a summons on an
@@ -85,11 +87,14 @@ class OrgIdentity:
         github_app_slug: The GitHub App's slug, mentioned as `@<slug>`, or None.
         standupless_workspace_id: The Standupless workspace the org's issues are read
             from, or None when the org has none.
+        mention_aliases: The extra handles, without `@`, that mention the org's apps as
+            their own handles do.
     """
 
     apps: tuple[TrackerApp, ...] = ()
     github_app_slug: str | None = None
     standupless_workspace_id: str | None = None
+    mention_aliases: tuple[str, ...] = ()
 
 
 def build_table(manifest: Manifest, smes: Sequence[Sme], identity: OrgIdentity) -> RoutingTable:
@@ -162,11 +167,14 @@ def _handles(identity: OrgIdentity) -> frozenset[tuple[Provider, str]]:
         identity: The org's tracker apps and GitHub App.
 
     Returns:
-        Each handle, by provider.
+        Each handle, by provider, the mention aliases on every provider with an app.
     """
     found = {(app.provider, app.handle) for app in identity.apps if app.handle}
+    providers = {app.provider for app in identity.apps}
     if identity.github_app_slug:
         found.add((Provider.GITHUB, identity.github_app_slug))
+        providers.add(Provider.GITHUB)
+    found.update((provider, alias) for provider in providers for alias in identity.mention_aliases)
     return frozenset(found)
 
 
@@ -301,13 +309,14 @@ class SmeLister(Protocol):
         ...
 
 
-async def org_table(
+async def org_table(  # noqa: PLR0913
     manifest: Manifest,
     registry: SmeLister,
     source: TrackerIssuesSource,
     *,
     standupless_workspace_id: str | None = None,
     github_app_slug: str | None = None,
+    mention_aliases: Sequence[str] = (),
 ) -> RoutingTable:
     """Build an org's routing table from its manifest, its registry and its apps' installs.
 
@@ -320,6 +329,7 @@ async def org_table(
         source: The router's tracker credentials.
         standupless_workspace_id: The org's Standupless workspace, or None.
         github_app_slug: The GitHub App's slug, or None.
+        mention_aliases: The org's mention aliases, without `@`.
 
     Returns:
         The table.
@@ -339,5 +349,6 @@ async def org_table(
         apps=tuple(apps),
         github_app_slug=github_app_slug,
         standupless_workspace_id=standupless_workspace_id,
+        mention_aliases=tuple(mention_aliases),
     )
     return build_table(manifest, await registry.list_smes(), identity)

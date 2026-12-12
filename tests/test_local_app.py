@@ -75,6 +75,7 @@ from omnissiah.local.app import (
     LauncherInputs,
     LocalSubagents,
     LogAuditSink,
+    OpeningInbox,
     PollerInputs,
     RuntimeInputs,
     SmeTools,
@@ -106,7 +107,7 @@ from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.observability.redaction import redact_text
-from omnissiah.tools import SmeToolset
+from omnissiah.tools import ADVICE_SOURCE, SmeToolset
 from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
     InMemoryAuditSink,
@@ -222,7 +223,20 @@ async def _call_as(tools: SmeTools, agent_id: AgentId, name: str, /, **arguments
     Returns:
         The result's text.
     """
-    toolset = await tools(agent_id)
+    return await _invoke(await tools(agent_id), name, **arguments)
+
+
+async def _invoke(toolset: SmeToolset, name: str, /, **arguments: object) -> str:
+    """Call one tool of a turn's toolset the way the SDK does.
+
+    Args:
+        toolset: The turn's toolset.
+        name: The tool's name.
+        **arguments: The model's arguments.
+
+    Returns:
+        The result's text.
+    """
     (tool,) = [tool for tool in toolset.tools if tool.name == name]
     result: dict[str, Any] = await tool.handler(dict(arguments))
     (content,) = result["content"]
@@ -236,6 +250,152 @@ async def test_tools_apply_the_override_in_force_at_each_turn(tmp_path: Path) ->
     assert "this SME has observe" in await _call(tools, "set_issue_status", **arguments)
     await control.set_autonomy(overrides, parse_manifest(MANIFEST), "omnissiah", Autonomy.SHADOW)
     assert "recorded, not performed" in await _call(tools, "set_issue_status", **arguments)
+    store.close()
+
+
+async def test_an_advice_request_opens_its_issue_for_that_turn_only(tmp_path: Path) -> None:
+    """An SME woken for advice reads the issue in that turn and is refused in the next."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    consulted = IssueKey("WEB-1")
+    tracker.add_issue(
+        Issue(consulted, "Elsewhere", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    tools = SmeTools(store, tracker, parse_manifest(MANIFEST), InMemoryAuditSink(), overrides)
+    event = Event(
+        "advice:1", CORE, WakeReason.ADVICE_REQUESTED, NOW, issue=consulted, source=ADVICE_SOURCE
+    )
+    tools.expect(Wake(CORE, (event,)))
+    assert '"WEB-1"' in await _call(tools, "get_issue", issue="WEB-1")
+    assert "outside this SME's tracker scope" in await _call(tools, "get_issue", issue="WEB-1")
+    store.close()
+
+
+HUB = AgentId("workspace-acme")
+PERSON = Actor("user-1", "tyler", ActorKind.HUMAN)
+OUTSIDE = "outside this SME's tracker scope"
+
+
+def _elsewhere(number: int, project_id: str | None = "WEB") -> Issue:
+    """Build an issue outside the core SME's project.
+
+    Args:
+        number: Its number in the WEB team.
+        project_id: The project it is in, or None for none.
+
+    Returns:
+        The issue.
+    """
+    return Issue(
+        IssueKey(f"WEB-{number}"),
+        "Elsewhere",
+        Status("Todo", StatusCategory.UNSTARTED),
+        project_id=project_id,
+    )
+
+
+@dataclass
+class _Arrivals:
+    """A turn inbox holding one wake that arrives while a turn runs.
+
+    Attributes:
+        waiting: The wake not yet taken, or None.
+    """
+
+    waiting: Wake | None
+
+    async def take(self, agent_id: AgentId) -> Wake | None:
+        """Hand over the waiting wake once, if it is for the SME.
+
+        Args:
+            agent_id: The SME whose turn is running.
+
+        Returns:
+            The wake, or None.
+        """
+        wake = self.waiting
+        if wake is None or wake.agent_id != agent_id:
+            return None
+        self.waiting = None
+        return wake
+
+
+async def test_an_advice_request_reaching_a_running_turn_opens_its_issue(tmp_path: Path) -> None:
+    """An advice request taken mid-turn lets that turn read and answer on its issue alone."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_issue(_elsewhere(1))
+    tracker.add_issue(_elsewhere(2))
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    tools = SmeTools(store, tracker, parse_manifest(MANIFEST), InMemoryAuditSink(), overrides)
+    toolset = await tools(CORE)
+    event = Event(
+        "advice:1",
+        CORE,
+        WakeReason.ADVICE_REQUESTED,
+        NOW,
+        issue=IssueKey("WEB-1"),
+        source=ADVICE_SOURCE,
+    )
+    inbox = OpeningInbox(_Arrivals(Wake(CORE, (event,))), tools)
+    assert OUTSIDE in await _invoke(toolset, "get_issue", issue="WEB-1")
+    assert await inbox.take(CORE) == Wake(CORE, (event,))
+    assert '"WEB-1"' in await _invoke(toolset, "get_issue", issue="WEB-1")
+    assert OUTSIDE not in await _invoke(toolset, "list_comments", issue="WEB-1")
+    await _invoke(toolset, "comment_on_issue", issue="WEB-1", body="use the deploy role")
+    (posted,) = tracker.comments[IssueKey("WEB-1")]
+    assert posted.body == "use the deploy role"
+    assert OUTSIDE in await _invoke(toolset, "get_issue", issue="WEB-2")
+    assert await inbox.take(CORE) is None
+    store.close()
+
+
+async def _hub_tools(
+    tmp_path: Path, manifest: str
+) -> tuple[SmeTools, InMemoryTracker, SqliteRegistryStore]:
+    """Build an SmeTools factory over a registry holding the core SME and the hub.
+
+    Args:
+        tmp_path: The data directory.
+        manifest: The scope manifest's text.
+
+    Returns:
+        The factory, the tracker it acts on and the registry.
+    """
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply(
+        [
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE)),
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(HUB, TrackerScopeKind.WORKSPACE)),
+        ]
+    )
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    parsed = parse_manifest(manifest)
+    await control.set_autonomy(overrides, parsed, "omnissiah", Autonomy.ACT)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    return SmeTools(store, tracker, parsed, InMemoryAuditSink(), overrides), tracker, store
+
+
+async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> None:
+    """The hub woken by a comment on an issue in no project reads it and routes it."""
+    tools, tracker, store = await _hub_tools(tmp_path, MANIFEST)
+    tracker.add_issue(_elsewhere(1, None))
+    tracker.add_issue(_elsewhere(2, None))
+    comment = Event(
+        "comment:1", HUB, WakeReason.COMMENT, NOW, actor=PERSON, issue=IssueKey("WEB-1")
+    )
+    tools.expect(Wake(HUB, (comment,)))
+    toolset = await tools(HUB)
+    assert '"WEB-1"' in await _invoke(toolset, "get_issue", issue="WEB-1")
+    routed = await _invoke(
+        toolset, "route_issue", issue="WEB-1", project_id="OMNI", reason="Omnissiah work"
+    )
+    assert '"project-OMNI"' in routed
+    assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
+    assert OUTSIDE in await _invoke(toolset, "get_issue", issue="WEB-2")
     store.close()
 
 
@@ -1349,6 +1509,7 @@ class UnscopedStandupless:
             json={"members": [{"user_id": "user-1", "display_name": "Operator"}]}
         )
         api.get(f"{STANDUPLESS_WS}/inbox").respond(json={"notifications": [], "next_cursor": None})
+        api.get(f"{STANDUPLESS_WS}/agent-sessions").respond(json={"items": [], "next_cursor": None})
         api.get(f"{STANDUPLESS_WS}/issues").mock(side_effect=self.issues)
         api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/activity").mock(side_effect=self.activity)
         api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/comments").mock(side_effect=self.comment_page)
@@ -1979,6 +2140,37 @@ async def test_enqueuing_the_same_requests_twice_wakes_the_target_once(tmp_path:
     await queue.complete(lease)
     assert await queue.claim("worker", timedelta(minutes=1)) is None
     queue.close()
+
+
+async def test_the_hubs_advice_request_wakes_only_the_asked_scope(tmp_path: Path) -> None:
+    """The hub asking one scope about another SME's issue wakes the asked SME alone."""
+    tools, tracker, store = await _hub_tools(tmp_path, TWO_SCOPES)
+    tracker.add_issue(_issue(1))
+    queue = SqliteLockQueue(tmp_path)
+    config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
+    inner = ScriptedRuntime(config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")))
+    runtime = FollowUpRuntime(inner, tools, queue)
+    comment = Event(
+        "comment:1", HUB, WakeReason.COMMENT, NOW, actor=PERSON, issue=IssueKey("OMNI-1")
+    )
+    wake = Wake(HUB, (comment,))
+    tools.expect(wake)
+    toolset = await tools(HUB)
+    asked = await _invoke(
+        toolset, "request_advice", scope="platform", issue="OMNI-1", question="which role?"
+    )
+    assert OUTSIDE not in asked
+    await runtime.run_turn(wake, None)
+    lease = await queue.claim("worker", timedelta(minutes=1))
+    assert lease is not None
+    assert lease.agent_id == PLATFORM
+    (event,) = lease.wake.events
+    assert event.reason is WakeReason.ADVICE_REQUESTED
+    assert event.issue == IssueKey("OMNI-1")
+    await queue.complete(lease)
+    assert await queue.claim("worker", timedelta(minutes=1)) is None
+    queue.close()
+    store.close()
 
 
 QA_PASSWORD = "qa-password-never-logged-7"  # noqa: S105

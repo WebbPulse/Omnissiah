@@ -16,16 +16,19 @@ from omnissiah.tools.context import (
     ToolContext,
 )
 from omnissiah.tools.toolset import (
+    ADVICE_GIVEN_SOURCE,
     ADVICE_SOURCE,
     SERVER_NAME,
     SIGNOFF_SOURCE,
     SmeToolset,
     ToolDeniedError,
+    consulted_issues,
     tool_name,
     worktree_path,
 )
 
 __all__ = [
+    "ADVICE_GIVEN_SOURCE",
     "ADVICE_SOURCE",
     "SERVER_NAME",
     "SIGNOFF_SOURCE",
@@ -38,6 +41,7 @@ __all__ = [
     "SmeToolset",
     "ToolContext",
     "ToolDeniedError",
+    "consulted_issues",
     "no_builtins",
     "parse_duration",
     "sme_policy",

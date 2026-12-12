@@ -54,12 +54,13 @@ from omnissiah.adapters.linear.parse import (
     field_optional_str,
 )
 from omnissiah.core.events import comment_reason, event_key
+from omnissiah.core.mentions import mentions_any
 from omnissiah.core.models import Event, WakeReason
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.summons import Summons, SummonsKind
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Iterable, Mapping
     from datetime import datetime
 
     from omnissiah.core.models import Actor, AgentId, Comment, Issue, IssueKey, Scope
@@ -395,13 +396,20 @@ def comment_from_stream_node(node: Mapping[str, object]) -> LinearCommented | No
     )
 
 
-def _comment_reason(change: LinearCommented, me: Actor, me_url: str | None) -> WakeReason | None:
+def _comment_reason(
+    change: LinearCommented, me: Actor, me_url: str | None, aliases: Iterable[str] = ()
+) -> WakeReason | None:
     """Classify a new comment.
+
+    Linear resolves a mention only to a user's own handle, and an app user has no second
+    one, so a mention alias is matched as text in the comment.
 
     Args:
         change: The comment.
         me: The actor Omnissiah acts as on Linear.
         me_url: That actor's profile URL, which a Linear mention of it links to.
+        aliases: The installation's mention aliases, which mention the app as its own
+            handle does.
 
     Returns:
         `mention` or `comment`, or None for a comment in one of Omnissiah's own agent
@@ -410,7 +418,9 @@ def _comment_reason(change: LinearCommented, me: Actor, me_url: str | None) -> W
     if me.actor_id in change.session_apps:
         return None
     comment = change.comment
-    mentions = {me.actor_id} if me_url and me_url in comment.body else set[str]()
+    linked = bool(me_url) and me_url in comment.body
+    mentioned = linked or mentions_any(comment.body, aliases)
+    mentions = {me.actor_id} if mentioned else set[str]()
     return comment_reason(comment, mentions, me)
 
 
@@ -420,6 +430,7 @@ def comment_summons(
     *,
     me_url: str | None = None,
     source: str = LINEAR_SOURCE,
+    aliases: Iterable[str] = (),
 ) -> Summons | None:
     """Describe a comment that @mentions the app as a summons of the agent to its issue.
 
@@ -428,12 +439,14 @@ def comment_summons(
         me: The actor Omnissiah acts as on Linear.
         me_url: That actor's profile URL, which a Linear mention of it links to.
         source: The upstream stream name, as on `Event.source`.
+        aliases: The installation's mention aliases, which mention the app as its own
+            handle does.
 
     Returns:
         A `mention` summons keyed by the comment, or None for a comment that does not
         mention the app or that one of the app's agent sessions already carries.
     """
-    if _comment_reason(change, me, me_url) is not WakeReason.MENTION:
+    if _comment_reason(change, me, me_url, aliases) is not WakeReason.MENTION:
         return None
     comment = change.comment
     return Summons(
@@ -454,6 +467,7 @@ def comment_events(  # noqa: PLR0913
     me_url: str | None = None,
     summoned: Collection[IssueKey] = (),
     source: str = LINEAR_SOURCE,
+    aliases: Iterable[str] = (),
 ) -> list[Event]:
     """Turn a new plain comment into the events it wakes.
 
@@ -464,6 +478,8 @@ def comment_events(  # noqa: PLR0913
         me_url: That actor's profile URL, which a Linear mention of it links to.
         summoned: The issues the ad-hoc SME was summoned to.
         source: The upstream stream name, as on `Event.source`.
+        aliases: The installation's mention aliases, whose mention is a summons rather
+            than a comment.
 
     Returns:
         One event per agent whose scope holds the open issue, or one for the ad-hoc SME
@@ -471,7 +487,7 @@ def comment_events(  # noqa: PLR0913
         `comment_summons` describes, for a comment in one of Omnissiah's own agent
         sessions, for Omnissiah's own comment, and for an issue nobody watches.
     """
-    reason = _comment_reason(change, me, me_url)
+    reason = _comment_reason(change, me, me_url, aliases)
     if reason is not WakeReason.COMMENT or not is_open(change.issue):
         return []
     agents = holders(change.issue, scopes)

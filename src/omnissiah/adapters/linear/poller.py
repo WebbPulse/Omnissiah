@@ -9,10 +9,12 @@ so a change carries one idempotency key however it was seen.
 Only a summons wakes an SME for an issue, anywhere in the workspace: a new agent session
 of the app, from an @mention or a delegation, an issue newly delegated to the app, or a
 comment that @mentions it. Each summons goes to the summons router, which picks the scope
-SME whose scope holds the issue or the ad-hoc SME, and remembers the issue. An issue
-entering a scope wakes nothing. An issue newly delegated to the app is recognized by the
-issue stream; one whose agent session this poll also read is left to the session, so a
-delegation wakes once.
+SME whose scope holds the issue or the ad-hoc SME, and remembers the issue. A summons
+routed away from the issue's scope SMEs, as a cross-area @mention goes to the hub SME,
+wakes that SME alone: the comment it came in wakes no scope SME, on this poll or a later
+one (`omnissiah.core.summons.Reroutes`). An issue entering a scope wakes nothing. An issue
+newly delegated to the app is recognized by the issue stream; one whose agent session this
+poll also read is left to the session, so a delegation wakes once.
 
 The routing scopes are read again on every poll, so an SME that is resumed or newly
 registered is routed from the next poll without a restart. A follow-up prompt in one of
@@ -66,6 +68,7 @@ from omnissiah.adapters.linear.normalize import (
     comment_from_stream_node,
     comment_summons,
     delegation_summons,
+    holders,
     is_delegated_to,
     issue_update_from_node,
     normalize,
@@ -85,7 +88,7 @@ from omnissiah.adapters.marks import Mark, MarkError
 from omnissiah.adapters.polling import PollLoop, PollSchedule, Pushback
 from omnissiah.core.models import EventPage, IssueKey
 from omnissiah.core.scheduling import drop_own_events, event_order
-from omnissiah.core.summons import route_summons
+from omnissiah.core.summons import Reroutes, route_summons
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -93,6 +96,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.adapters.polling import CursorFile, EventSink, PollTiming
     from omnissiah.core.interfaces import EventSource
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import Actor, AgentId, Event, Scope
     from omnissiah.core.summons import Summons, SummonsRouter
 
@@ -279,6 +283,7 @@ class LinearEventSource:
         *,
         summons: SummonsRouter | None = None,
         summoned: SummonedProvider | None = None,
+        aliases: AliasProvider | None = None,
         source: str = LINEAR_SOURCE,
         lookback: timedelta = DEFAULT_LOOKBACK,
         settle: timedelta = DEFAULT_SETTLE,
@@ -294,6 +299,9 @@ class LinearEventSource:
                 route it by `scopes` alone, ties by agent ID, remembering nothing.
             summoned: Returns the issues the ad-hoc SME was summoned to, read on every
                 poll, or None for none.
+            aliases: Returns the installation's mention aliases, read on every poll, whose
+                mention in a comment summons the app as its own handle does; or None for
+                none.
             source: The upstream stream name stamped on events, shared with webhook ingress.
             lookback: How far before the clock a poll without a cursor starts.
             settle: How long before a poll every stream is read again on the next one,
@@ -304,11 +312,13 @@ class LinearEventSource:
         self._scopes = scopes
         self._summons = summons
         self._summoned = summoned
+        self._aliases = aliases
         self._source = source
         self._lookback = lookback
         self._settle = settle
         self._clock = clock
         self._viewer: tuple[Actor, str | None] | None = None
+        self._reroutes = Reroutes()
 
     async def poll(self, cursor: str | None) -> EventPage:
         """Read the summonses, prompts and comments after a cursor.
@@ -338,13 +348,22 @@ class LinearEventSource:
         else:
             commented = await self._new_comments(position.comments)
             summoned = frozenset[IssueKey]() if self._summoned is None else await self._summoned()
+            aliases = frozenset[str]() if self._aliases is None else await self._aliases()
             for change in commented:
-                mention = comment_summons(change, me, me_url=me_url, source=self._source)
+                mention = comment_summons(
+                    change, me, me_url=me_url, source=self._source, aliases=aliases
+                )
                 if mention is not None:
                     summonses.append(mention)
                 events.extend(
                     comment_events(
-                        change, scopes, me, me_url=me_url, summoned=summoned, source=self._source
+                        change,
+                        scopes,
+                        me,
+                        me_url=me_url,
+                        summoned=summoned,
+                        source=self._source,
+                        aliases=aliases,
                     )
                 )
             comments = position.comments.advance(
@@ -364,13 +383,14 @@ class LinearEventSource:
             delegated, delegations = self._delegations(updates, delegated, sessioned, app_id)
             summonses.extend(delegations)
             issues = position.issues.advance([(u.issue_id, u.updated_at) for u in updates], settled)
-        events.extend(
-            [
-                await self._route(summons, scopes)
-                for summons in summonses
-                if summons.actor is None or summons.actor.actor_id != app_id
-            ]
-        )
+        routed: list[Event] = []
+        for summons in summonses:
+            if summons.actor is not None and summons.actor.actor_id == app_id:
+                continue
+            event = await self._route(summons, scopes)
+            self._reroutes.note(event, holders(summons.issue, scopes))
+            routed.append(event)
+        events = [*self._reroutes.keep(events), *routed]
         after = LinearCursor(
             sessions=position.sessions.advance(
                 [(s.session_id, s.created_at) for s in sessions], settled

@@ -8,6 +8,11 @@ Each change's `event_id` is derived the way the matching poller derives it:
   prompt by its activity ID, and a comment by its ID, as `change_key` and `comment_events`
   do.
 - Standupless keys a comment by its ID under `standupless:<team>`, as the poller does.
+  An `AgentSessionEvent` that opens a session is a `mention` keyed by the comment that
+  opened it, as the poller keys the mention, or else a `delegation` keyed by the session's
+  ID. A prompt is keyed by the reply comment Standupless turned into it, so the comment's
+  own webhook or poll wakes no one twice, and a stop, or a prompt no comment carried, by
+  its activity ID.
 
 Nothing wakes because an issue entered a scope (Tyler, 2026-12-09). A Standupless issue
 create or update becomes an `issue` change only when it newly delegates or assigns the
@@ -36,6 +41,7 @@ from omnissiah.adapters.github.normalize import (
     closed_change,
     conflict_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
     review_comment_change,
     source_of,
@@ -139,7 +145,9 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
         case "pull_request", "closed":
             found.append((closed_change(repo, _obj(payload, "pull_request")), head))
         case "pull_request", _:
-            found.append((conflict_change(repo, _obj(payload, "pull_request")), head))
+            pull = _obj(payload, "pull_request")
+            found.append((conflict_change(repo, pull), head))
+            found.append((mergeable_change(repo, pull), head))
         case _:
             return []
     return [_from_github(origin, change, body, sha) for change, sha in found if change is not None]
@@ -363,6 +371,10 @@ def standupless_changes(delivery: VerifiedDelivery, origin: Origin) -> list[Ingr
             return [_standupless_comment(origin, _obj(payload, "data"))]
         case "Issue", str() as action if action in _ISSUE_ACTIONS:
             return _handover(origin, payload)
+        case "AgentSessionEvent", "created":
+            return _standupless_session(origin, payload)
+        case "AgentSessionEvent", "prompted":
+            return _standupless_prompt(origin, payload)
         case _:
             return []
 
@@ -400,6 +412,125 @@ def _standupless_comment(origin: Origin, data: Mapping[str, object]) -> IngressC
         body=text,
         truncated=truncated,
     )
+
+
+def _standupless_session(origin: Origin, payload: Mapping[str, object]) -> list[IngressChange]:
+    """Normalize a Standupless agent session opened for the agent.
+
+    Args:
+        origin: Where and when the delivery was received.
+        payload: The `AgentSessionEvent` body.
+
+    Returns:
+        A mention when a comment opened the session, otherwise a delegation; none when
+        the agent opened the session itself.
+
+    Raises:
+        PayloadError: If the payload is malformed.
+    """
+    session = _obj(payload, "agentSession")
+    issue = _obj(session, "issue")
+    key = _str(issue, "identifier")
+    source = _standupless_source(key)
+    session_id = _str(session, "id")
+    app_user = _session_agent(payload, session)
+    actor = _standupless_actor(payload)
+    if actor is not None and actor.actor_id == app_user:
+        return []
+    comment = _opt_obj(session, "comment")
+    comment_id = None if comment is None else _str(comment, "id")
+    reason = WakeReason.DELEGATION if comment_id is None else WakeReason.MENTION
+    text, truncated = clip("" if comment is None else _opt_str(comment, "body") or "")
+    return [
+        IngressChange(
+            origin=origin,
+            kind=ChangeKind.SESSION,
+            reason=reason,
+            source=source,
+            occurred_at=_time(session, "createdAt"),
+            event_id=event_key(reason, source, comment_id or session_id),
+            subject=_opt_str(issue, "title") or "",
+            actor=actor,
+            issue=key,
+            upstream_issue_id=_opt_str(issue, "id") or _opt_str(session, "issueId"),
+            agent_session_id=session_id,
+            app_user_id=app_user,
+            comment_id=comment_id,
+            body=text,
+            truncated=truncated,
+        )
+    ]
+
+
+def _standupless_prompt(origin: Origin, payload: Mapping[str, object]) -> list[IngressChange]:
+    """Normalize a person's prompt in a Standupless agent session.
+
+    Args:
+        origin: Where and when the delivery was received.
+        payload: The `AgentSessionEvent` body.
+
+    Returns:
+        A stop when the prompt carries the stop signal, otherwise a comment; none when the
+        agent prompted itself.
+
+    Raises:
+        PayloadError: If the payload is malformed.
+    """
+    session = _obj(payload, "agentSession")
+    issue = _obj(session, "issue")
+    key = _str(issue, "identifier")
+    source = _standupless_source(key)
+    app_user = _session_agent(payload, session)
+    actor = _standupless_actor(payload)
+    if actor is not None and actor.actor_id == app_user:
+        return []
+    activity = _obj(payload, "agentActivity")
+    activity_id = _str(activity, "id")
+    comment_id = _opt_str(activity, "sourceCommentId") or None
+    stop = _opt_str(activity, "signal") == STOP_SIGNAL
+    reason = WakeReason.STOP if stop else WakeReason.COMMENT
+    part = activity_id if stop or comment_id is None else comment_id
+    content = _opt_obj(activity, "content")
+    text, truncated = clip((None if content is None else _opt_str(content, "body")) or "")
+    return [
+        IngressChange(
+            origin=origin,
+            kind=ChangeKind.PROMPT,
+            reason=reason,
+            source=source,
+            occurred_at=_time(activity, "createdAt"),
+            event_id=event_key(reason, source, part),
+            subject=_opt_str(issue, "title") or "",
+            actor=actor,
+            issue=key,
+            upstream_issue_id=_opt_str(issue, "id") or _opt_str(session, "issueId"),
+            agent_session_id=_str(session, "id"),
+            app_user_id=app_user,
+            comment_id=comment_id,
+            body=text,
+            truncated=truncated,
+        )
+    ]
+
+
+def _session_agent(payload: Mapping[str, object], session: Mapping[str, object]) -> str:
+    """Read the agent a Standupless agent session belongs to.
+
+    Args:
+        payload: The `AgentSessionEvent` body, which carries `appUserId`.
+        session: The session, which carries `agentId`.
+
+    Returns:
+        The agent's user ID.
+
+    Raises:
+        PayloadError: If neither names it.
+    """
+    found = _opt_str(payload, "appUserId") or _opt_str(session, "agentId")
+    if not found:
+        msg = "the agent session names no agent"
+        raise PayloadError(msg)
+    return found
 
 
 def _standupless_source(key: str) -> str:
@@ -459,7 +590,8 @@ def _standupless_actor(payload: Mapping[str, object]) -> Actor | None:
         payload: The webhook body.
 
     Returns:
-        The actor, an app for an `agent` or `app` type, or None when the body names none.
+        The actor, an app for an `agent` or `app` type or kind, or None when the body
+        names none.
 
     Raises:
         PayloadError: If the actor is malformed.
@@ -469,7 +601,8 @@ def _standupless_actor(payload: Mapping[str, object]) -> Actor | None:
         return None
     actor_id = _str(actor, "id")
     name = _opt_str(actor, "name") or actor_id
-    kind = ActorKind.APP if _opt_str(actor, "type") in _APP_ACTOR_TYPES else ActorKind.HUMAN
+    declared = _opt_str(actor, "type") or _opt_str(actor, "kind")
+    kind = ActorKind.APP if declared in _APP_ACTOR_TYPES else ActorKind.HUMAN
     return Actor(actor_id, name, kind)
 
 

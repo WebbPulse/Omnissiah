@@ -10,11 +10,12 @@ questions is a `DecisionRequest` that leads with its recommendation and the reas
 
 `route_ticket` is the deterministic part of routing. It collects the areas of the
 ownership config (`omnissiah.core.ownership`) that a ticket involves: the area owning its
-team, the area whose scope's tracker project holds it, and the areas owning any repository
-paths its work touches. No area means the ticket is unowned and one area means that area
-owns it; two or more mean it is cross-area. The hub gets both of the first and the last,
-with an explanation it can post on the ticket. Nothing here is specific to one
-organization: the areas, teams and scopes all come from configuration.
+team, the area whose team scope derived the scope reporting to its project, and the areas
+owning any repository paths its work touches. No area means the ticket is unowned and one
+area means that area owns it; two or more mean it is cross-area. The hub gets both of the
+first and the last, with an explanation it can post on the ticket. Nothing here is specific
+to one organization: the areas and teams come from configuration and the scopes from the
+manifest.
 """
 
 from __future__ import annotations
@@ -66,7 +67,8 @@ class Routing:
     Attributes:
         kind: To one area or to the hub.
         areas: The ids of the areas the ticket involves, sorted.
-        scope_id: The area scope that works it, for an area route; None for the hub.
+        scope_id: The area scope that works it, for an area route with a scope; None for
+            the hub or an area with no team or project scope.
         reason: Why it goes to the hub, or None for an area route.
         explanation: One sentence saying where it goes and why, to post on the ticket.
     """
@@ -110,18 +112,48 @@ def sme_project_scopes(smes: Iterable[Sme]) -> dict[str, frozenset[str]]:
     }
 
 
-def _areas_of_scopes(config: OwnershipConfig, scope_ids: Iterable[str]) -> set[str]:
+def area_projects(
+    config: OwnershipConfig | None, projects: Mapping[str, frozenset[str]], manifest: Manifest
+) -> frozenset[str]:
+    """Find the tracker projects the hub may route a ticket into.
+
+    Args:
+        config: The ownership config in force, or None if there is none.
+        projects: The manifest scope ids by tracker project, from `sme_project_scopes`.
+        manifest: The scope manifest, with any derived scopes, so each scope's area is
+            found through the team scope it was derived from.
+
+    Returns:
+        The projects one of whose scopes works an area, or every project without a config.
+    """
+    if config is None:
+        return frozenset(projects)
+    return frozenset(
+        project
+        for project, scopes in projects.items()
+        if _areas_of_scopes(config, scopes, manifest)
+    )
+
+
+def _areas_of_scopes(
+    config: OwnershipConfig, scope_ids: Iterable[str], manifest: Manifest
+) -> set[str]:
     """Find the areas whose SMEs work any of the scopes.
 
     Args:
         config: The ownership config.
         scope_ids: Manifest scope ids.
+        manifest: The scope manifest, with any derived scopes.
 
     Returns:
         The area ids.
     """
-    wanted = set(scope_ids)
-    return {area.id for area in config.areas if wanted & set(area.scopes)}
+    found: set[str] = set()
+    for scope_id in scope_ids:
+        area = config.area_of_scope(scope_id, manifest)
+        if area is not None:
+            found.add(area.id)
+    return found
 
 
 def involved_areas(
@@ -129,6 +161,8 @@ def involved_areas(
     issue: Issue,
     projects: Mapping[str, frozenset[str]],
     touched: Iterable[tuple[str, str]] = (),
+    *,
+    manifest: Manifest,
 ) -> tuple[str, ...]:
     """Collect the areas a ticket involves.
 
@@ -138,6 +172,7 @@ def involved_areas(
         projects: The manifest scope ids by tracker project, from `project_scopes`.
         touched: Repository and path pairs the ticket's work changes, such as the files of
             its linked pull requests.
+        manifest: The scope manifest, with any derived scopes.
 
     Returns:
         The ids of the area owning its team, the areas whose scopes report to its project,
@@ -148,15 +183,19 @@ def involved_areas(
     if team_area is not None:
         found.add(team_area.id)
     if issue.project_id is not None:
-        found |= _areas_of_scopes(config, projects.get(issue.project_id, frozenset()))
+        found |= _areas_of_scopes(config, projects.get(issue.project_id, frozenset()), manifest)
     for repo, path in touched:
-        found |= _areas_of_scopes(config, config.owners_of(repo, path))
+        found |= config.areas_of(repo, path)
     return tuple(sorted(found))
 
 
 def _area_scope(
-    config: OwnershipConfig, issue: Issue, area_id: str, projects: Mapping[str, frozenset[str]]
-) -> str:
+    config: OwnershipConfig,
+    issue: Issue,
+    area_id: str,
+    projects: Mapping[str, frozenset[str]],
+    manifest: Manifest,
+) -> str | None:
     """Pick the scope of one area that works a ticket.
 
     Args:
@@ -164,16 +203,24 @@ def _area_scope(
         issue: The ticket.
         area_id: The one area it involves.
         projects: The manifest scope ids by tracker project.
+        manifest: The scope manifest, with any derived scopes.
 
     Returns:
-        The area scope that reports to the ticket's project, otherwise the area's default.
+        The area scope that reports to the ticket's project, otherwise the area's team
+        scope, or None when the area has neither.
     """
-    area = next(area for area in config.areas if area.id == area_id)
+    area = config.area(area_id)
+    family = [scope.id for scope in config.area_scopes(area, manifest)]
     if issue.project_id is not None:
-        for scope_id in area.scopes:
-            if scope_id in projects.get(issue.project_id, frozenset()):
+        serving = projects.get(issue.project_id, frozenset())
+        for scope_id in family:
+            if scope_id in serving:
                 return scope_id
-    return area.default_scope
+    team = config.team_scope(issue.team_key, manifest)
+    if team is not None and team.id in family:
+        return team.id
+    teams = config.team_scopes(area, manifest)
+    return teams[0].id if teams else None
 
 
 def route_ticket(
@@ -181,6 +228,8 @@ def route_ticket(
     issue: Issue,
     projects: Mapping[str, frozenset[str]],
     touched: Iterable[tuple[str, str]] = (),
+    *,
+    manifest: Manifest,
 ) -> Routing:
     """Decide whether one area owns a ticket or the hub must route it.
 
@@ -190,21 +239,23 @@ def route_ticket(
         projects: The manifest scope ids by tracker project, from `project_scopes` or
             `sme_project_scopes`.
         touched: Repository and path pairs the ticket's work changes.
+        manifest: The scope manifest, with any derived scopes.
 
     Returns:
         An area route when exactly one area is involved; otherwise a hub route, unowned
         when none is and cross-area when several are.
     """
-    areas = involved_areas(config, issue, projects, touched)
+    areas = involved_areas(config, issue, projects, touched, manifest=manifest)
     if len(areas) == 1:
         owner = areas[0]
-        scope_id = _area_scope(config, issue, owner, projects)
+        scope_id = _area_scope(config, issue, owner, projects, manifest)
+        worker = "no scope yet" if scope_id is None else f"scope {scope_id}"
         return Routing(
             kind=RouteKind.AREA,
             areas=areas,
             scope_id=scope_id,
             reason=None,
-            explanation=f"{issue.key} belongs to area {owner}, worked by scope {scope_id}.",
+            explanation=f"{issue.key} belongs to area {owner}, worked by {worker}.",
         )
     if areas:
         names = ", ".join(areas)

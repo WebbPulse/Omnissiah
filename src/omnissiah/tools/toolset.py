@@ -6,19 +6,30 @@ Each call is checked against the SME's autonomy first:
 - shadow: may attempt everything propose may, but only reads and `wake_me_in` run. Every
   other call is recorded in the audit log as shadowed, with its arguments, and returns
   without writing anything, so the log shows what the SME would have done.
-- observe: read issues, comments, documents, pull requests, reviews and checks; comment on
-  issues and pull requests; review and sign off pull requests; request sign-off and
-  advice; and `wake_me_in`.
+- observe: read issues, comments, documents, pull requests, reviews and checks; search
+  issues; comment on issues and pull requests; review and sign off pull requests; request
+  sign-off and advice; and `wake_me_in`.
 - propose: also move issues, route them to child projects, attach links, file sub-issues
-  and follow-ups, relate issues, create and push branches, spawn, message and stop
-  subagents, open pull requests, mark its own ready for review and request reviews.
+  and follow-ups, relate issues, make the planning writes, create and push branches,
+  spawn, message and stop subagents, open pull requests, mark its own ready for review
+  and request reviews.
 - act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
   describes.
+
+Whether to merge is the SME's judgment above the forge's floor. `merge_context` gathers
+what the judgment needs: where the pull request sits in a stack, whether the branch below
+it has merged, the pull requests its description or issue says must merge first ("merge
+after #N"), its unresolved review threads and the repository's merge conventions.
+`defer_merge` records why it waits and on which pull requests, on the pull request and the
+issue and in `ToolContext.merges`; when one of those merges, the waiting SME is woken
+with `pr_mergeable`. `decline_merge` records why it will not merge at all.
 
 An initiative SME coordinates its project SMEs rather than writing code. It gets
 `route_issue`, which moves an issue between its child projects so the child project's SME
 owns it, and by default none of the tools in `CODE_TOOLS`; `ToolContext.code_tools`
-overrides that either way. A project SME gets every code tool and no `route_issue`.
+overrides that either way. The workspace hub SME coordinates the same way, and routes an
+issue into the project of any area scope, as `ToolContext.area_projects` lists them. A
+project SME gets every code tool and no `route_issue`.
 
 Pushing a branch, opening a pull request, marking one ready, signing one off and merging
 one are held to scope ownership, as `omnissiah.tools.ownership` describes. A push or pull
@@ -38,9 +49,18 @@ A merge happens only when every gate of Omnissiah's own holds and the forge also
 it: the pull request is the SME's own and not a draft, every other owning scope signed
 off its head, every check and every required one passed on the forge, the verification
 gate passes at the head and its evidence is attached to the pull request, and the forge
-reports the pull request as mergeable. The forge's branch rules still decide; nothing
-asks to bypass them. The merge method follows the repository's convention, a merge
-commit for a release, and the issue is told what merged.
+reports the pull request as mergeable. A mergeability the forge has not computed yet is
+waited for, briefly; blocked, behind, dirty or still unknown is refused whatever the SME
+asks. The forge's branch rules still decide; nothing asks to bypass them. The merge method
+follows the repository's `MergeConventions`, and the issue is told what merged.
+
+After a merge, open pull requests stacked on the merged branch are retargeted onto its
+base, and only then, when the conventions say so and every retarget held, is the branch
+deleted; a release branch never is. The forge's rule suites for the merge commit are then
+read: a merge the forge records as a bypass of its rules files an urgent issue in the
+triage of the issue's team and stops every SME merging in that repository until a person
+clears it. Pull requests deferred on the merged one are released, as `pr_mergeable`
+requests.
 
 Repairing the SME's own pull request has its own tools. `read_check_log` gives a failed
 check's annotations and a filtered, bounded excerpt of its log, never the whole log.
@@ -68,13 +88,44 @@ Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refuse
 failed call returns an error result whose text is redacted, and no result ever carries a
 credential: the tracker, forge and git workspace hold those.
 
-Every tracker tool is confined to the SME's own issues and documents, as
-`ToolContext.issue_scope` and `ToolContext.document_scope` define them. A call naming an
-issue or project outside them is refused before anything is read or written. Sign-off and
+Every tracker tool but the planning tools is confined to the SME's own issues and
+documents, as `ToolContext.issue_scope` and `ToolContext.document_scope` define them. A
+call naming an issue or project outside them is refused before anything is read or
+written. Sign-off and
 advice requests post on the issue under discussion, which must be in scope, and reach the
-other SME only through its wake. The one exception is a sign-off verdict, which may also
+other SME only through its wake. The SME woken that way may read and comment on that
+issue during the turn, as `consulted_issues` gives them, and on no other issue outside
+its scope; a request that reaches a turn already running opens its issue through
+`SmeToolset.open_issues`. The one exception is a sign-off verdict, which may also
 be posted on an issue the pull request names in its title or head branch, since the issue
 asking for it belongs to the requesting SME.
+
+The planning tools, `PLANNING_TOOLS`, are gated by `ToolContext.planning_policy` instead,
+as `omnissiah.core.planning` describes: `search_issues` reads any opted-in team, and
+`file_into_project`, `decompose`, `create_project`, `link_initiative`, `mark_duplicate`,
+`pull_into_project` and `edit_issue` write in any opted-in team at propose autonomy,
+unless a project they touch is marked `omni:off` or their team opted out of planning
+writes. Called directly, a planning write that touches a project or initiative another SME
+owns is refused and pointed to `propose_restructure`, so the owner is consulted first;
+writes inside the SME's own scope stay direct. The policy is checked before a shadow
+SME's call is recorded, so a refusal reads the same in shadow. Each write posts what
+changed on the issue it touched. `mark_duplicate` relates the duplicate to its original,
+says so and cancels it; nothing is deleted. Duplicates are marked only that way, so the
+other relation tools refuse `duplicate_of`. An SME gets no planning tool while its policy
+reaches no team.
+
+A restructure batches planning writes into one plan, through `RESTRUCTURE_TOOLS`, offered
+with the planning tools. `propose_restructure` posts the plan on the issue it is for and
+checks each step with its tool's own check. A plan that touches only the SME's own projects
+is applied at once; otherwise each SME owning a touched project, or an initiative a touched
+project sits under or a step names, is sent an advice request,
+and the proposer a re-wake when the window `Manifest.planning` sets closes.
+`respond_to_restructure` posts an owner's consent or objection and wakes the proposer.
+`apply_restructure` runs the steps once every owner consented or the window closed with no
+objection, since consultation advises and silence is consent; an objection holds the plan
+until a revision consults again or `escalate_restructure` asks the human to apply or drop
+it. The plan and its answers live as records in the issue's comments, as
+`omnissiah.core.restructure` describes, and no write may carry their tag.
 
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
 issue's project or another project in the SME's scope. The SME may touch the new issue for
@@ -86,6 +137,13 @@ the distinctive token shapes before the call is made, so nothing the process hol
 published to the tracker or forge; the audit trail records how many were masked, never
 what. Refusal and failure messages are cleaned the same way.
 
+`delegate` is the synchronous counterpart of an advice request, offered when
+`ToolContext.delegation` is set: it hands a request to another SME of the tree, runs that
+SME's turn through the ask path and returns its answer within the caller's turn, as
+`omnissiah.core.delegation` describes. Its guardrails refuse the caller itself, a target
+already waiting upstream and a chain past the depth limit, listing valid targets with the
+caller's children first.
+
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
 collected during the turn on `rewakes` and `requests`, and the caller enqueues them after
 the turn.
@@ -93,15 +151,24 @@ the turn.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.check_logs import filter_log
+from omnissiah.core.constraints import LiftRefusedError
+from omnissiah.core.delegation import (
+    DELEGATE_TOOL,
+    MAX_DELEGATION_DEPTH,
+    DelegationRefusedError,
+    delegate,
+)
 from omnissiah.core.escalation import (
     TRACKER_CHANNEL,
     DecisionOption,
@@ -114,8 +181,19 @@ from omnissiah.core.escalation import (
 from omnissiah.core.events import event_key
 from omnissiah.core.linking import link_issue, open_linked_pull_request
 from omnissiah.core.manifest import Autonomy, TrackerScope, TrackerScopeKind
+from omnissiah.core.merging import (
+    RULE_SUITE_DELAYS_SECONDS,
+    HaltKind,
+    MergeHalt,
+    MergeWait,
+    RuleSuiteResult,
+    await_mergeability,
+    merge_dependencies,
+    released_event,
+)
 from omnissiah.core.models import (
     MERGEABLE_STATES,
+    AgentId,
     AuditEvent,
     AuditOutcome,
     ChecksState,
@@ -124,6 +202,8 @@ from omnissiah.core.models import (
     IssueDraft,
     IssueKey,
     IssuePriority,
+    MergeState,
+    ProjectDraft,
     PullRequestDraft,
     PullRequestState,
     RelationKind,
@@ -131,8 +211,27 @@ from omnissiah.core.models import (
     WakeReason,
     combine_checks,
 )
-from omnissiah.core.registry import sme_id
-from omnissiah.core.rewake import wake_me_in
+from omnissiah.core.ownership import Principal, PrincipalKind
+from omnissiah.core.registry import sme_id, sme_tracker
+from omnissiah.core.restructure import (
+    APPLY_OPTION,
+    DROP_OPTION,
+    MAX_ROUNDS,
+    NEW_PROJECT_PREFIX,
+    RESTRUCTURE_SOURCE,
+    RESTRUCTURE_TAG,
+    STEP_TOOLS,
+    ConsultState,
+    PlanStep,
+    Recommendation,
+    RecordKind,
+    RestructureRecord,
+    Verdict,
+    carries_record,
+    consultation,
+    records,
+)
+from omnissiah.core.rewake import Rewake, due_time, wake_me_in
 from omnissiah.core.subagents import (
     SubagentFinishedError,
     SubagentSpec,
@@ -145,6 +244,7 @@ from omnissiah.core.verification import (
     plan_checks,
     render_evidence,
 )
+from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, normalize_watch
 from omnissiah.core.worktrees import WorktreeOutcome
 from omnissiah.observability import SpanFields, SpanName, traced
 from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
@@ -153,6 +253,7 @@ from omnissiah.tools.arguments import (
     choice,
     flag,
     integer,
+    integers,
     optional_text,
     parse_duration,
     render,
@@ -160,6 +261,14 @@ from omnissiah.tools.arguments import (
     text,
 )
 from omnissiah.tools.builtins import BuiltinGuard, sme_policy
+from omnissiah.tools.constraints import (
+    CONSTRAINT_TOOLS,
+    RULE_KINDS,
+    denial,
+    merge_blocks,
+    render_constraint,
+    rule_from_arguments,
+)
 from omnissiah.tools.ownership import (
     SIGNOFF_TAG,
     Ownership,
@@ -178,19 +287,28 @@ from omnissiah.tools.repo_access import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from claude_agent_sdk import McpSdkServerConfig
 
+    from omnissiah.core.constraints import ConstraintStore
+    from omnissiah.core.escalation import DecisionAnswer
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
-    from omnissiah.core.models import AgentId, PullRequest, RebaseOutcome
-    from omnissiah.core.rewake import Rewake
+    from omnissiah.core.merging import PullRequestReader, RuleSuite
+    from omnissiah.core.models import MergeMethod, PullRequest, RebaseOutcome, Wake
+    from omnissiah.core.planning import PlanningDecision, PlanningPolicy
+    from omnissiah.core.registry import TrackerInitiative, TrackerProject
+    from omnissiah.core.restructure import Consultation
     from omnissiah.core.subagents import SubagentPool
+    from omnissiah.core.watches import WatchStore
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
+type MergeabilityWait = Callable[[PullRequestReader, int], Awaitable[PullRequest]]
+type Sleep = Callable[[float], Awaitable[None]]
 type ToolResult = dict[str, Any]
 type _EvidenceKey = tuple[str, str, tuple[VerificationCheck, ...]]
 
@@ -198,7 +316,17 @@ SERVER_NAME = "omnissiah"
 SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
-TARGET_KEYS = ("repo", "number", "issue", "target", "branch", "scope", "project_id")
+ADVICE_GIVEN_SOURCE = "omnissiah:advice-given"
+TARGET_KEYS = (
+    "repo",
+    "number",
+    "issue",
+    "target",
+    "branch",
+    "scope",
+    "project_id",
+    "constraint",
+)
 SHADOW_DETAIL_LIMIT = 4000
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
@@ -215,11 +343,33 @@ CODE_TOOLS = frozenset(
         "request_review",
         "mark_ready_for_review",
         "merge_pull_request",
+        "merge_context",
+        "defer_merge",
+        "decline_merge",
         "checkout_branch",
         "rebase_branch",
     }
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
+PLANNING_TOOLS = frozenset(
+    {
+        "search_issues",
+        "file_into_project",
+        "decompose",
+        "create_project",
+        "link_initiative",
+        "mark_duplicate",
+        "pull_into_project",
+        "edit_issue",
+    }
+)
+RESTRUCTURE_TOOLS = frozenset(
+    {"propose_restructure", "respond_to_restructure", "apply_restructure", "escalate_restructure"}
+)
+LINK_KINDS = (RelationKind.BLOCKS, RelationKind.BLOCKED_BY, RelationKind.RELATES_TO)
+MAX_SUB_ISSUES = 20
+MAX_PLAN_STEPS = 20
+WATCH_TOOLS = frozenset({"add_watch", "list_watches", "remove_watch"})
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -249,7 +399,7 @@ class ToolDeniedError(Exception):
 
 
 class IssueNotFoundError(Exception):
-    """A tool call named an issue key the tracker does not hold."""
+    """A tool call named an issue, team, project or initiative the tracker does not hold."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +650,259 @@ def _ids(values: Iterable[str]) -> str:
     return ", ".join(f"`{value}`" for value in sorted(values))
 
 
+def _link_kind(arguments: Arguments, name: str) -> RelationKind:
+    """Read a relation an issue link may record: blocks, blocked by or relates to.
+
+    Args:
+        arguments: The tool's arguments.
+        name: The argument's name.
+
+    Returns:
+        The relation.
+
+    Raises:
+        ToolDeniedError: If the relation marks a duplicate, which only `mark_duplicate`
+            records.
+    """
+    kind = choice(arguments, name, RelationKind)
+    if kind not in LINK_KINDS:
+        msg = f"{name} {kind} marks a duplicate; use mark_duplicate, which also cancels it"
+        raise ToolDeniedError(msg)
+    return kind
+
+
+def _plan_steps(arguments: Arguments) -> tuple[PlanStep, ...]:
+    """Read a restructure plan's steps.
+
+    Args:
+        arguments: `steps`.
+
+    Returns:
+        The steps, in order.
+
+    Raises:
+        ValueError: If `steps` is not a list of one to `MAX_PLAN_STEPS` items.
+        TypeError: If a step is not an object with a tool and an object of arguments.
+    """
+    value = arguments.get("steps")
+    if not isinstance(value, list) or not 1 <= len(cast("list[object]", value)) <= MAX_PLAN_STEPS:
+        msg = f"steps must list 1 to {MAX_PLAN_STEPS} planning writes"
+        raise ValueError(msg)
+    steps: list[PlanStep] = []
+    for item in cast("list[object]", value):
+        if not isinstance(item, dict):
+            msg = "each step must be an object with tool and arguments"
+            raise TypeError(msg)
+        step = cast("dict[str, object]", item)
+        tool, step_arguments = step.get("tool"), step.get("arguments")
+        if not isinstance(tool, str) or not isinstance(step_arguments, dict):
+            msg = "each step needs a tool name and an object of arguments"
+            raise TypeError(msg)
+        steps.append(PlanStep(tool, dict(cast("dict[str, object]", step_arguments))))
+    return tuple(steps)
+
+
+def _step_issues(step: PlanStep) -> tuple[IssueKey, ...]:
+    """List the issues a plan step names.
+
+    Args:
+        step: The step.
+
+    Returns:
+        Its `issue`, `original` and `issues`, in that order.
+    """
+    named: list[object] = [step.arguments.get("issue"), step.arguments.get("original")]
+    issues = step.arguments.get("issues")
+    if isinstance(issues, list):
+        named.extend(cast("list[object]", issues))
+    return tuple(IssueKey(key) for key in named if isinstance(key, str) and key)
+
+
+def _bind(step: PlanStep, created: Mapping[str, str]) -> dict[str, object]:
+    """Fill in a plan step's arguments with the projects earlier steps created.
+
+    Args:
+        step: The step.
+        created: Each created project's ID, by its `new:` name.
+
+    Returns:
+        The step's arguments, with a `new:` project ID replaced by the created project's.
+
+    Raises:
+        ValueError: If the step names a new project no earlier step created.
+    """
+    arguments = dict(step.arguments)
+    target = arguments.get("project_id")
+    if isinstance(target, str) and target.startswith(NEW_PROJECT_PREFIX):
+        if target not in created:
+            msg = f"{target} names no project an earlier step created"
+            raise ValueError(msg)
+        arguments["project_id"] = created[target]
+    return arguments
+
+
+def _created_id(output: str) -> str:
+    """Read the ID of the project a `create_project` step created.
+
+    Args:
+        output: The step's rendered result.
+
+    Returns:
+        The project's ID.
+    """
+    result = cast("dict[str, Any]", json.loads(output))
+    return str(result["project"]["project_id"])
+
+
+def _plan_note(key: IssueKey, plan: RestructureRecord, summary: str) -> str:
+    """Write the comment a restructure plan is posted in.
+
+    Args:
+        key: The origin issue.
+        plan: The plan.
+        summary: What the plan does and why, in the proposer's words.
+
+    Returns:
+        The comment, as Markdown, ending in the plan's record.
+    """
+    lines = [
+        f"**Restructure proposed** by `{plan.agent}` for {key}: revision {plan.revision}",
+        "",
+        summary,
+        "",
+        "Steps:",
+    ]
+    lines.extend(
+        f"{index}. `{step.tool}` {json.dumps(dict(step.arguments), sort_keys=True)}"
+        for index, step in enumerate(plan.steps, start=1)
+    )
+    lines.append("")
+    if plan.owners and plan.due_at is not None:
+        lines.append(
+            f"Consulting {_ids(plan.owners)}, whose projects it touches. Silence until "
+            f"{plan.due_at.isoformat()} counts as consent; an objection holds the plan."
+        )
+    else:
+        lines.append("It touches only the proposer's own projects, so it is applied now.")
+    lines.extend(["", plan.render()])
+    return "\n".join(lines)
+
+
+def _sub_issue_drafts(arguments: Arguments, parent: Issue) -> tuple[IssueDraft, ...]:
+    """Read the sub-issues to file under a parent, in its team and project.
+
+    Args:
+        arguments: The tool's arguments, with `sub_issues`.
+        parent: The issue to file them under.
+
+    Returns:
+        One draft per sub-issue, in order.
+
+    Raises:
+        ValueError: If `sub_issues` is not a list of 1 to `MAX_SUB_ISSUES` sub-issues.
+        TypeError: If a sub-issue is not an object.
+    """
+    value = arguments.get("sub_issues")
+    items: list[object] = cast("list[object]", value) if isinstance(value, list) else []
+    if not items or len(items) > MAX_SUB_ISSUES:
+        msg = f"sub_issues must list 1 to {MAX_SUB_ISSUES} sub-issues"
+        raise ValueError(msg)
+    drafts: list[IssueDraft] = []
+    for item in items:
+        if not isinstance(item, dict):
+            msg = "each sub-issue must be an object with a title"
+            raise TypeError(msg)
+        fields = cast("Arguments", item)
+        priority = (
+            choice(fields, "priority", IssuePriority)
+            if "priority" in fields
+            else IssuePriority.NONE
+        )
+        drafts.append(
+            IssueDraft(
+                team_key=parent.team_key,
+                title=text(fields, "title"),
+                body=optional_text(fields, "body") or "",
+                priority=priority,
+                project_id=parent.project_id,
+                parent=parent.key,
+            )
+        )
+    return tuple(drafts)
+
+
+@dataclass(frozen=True, slots=True)
+class _IssueEdit:
+    """The fields `edit_issue` changes; None keeps a field.
+
+    Attributes:
+        title: The new title.
+        body: The new description.
+        priority: The new priority.
+        labels: The label names to replace the issue's labels with.
+        estimate: The new estimate.
+    """
+
+    title: str | None
+    body: str | None
+    priority: IssuePriority | None
+    labels: tuple[str, ...] | None
+    estimate: str | None
+
+    @classmethod
+    def read(cls, arguments: Arguments) -> _IssueEdit:
+        """Read an edit from a call's arguments.
+
+        Args:
+            arguments: Optionally `title`, `body`, `priority`, `labels` and `estimate`.
+
+        Returns:
+            The edit.
+
+        Raises:
+            ValueError: If the call changes no field.
+            TypeError: If `labels` is not a list of strings.
+        """
+        labels: tuple[str, ...] | None = None
+        if "labels" in arguments:
+            value = arguments["labels"]
+            names = cast("list[object]", value) if isinstance(value, list) else None
+            if names is None or not all(isinstance(name, str) and name for name in names):
+                msg = "labels must be a list of label names"
+                raise TypeError(msg)
+            labels = tuple(cast("list[str]", names))
+        edit = cls(
+            title=optional_text(arguments, "title"),
+            body=optional_text(arguments, "body"),
+            priority=(
+                choice(arguments, "priority", IssuePriority) if "priority" in arguments else None
+            ),
+            labels=labels,
+            estimate=optional_text(arguments, "estimate"),
+        )
+        if not edit.changes:
+            msg = "edit_issue needs at least one of title, body, priority, labels or estimate"
+            raise ValueError(msg)
+        return edit
+
+    @property
+    def changes(self) -> list[str]:
+        """Each changed field, with its new value where it is short enough to show."""
+        changes: list[str] = []
+        if self.title is not None:
+            changes.append(f'title to "{self.title}"')
+        if self.body is not None:
+            changes.append("description")
+        if self.priority is not None:
+            changes.append(f"priority to {self.priority}")
+        if self.labels is not None:
+            shown = ", ".join(f"`{label}`" for label in self.labels) or "none"
+            changes.append(f"labels to {shown}")
+        if self.estimate is not None:
+            changes.append(f"estimate to {self.estimate}")
+        return changes
+
+
 def names_issue(pull_request: PullRequest, key: IssueKey) -> bool:
     """Tell whether a pull request names an issue in its title or head branch.
 
@@ -555,6 +958,33 @@ class _Route:
 
 SIGNOFF = _Route(WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, "Sign-off requested")
 ADVICE = _Route(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "Advice requested")
+CONSULTING_ROUTES = frozenset(
+    {
+        (SIGNOFF.reason, SIGNOFF.source),
+        (ADVICE.reason, ADVICE.source),
+        (WakeReason.ADVICE_REQUESTED, RESTRUCTURE_SOURCE),
+        (WakeReason.ADVICE_REQUESTED, WATCH_SOURCE),
+    }
+)
+
+
+def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
+    """Find the issues a wake asks its SME to sign off or advise on.
+
+    Args:
+        wake: The wake the SME's turn handles, or None.
+
+    Returns:
+        The issues named by its sign-off and advice requests from other SMEs and by the
+        consults its interest watches raised.
+    """
+    if wake is None:
+        return frozenset()
+    return frozenset(
+        event.issue
+        for event in wake.events
+        if event.issue is not None and (event.reason, event.source) in CONSULTING_ROUTES
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,6 +1018,8 @@ class _Tool:
         run: Performs the action and renders its result.
         writes: Whether it changes the tracker, the forge or a repository, so that a
             shadow SME's call is recorded instead of run.
+        check: Refuses a call its policy does not allow, by raising, before a shadow
+            SME's call is recorded or anyone's is run; None for no such check.
     """
 
     name: str
@@ -596,6 +1028,7 @@ class _Tool:
     autonomy: Autonomy
     run: Callable[[Arguments], Awaitable[str]]
     writes: bool = True
+    check: Callable[[Arguments], Awaitable[None]] | None = None
 
 
 class SmeToolset:
@@ -605,29 +1038,53 @@ class SmeToolset:
     enqueue each of `requests`.
     """
 
-    def __init__(self, context: ToolContext, audit: AuditSink, *, clock: Clock = utc_now) -> None:
+    def __init__(
+        self,
+        context: ToolContext,
+        audit: AuditSink,
+        *,
+        clock: Clock = utc_now,
+        mergeability: MergeabilityWait = await_mergeability,
+        sleep: Sleep = anyio.sleep,
+    ) -> None:
         """Create the toolset.
 
         Args:
             context: The SME, its autonomy, and the tracker and repositories it acts on.
             audit: Where every call is recorded.
             clock: The current time, for re-wakes and audit events.
+            mergeability: Waits for the forge to compute a pull request's mergeability,
+                raising `TimeoutError` when it does not in time.
+            sleep: Sleeps for a number of seconds, between reads of a merge's rule suites
+                that the forge has not recorded yet.
         """
         self._context = context
+        self._sleep = sleep
         self._audit = audit
         self._clock = clock
+        self._mergeability = mergeability
         self._rewakes: list[Rewake] = []
         self._requests: list[Event] = []
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
         self._created: list[IssueKey] = []
+        self._opened: set[IssueKey] = set()
+        self._notes: list[str] = []
         self._tools = self._define()
 
     @property
     def context(self) -> ToolContext:
         """The SME, its autonomy, and what its tools act on this turn."""
         return self._context
+
+    def open_issues(self, issues: Iterable[IssueKey]) -> None:
+        """Let the tracker tools touch more issues for the rest of the turn.
+
+        Args:
+            issues: The issues, such as those a request that reached the running turn names.
+        """
+        self._opened.update(issues)
 
     @property
     def rewakes(self) -> tuple[Rewake, ...]:
@@ -764,6 +1221,17 @@ class SmeToolset:
         redactions = 0
         if spec.writes:
             arguments, redactions = _scrub(arguments, known)
+            if carries_record(dict(arguments)):
+                msg = (
+                    f"no argument may contain {RESTRUCTURE_TAG!r}; only the restructure "
+                    "tools write restructure records"
+                )
+                return await self._failure(spec, arguments, ToolDeniedError(msg))
+        if spec.check is not None:
+            try:
+                await spec.check(arguments)
+            except Exception as error:  # noqa: BLE001
+                return await self._failure(spec, arguments, error)
         if spec.writes and self._context.shadowed:
             await self._record(
                 spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments, known)
@@ -773,11 +1241,13 @@ class SmeToolset:
                 "autonomy, so nothing reaches the tracker, forge or repository."
             )
         created = len(self._created)
+        noted = len(self._notes)
         try:
             output = await spec.run(arguments)
         except Exception as error:  # noqa: BLE001
             return await self._failure(spec, arguments, error)
         notes = [f"created {key}" for key in self._created[created:]]
+        notes.extend(self._notes[noted:])
         if redactions:
             notes.append(f"redacted {redactions} secret(s) from the arguments")
         await self._record(spec, AuditOutcome.DONE, arguments, "; ".join(notes))
@@ -817,14 +1287,26 @@ class SmeToolset:
             name: The tool's name.
 
         Returns:
-            False for a code tool when the SME writes no code, and for a coordination
-            tool when the SME coordinates no projects; otherwise True.
+            False for a code tool when the SME writes no code, for a coordination tool
+            when the SME coordinates no projects, for a planning or restructure tool when
+            its policy reaches no team, for a watch tool when no watch store is wired, for a
+            constraint tool unless the SME is the workspace hub with a constraint store,
+            and for `delegate` when the turn has nothing to delegate
+            through; otherwise True.
         """
-        if name in CODE_TOOLS:
-            return self._context.writes_code
-        if name in COORDINATION_TOOLS:
-            return self._context.coordinates
-        return True
+        context = self._context
+        gates = (
+            (CODE_TOOLS, lambda: context.writes_code),
+            (
+                PLANNING_TOOLS | RESTRUCTURE_TOOLS,
+                lambda: context.planning_policy.reaches_any_team,
+            ),
+            (WATCH_TOOLS, lambda: context.watches is not None),
+            (COORDINATION_TOOLS, lambda: context.coordinates),
+            (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
+            (frozenset({DELEGATE_TOOL}), lambda: context.delegation is not None),
+        )
+        return next((allowed() for tools, allowed in gates if name in tools), True)
 
     def _define(self) -> tuple[_Tool, ...]:
         """List the tools this SME gets.
@@ -844,7 +1326,7 @@ class SmeToolset:
         pr = _schema({"repo": REPO, "number": NUMBER}, "repo", "number")
         statuses = [category.value for category in StatusCategory]
         priorities = [priority.value for priority in IssuePriority]
-        relations = [kind.value for kind in RelationKind]
+        relations = [kind.value for kind in LINK_KINDS]
         return (
             _Tool(
                 "get_issue",
@@ -890,13 +1372,14 @@ class SmeToolset:
             ),
             _Tool(
                 "route_issue",
-                "Move an issue into another of your child projects so that project's SME "
-                "owns it, and post why on the issue. That SME is woken when the issue "
-                "enters its scope.",
+                "Move an issue into another project you route to, so that project's SME "
+                "owns it, and post why on the issue: one of your child projects, or for "
+                "the workspace hub, the project of any area scope. That SME is woken when "
+                "the issue enters its scope.",
                 _schema(
                     {
                         "issue": ISSUE,
-                        "project_id": _string("The child project to move it into"),
+                        "project_id": _string("The project to move it into"),
                         "reason": _string("Why that project's SME should own it"),
                     },
                     "issue",
@@ -981,6 +1464,8 @@ class SmeToolset:
                 propose,
                 self._relate_issues,
             ),
+            *self._direct_planning_catalog(),
+            *self._restructure_catalog(),
             _Tool(
                 "escalate_decision",
                 "Ask the owner a decision only they can make, as a comment on an issue. "
@@ -1386,9 +1871,17 @@ class SmeToolset:
                 "at its current head, once every check has "
                 "passed on the forge, the required checks pass again in its branch's "
                 "worktree, every other scope that owns a changed path has signed off that "
-                "head, and the forge reports it mergeable. The evidence is attached to the "
-                "pull request, the repository's merge method is used, a merge commit for a "
-                "release, and the merge is posted on the issue.",
+                "head, and the forge reports it mergeable. The forge's floor is absolute: "
+                "blocked, behind, dirty or uncomputed mergeability is refused. Above it, "
+                "merging is your judgment: read merge_context first, and defer_merge or "
+                "decline_merge instead when the branch below has not merged, a pull request "
+                "it must merge after is still open, or review threads are unresolved. The "
+                "evidence is attached to the pull request, the repository's merge "
+                "conventions pick the method, stacked pull requests are retargeted before "
+                "its branch is deleted, and the merge is posted on the issue. An active hub "
+                "constraint, such as a freeze of its base branch, refuses the merge with its "
+                "reason: comment that reason on the issue and defer, and escalate_decision "
+                "when the freeze has no end.",
                 _schema(
                     {"repo": REPO, "number": NUMBER, "issue": ISSUE},
                     "repo",
@@ -1397,6 +1890,73 @@ class SmeToolset:
                 ),
                 act,
                 self._merge_pull_request,
+            ),
+            _Tool(
+                "merge_context",
+                "Gather what deciding whether to merge a pull request needs: its "
+                "mergeability, the open pull request below it in a stack and those stacked "
+                "on it, the pull requests its description or issue says it must merge after "
+                "and whether each has merged, its unresolved review threads, whether merging "
+                "in the repository has stopped, and the repository's merge conventions. "
+                "`blockers` lists what argues for waiting and `waiting_for` the open pull "
+                "requests to defer on.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "issue": _string("The issue the pull request works on, if any"),
+                    },
+                    "repo",
+                    "number",
+                ),
+                observe,
+                self._merge_context,
+                writes=False,
+            ),
+            _Tool(
+                "defer_merge",
+                "Hold your own pull request until other pull requests in the same "
+                "repository merge. Posts the reason on the pull request and the issue, and "
+                "you are woken with pr_mergeable when any of them merges, to decide again.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "reason": _string("Why it waits, as Markdown"),
+                        "waiting_for": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                            "minItems": 1,
+                            "description": "The open pull requests it waits on",
+                        },
+                        "issue": _string("The issue the pull request works on, if any"),
+                    },
+                    "repo",
+                    "number",
+                    "reason",
+                    "waiting_for",
+                ),
+                propose,
+                self._defer_merge,
+            ),
+            _Tool(
+                "decline_merge",
+                "Decide not to merge your own pull request, and say why on the pull request "
+                "and the issue, such as when it is superseded or the change is no longer "
+                "wanted.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "reason": _string("Why it will not merge, as Markdown"),
+                        "issue": _string("The issue the pull request works on, if any"),
+                    },
+                    "repo",
+                    "number",
+                    "reason",
+                ),
+                propose,
+                self._decline_merge,
             ),
             _Tool(
                 "request_signoff",
@@ -1435,6 +1995,140 @@ class SmeToolset:
                 self._request_advice,
             ),
             _Tool(
+                "add_constraint",
+                "Record a cross-area constraint every area SME's merges are judged against, "
+                "with the reason it holds. A release_freeze stops merges into one branch of "
+                "a repository, or every branch when none is named, until it is lifted or "
+                "its until passes. A same_release ties pull requests, named owner/name#N, "
+                "so they ship in one release.",
+                _schema(
+                    {
+                        "kind": _enum("What the constraint does", list(RULE_KINDS)),
+                        "reason": _string("Why it holds, shown to every SME it blocks"),
+                        "repo": _string("For a release_freeze, the repository as owner/name"),
+                        "branch": _string(
+                            "For a release_freeze, the frozen branch; omit to freeze every one"
+                        ),
+                        "until": _string(
+                            "For a release_freeze, when it ends on its own, as ISO 8601 with "
+                            "an offset such as 2026-12-24T17:00:00Z; omit to hold until lifted"
+                        ),
+                        "members": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 2,
+                            "description": "For a same_release, the pull requests as owner/name#N",
+                        },
+                    },
+                    "kind",
+                    "reason",
+                ),
+                propose,
+                self._add_constraint,
+            ),
+            _Tool(
+                "lift_constraint",
+                "Lift a constraint you recorded, so it no longer blocks merges. Only a "
+                "person may lift one another principal recorded.",
+                _schema({"constraint": _string("The constraint's id")}, "constraint"),
+                propose,
+                self._lift_constraint,
+            ),
+            _Tool(
+                "list_constraints",
+                "List the recorded constraints, oldest first, with whether each still holds. "
+                "Lifted and expired ones are left out unless include_inactive is true.",
+                _schema(
+                    {
+                        "include_inactive": {
+                            "type": "boolean",
+                            "description": "True to list lifted and expired constraints too",
+                        }
+                    }
+                ),
+                observe,
+                self._list_constraints,
+                writes=False,
+            ),
+            _Tool(
+                "send_advice",
+                "Give another SME input on work it owns, such as when a watch of yours "
+                "consulted you on its pull request. Advice is input, not a gate: you do not "
+                "take the work over. Posts the advice on the issue if you name one and wakes "
+                "that SME with it.",
+                _schema(
+                    {
+                        "agent": _string("The SME to advise, such as the consult names it"),
+                        "advice": _string("Your input, as Markdown"),
+                        "issue": ISSUE,
+                        "repo": REPO,
+                        "number": NUMBER,
+                    },
+                    "agent",
+                    "advice",
+                ),
+                observe,
+                self._send_advice,
+            ),
+            _Tool(
+                "add_watch",
+                "Watch for work other SMEs do that you may have something to say about. When "
+                "a pull request matches, you are consulted once per head and may answer with "
+                "send_advice. A path watch is a glob such as src/**/routes/*.py, optionally "
+                "in one repo; a label, issue key, project id or keyword watch matches the "
+                "pull request and its linked issues.",
+                _schema(
+                    {
+                        "kind": _enum("What the watch matches on", [k.value for k in WatchKind]),
+                        "pattern": _string("The glob, label, issue key, project id or keyword"),
+                        "repo": _string("For a path watch, the one repository, as owner/name"),
+                        "reason": _string("Why you watch it, shown when it fires"),
+                    },
+                    "kind",
+                    "pattern",
+                ),
+                observe,
+                self._add_watch,
+            ),
+            _Tool(
+                "list_watches",
+                "List your interest watches.",
+                _schema({}),
+                observe,
+                self._list_watches,
+                writes=False,
+            ),
+            _Tool(
+                "remove_watch",
+                "Remove one of your interest watches.",
+                _schema({"watch_id": _string("The watch's id, from list_watches")}, "watch_id"),
+                observe,
+                self._remove_watch,
+            ),
+            _Tool(
+                DELEGATE_TOOL,
+                "Hand a request to another SME of the tree and get its answer back in this "
+                "turn. Use it to get work done or knowledge retrieved by the SME that owns "
+                "the topic, and prefer the closest child of yours that owns it over a more "
+                "distant SME. The target runs a turn on the request with its own tools and "
+                "autonomy, and its final message is returned as the result. Write a "
+                "self-contained request; it cannot ask you follow-up questions. A chain "
+                f"of at most {MAX_DELEGATION_DEPTH} delegations is allowed, and an SME "
+                "already waiting on the chain cannot be asked again. Use request_advice "
+                "instead for a question that can wait and belongs on an issue.",
+                _schema(
+                    {
+                        "target": _string("The scope id or agent ID of the SME to ask"),
+                        "request": _string("What you need done or answered, in full"),
+                    },
+                    "target",
+                    "request",
+                ),
+                observe,
+                self._delegate,
+                writes=False,
+            ),
+            _Tool(
                 "wake_me_in",
                 "Ask to be woken again later, such as to check on CI. The duration is "
                 "like 30m, 2h, 1d or 1h30m, up to 7 days. A re-wake runs no sooner than "
@@ -1454,6 +2148,324 @@ class SmeToolset:
             ),
         )
 
+    def _planning_catalog(self) -> tuple[_Tool, ...]:
+        """List the planning tools, gated by the planning policy rather than tracker scope.
+
+        Returns:
+            The planning tools, search first.
+        """
+        observe, propose = Autonomy.OBSERVE, Autonomy.PROPOSE
+        priorities = [priority.value for priority in IssuePriority]
+        reason = _string("Why, posted with the change")
+        milestone = _string("The project milestone to put it in, if any")
+        names: dict[str, object] = {"type": "array", "items": {"type": "string"}}
+        return (
+            _Tool(
+                "search_issues",
+                "Search an opted-in team's issues by words in their title or description, "
+                "to find where work belongs or whether it is already filed.",
+                _schema(
+                    {
+                        "team": _string("The team's key, such as OMNI"),
+                        "query": _string("The words to search for"),
+                    },
+                    "team",
+                    "query",
+                ),
+                observe,
+                self._search_issues,
+                writes=False,
+                check=self._check_search,
+            ),
+            _Tool(
+                "file_into_project",
+                "File an issue into a project, and optionally one of its milestones, in "
+                "any opted-in team, and post what moved on the issue.",
+                _schema(
+                    {
+                        "issue": ISSUE,
+                        "project_id": _string("The project to file it into"),
+                        "milestone_id": milestone,
+                        "reason": reason,
+                    },
+                    "issue",
+                    "project_id",
+                ),
+                propose,
+                self._file_into_project,
+                check=self._check_file,
+            ),
+            _Tool(
+                "decompose",
+                "Split an issue into sub-issues under it, in its team and project, and "
+                "list them on the issue. You may keep working them afterwards.",
+                _schema(
+                    {
+                        "issue": _string("The issue to split"),
+                        "sub_issues": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_SUB_ISSUES,
+                            "description": "The sub-issues to file, in order",
+                            "items": _schema(
+                                {
+                                    "title": _string("The sub-issue's title"),
+                                    "body": BODY,
+                                    "priority": _enum("The sub-issue's priority", priorities),
+                                },
+                                "title",
+                            ),
+                        },
+                    },
+                    "issue",
+                    "sub_issues",
+                ),
+                propose,
+                self._decompose,
+                check=self._check_decompose,
+            ),
+            _Tool(
+                "create_project",
+                "Create a project in opted-in teams, optionally under an initiative, and "
+                "post it on the issue it is created for.",
+                _schema(
+                    {
+                        "issue": _string("The issue the project is created for"),
+                        "name": _string("The project's name"),
+                        "description": _string("The project's description, as Markdown"),
+                        "team_keys": {
+                            **names,
+                            "minItems": 1,
+                            "description": "The teams it belongs to; the issue's team if omitted",
+                        },
+                        "initiative_id": _string("An existing initiative to put it under"),
+                    },
+                    "issue",
+                    "name",
+                ),
+                propose,
+                self._create_project,
+                check=self._check_create_project,
+            ),
+            _Tool(
+                "link_initiative",
+                "Put a project under an existing initiative, or under a new one you name, "
+                "and post the link on the issue it is done for. Give exactly one of "
+                "initiative_id and initiative_name.",
+                _schema(
+                    {
+                        "issue": _string("The issue the link is made for"),
+                        "project_id": _string("The project to link"),
+                        "initiative_id": _string("An existing initiative"),
+                        "initiative_name": _string("The name of a new initiative to create"),
+                        "initiative_description": _string("The new initiative's description"),
+                    },
+                    "issue",
+                    "project_id",
+                ),
+                propose,
+                self._link_initiative,
+                check=self._check_link_initiative,
+            ),
+            _Tool(
+                "mark_duplicate",
+                "Mark an issue as a duplicate of an original: relate it as duplicate_of, "
+                "comment pointing to the original, then cancel it. Nothing is deleted.",
+                _schema(
+                    {
+                        "issue": _string("The duplicate issue"),
+                        "original": _string("The issue it duplicates, which stays open"),
+                        "reason": reason,
+                    },
+                    "issue",
+                    "original",
+                ),
+                propose,
+                self._mark_duplicate,
+                check=self._check_mark_duplicate,
+            ),
+            _Tool(
+                "pull_into_project",
+                "Pull other issues of opted-in teams into a project, and optionally one of "
+                "its milestones, and post what moved on each issue.",
+                _schema(
+                    {
+                        "project_id": _string("The project to pull them into"),
+                        "issues": {
+                            **names,
+                            "minItems": 1,
+                            "description": "The keys of the issues to pull in",
+                        },
+                        "milestone_id": milestone,
+                        "reason": reason,
+                    },
+                    "project_id",
+                    "issues",
+                ),
+                propose,
+                self._pull_into_project,
+                check=self._check_pull,
+            ),
+            _Tool(
+                "edit_issue",
+                "Edit an issue's title, description, priority, labels or estimate, and post "
+                "what changed on the issue. Labels replace the issue's labels.",
+                _schema(
+                    {
+                        "issue": ISSUE,
+                        "title": _string("The new title"),
+                        "body": _string("The new description, as Markdown"),
+                        "priority": _enum("The new priority", priorities),
+                        "labels": {**names, "description": "The label names to set"},
+                        "estimate": _string("The new estimate, such as M or 3"),
+                    },
+                    "issue",
+                ),
+                propose,
+                self._edit_issue,
+                check=self._check_edit,
+            ),
+        )
+
+    def _direct_planning_catalog(self) -> tuple[_Tool, ...]:
+        """List the planning tools as the SME calls them, outside a restructure.
+
+        Returns:
+            The planning tools, each plan step tool also refusing a cross-area write.
+        """
+        return tuple(
+            replace(spec, check=self._direct_check(spec)) if spec.name in STEP_TOOLS else spec
+            for spec in self._planning_catalog()
+        )
+
+    def _direct_check(self, spec: _Tool) -> Callable[[Arguments], Awaitable[None]]:
+        """Wrap a plan step tool's check to also refuse writes other SMEs must be consulted on.
+
+        Args:
+            spec: The planning tool.
+
+        Returns:
+            Its own check, then a refusal of any write touching another SME's area.
+        """
+        own = spec.check
+
+        async def check(arguments: Arguments) -> None:
+            """Run the tool's own check, then refuse a write another SME must be consulted on."""
+            if own is not None:
+                await own(arguments)
+            owners = await self._plan_owners((PlanStep(spec.name, arguments),))
+            if owners:
+                msg = (
+                    f"{spec.name} touches the area of {_ids(owners)}; call propose_restructure "
+                    "with this write as a step so they are consulted first"
+                )
+                raise ToolDeniedError(msg)
+
+        return check
+
+    def _restructure_catalog(self) -> tuple[_Tool, ...]:
+        """List the restructure tools, offered with the planning tools.
+
+        Returns:
+            The restructure tools, in the order a restructure uses them.
+        """
+        observe, propose = Autonomy.OBSERVE, Autonomy.PROPOSE
+        origin = _string("The issue the restructure is for, where its plan is posted")
+        step = _schema(
+            {
+                "tool": _enum("The planning tool that makes this write", list(STEP_TOOLS)),
+                "arguments": {
+                    "type": "object",
+                    "description": "The tool's arguments, as that tool takes them. A "
+                    f"project_id of {NEW_PROJECT_PREFIX}<name> names the project an earlier "
+                    "create_project step of this plan creates",
+                },
+            },
+            "tool",
+            "arguments",
+        )
+        return (
+            _Tool(
+                "propose_restructure",
+                "Propose a restructure: planning writes such as moving issues between "
+                "projects, new projects, sub-issues or duplicates, as one plan posted on the "
+                "issue it is for. If it touches only your own projects it is applied at "
+                "once. Otherwise each SME owning a touched project is asked for advice, and "
+                "you are woken when they answer and when the consultation window closes; "
+                "then call apply_restructure. Silence counts as consent; an objection holds "
+                "the plan until you propose a revision or call escalate_restructure. A new "
+                "proposal on the same issue replaces the pending one.",
+                _schema(
+                    {
+                        "issue": origin,
+                        "summary": _string("What the plan does and why, as Markdown"),
+                        "steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_PLAN_STEPS,
+                            "description": "The planning writes, in the order to make them",
+                            "items": step,
+                        },
+                    },
+                    "issue",
+                    "summary",
+                    "steps",
+                ),
+                propose,
+                self._propose_restructure,
+                check=self._check_propose,
+            ),
+            _Tool(
+                "respond_to_restructure",
+                "Answer a restructure plan that touches your projects, when its proposer "
+                "asks your advice: consent, or object with your reason. An objection holds "
+                "the plan; silence until the window closes counts as consent.",
+                _schema(
+                    {
+                        "issue": origin,
+                        "verdict": _enum("Your answer", [verdict.value for verdict in Verdict]),
+                        "reason": _string("Why, posted with your answer"),
+                    },
+                    "issue",
+                    "verdict",
+                    "reason",
+                ),
+                observe,
+                self._respond_to_restructure,
+            ),
+            _Tool(
+                "apply_restructure",
+                "Apply your pending restructure plan on an issue once every owner consented "
+                "or the consultation window closed with no objection, or once the owner "
+                "chose to apply it. Refused, with who and what it waits on, before then.",
+                _schema({"issue": origin}, "issue"),
+                propose,
+                self._apply_restructure,
+            ),
+            _Tool(
+                "escalate_restructure",
+                "Ask the human owner to settle your restructure plan after an owning SME "
+                "objected and a revision cannot meet the objection. Recommend applying it "
+                "as proposed or dropping it, and say why; apply_restructure follows their "
+                "answer.",
+                _schema(
+                    {
+                        "issue": origin,
+                        "recommend": _enum(
+                            "What you recommend",
+                            [recommendation.value for recommendation in Recommendation],
+                        ),
+                        "reasoning": _string("Why you recommend it"),
+                    },
+                    "issue",
+                    "recommend",
+                    "reasoning",
+                ),
+                observe,
+                self._escalate_restructure,
+            ),
+        )
+
     async def _issue(self, key: IssueKey) -> Issue:
         """Fetch an issue the SME may touch.
 
@@ -1466,14 +2478,15 @@ class SmeToolset:
         Raises:
             IssueNotFoundError: If the tracker has no issue with that key.
             ToolDeniedError: If the issue is outside the SME's tracker scope and the SME
-                was not summoned to it, nor created it this turn.
+                was not summoned to it, nor created it or had it opened this turn.
         """
         try:
             issue = await self._context.tracker.get_issue(key)
         except KeyError:
             msg = f"issue {key} does not exist in the tracker"
             raise IssueNotFoundError(msg) from None
-        if issue.key in self._context.summoned or issue.key in self._created:
+        touchable = (self._context.summoned, self._created, self._opened)
+        if any(issue.key in keys for keys in touchable):
             return issue
         scope = self._context.issue_scope
         if scope is None or not scope.contains(issue):
@@ -1567,7 +2580,7 @@ class SmeToolset:
         return render(issue)
 
     async def _route_issue(self, arguments: Arguments) -> str:
-        """Move an issue to a child project and say why on the issue.
+        """Move an issue to a project the SME routes to and say why on the issue.
 
         Args:
             arguments: `issue`, `project_id` and `reason`.
@@ -1581,9 +2594,9 @@ class SmeToolset:
         """
         issue = await self._issue(IssueKey(text(arguments, "issue")))
         project_id = text(arguments, "project_id")
-        scope = self._context.issue_scope
-        if scope is None or project_id not in scope.project_ids:
-            msg = f"project {project_id} is not one of this SME's child projects"
+        if project_id not in self._context.route_projects:
+            kind = "area projects" if self._context.hub else "child projects"
+            msg = f"project {project_id} is not one of this SME's {kind}"
             raise ToolDeniedError(msg)
         if issue.project_id == project_id:
             msg = f"issue {issue.key} is already in project {project_id}"
@@ -1638,7 +2651,7 @@ class SmeToolset:
         """
         origin = await self._issue(IssueKey(text(arguments, "issue")))
         relation = (
-            choice(arguments, "relation", RelationKind)
+            _link_kind(arguments, "relation")
             if "relation" in arguments
             else RelationKind.RELATES_TO
         )
@@ -1657,9 +2670,974 @@ class SmeToolset:
         """
         issue = await self._issue_key(arguments)
         target = (await self._issue(IssueKey(text(arguments, "target")))).key
-        kind = choice(arguments, "kind", RelationKind)
+        kind = _link_kind(arguments, "kind")
         await self._context.tracker.relate_issues(issue, target, kind)
         return render({"issue": issue, "kind": kind, "target": target})
+
+    @staticmethod
+    def _allow(decision: PlanningDecision) -> None:
+        """Turn a planning refusal into a denial.
+
+        Args:
+            decision: The planning policy's decision.
+
+        Raises:
+            ToolDeniedError: If the decision refuses, with its reason.
+        """
+        if not decision.allowed:
+            msg = f"the planning policy refuses this: {decision.reason}"
+            raise ToolDeniedError(msg)
+
+    @property
+    def _planning(self) -> PlanningPolicy:
+        """The planning policy the planning tools are gated by."""
+        return self._context.planning_policy
+
+    async def _planned_issue(self, key: IssueKey) -> Issue:
+        """Fetch an issue for a planning tool, which is not held to the SME's own scope.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue.
+
+        Raises:
+            IssueNotFoundError: If the tracker has no issue with that key.
+        """
+        try:
+            issue = await self._context.tracker.get_issue(key)
+        except KeyError:
+            msg = f"issue {key} does not exist in the tracker"
+            raise IssueNotFoundError(msg) from None
+        return issue
+
+    async def _plan_move(self, key: IssueKey, project_id: str | None = None) -> Issue:
+        """Check the planning policy allows touching an issue, or moving it to a project.
+
+        Args:
+            key: The issue's key.
+            project_id: The project it would move to, or None to leave it where it is.
+
+        Returns:
+            The issue.
+
+        Raises:
+            ToolDeniedError: If its team is not opted in, the SME's autonomy is below
+                propose, or its project or the target is marked `omni:off`.
+        """
+        issue = await self._planned_issue(key)
+        projects = (issue.project_id,) if project_id is None else (issue.project_id, project_id)
+        self._allow(self._planning.move(self._context.autonomy, issue.team_key, projects))
+        return issue
+
+    async def _project(self, project_id: str) -> TrackerProject:
+        """Find a project on the tracker.
+
+        Args:
+            project_id: The project's ID.
+
+        Returns:
+            The project.
+
+        Raises:
+            IssueNotFoundError: If the tracker lists no such project.
+        """
+        for project in await self._context.tracker.list_projects():
+            if project.project_id == project_id:
+                return project
+        msg = f"project {project_id} does not exist in the tracker"
+        raise IssueNotFoundError(msg)
+
+    def _moved_note(self, verb: str, issue: Issue, arguments: Arguments) -> str:
+        """Write the note a planning move posts on the moved issue.
+
+        Args:
+            verb: What the move was, such as "Filed".
+            issue: The issue before the move.
+            arguments: `project_id`, and optionally `milestone_id` and `reason`.
+
+        Returns:
+            The note, as Markdown.
+        """
+        origin = f"project `{issue.project_id}`" if issue.project_id else "no project"
+        target = f"project `{text(arguments, 'project_id')}`"
+        milestone_id = optional_text(arguments, "milestone_id")
+        if milestone_id is not None:
+            target = f"{target}, milestone `{milestone_id}`"
+        note = f"**{verb}** by `{self._context.agent_id}` from {origin} into {target}"
+        reason = optional_text(arguments, "reason")
+        return note if reason is None else f"{note}\n\n{reason}"
+
+    async def _check_search(self, arguments: Arguments) -> None:
+        """Refuse a search of a team that is not opted in.
+
+        Args:
+            arguments: `team` and `query`.
+        """
+        self._allow(self._planning.search(text(arguments, "team")))
+
+    async def _search_issues(self, arguments: Arguments) -> str:
+        """Search a team's issues.
+
+        Args:
+            arguments: `team` and `query`.
+
+        Returns:
+            The matching issues, best match first.
+
+        Raises:
+            IssueNotFoundError: If the tracker has no such team.
+        """
+        team = text(arguments, "team")
+        try:
+            found = await self._context.tracker.search_issues(team, text(arguments, "query"))
+        except KeyError:
+            msg = f"team {team} does not exist in the tracker"
+            raise IssueNotFoundError(msg) from None
+        return render(list(found))
+
+    async def _check_file(self, arguments: Arguments) -> None:
+        """Refuse filing an issue the planning policy does not allow to move.
+
+        Args:
+            arguments: `issue` and `project_id`.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")), text(arguments, "project_id"))
+
+    async def _file_into_project(self, arguments: Arguments) -> str:
+        """Move an issue into a project and milestone, and say so on the issue.
+
+        Args:
+            arguments: `issue`, `project_id`, and optionally `milestone_id` and `reason`.
+
+        Returns:
+            The moved issue and the posted note.
+
+        Raises:
+            ToolDeniedError: If the issue is already in the project and no milestone is
+                named.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        project_id = text(arguments, "project_id")
+        milestone_id = optional_text(arguments, "milestone_id")
+        if issue.project_id == project_id and milestone_id is None:
+            msg = f"issue {issue.key} is already in project {project_id}"
+            raise ToolDeniedError(msg)
+        tracker = self._context.tracker
+        moved = await tracker.move_to_project(issue.key, project_id, milestone_id=milestone_id)
+        note = self._moved_note("Filed", issue, arguments)
+        comment = await tracker.comment(issue.key, note)
+        return render({"issue": moved, "milestone_id": milestone_id, "comment": comment})
+
+    async def _check_decompose(self, arguments: Arguments) -> None:
+        """Refuse splitting an issue the planning policy does not allow to touch.
+
+        Args:
+            arguments: `issue` and `sub_issues`.
+        """
+        parent = await self._plan_move(IssueKey(text(arguments, "issue")))
+        _sub_issue_drafts(arguments, parent)
+
+    async def _decompose(self, arguments: Arguments) -> str:
+        """File sub-issues under an issue and list them on it.
+
+        Args:
+            arguments: `issue` and `sub_issues`.
+
+        Returns:
+            The created sub-issues and the posted note.
+        """
+        parent = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        tracker = self._context.tracker
+        created: list[Issue] = []
+        for draft in _sub_issue_drafts(arguments, parent):
+            child = await tracker.create_issue(draft)
+            await self._adopt(child.key)
+            created.append(child)
+        listing = "\n".join(f"- {child.key}: {child.title}" for child in created)
+        note = (
+            f"**Decomposed** by `{self._context.agent_id}` into {len(created)} "
+            f"sub-issue(s)\n\n{listing}"
+        )
+        comment = await tracker.comment(parent.key, note)
+        return render({"sub_issues": created, "comment": comment})
+
+    @staticmethod
+    def _project_teams(arguments: Arguments, issue: Issue) -> tuple[str, ...]:
+        """Read the teams a new project belongs to.
+
+        Args:
+            arguments: Optionally `team_keys`.
+            issue: The issue the project is created for.
+
+        Returns:
+            The named teams, or the issue's team.
+        """
+        return strings(arguments, "team_keys") if "team_keys" in arguments else (issue.team_key,)
+
+    async def _check_create_project(self, arguments: Arguments) -> None:
+        """Refuse creating a project in a team the planning policy does not allow.
+
+        Args:
+            arguments: `issue`, `name`, and optionally `team_keys`.
+        """
+        issue = await self._plan_move(IssueKey(text(arguments, "issue")))
+        text(arguments, "name")
+        for team in self._project_teams(arguments, issue):
+            self._allow(
+                self._planning.create(self._context.autonomy, team, TrackerScopeKind.PROJECT)
+            )
+
+    async def _create_project(self, arguments: Arguments) -> str:
+        """Create a project and say so on the issue it is created for.
+
+        Args:
+            arguments: `issue`, `name`, and optionally `description`, `team_keys` and
+                `initiative_id`.
+
+        Returns:
+            The created project and the posted note.
+
+        Raises:
+            IssueNotFoundError: If the tracker has no such team or initiative.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        draft = ProjectDraft(
+            name=text(arguments, "name"),
+            team_keys=self._project_teams(arguments, issue),
+            description=optional_text(arguments, "description") or "",
+            initiative_id=optional_text(arguments, "initiative_id"),
+        )
+        try:
+            project = await self._context.tracker.create_project(draft)
+        except KeyError as error:
+            msg = f"the tracker has no team or initiative {error}"
+            raise IssueNotFoundError(msg) from None
+        note = (
+            f"**Created project** `{project.project_id}` ({project.name}) by "
+            f"`{self._context.agent_id}` in {_ids(draft.team_keys)}"
+        )
+        if draft.initiative_id is not None:
+            note = f"{note}, under initiative `{draft.initiative_id}`"
+        comment = await self._context.tracker.comment(issue.key, note)
+        return render({"project": project, "comment": comment})
+
+    async def _check_link_initiative(self, arguments: Arguments) -> None:
+        """Refuse linking a project the planning policy does not allow to change.
+
+        Args:
+            arguments: `issue`, `project_id`, and `initiative_id` or `initiative_name`.
+
+        Raises:
+            ValueError: If neither or both of `initiative_id` and `initiative_name` are
+                given.
+            ToolDeniedError: If the project belongs to no team.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        existing = optional_text(arguments, "initiative_id")
+        if (existing is None) == (optional_text(arguments, "initiative_name") is None):
+            msg = "give exactly one of initiative_id and initiative_name"
+            raise ValueError(msg)
+        project = await self._project(text(arguments, "project_id"))
+        if not project.team_keys:
+            msg = f"project {project.project_id} belongs to no team"
+            raise ToolDeniedError(msg)
+        autonomy = self._context.autonomy
+        for team in sorted(project.team_keys):
+            self._allow(self._planning.move(autonomy, team, (project.project_id,)))
+            if existing is None:
+                self._allow(self._planning.create(autonomy, team, TrackerScopeKind.INITIATIVE))
+
+    async def _initiative(self, arguments: Arguments) -> tuple[TrackerInitiative, bool]:
+        """Find the named initiative, or create the new one.
+
+        Args:
+            arguments: `initiative_id`, or `initiative_name` and optionally
+                `initiative_description`.
+
+        Returns:
+            The initiative, and whether it was created.
+
+        Raises:
+            IssueNotFoundError: If the tracker lists no initiative with that ID.
+        """
+        tracker = self._context.tracker
+        initiative_id = optional_text(arguments, "initiative_id")
+        if initiative_id is None:
+            created = await tracker.create_initiative(
+                text(arguments, "initiative_name"),
+                description=optional_text(arguments, "initiative_description") or "",
+            )
+            return created, True
+        for initiative in await tracker.list_initiatives():
+            if initiative.initiative_id == initiative_id:
+                return initiative, False
+        msg = f"initiative {initiative_id} does not exist in the tracker"
+        raise IssueNotFoundError(msg)
+
+    async def _link_initiative(self, arguments: Arguments) -> str:
+        """Put a project under an initiative and say so on the issue it is done for.
+
+        Args:
+            arguments: `issue`, `project_id`, and `initiative_id` or `initiative_name`
+                with optionally `initiative_description`.
+
+        Returns:
+            The project after the link, the initiative and the posted note.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        project = await self._project(text(arguments, "project_id"))
+        initiative, created = await self._initiative(arguments)
+        tracker = self._context.tracker
+        linked = await tracker.update_project(
+            project.project_id, initiative_id=initiative.initiative_id
+        )
+        kind = "new initiative" if created else "initiative"
+        note = (
+            f"**Linked** project `{project.project_id}` ({project.name}) to {kind} "
+            f"`{initiative.initiative_id}` ({initiative.name}) by `{self._context.agent_id}`"
+        )
+        comment = await tracker.comment(issue.key, note)
+        return render({"project": linked, "initiative": initiative, "comment": comment})
+
+    async def _check_mark_duplicate(self, arguments: Arguments) -> None:
+        """Refuse marking a duplicate the planning policy does not allow to touch.
+
+        Args:
+            arguments: `issue` and `original`.
+
+        Raises:
+            ValueError: If the issue and the original are the same issue.
+        """
+        duplicate = await self._plan_move(IssueKey(text(arguments, "issue")))
+        original = await self._plan_move(IssueKey(text(arguments, "original")))
+        if duplicate.key == original.key:
+            msg = f"issue {duplicate.key} cannot duplicate itself"
+            raise ValueError(msg)
+
+    async def _mark_duplicate(self, arguments: Arguments) -> str:
+        """Relate a duplicate to its original, point to the original, then cancel it.
+
+        The duplicate is never deleted or archived. A tracker that closes a duplicate on
+        the relation already cancelled it, so it is not moved again.
+
+        Args:
+            arguments: `issue`, `original`, and optionally `reason`.
+
+        Returns:
+            The cancelled duplicate, its original and the posted note.
+        """
+        tracker = self._context.tracker
+        duplicate = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        original = await self._planned_issue(IssueKey(text(arguments, "original")))
+        await tracker.relate_issues(duplicate.key, original.key, RelationKind.DUPLICATE_OF)
+        note = (
+            f"**Duplicate** of {original.key}, marked by `{self._context.agent_id}`. "
+            f"Follow {original.key} instead; this issue is cancelled, not deleted."
+        )
+        reason = optional_text(arguments, "reason")
+        if reason is not None:
+            note = f"{note}\n\n{reason}"
+        comment = await tracker.comment(duplicate.key, note)
+        current = await tracker.get_issue(duplicate.key)
+        if current.status.category is not StatusCategory.CANCELLED:
+            current = await tracker.set_status(duplicate.key, StatusCategory.CANCELLED)
+        return render({"issue": current, "duplicate_of": original.key, "comment": comment})
+
+    async def _check_pull(self, arguments: Arguments) -> None:
+        """Refuse pulling in any issue the planning policy does not allow to move.
+
+        Args:
+            arguments: `project_id` and `issues`.
+        """
+        project_id = text(arguments, "project_id")
+        for key in strings(arguments, "issues"):
+            await self._plan_move(IssueKey(key), project_id)
+
+    async def _pull_into_project(self, arguments: Arguments) -> str:
+        """Move issues into a project and milestone, and say so on each.
+
+        Args:
+            arguments: `project_id`, `issues`, and optionally `milestone_id` and `reason`.
+
+        Returns:
+            The moved issues and the keys of those already there, which are left alone.
+        """
+        tracker = self._context.tracker
+        project_id = text(arguments, "project_id")
+        milestone_id = optional_text(arguments, "milestone_id")
+        moved: list[Issue] = []
+        skipped: list[IssueKey] = []
+        for key in dict.fromkeys(strings(arguments, "issues")):
+            issue = await self._planned_issue(IssueKey(key))
+            if issue.project_id == project_id and milestone_id is None:
+                skipped.append(issue.key)
+                continue
+            moved.append(
+                await tracker.move_to_project(issue.key, project_id, milestone_id=milestone_id)
+            )
+            await tracker.comment(issue.key, self._moved_note("Pulled", issue, arguments))
+        return render({"moved": moved, "already_there": skipped})
+
+    async def _check_edit(self, arguments: Arguments) -> None:
+        """Refuse an edit the planning policy does not allow, or one that changes nothing.
+
+        Args:
+            arguments: `issue`, and the fields to change.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        _IssueEdit.read(arguments)
+
+    async def _edit_issue(self, arguments: Arguments) -> str:
+        """Edit an issue and post what changed on it.
+
+        Args:
+            arguments: `issue`, and optionally `title`, `body`, `priority`, `labels` and
+                `estimate`.
+
+        Returns:
+            The edited issue and the posted note.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        edit = _IssueEdit.read(arguments)
+        tracker = self._context.tracker
+        edited = await tracker.update_issue(
+            key,
+            title=edit.title,
+            body=edit.body,
+            priority=edit.priority,
+            labels=edit.labels,
+            estimate=edit.estimate,
+        )
+        note = f"**Edited** by `{self._context.agent_id}`: set {'; '.join(edit.changes)}"
+        comment = await tracker.comment(key, note)
+        return render({"issue": edited, "comment": comment})
+
+    async def _consultation(self, key: IssueKey) -> Consultation | None:
+        """Read the latest restructure plan on an issue and what became of it.
+
+        Args:
+            key: The origin issue.
+
+        Returns:
+            The consultation, or None if the issue has no plan.
+        """
+        tracker = self._context.tracker
+        found = records(await tracker.list_comments(key), await tracker.whoami())
+        return consultation(found)
+
+    async def _own_plan(self, key: IssueKey) -> Consultation:
+        """Read the latest restructure plan on an issue, which this SME must have proposed.
+
+        Args:
+            key: The origin issue.
+
+        Returns:
+            The consultation on it.
+
+        Raises:
+            ToolDeniedError: If the issue has no plan, or another SME proposed it.
+        """
+        current = await self._consultation(key)
+        if current is None:
+            msg = f"{key} has no restructure plan; propose one with propose_restructure"
+            raise ToolDeniedError(msg)
+        if current.plan.agent != self._context.agent_id:
+            plan = current.plan
+            msg = f"revision {plan.revision} on {key} was proposed by `{plan.agent}`"
+            raise ToolDeniedError(msg)
+        return current
+
+    async def _answer(self, key: IssueKey, current: Consultation) -> DecisionAnswer | None:
+        """Read the human owner's answer to an escalated plan.
+
+        Args:
+            key: The origin issue.
+            current: The consultation on the plan.
+
+        Returns:
+            The answer, or None if the plan was not escalated or nobody answered yet.
+        """
+        escalation = current.escalation
+        if escalation is None or escalation.comment_id is None:
+            return None
+        receipt = EscalationReceipt(
+            EscalationKind.DECISION, TRACKER_CHANNEL, key, escalation.comment_id
+        )
+        return await self._notifier().read_answer(receipt)
+
+    async def _check_propose(self, arguments: Arguments) -> None:
+        """Refuse a plan whose steps the planning policy or their own tools would refuse.
+
+        Args:
+            arguments: `issue`, `summary` and `steps`.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        text(arguments, "summary")
+        named: set[str] = set()
+        for step in _plan_steps(arguments):
+            await self._check_step(step, named)
+
+    async def _check_step(self, step: PlanStep, named: set[str]) -> None:
+        """Check one step of a plan with its tool's own check.
+
+        A step that targets a project an earlier step creates is checked on the issues it
+        moves, since the project does not exist yet; its tool checks it in full on apply.
+
+        Args:
+            step: The step.
+            named: The `new:` names of the projects earlier steps create; a
+                `create_project` step adds its own.
+
+        Raises:
+            ValueError: If the step targets a new project no earlier step creates.
+        """
+        spec = self._step_tool(step.tool)
+        target = step.arguments.get("project_id")
+        if isinstance(target, str) and target.startswith(NEW_PROJECT_PREFIX):
+            if target not in named:
+                msg = f"{target} names no project an earlier create_project step creates"
+                raise ValueError(msg)
+            for key in _step_issues(step):
+                await self._plan_move(key)
+        elif spec.check is not None:
+            await spec.check(step.arguments)
+        if step.tool == "create_project":
+            named.add(f"{NEW_PROJECT_PREFIX}{text(step.arguments, 'name')}")
+
+    def _step_tool(self, name: str) -> _Tool:
+        """Find the planning tool a plan step names.
+
+        Args:
+            name: The tool's name.
+
+        Returns:
+            The tool.
+
+        Raises:
+            ValueError: If no planning tool a plan may use has that name.
+        """
+        if name in STEP_TOOLS:
+            for spec in self._planning_catalog():
+                if spec.name == name:
+                    return spec
+        msg = f"a plan step's tool must be one of: {', '.join(STEP_TOOLS)}"
+        raise ValueError(msg)
+
+    async def _touched(self, step: PlanStep) -> set[str]:
+        """Find the existing projects a plan step changes.
+
+        Args:
+            step: The step.
+
+        Returns:
+            The projects of the issues it moves, splits or cancels, and the project it
+            files into or links; none for a new project.
+        """
+        projects: set[str] = set()
+        anchored = step.tool in {"create_project", "link_initiative"}
+        for key in () if anchored else _step_issues(step):
+            issue = await self._planned_issue(key)
+            if issue.project_id:
+                projects.add(issue.project_id)
+        target = step.arguments.get("project_id")
+        if isinstance(target, str) and target and not target.startswith(NEW_PROJECT_PREFIX):
+            projects.add(target)
+        return projects
+
+    async def _plan_owners(self, steps: Sequence[PlanStep]) -> tuple[str, ...]:
+        """Find the other SMEs that own what some plan steps touch.
+
+        Args:
+            steps: The steps.
+
+        Returns:
+            The owning SMEs' ids, sorted, without this SME.
+        """
+        projects: set[str] = set()
+        initiatives: set[str] = set()
+        for step in steps:
+            projects |= await self._touched(step)
+            initiative_id = step.arguments.get("initiative_id")
+            if isinstance(initiative_id, str) and initiative_id:
+                initiatives.add(initiative_id)
+        return await self._owners(projects, initiatives)
+
+    async def _owners(self, projects: set[str], initiatives: set[str]) -> tuple[str, ...]:
+        """Find the other SMEs that own any of some projects, or an initiative over them.
+
+        Args:
+            projects: The projects.
+            initiatives: The initiatives named outright.
+
+        Returns:
+            The owning SMEs' ids, sorted, without this SME.
+        """
+        scopes = self._context.manifest.scopes
+        owners = {
+            sme_id(scope.tracker)
+            for scope in scopes
+            if scope.tracker.kind is TrackerScopeKind.PROJECT and scope.tracker.id in projects
+        }
+        initiative_kind = TrackerScopeKind.INITIATIVE
+        led = {scope.tracker.id for scope in scopes if scope.tracker.kind is initiative_kind}
+        if led and projects:
+            for initiative in await self._context.tracker.list_initiatives():
+                if initiative.project_ids & projects:
+                    initiatives.add(initiative.initiative_id)
+        owners.update(
+            sme_id(TrackerScope(initiative_kind, initiative_id))
+            for initiative_id in led & initiatives
+        )
+        owners.discard(self._context.agent_id)
+        return tuple(sorted(owners))
+
+    async def _next_round(self, key: IssueKey, previous: Consultation | None) -> int:
+        """Count which round of revisions a new plan on an issue is.
+
+        Args:
+            key: The origin issue.
+            previous: The consultation on the issue's latest plan, if any.
+
+        Returns:
+            The previous plan's round plus one after an objection, its round when it is
+            still pending, and 1 otherwise.
+
+        Raises:
+            ToolDeniedError: If the latest plan was objected to `MAX_ROUNDS` times in a row,
+                or waits on the human owner's answer.
+        """
+        if previous is None:
+            return 1
+        plan = previous.plan
+        state = previous.state(self._clock())
+        if state is ConsultState.OBJECTED:
+            if plan.round >= MAX_ROUNDS:
+                msg = (
+                    f"revision {plan.revision} on {key} is objected to after {plan.round} "
+                    "rounds; call escalate_restructure to ask the owner"
+                )
+                raise ToolDeniedError(msg)
+            return plan.round + 1
+        if state is ConsultState.ESCALATED:
+            if await self._answer(key, previous) is None:
+                msg = f"revision {plan.revision} on {key} waits on the owner's answer"
+                raise ToolDeniedError(msg)
+            return 1
+        if state is ConsultState.APPLIED:
+            return 1
+        return plan.round
+
+    async def _propose_restructure(self, arguments: Arguments) -> str:
+        """Post a restructure plan, then apply it or consult the SMEs owning what it touches.
+
+        Args:
+            arguments: `issue`, `summary` and `steps`.
+
+        Returns:
+            The posted plan and either what was applied or who was consulted until when.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        steps = _plan_steps(arguments)
+        previous = await self._consultation(key)
+        round_ = await self._next_round(key, previous)
+        owners = await self._plan_owners(steps)
+        delay = max(self._context.manifest.planning.consult_timeout, self._context.rewake_floor)
+        plan = RestructureRecord(
+            kind=RecordKind.PLAN,
+            revision=1 if previous is None else previous.plan.revision + 1,
+            agent=self._context.agent_id,
+            round=round_,
+            owners=owners,
+            due_at=due_time(self._clock(), delay) if owners else None,
+            steps=steps,
+        )
+        note = _plan_note(key, plan, text(arguments, "summary"))
+        comment = await self._context.tracker.comment(key, note)
+        if not owners:
+            done = await self._run_plan(key, plan)
+            return render({"comment": comment, "consulted": [], "applied": done})
+        self._consult(key, plan, comment.comment_id, comment.created_at)
+        return render({"comment": comment, "consulted": list(owners), "due_at": plan.due_at})
+
+    def _consult(
+        self, key: IssueKey, plan: RestructureRecord, comment_id: str, at: datetime
+    ) -> None:
+        """Queue an advice request to each owner, and this SME's wake when the window closes.
+
+        Args:
+            key: The origin issue.
+            plan: The plan, with its owners and window.
+            comment_id: The comment the plan was posted in.
+            at: When it was posted.
+        """
+        due_at = plan.due_at or at
+        for owner in plan.owners:
+            self._requests.append(
+                Event(
+                    event_id=event_key(ADVICE.reason, ADVICE.source, comment_id, owner),
+                    agent_id=AgentId(owner),
+                    reason=ADVICE.reason,
+                    occurred_at=at,
+                    subject=(
+                        f"Restructure revision {plan.revision} on {key} from "
+                        f"`{plan.agent}` touches your project(s). Read its plan on {key}, "
+                        "then answer with respond_to_restructure: consent, or object with "
+                        f"your reason. Silence until {due_at.isoformat()} counts as consent."
+                    ),
+                    issue=key,
+                    pull_request=None,
+                    source=ADVICE.source,
+                )
+            )
+        self._rewakes.append(
+            Rewake(
+                agent_id=self._context.agent_id,
+                due_at=due_at,
+                note=(
+                    f"The consultation on restructure revision {plan.revision} of {key} "
+                    f"closed. Call apply_restructure on {key}; silence counts as consent."
+                ),
+            )
+        )
+
+    async def _run_plan(self, key: IssueKey, plan: RestructureRecord) -> list[str]:
+        """Make a plan's writes in order with their tools, and mark the plan applied.
+
+        Args:
+            key: The origin issue.
+            plan: The plan.
+
+        Returns:
+            What each step did.
+
+        Raises:
+            Exception: Whatever a step raised, after the plan is marked as applied up to
+                that step so it is not run twice.
+        """
+        created: dict[str, str] = {}
+        done: list[str] = []
+        for index, step in enumerate(plan.steps, start=1):
+            spec = self._step_tool(step.tool)
+            try:
+                arguments = _bind(step, created)
+                if spec.check is not None:
+                    await spec.check(arguments)
+                output = await spec.run(arguments)
+            except Exception as error:
+                reason = redact_text(f"step {index} ({step.tool}): {error}", self._context.redactor)
+                await self._mark_applied(key, plan, done, reason)
+                raise
+            if step.tool == "create_project":
+                created[f"{NEW_PROJECT_PREFIX}{text(arguments, 'name')}"] = _created_id(output)
+            done.append(f"{step.tool}: {output}")
+        await self._mark_applied(key, plan, done, "")
+        return done
+
+    async def _mark_applied(
+        self, key: IssueKey, plan: RestructureRecord, done: Sequence[str], failure: str
+    ) -> None:
+        """Post that a plan was applied, or applied up to a failed step.
+
+        Args:
+            key: The origin issue.
+            plan: The plan.
+            done: What each step that ran did.
+            failure: The step that failed and why, or empty if every step ran.
+        """
+        record = RestructureRecord(
+            RecordKind.APPLIED, plan.revision, self._context.agent_id, reason=failure
+        )
+        heading = "Restructure partly applied" if failure else "Restructure applied"
+        lines = [
+            (
+                f"**{heading}**: revision {plan.revision} by `{plan.agent}`, "
+                f"{len(done)} of {len(plan.steps)} step(s)"
+            )
+        ]
+        if failure:
+            lines.extend(["", f"Stopped at {failure}. Propose a new plan for the rest."])
+        lines.extend(["", record.render()])
+        await self._context.tracker.comment(key, "\n".join(lines))
+
+    async def _respond_to_restructure(self, arguments: Arguments) -> str:
+        """Post an owner's consent or objection to a plan, and wake its proposer.
+
+        Args:
+            arguments: `issue`, `verdict` and `reason`.
+
+        Returns:
+            The posted answer and the SME it wakes.
+
+        Raises:
+            ToolDeniedError: If the issue's latest plan does not consult this SME, or was
+                already applied or escalated.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        verdict = choice(arguments, "verdict", Verdict)
+        reason = text(arguments, "reason")
+        me = self._context.agent_id
+        current = await self._consultation(key)
+        if current is None or me not in current.plan.owners:
+            msg = f"no restructure plan on {key} asks `{me}` for advice"
+            raise ToolDeniedError(msg)
+        plan = current.plan
+        state = current.state(self._clock())
+        if state in {ConsultState.APPLIED, ConsultState.ESCALATED}:
+            msg = f"revision {plan.revision} on {key} was already {state.value}"
+            raise ToolDeniedError(msg)
+        consent = verdict is Verdict.CONSENT
+        record = RestructureRecord(
+            RecordKind.VERDICT, plan.revision, me, consent=consent, reason=reason
+        )
+        verb = "consents to" if consent else "objects to"
+        note = f"**`{me}` {verb}** restructure revision {plan.revision} from `{plan.agent}`"
+        comment = await self._context.tracker.comment(
+            key, f"{note}\n\n{reason}\n\n{record.render()}"
+        )
+        follow = (
+            "apply_restructure once every owner consents or the window closes"
+            if consent
+            else "revise it with propose_restructure, or call escalate_restructure"
+        )
+        self._requests.append(
+            Event(
+                event_id=event_key(
+                    WakeReason.ADVICE_REQUESTED, RESTRUCTURE_SOURCE, comment.comment_id
+                ),
+                agent_id=AgentId(plan.agent),
+                reason=WakeReason.ADVICE_REQUESTED,
+                occurred_at=comment.created_at,
+                subject=(
+                    f"`{me}` {verb} restructure revision {plan.revision} on {key}: {reason}. "
+                    f"Next: {follow}."
+                ),
+                issue=key,
+                pull_request=None,
+                source=RESTRUCTURE_SOURCE,
+            )
+        )
+        return render({"comment": comment, "wakes": plan.agent})
+
+    async def _ready(self, key: IssueKey, current: Consultation) -> None:
+        """Refuse to apply a plan its consultation has not cleared.
+
+        Args:
+            key: The origin issue.
+            current: The consultation on the plan.
+
+        Raises:
+            ToolDeniedError: If the plan was applied, is objected to, still waits on an
+                owner, or was escalated and the owner has not chosen to apply it.
+        """
+        plan = current.plan
+        state = current.state(self._clock())
+        label = f"revision {plan.revision} on {key}"
+        if state is ConsultState.APPLIED:
+            msg = f"{label} was already applied"
+        elif state is ConsultState.OBJECTED:
+            objections = "; ".join(f"`{v.agent}`: {v.reason}" for v in current.objections)
+            msg = (
+                f"{label} is objected to ({objections}); revise it with "
+                "propose_restructure, or call escalate_restructure"
+            )
+        elif state is ConsultState.WAITING:
+            due_at = "" if plan.due_at is None else plan.due_at.isoformat()
+            msg = f"{label} waits on {_ids(current.awaiting)} until {due_at}"
+        elif state is ConsultState.ESCALATED:
+            msg = await self._escalated(key, current)
+        else:
+            return
+        if msg:
+            raise ToolDeniedError(msg)
+
+    async def _escalated(self, key: IssueKey, current: Consultation) -> str:
+        """Read the human owner's answer to an escalated plan.
+
+        Args:
+            key: The origin issue.
+            current: The consultation on the plan.
+
+        Returns:
+            Why the plan may not be applied, or empty if the owner chose to apply it.
+        """
+        label = f"revision {current.plan.revision} on {key}"
+        answer = await self._answer(key, current)
+        if answer is None:
+            return f"{label} waits on the owner's answer"
+        chosen = None if answer.option is None else answer.option.label
+        if chosen == APPLY_OPTION:
+            return ""
+        if chosen == DROP_OPTION:
+            return f"the owner chose to drop {label}"
+        return (
+            f"the owner answered {label} in their own words: {answer.text}. Follow it, such "
+            "as by proposing a revision."
+        )
+
+    async def _apply_restructure(self, arguments: Arguments) -> str:
+        """Apply this SME's pending plan on an issue once its consultation cleared it.
+
+        Args:
+            arguments: `issue`.
+
+        Returns:
+            The plan's revision and what each step did.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        current = await self._own_plan(key)
+        await self._ready(key, current)
+        done = await self._run_plan(key, current.plan)
+        return render({"revision": current.plan.revision, "applied": done})
+
+    async def _escalate_restructure(self, arguments: Arguments) -> str:
+        """Ask the human owner to apply or drop a plan an owning SME objects to.
+
+        Args:
+            arguments: `issue`, `recommend` and `reasoning`.
+
+        Returns:
+            Where the decision was asked.
+
+        Raises:
+            ToolDeniedError: If the plan is not objected to.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        current = await self._own_plan(key)
+        plan = current.plan
+        state = current.state(self._clock())
+        if state is not ConsultState.OBJECTED:
+            msg = f"only an objected plan is escalated; revision {plan.revision} is {state.value}"
+            raise ToolDeniedError(msg)
+        labels = (APPLY_OPTION, DROP_OPTION)
+        if choice(arguments, "recommend", Recommendation) is Recommendation.DROP:
+            labels = (DROP_OPTION, APPLY_OPTION)
+        objections = "; ".join(f"`{v.agent}`: {v.reason}" for v in current.objections)
+        request = DecisionRequest(
+            issue=key,
+            question=(
+                f"Restructure revision {plan.revision} on {key} touches projects other SMEs "
+                f"own, and they object ({objections}). Apply it as proposed, or drop it?"
+            ),
+            options=(
+                DecisionOption(labels[0], text(arguments, "reasoning"), recommended=True),
+                DecisionOption(labels[1]),
+            ),
+            blocked=f"Restructure revision {plan.revision} on {key}",
+            meanwhile="The plan stays unapplied; other work goes on.",
+        )
+        receipt = await self._notifier().escalate(request)
+        await self._watch(key)
+        record = RestructureRecord(
+            RecordKind.ESCALATED, plan.revision, plan.agent, comment_id=receipt.comment_id
+        )
+        await self._context.tracker.comment(
+            key,
+            f"**Restructure escalated**: revision {plan.revision} waits on the owner's "
+            f"decision\n\n{record.render()}",
+        )
+        return render(receipt)
 
     def _notifier(self) -> Notifier:
         """The notifier the SME escalates through.
@@ -1796,11 +3774,19 @@ class SmeToolset:
             parent=origin.key if under else None,
         )
         created = await self._context.tracker.create_issue(draft)
-        self._created.append(created.key)
+        await self._adopt(created.key)
+        return created
+
+    async def _adopt(self, key: IssueKey) -> None:
+        """Note an issue the SME created, so it may touch it now and in later turns.
+
+        Args:
+            key: The created issue.
+        """
+        self._created.append(key)
         ledger = self._context.ledger
         if ledger is not None:
-            await ledger.record(self._context.agent_id, created.key, self._clock())
-        return created
+            await ledger.record(self._context.agent_id, key, self._clock())
 
     async def _list_documents(self, arguments: Arguments) -> str:
         """Read a project's documents.
@@ -2561,15 +4547,18 @@ class SmeToolset:
             the subagent whose worktree the merge released, when one worked on its branch.
 
         Raises:
-            ToolDeniedError: If the pull request is not the SME's own or is a draft, the
-                issue is outside the SME's tracker scope, it changes a path no scope owns
-                or no path the SME's scopes own, another owning scope has not signed off
-                its head, a check has not passed, a required check is missing, the
-                verification gate is closed for its head, or the forge does not report it
-                as mergeable.
+            ToolDeniedError: If merging in the repository has stopped, the pull request is
+                not the SME's own or is a draft, the issue is outside the SME's tracker
+                scope, it changes a path no scope owns or no path the SME's scopes own,
+                another owning scope has not signed off its head, a check has not passed, a
+                required check is missing, the verification gate is closed for its head,
+                or the forge does not report it as mergeable in time.
         """
-        access, pull_request = await self._pull_request(arguments)
         repo = text(arguments, "repo")
+        access, pull_request = await self._pull_request(arguments)
+        await self._require_merging(repo, access)
+        await self._require_unconstrained(repo, access, pull_request)
+        pull_request = await self._computed(access, pull_request)
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
             raise ToolDeniedError(msg)
@@ -2609,24 +4598,712 @@ class SmeToolset:
         )
         if verified.evidence is not None:
             await access.forge.comment_on_pull_request(pull_request.number, verified.evidence)
-        method = access.merge_method_for(pull_request)
-        await access.forge.merge(
-            pull_request.number, method=method, expected_head_sha=pull_request.head_sha
-        )
-        await self._context.tracker.comment(
-            issue,
-            f"**Merged** {pull_request.url} into `{pull_request.base_ref}` with {method} at "
-            f"`{pull_request.head_sha}`",
-        )
-        merged: dict[str, object] = {
-            "merged": pull_request.number,
-            "sha": pull_request.head_sha,
+        async with self._merge_lock(repo):
+            await self._require_merging(repo, access)
+            await self._require_unconstrained(repo, access, pull_request)
+            method = access.merge.method_for(pull_request)
+            await access.forge.merge(
+                pull_request.number, method=method, expected_head_sha=pull_request.head_sha
+            )
+            return render(await self._after_merge(repo, access, pull_request, issue, method))
+
+    async def _after_merge(
+        self,
+        repo: str,
+        access: RepoAccess,
+        merged: PullRequest,
+        issue: IssueKey,
+        method: MergeMethod,
+    ) -> dict[str, object]:
+        """Do everything a merge sets off, each step whether or not an earlier one failed.
+
+        The rule-suite check runs before the stack is tidied, so a bypass or an unverified
+        merge stops the repository before a later step can fail.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            merged: The pull request as it was merged.
+            issue: The issue the merge was for.
+            method: How it merged.
+
+        Returns:
+            What the merge tool reports: the merge, each step's outcome, and `failed`, each
+            step that raised and why, when any did.
+        """
+        result: dict[str, object] = {
+            "merged": merged.number,
+            "sha": merged.head_sha,
             "method": method,
         }
-        released = await self._release_merged_subagent(access, pull_request.head_ref)
+        failed: dict[str, str] = {}
+
+        async def step[T](name: str, work: Awaitable[T]) -> T | None:
+            """Run one step, recording a failure instead of raising it.
+
+            Args:
+                name: The step, as `failed` names it.
+                work: The step.
+
+            Returns:
+                What the step returned, or None when it raised.
+            """
+            try:
+                return await work
+            except Exception as error:  # noqa: BLE001
+                failed[name] = f"{type(error).__name__}: {error}"
+                return None
+
+        await step(
+            "comment",
+            self._context.tracker.comment(
+                issue,
+                f"**Merged** {merged.url} into `{merged.base_ref}` with {method} at "
+                f"`{merged.head_sha}`",
+            ),
+        )
+        result["rules"] = await step("rules", self._check_rules(repo, access, merged, issue))
+        tidied = await step("tidy", self._tidy_stack(access, merged))
+        if tidied is not None:
+            result.update(tidied)
+        result["woke"] = await step("wake", self._release_waits(repo, merged.number))
+        released = await step("release", self._release_merged_subagent(access, merged.head_ref))
         if released is not None:
-            merged["released"] = released
-        return render(merged)
+            result["released"] = released
+        if failed:
+            result["failed"] = failed
+        return result
+
+    def _merge_lock(self, repo: str) -> AbstractAsyncContextManager[None]:
+        """Hold a repository's merge lock, so its merges and their checks run one at a time.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            The lock, or a no-op without a merge ledger.
+        """
+        merges = self._context.merges
+        return contextlib.nullcontext() if merges is None else merges.lock(repo)
+
+    async def _require_merging(self, repo: str, access: RepoAccess) -> None:
+        """Check that merging in a repository has not stopped.
+
+        A stop for an unverified merge lifts once the forge's rule suites show that merge
+        passed, and becomes a bypass stop once they show it bypassed.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+
+        Raises:
+            ToolDeniedError: If a bypass of the forge's rules, or a merge whose rules could
+                not be verified, stopped merging there.
+        """
+        merges = self._context.merges
+        halt = None if merges is None else await merges.halted(repo)
+        if merges is None or halt is None:
+            return
+        if halt.kind is HaltKind.UNVERIFIED:
+            outcome = await self._reverify(repo, access, halt)
+            if outcome is RuleSuiteResult.PASS:
+                await merges.clear(repo)
+                return
+            halt = await merges.halted(repo) or halt
+        msg = f"merging in {repo} has stopped until it is cleared: {halt.reason}"
+        raise ToolDeniedError(msg)
+
+    async def _require_unconstrained(
+        self, repo: str, access: RepoAccess, pull_request: PullRequest
+    ) -> None:
+        """Check that no active hub constraint forbids merging a pull request.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access, for its release branches.
+            pull_request: The pull request about to merge.
+
+        Raises:
+            ToolDeniedError: If a constraint blocks the merge, or the constraint store
+                cannot be read, so the merge fails closed.
+        """
+        store = self._context.constraints
+        if store is None:
+            return
+        try:
+            found = await merge_blocks(
+                self._context, self._clock, repo, pull_request, access.merge.release_heads
+            )
+            recorded = {} if not found else {item.id: item for item in await store.constraints()}
+        except Exception as error:
+            msg = (
+                f"the hub's constraints cannot be read ({type(error).__name__}: {error}), so "
+                "no merge goes ahead until they can. Comment this on the issue and defer."
+            )
+            raise ToolDeniedError(msg) from error
+        if found:
+            raise ToolDeniedError(denial(found, recorded))
+
+    async def _add_constraint(self, arguments: Arguments) -> str:
+        """Record a cross-area constraint as the hub.
+
+        Args:
+            arguments: `kind`, `reason`, and the rule's fields.
+
+        Returns:
+            The recorded constraint.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub.
+            ValueError: If the rule's fields are missing or malformed, or the reason is blank.
+        """
+        store = self._hub_constraints()
+        rule = rule_from_arguments(arguments)
+        reason = text(arguments, "reason")
+        added = await store.add(rule, reason, self._principal())
+        self._notes.append(f"recorded constraint {added.id}: {reason}")
+        return render(render_constraint(added, self._clock()))
+
+    async def _lift_constraint(self, arguments: Arguments) -> str:
+        """Lift a constraint as the hub.
+
+        Args:
+            arguments: `constraint`, the constraint's id.
+
+        Returns:
+            The lifted constraint.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub, or may not lift it.
+            KeyError: If there is no such constraint.
+        """
+        store = self._hub_constraints()
+        constraint_id = text(arguments, "constraint")
+        try:
+            lifted = await store.lift(constraint_id, self._principal())
+        except LiftRefusedError as error:
+            raise ToolDeniedError(str(error)) from error
+        self._notes.append(f"lifted constraint {lifted.id}: {lifted.reason}")
+        return render(render_constraint(lifted, self._clock()))
+
+    async def _list_constraints(self, arguments: Arguments) -> str:
+        """List the recorded constraints as the hub.
+
+        Args:
+            arguments: `include_inactive`, optionally.
+
+        Returns:
+            The constraints, oldest first.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub.
+        """
+        store = self._hub_constraints()
+        everything = flag(arguments, "include_inactive", default=False)
+        now = self._clock()
+        return render(
+            [
+                render_constraint(item, now)
+                for item in await store.constraints()
+                if everything or item.active(now)
+            ]
+        )
+
+    def _hub_constraints(self) -> ConstraintStore:
+        """Return the constraint store, for the workspace hub SME only.
+
+        Returns:
+            The store.
+
+        Raises:
+            ToolDeniedError: If the SME is not the hub, or no store is configured.
+        """
+        store = self._context.constraints
+        if not self._context.hub or store is None:
+            msg = "only the workspace hub SME records, lists and lifts constraints"
+            raise ToolDeniedError(msg)
+        return store
+
+    def _principal(self) -> Principal:
+        """Name the SME as the principal its constraint writes are recorded under.
+
+        Returns:
+            The SME, as an agent.
+        """
+        return Principal(self._context.agent_id, PrincipalKind.AGENT)
+
+    async def _reverify(
+        self, repo: str, access: RepoAccess, halt: MergeHalt
+    ) -> RuleSuiteResult | None:
+        """Read the rule suites of the merge an unverified stop names once more.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            halt: The unverified stop.
+
+        Returns:
+            `pass` when the merge passed, `bypass` when it bypassed and a bypass stop has
+            replaced the unverified one, or None while it still cannot be verified.
+        """
+        try:
+            merged = await access.forge.get_pull_request(halt.pull_request)
+            sha = halt.merge_sha or merged.merge_commit_sha
+            if sha is None:
+                return None
+            outcome = _judge(await access.forge.rule_suites(halt.base_ref), sha)
+            if outcome is RuleSuiteResult.BYPASS:
+                await self._report_bypass(repo, merged, halt.issue, sha)
+        except Exception:  # noqa: BLE001
+            return None
+        return outcome if outcome in {RuleSuiteResult.PASS, RuleSuiteResult.BYPASS} else None
+
+    async def _computed(self, access: RepoAccess, pull_request: PullRequest) -> PullRequest:
+        """Wait for the forge to compute a pull request's mergeability, if it has not.
+
+        Args:
+            access: The repository's access.
+            pull_request: The pull request as last read.
+
+        Returns:
+            The pull request with its mergeability computed.
+
+        Raises:
+            ToolDeniedError: If the forge still has not computed it in time.
+        """
+        if pull_request.merge_state is not MergeState.UNKNOWN:
+            return pull_request
+        try:
+            return await self._mergeability(access.forge, pull_request.number)
+        except TimeoutError as error:
+            raise ToolDeniedError(str(error)) from None
+
+    async def _tidy_stack(self, access: RepoAccess, merged: PullRequest) -> dict[str, object]:
+        """Retarget pull requests stacked on a merged branch, then delete it if configured.
+
+        The branch is deleted only when the conventions say so, it is not a release
+        branch, it lives in the repository, and every stacked pull request was retargeted,
+        since deleting a base branch closes the pull requests still based on it.
+
+        Args:
+            access: The repository's access.
+            merged: The merged pull request.
+
+        Returns:
+            `retargeted`, the stacked pull requests moved onto the merged one's base,
+            `deleted`, the branch deleted or None, and `stuck`, the stacked pull requests
+            that could not be retargeted, when there are any.
+        """
+        conventions = access.merge
+        stacked = await access.forge.list_pull_requests(base_ref=merged.head_ref)
+        retargeted: list[int] = []
+        stuck: dict[int, str] = {}
+        for child in stacked:
+            try:
+                await access.forge.retarget(child.number, merged.base_ref)
+            except Exception as error:  # noqa: BLE001
+                stuck[child.number] = type(error).__name__
+            else:
+                retargeted.append(child.number)
+        deletable = (
+            conventions.delete_branch
+            and not stuck
+            and not merged.is_fork
+            and merged.head_ref not in conventions.release_heads
+        )
+        if deletable:
+            await access.forge.delete_branch(merged.head_ref)
+        tidied: dict[str, object] = {
+            "retargeted": retargeted,
+            "deleted": merged.head_ref if deletable else None,
+        }
+        if stuck:
+            tidied["stuck"] = stuck
+        return tidied
+
+    async def _check_rules(
+        self, repo: str, access: RepoAccess, merged: PullRequest, issue: IssueKey
+    ) -> str:
+        """Check the forge's rule suites for a merge, and stop merging unless they passed.
+
+        A bypass files an urgent issue in the triage of the issue's team and stops every
+        SME merging in the repository until a person clears it. A merge whose rules cannot
+        be verified, because the forge refuses to show its rule suites, does not report
+        the merge commit, records no suite for it in time or reports a result other than
+        pass, also stops merging there, until a later merge attempt reads a pass for it.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            merged: The pull request as it was merged.
+            issue: The issue told about the merge.
+
+        Returns:
+            `pass` or `bypass` as the forge judged the merge, or `unverified`.
+        """
+        sha: str | None = None
+        try:
+            sha = (await access.forge.get_pull_request(merged.number)).merge_commit_sha
+            if sha is None:
+                why = "the forge did not report the merge commit"
+                return await self._unverified(repo, merged, issue, None, why)
+            outcome = await self._recorded(access, merged.base_ref, sha)
+        except Exception as error:  # noqa: BLE001
+            why = f"the forge refused: {type(error).__name__}: {error}"
+            return await self._unverified(repo, merged, issue, sha, why)
+        if outcome is None:
+            why = f"no rule suite recorded `{sha}` after {sum(RULE_SUITE_DELAYS_SECONDS):g}s"
+            return await self._unverified(repo, merged, issue, sha, why)
+        if outcome is RuleSuiteResult.BYPASS:
+            await self._report_bypass(repo, merged, issue, sha)
+            return outcome.value
+        if outcome is not RuleSuiteResult.PASS:
+            why = f"the forge judged `{sha}` {outcome.value}"
+            return await self._unverified(repo, merged, issue, sha, why)
+        return outcome.value
+
+    async def _recorded(
+        self, access: RepoAccess, base_ref: str, sha: str
+    ) -> RuleSuiteResult | None:
+        """Read a merge's rule-suite outcome, waiting a bounded time for the forge to record it.
+
+        Args:
+            access: The repository's access.
+            base_ref: The branch the merge landed on.
+            sha: The merge commit.
+
+        Returns:
+            The outcome, or None when no suite names the merge commit by the last read.
+        """
+        outcome = _judge(await access.forge.rule_suites(base_ref), sha)
+        for delay in RULE_SUITE_DELAYS_SECONDS:
+            if outcome is not None:
+                break
+            await self._sleep(delay)
+            outcome = _judge(await access.forge.rule_suites(base_ref), sha)
+        return outcome
+
+    async def _unverified(
+        self, repo: str, merged: PullRequest, issue: IssueKey, sha: str | None, why: str
+    ) -> str:
+        """Stop merging in a repository whose last merge's rules could not be verified.
+
+        Args:
+            repo: The repository as `owner/name`.
+            merged: The merged pull request.
+            issue: The issue told about the merge.
+            sha: The merge commit, or None when the forge did not report it.
+            why: Why the check could not be made.
+
+        Returns:
+            `unverified`.
+        """
+        reason = f"Omnissiah could not verify the forge's rules held for {merged.url}: {why}"
+        merges = self._context.merges
+        if merges is not None:
+            await merges.halt(
+                repo,
+                MergeHalt(
+                    kind=HaltKind.UNVERIFIED,
+                    reason=reason,
+                    base_ref=merged.base_ref,
+                    pull_request=merged.number,
+                    issue=issue,
+                    merge_sha=sha,
+                ),
+            )
+        await self._context.tracker.comment(
+            issue,
+            f"**Unverified merge**: {reason}. Merging in {repo} is stopped until the forge's "
+            "rule suites show it passed. Check the repository's rule insights.",
+        )
+        return "unverified"
+
+    async def _report_bypass(
+        self, repo: str, merged: PullRequest, issue: IssueKey, sha: str
+    ) -> None:
+        """File an issue about a merge that bypassed the forge's rules and stop merging.
+
+        Args:
+            repo: The repository as `owner/name`.
+            merged: The merged pull request.
+            issue: The issue told about the merge.
+            sha: The merge commit.
+        """
+        reason = f"the merge of {merged.url} at `{sha}` bypassed the forge's rules"
+        origin = await self._issue(issue)
+        filed = await self._context.tracker.create_issue(
+            IssueDraft(
+                team_key=origin.team_key,
+                title=f"Merge of {repo}#{merged.number} bypassed the forge's rules",
+                body=(
+                    f"The forge records {reason}. A merge by Omnissiah must never bypass "
+                    f"branch rules, so every SME stopped merging in {repo} until a person "
+                    "finds out why and clears the stop."
+                ),
+                priority=IssuePriority.URGENT,
+                project_id=origin.project_id,
+                triage=True,
+            )
+        )
+        self._created.append(filed.key)
+        merges = self._context.merges
+        if merges is not None:
+            await merges.halt(
+                repo,
+                MergeHalt(
+                    kind=HaltKind.BYPASS,
+                    reason=f"{reason}; see {filed.key}",
+                    base_ref=merged.base_ref,
+                    pull_request=merged.number,
+                    issue=issue,
+                    merge_sha=sha,
+                ),
+            )
+        await self._context.tracker.comment(
+            issue, f"**Merging stopped** in {repo}: {reason}. Filed {filed.key}."
+        )
+
+    async def _release_waits(self, repo: str, merged: int) -> list[int]:
+        """Wake the SMEs whose deferred pull requests waited on one that merged.
+
+        The waits are dropped only once their events are handed on, so a failure in
+        between wakes an SME twice rather than never.
+
+        Args:
+            repo: The repository as `owner/name`.
+            merged: The pull request that merged.
+
+        Returns:
+            The deferred pull requests woken.
+        """
+        merges = self._context.merges
+        if merges is None:
+            return []
+        waits = await merges.waiting_on(repo, merged)
+        if not waits:
+            return []
+        now = self._clock()
+        events = [released_event(wait, merged, now) for wait in waits]
+        wakes = self._context.wakes
+        if wakes is None:
+            self._requests.extend(events)
+        else:
+            await wakes(events)
+        await merges.forget(waits)
+        return [wait.number for wait in waits]
+
+    async def _merge_context(self, arguments: Arguments) -> str:
+        """Gather what deciding whether to merge a pull request needs.
+
+        Args:
+            arguments: `repo`, `number`, and optionally `issue`.
+
+        Returns:
+            The pull request's mergeability, stack, dependencies, review threads, the
+            repository's conventions and merge stop, what argues for waiting, and the open
+            pull requests to wait on.
+        """
+        repo = text(arguments, "repo")
+        access, pull_request = await self._pull_request(arguments)
+        with contextlib.suppress(ToolDeniedError):
+            pull_request = await self._computed(access, pull_request)
+        named = optional_text(arguments, "issue")
+        issue_body = "" if named is None else (await self._issue(IssueKey(named))).body
+        forge = access.forge
+        below = await forge.list_pull_requests(head_ref=pull_request.base_ref)
+        above = await forge.list_pull_requests(base_ref=pull_request.head_ref)
+        dependencies: list[tuple[str, int, str]] = []
+        for dependency in merge_dependencies(pull_request.body, issue_body):
+            target = repo if dependency.repo is None else dependency.repo
+            state = await self._state_of(target, dependency.number)
+            dependencies.append((target, dependency.number, state))
+        threads = await forge.unresolved_review_threads(pull_request.number)
+        merges = self._context.merges
+        halted = None if merges is None else await merges.halted(repo)
+        blockers: list[str] = []
+        waiting_for: list[int] = []
+        if halted is not None:
+            blockers.append(f"merging in {repo} has stopped: {halted.reason}")
+        try:
+            constrained = await merge_blocks(
+                self._context, self._clock, repo, pull_request, access.merge.release_heads
+            )
+        except Exception as error:  # noqa: BLE001
+            blockers.append(f"the hub's constraints cannot be read: {type(error).__name__}")
+        else:
+            blockers.extend(
+                f"constraint {block.constraint_id}: {block.reason}" for block in constrained
+            )
+        if pull_request.merge_state is not None and (
+            pull_request.merge_state not in MERGEABLE_STATES
+        ):
+            blockers.append(f"the forge reports it {pull_request.merge_state}")
+        for base in below:
+            blockers.append(f"stacked on #{base.number}, which has not merged")
+            waiting_for.append(base.number)
+        for target, number, state in dependencies:
+            if state != PullRequestState.MERGED:
+                blockers.append(f"must merge after {target}#{number}, which is {state}")
+                if target == repo and state == PullRequestState.OPEN:
+                    waiting_for.append(number)
+        if threads:
+            blockers.append(f"{threads} review threads are unresolved")
+        conventions = access.merge
+        return render(
+            {
+                "pull_request": {
+                    "number": pull_request.number,
+                    "state": pull_request.state,
+                    "draft": pull_request.draft,
+                    "base_ref": pull_request.base_ref,
+                    "head_ref": pull_request.head_ref,
+                    "head_sha": pull_request.head_sha,
+                    "merge_state": pull_request.merge_state,
+                },
+                "stack": {
+                    "below": [base.number for base in below],
+                    "above": [child.number for child in above],
+                    "base_merged": not below,
+                },
+                "dependencies": [
+                    {"repo": target, "number": number, "state": state}
+                    for target, number, state in dependencies
+                ],
+                "unresolved_review_threads": threads,
+                "halted": None if halted is None else halted.reason,
+                "conventions": {
+                    "method": conventions.method_for(pull_request),
+                    "release": pull_request.head_ref in conventions.release_heads,
+                    "delete_branch": conventions.delete_branch,
+                },
+                "blockers": blockers,
+                "waiting_for": list(dict.fromkeys(waiting_for)),
+            }
+        )
+
+    async def _state_of(self, repo: str, number: int) -> str:
+        """Read the state of a pull request another one depends on.
+
+        Args:
+            repo: The repository as `owner/name`.
+            number: The pull request number.
+
+        Returns:
+            Its state, `missing` when the forge has no such pull request, or `unknown`
+            when the repository is out of reach.
+        """
+        try:
+            access = self._context.repo(repo)
+        except KeyError:
+            return "unknown"
+        try:
+            return (await access.forge.get_pull_request(number)).state.value
+        except KeyError:
+            return "missing"
+
+    async def _fetch_own_open(self, arguments: Arguments) -> tuple[RepoAccess, PullRequest]:
+        """Fetch the SME's own open pull request a call names.
+
+        Args:
+            arguments: The call's arguments, with `repo` and `number`.
+
+        Returns:
+            The repository's access and the pull request.
+
+        Raises:
+            ToolDeniedError: If the pull request is not Omnissiah's or is not open.
+        """
+        access, pull_request = await self._pull_request(arguments)
+        if pull_request.author.actor_id != access.identity.actor_id:
+            msg = f"only pull requests opened by {access.identity.name} are yours to decide"
+            raise ToolDeniedError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request #{pull_request.number} is {pull_request.state}, not open"
+            raise ToolDeniedError(msg)
+        return access, pull_request
+
+    async def _defer_merge(self, arguments: Arguments) -> str:
+        """Hold the SME's own pull request until others merge, and record why.
+
+        Args:
+            arguments: `repo`, `number`, `reason`, `waiting_for`, and optionally `issue`.
+
+        Returns:
+            The deferred pull request, what it waits on, and whether the wait is durable.
+
+        Raises:
+            ToolDeniedError: If it waits on itself or on a pull request that is not open,
+                which would never wake it.
+        """
+        repo = text(arguments, "repo")
+        access, pull_request = await self._fetch_own_open(arguments)
+        reason = _forge_text(arguments, "reason")
+        waiting_for = integers(arguments, "waiting_for")
+        if pull_request.number in waiting_for:
+            msg = f"pull request #{pull_request.number} cannot wait on itself"
+            raise ToolDeniedError(msg)
+        for number in waiting_for:
+            try:
+                state = (await access.forge.get_pull_request(number)).state
+            except KeyError:
+                msg = f"{repo} has no pull request #{number}"
+                raise ToolDeniedError(msg) from None
+            if state is not PullRequestState.OPEN:
+                msg = f"#{number} is {state}; wait only on open pull requests"
+                raise ToolDeniedError(msg)
+        named = optional_text(arguments, "issue")
+        issue = None if named is None else await self._issue_key({"issue": named})
+        after = ", ".join(f"#{number}" for number in waiting_for)
+        await access.forge.comment_on_pull_request(
+            pull_request.number, f"**Merge deferred** until {after} merge: {reason}"
+        )
+        if issue is not None:
+            await self._context.tracker.comment(
+                issue, f"**Merge deferred**: {pull_request.url} waits on {after}. {reason}"
+            )
+        merges = self._context.merges
+        if merges is not None:
+            await merges.defer(
+                MergeWait(
+                    agent_id=self._context.agent_id,
+                    repo=repo,
+                    number=pull_request.number,
+                    waiting_for=waiting_for,
+                    reason=reason,
+                    deferred_at=self._clock(),
+                    issue=issue,
+                )
+            )
+        return render(
+            {
+                "deferred": pull_request.number,
+                "waiting_for": list(waiting_for),
+                "rewake": merges is not None,
+            }
+        )
+
+    async def _decline_merge(self, arguments: Arguments) -> str:
+        """Decide not to merge the SME's own pull request, and record why.
+
+        Args:
+            arguments: `repo`, `number`, `reason`, and optionally `issue`.
+
+        Returns:
+            The declined pull request.
+        """
+        access, pull_request = await self._fetch_own_open(arguments)
+        reason = _forge_text(arguments, "reason")
+        named = optional_text(arguments, "issue")
+        issue = None if named is None else await self._issue_key({"issue": named})
+        await access.forge.comment_on_pull_request(
+            pull_request.number, f"**Merge declined**: {reason}"
+        )
+        if issue is not None:
+            await self._context.tracker.comment(
+                issue, f"**Merge declined** for {pull_request.url}: {reason}"
+            )
+        return render({"declined": pull_request.number})
 
     async def _release_merged_subagent(self, access: RepoAccess, branch: str) -> str | None:
         """Release the worktree of the finished subagent whose branch just merged.
@@ -2936,6 +5613,156 @@ class SmeToolset:
         """
         return await self._route(arguments, ADVICE, text(arguments, "question"), None)
 
+    async def _send_advice(self, arguments: Arguments) -> str:
+        """Give another SME input on its work, and queue its wake.
+
+        Args:
+            arguments: `agent`, `advice`, and optionally `issue`, `repo` and `number`.
+
+        Returns:
+            The posted advice, if any, and the SME it wakes.
+
+        Raises:
+            ToolDeniedError: If the agent is not an SME or is this SME.
+        """
+        target = AgentId(text(arguments, "agent"))
+        if sme_tracker(target) is None:
+            msg = f"{target!r} is not an SME"
+            raise ToolDeniedError(msg)
+        if target == self._context.agent_id:
+            msg = "an SME does not advise itself"
+            raise ToolDeniedError(msg)
+        advice = text(arguments, "advice")
+        repo = optional_text(arguments, "repo")
+        number = integer(arguments, "number") if "number" in arguments else None
+        where = f" on {repo}#{number}" if repo is not None and number is not None else ""
+        key = None
+        comment = None
+        occurred = self._clock()
+        if "issue" in arguments:
+            key = await self._issue_key(arguments)
+            heading = f"**Advice** from `{self._context.agent_id}` to `{target}`{where}"
+            comment = await self._context.tracker.comment(key, f"{heading}\n\n{advice}")
+            occurred = comment.created_at
+            event_id = event_key(WakeReason.ADVICE_GIVEN, ADVICE_GIVEN_SOURCE, comment.comment_id)
+        else:
+            event_id = event_key(
+                WakeReason.ADVICE_GIVEN,
+                ADVICE_GIVEN_SOURCE,
+                self._context.agent_id,
+                target,
+                occurred.astimezone(UTC).isoformat(),
+            )
+        self._requests.append(
+            Event(
+                event_id=event_id,
+                agent_id=target,
+                reason=WakeReason.ADVICE_GIVEN,
+                occurred_at=occurred,
+                subject=f"Advice from `{self._context.agent_id}`{where}: {advice}",
+                issue=key,
+                pull_request=number,
+                source=ADVICE_GIVEN_SOURCE,
+            )
+        )
+        return render({"comment": comment, "wakes": target})
+
+    def _watch_store(self) -> WatchStore:
+        """Find where this SME keeps its watches.
+
+        Returns:
+            The watch store.
+
+        Raises:
+            ToolDeniedError: If no watch store is wired.
+        """
+        store = self._context.watches
+        if store is None:
+            msg = "this SME keeps no watches"
+            raise ToolDeniedError(msg)
+        return store
+
+    async def _add_watch(self, arguments: Arguments) -> str:
+        """Add one of this SME's interest watches.
+
+        Args:
+            arguments: `kind`, `pattern`, and optionally `repo` and `reason`.
+
+        Returns:
+            The stored watch.
+
+        Raises:
+            ToolDeniedError: If the watch is malformed.
+        """
+        draft = WatchDraft(
+            kind=choice(arguments, "kind", WatchKind),
+            pattern=text(arguments, "pattern"),
+            repo=optional_text(arguments, "repo"),
+            reason=optional_text(arguments, "reason") or "",
+        )
+        try:
+            normalized = normalize_watch(draft)
+        except ValueError as error:
+            raise ToolDeniedError(str(error)) from None
+        store = self._watch_store()
+        return render(await store.add(self._context.agent_id, normalized, self._clock()))
+
+    async def _list_watches(self, arguments: Arguments) -> str:
+        """List this SME's interest watches.
+
+        Args:
+            arguments: None.
+
+        Returns:
+            The watches, oldest first.
+        """
+        del arguments
+        return render(list(await self._watch_store().watches(self._context.agent_id)))
+
+    async def _remove_watch(self, arguments: Arguments) -> str:
+        """Remove one of this SME's interest watches.
+
+        Args:
+            arguments: `watch_id`.
+
+        Returns:
+            Whether the watch was removed.
+
+        Raises:
+            ToolDeniedError: If the SME keeps no such watch.
+        """
+        watch_id = text(arguments, "watch_id")
+        if not await self._watch_store().remove(self._context.agent_id, watch_id):
+            msg = f"you keep no watch {watch_id!r}"
+            raise ToolDeniedError(msg)
+        return render({"removed": watch_id})
+
+    async def _delegate(self, arguments: Arguments) -> str:
+        """Hand a request to another SME and wait for its answer.
+
+        Args:
+            arguments: `target` and `request`.
+
+        Returns:
+            The target's answer.
+
+        Raises:
+            ToolDeniedError: If the turn has nothing to delegate through, a guardrail
+                refuses the target, or the target cannot take a turn now.
+        """
+        delegation = self._context.delegation
+        if delegation is None:
+            msg = "this turn cannot delegate"
+            raise ToolDeniedError(msg)
+        request = redact_text(text(arguments, "request"), self._context.redactor)
+        try:
+            answer = await delegate(
+                delegation, self._context.agent_id, text(arguments, "target"), request
+            )
+        except DelegationRefusedError as error:
+            raise ToolDeniedError(str(error)) from error
+        return answer.text
+
     def _worktree(self, access: RepoAccess, branch: str) -> Path:
         """Find a branch's worktree: a subagent's, or the one create_branch made.
 
@@ -3073,3 +5900,21 @@ class SmeToolset:
             rewake = replace(rewake, due_at=floor)
         self._rewakes.append(rewake)
         return render({"due_at": rewake.due_at})
+
+
+def _judge(suites: Iterable[RuleSuite], sha: str) -> RuleSuiteResult | None:
+    """Judge a merge from the rule suites the forge recorded for its commit.
+
+    Args:
+        suites: The rule suites of the branch the merge landed on.
+        sha: The merge commit.
+
+    Returns:
+        `bypass` if any suite for the commit bypassed, else `pass` if any passed, else the
+        first other result, or None when no suite names the commit.
+    """
+    results = [suite.result for suite in suites if suite.after_sha == sha]
+    for decisive in (RuleSuiteResult.BYPASS, RuleSuiteResult.PASS):
+        if decisive in results:
+            return decisive
+    return results[0] if results else None

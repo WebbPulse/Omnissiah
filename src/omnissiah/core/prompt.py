@@ -12,11 +12,26 @@ change, SMEs fan work out to subagents, and a wake that needs nothing ends witho
 
 From v3, an SME prompt can carry its scope's standing directive, read from the tracker each
 turn (see `omnissiah.core.directive`), as its own `Directive` section. It replaces the
-manifest description in the scope section; without one, v3 renders exactly what v2 does.
+manifest description in the scope section; without one, v3 renders what v2 does plus a
+`Delegate to the SME that owns it` section in the ethos (see `omnissiah.core.delegation`).
 
 From v3, an SME prompt can also carry the operator's operating rules (see
 `omnissiah.core.rules`): workspace rules, then area rules, then operational gotchas, each
 as its own section ahead of the directive. Without them, v3 renders as before.
+
+From v3, the SME of a scope derived for a completed tracker project (see
+`omnissiah.core.team_scopes`) also gets a `Completed project` section after its role,
+telling it to act as a consultant rather than start new build work. Every other scope
+renders as before; earlier versions leave the section out.
+
+From v3, the workspace hub SME's prompt also gets a `Team hubs` section listing the team
+hub SME of every opted-in team scope, so it can delegate to or consult them. Without team
+scopes it renders as before; earlier versions leave the section out.
+
+A scope's tool profile can grant an SME programs it runs with the shell tool and extra MCP
+servers. `describe_grant` rewrites the prompt's no-shell sentence to name exactly what was
+granted and that every other program is refused; with nothing granted the prompt is
+returned unchanged.
 """
 
 from __future__ import annotations
@@ -27,10 +42,16 @@ from importlib import resources
 from string import Template
 from typing import TYPE_CHECKING
 
+from omnissiah.core.delegation import DELEGATABLE
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
+from omnissiah.core.registry import sme_id
 from omnissiah.core.rules import RuleLayer
+from omnissiah.core.tool_profiles import runs_programs
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from omnissiah.core.delegation import DelegationDirectory
     from omnissiah.core.manifest import Manifest, Scope
     from omnissiah.core.rules import OperatingRules
 
@@ -48,6 +69,9 @@ class PromptVersion(StrEnum):
 LATEST_PROMPT_VERSION = PromptVersion.V3
 DIRECTIVE_VERSIONS = frozenset({PromptVersion.V3})
 RULES_VERSIONS = frozenset({PromptVersion.V3})
+COMPLETED_VERSIONS = frozenset({PromptVersion.V3})
+TEAM_HUB_VERSIONS = frozenset({PromptVersion.V3})
+ROOT_TREE_VERSIONS = frozenset({PromptVersion.V3})
 RULE_LAYER_TEXT: dict[RuleLayer, tuple[str, str, str]] = {
     RuleLayer.WORKSPACE: ("Workspace operating rules", "workspace", "every SME"),
     RuleLayer.AREA: ("Area operating rules", "area", "the SMEs of your area"),
@@ -77,9 +101,19 @@ SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
     TrackerScopeKind.WORKSPACE: PromptRole.WORKSPACE_SME,
+    TrackerScopeKind.TEAM: PromptRole.PROJECT_SME,
     TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
+NO_SHELL_SENTENCE = (
+    "You have no shell and no web access; push_branch commits and verifies your changes."
+)
+GRANTED_SECTION_HEADING = "# Granted tools"
+CONFINED_PROGRAMS = frozenset({"gh", "git"})
+CONFINED_TEXT = (
+    "Run git in a worktree with `git -C <worktree>`: git and gh may write files only inside "
+    "your worktrees, and read or upload them only from there or your working directory."
+)
 AUTONOMY_TEMPLATES: dict[Autonomy, str] = {
     Autonomy.SHADOW: "autonomy_shadow",
     Autonomy.OBSERVE: "autonomy_observe",
@@ -237,13 +271,123 @@ def _rule_sections(rules: OperatingRules, version: PromptVersion) -> tuple[str, 
     return tuple(sections)
 
 
-def build_sme_prompt(
+def _completed_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]:
+    """Render the completed-project section for a scope whose project is completed.
+
+    Args:
+        scope: The scope.
+        version: The prompt version.
+
+    Returns:
+        The section, or nothing when the project is not completed or the version has no
+        such section.
+    """
+    if not scope.completed or version not in COMPLETED_VERSIONS:
+        return ()
+    return (_render(version, "project_completed", tracker_id=scope.tracker.id),)
+
+
+def _team_hub_sections(manifest: Manifest, scope: Scope, version: PromptVersion) -> tuple[str, ...]:
+    """Render the team hubs section for the workspace hub SME.
+
+    Args:
+        manifest: The manifest.
+        scope: The scope whose SME the prompt is for.
+        version: The prompt version.
+
+    Returns:
+        The section listing each opted-in team scope's hub SME, or nothing when the scope
+        is not the workspace's, no team is opted in, or the version has no such section.
+    """
+    if scope.tracker.kind is not TrackerScopeKind.WORKSPACE or version not in TEAM_HUB_VERSIONS:
+        return ()
+    teams = sorted(
+        (
+            other
+            for other in manifest.opted_in().scopes
+            if other.tracker.kind is TrackerScopeKind.TEAM
+        ),
+        key=lambda other: other.tracker.id.casefold(),
+    )
+    if not teams:
+        return ()
+    hubs = "\n".join(
+        f"- {sme_id(team.tracker)}: team {team.tracker.id}, configured by scope {team.id}"
+        for team in teams
+    )
+    return (_render(version, "team_hubs", hubs=hubs),)
+
+
+def _tree_lines(scope: Scope, delegates: DelegationDirectory) -> str:
+    """Render the SMEs below the root, indented by their depth in the tree.
+
+    Args:
+        scope: The root SME's scope.
+        delegates: Every SME of the tree, in tree order.
+
+    Returns:
+        One line per SME other than the root, or a note that there are none.
+    """
+    parents = {target.scope_id: target.parent_id for target in delegates.targets}
+
+    def depth(scope_id: str) -> int:
+        """Count the ancestors of a node that the directory lists.
+
+        Args:
+            scope_id: The node.
+
+        Returns:
+            How many of its ancestors are listed.
+        """
+        count = 0
+        parent = parents.get(scope_id)
+        while parent is not None and parent in parents and count < len(parents):
+            count += 1
+            parent = parents[parent]
+        return count
+
+    base = depth(scope.id) + 1 if scope.id in parents else 0
+    lines = [
+        "  " * max(depth(target.scope_id) - base, 0)
+        + f"- {target.line()}"
+        + ("" if target.state in DELEGATABLE else f", {target.state}, takes no work")
+        for target in delegates.targets
+        if target.scope_id != scope.id
+    ]
+    return "\n".join(lines) if lines else "None yet: answer everything yourself."
+
+
+def _root_sections(
+    scope: Scope, version: PromptVersion, delegates: DelegationDirectory | None
+) -> tuple[str, ...]:
+    """Render the section that makes the workspace hub the one voice people talk to.
+
+    Args:
+        scope: The scope whose SME the prompt is for.
+        version: The prompt version.
+        delegates: The SME tree's SMEs, or None when the tree was not read.
+
+    Returns:
+        The section, or nothing when the scope is not the workspace's, the tree was not
+        read, or the version has no such section.
+    """
+    if (
+        delegates is None
+        or scope.tracker.kind is not TrackerScopeKind.WORKSPACE
+        or version not in ROOT_TREE_VERSIONS
+    ):
+        return ()
+    return (_render(version, "root_tree", tree=_tree_lines(scope, delegates)),)
+
+
+def build_sme_prompt(  # noqa: PLR0913
     manifest: Manifest,
     scope_id: str,
     version: PromptVersion = LATEST_PROMPT_VERSION,
     *,
     directive: str | None = None,
     rules: OperatingRules | None = None,
+    delegates: DelegationDirectory | None = None,
 ) -> str:
     """Build the system prompt for the SME that owns one scope.
 
@@ -258,6 +402,8 @@ def build_sme_prompt(
             section in place of the manifest description, or None to use the manifest
             description.
         rules: The operator's operating rules, rendered ahead of the directive, or None.
+        delegates: The SME tree's SMEs, listed for the workspace hub as the SMEs it
+            delegates to, or None to leave that section out.
 
     Returns:
         The system prompt text.
@@ -274,6 +420,9 @@ def build_sme_prompt(
     )
     sections = (
         _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
+        *_completed_sections(scope, version),
+        *_team_hub_sections(manifest, scope, version),
+        *_root_sections(scope, version, delegates),
         _render(
             version,
             "scope",
@@ -329,6 +478,7 @@ def build_prompt(  # noqa: PLR0913
     *,
     directive: str | None = None,
     rules: OperatingRules | None = None,
+    delegates: DelegationDirectory | None = None,
 ) -> str:
     """Build the system prompt for any role in one scope.
 
@@ -342,6 +492,7 @@ def build_prompt(  # noqa: PLR0913
             to use the manifest description. Subagent prompts never carry it.
         rules: The operator's operating rules for an SME role, or None. Subagent prompts
             never carry them.
+        delegates: The SME tree's SMEs, listed in the workspace hub's prompt, or None.
 
     Returns:
         The system prompt text.
@@ -357,4 +508,57 @@ def build_prompt(  # noqa: PLR0913
     if role is not expected:
         msg = f"scope {scope_id!r} reports to a {expected.value} tracker scope, not {role.value}"
         raise ValueError(msg)
-    return build_sme_prompt(manifest, scope_id, version, directive=directive, rules=rules)
+    return build_sme_prompt(
+        manifest, scope_id, version, directive=directive, rules=rules, delegates=delegates
+    )
+
+
+def _granted_text(programs: tuple[str, ...], servers: tuple[str, ...]) -> str:
+    """Describe the programs and MCP servers a tool profile grants.
+
+    Args:
+        programs: The programs the shell tool may run, sorted.
+        servers: The granted MCP servers' names, sorted.
+
+    Returns:
+        Sentences naming each, that any other program is refused, and where a granted git
+        or gh may read and write.
+    """
+    shell = (
+        f"You have a shell for these programs only: {', '.join(programs)}. Run one with the "
+        "Bash tool as a single plain command, without shell operators, substitutions or "
+        "redirections; any other program is refused and audited."
+        if programs
+        else "You have no shell."
+    )
+    if CONFINED_PROGRAMS.intersection(programs):
+        shell = f"{shell} {CONFINED_TEXT}"
+    if not servers:
+        return shell
+    return f"{shell} You may also call the tools of these MCP servers: {', '.join(servers)}."
+
+
+def describe_grant(prompt: str, programs: Iterable[str], servers: Iterable[str]) -> str:
+    """Tell an SME's prompt which programs and MCP servers its tool profile grants.
+
+    Args:
+        prompt: The SME's system prompt.
+        programs: The programs the turn's shell tool may run. Programs that run other
+            programs are always refused, so they are left out.
+        servers: The names of the MCP servers the turn's tool profile grants.
+
+    Returns:
+        The prompt with its no-shell sentence replaced by what is granted, or with a
+        `Granted tools` section appended when it has no such sentence. With nothing
+        granted, the prompt unchanged.
+    """
+    allowed = tuple(sorted({name for name in programs if not runs_programs(name)}))
+    granted_servers = tuple(sorted(set(servers)))
+    if not allowed and not granted_servers:
+        return prompt
+    text = _granted_text(allowed, granted_servers)
+    if NO_SHELL_SENTENCE in prompt:
+        web = "no other web access" if granted_servers else "no web access"
+        replacement = f"{text} You have {web}; push_branch commits and verifies your changes."
+        return prompt.replace(NO_SHELL_SENTENCE, replacement, 1)
+    return f"{prompt.rstrip()}\n\n{GRANTED_SECTION_HEADING}\n\n{text}\n"

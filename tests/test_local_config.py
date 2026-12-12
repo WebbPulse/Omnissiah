@@ -793,7 +793,7 @@ def test_cli_config_check_lists_granted_and_unprobed_scopes(tmp_path: Path) -> N
     assert "issues:read, projects:read, teams:read, members:read, notifications:read granted" in (
         result.output
     )
-    assert "issues:write, comments:write needed too, not probed" in result.output
+    assert "issues:write, comments:write, projects:write needed too, not probed" in result.output
 
 
 def test_cli_config_check_announces_each_keychain_read(

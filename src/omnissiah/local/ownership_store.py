@@ -8,12 +8,21 @@ version by appending it again.
 
 Only the owner or a designated writer may write, and never an agent
 (`omnissiah.core.ownership.authorize_write`). Every attempt, allowed or refused, is also
-recorded in the audit trail (OMNI-85) when the store is given an `AuditSink`.
+recorded in the audit trail (OMNI-85) when the store is given an `AuditSink`. Two writers
+racing for the same version leave one stored; the other is refused with
+`OwnershipConflictError`, audited as denied, and may retry against the new version.
+
+`stored_config_problems` checks the stored config against a manifest without the async
+API, so a reload can refuse a manifest the stored config no longer holds against.
+
+A version stored before area `scopes`, `default_scope` and rule `scope` were removed is read
+as if they were gone, and `migrate` stores it again without them as the next version.
 """
 
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -27,12 +36,13 @@ from omnissiah.core.ownership import (
     PrincipalKind,
     WriteRefusedError,
     authorize_write,
+    migrate_removed_keys,
     parse_ownership,
+    removed_key_paths,
 )
 from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import Callable
     from pathlib import Path
 
@@ -43,6 +53,7 @@ DATABASE_NAME: Final = "ownership.sqlite3"
 AUDIT_TOOL: Final = "write_ownership_config"
 UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 MICROSECOND: Final = timedelta(microseconds=1)
+MIGRATION_AUTHOR: Final = Principal("omnissiah-migration", PrincipalKind.AGENT)
 
 SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS ownership_versions (
@@ -58,10 +69,31 @@ SELECT_ALL: Final = """
 SELECT version, written_at, author, author_kind, restores, document
 FROM ownership_versions ORDER BY version
 """
+SELECT_LATEST: Final = "SELECT document FROM ownership_versions ORDER BY version DESC LIMIT 1"
 INSERT: Final = """
 INSERT INTO ownership_versions (version, written_at, author, author_kind, restores, document)
 VALUES (?, ?, ?, ?, ?, ?)
 """
+
+
+class OwnershipConflictError(Exception):
+    """Another writer stored the same ownership config version first.
+
+    Attributes:
+        version: The version number both writers tried to store.
+    """
+
+    def __init__(self, version: int) -> None:
+        """Create the error for the version that was taken.
+
+        Args:
+            version: The version number both writers tried to store.
+        """
+        super().__init__(
+            f"ownership config v{version} was written by someone else first; "
+            "read the config in force and retry"
+        )
+        self.version = version
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +115,19 @@ class OwnershipVersion:
     restores: int | None
     text: str
     before: str | None
+
+
+def _in_force(text: str) -> str:
+    """Read stored config text in the current shape, without any keys the format removed.
+
+    Args:
+        text: The stored YAML text.
+
+    Returns:
+        The migrated text when it held removed keys and is otherwise valid, else the text.
+    """
+    migrated = migrate_removed_keys(text)
+    return text if migrated is None else migrated
 
 
 def _micros(moment: datetime) -> int:
@@ -167,6 +212,17 @@ class SqliteOwnershipStore:
         """
         return self._call(lambda connection: connection.execute(SELECT_ALL).fetchall())
 
+    def latest_text(self) -> str | None:
+        """Read the text of the version in force, blocking the calling thread.
+
+        Returns:
+            The latest version's YAML text, or None if nothing was ever written.
+        """
+        row: tuple[object, ...] | None = self._call(
+            lambda connection: connection.execute(SELECT_LATEST).fetchone()
+        )
+        return None if row is None else str(row[0])
+
     async def history(self) -> list[OwnershipVersion]:
         """Read every version, each with the text it replaced.
 
@@ -195,7 +251,7 @@ class SqliteOwnershipStore:
         """Load the config in force, parsed afresh so every call sees the latest write.
 
         Args:
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
 
         Returns:
             The config, or None if nothing was ever written.
@@ -204,7 +260,43 @@ class SqliteOwnershipStore:
             OwnershipError: If the stored config no longer holds against the manifest.
         """
         latest = await self.current_version()
-        return None if latest is None else parse_ownership(latest.text, manifest)
+        return None if latest is None else parse_ownership(_in_force(latest.text), manifest)
+
+    async def migrate(self) -> OwnershipVersion | None:
+        """Store the version in force again without the keys the config format removed.
+
+        Returns:
+            The migrated version, or None when nothing was stored, the version in force
+            holds no removed keys, is invalid without them, or another writer won the race.
+        """
+        latest = await self.current_version()
+        if latest is None:
+            return None
+        migrated = migrate_removed_keys(latest.text)
+        if migrated is None:
+            return None
+        at = self._clock()
+        number = latest.version + 1
+        author = MIGRATION_AUTHOR
+        values = (number, _micros(at), author.id, author.kind.value, None, migrated)
+
+        def operation(connection: sqlite3.Connection) -> None:
+            """Insert the row.
+
+            Args:
+                connection: The connection.
+            """
+            connection.execute(INSERT, values)
+
+        try:
+            await asyncio.to_thread(self._call, operation)
+        except sqlite3.IntegrityError:
+            return None
+        removed = ", ".join(removed_key_paths(latest.text))
+        await self._record(
+            author, AuditOutcome.DONE, f"ownership config v{number}", f"migrated off {removed}"
+        )
+        return OwnershipVersion(number, at, author, None, migrated, latest.text)
 
     async def write(
         self, text: str, principal: Principal, manifest: Manifest | None = None
@@ -214,7 +306,7 @@ class SqliteOwnershipStore:
         Args:
             text: The config's YAML text.
             principal: Who is writing.
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
 
         Returns:
             The stored version.
@@ -222,6 +314,8 @@ class SqliteOwnershipStore:
         Raises:
             OwnershipError: If the text is not a valid config. Nothing is stored.
             WriteRefusedError: If the principal may not write it. Nothing is stored.
+            OwnershipConflictError: If another writer stored the next version first.
+                Nothing is stored.
         """
         return await self._append(text, principal, manifest, restores=None)
 
@@ -233,7 +327,7 @@ class SqliteOwnershipStore:
         Args:
             version: The version to restore.
             principal: Who is restoring it.
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
 
         Returns:
             The stored version.
@@ -242,6 +336,7 @@ class SqliteOwnershipStore:
             KeyError: If there is no such version.
             OwnershipError: If the restored config does not hold against the manifest.
             WriteRefusedError: If the principal may not write the config.
+            OwnershipConflictError: If another writer stored the next version first.
         """
         for stored in await self.history():
             if stored.version == version:
@@ -256,7 +351,7 @@ class SqliteOwnershipStore:
         Args:
             text: The config's YAML text.
             principal: Who is writing.
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
             restores: The version being restored, or None.
 
         Returns:
@@ -265,10 +360,11 @@ class SqliteOwnershipStore:
         Raises:
             OwnershipError: If the text is not a valid config.
             WriteRefusedError: If the principal may not write it.
+            OwnershipConflictError: If another writer stored the same version first.
         """
         try:
             latest = await self.current_version()
-            current = None if latest is None else parse_ownership(latest.text)
+            current = None if latest is None else parse_ownership(_in_force(latest.text))
             proposed = parse_ownership(text, manifest)
             authorize_write(current, proposed, principal)
         except (OwnershipError, WriteRefusedError) as error:
@@ -286,7 +382,12 @@ class SqliteOwnershipStore:
             """
             connection.execute(INSERT, values)
 
-        await asyncio.to_thread(self._call, operation)
+        try:
+            await asyncio.to_thread(self._call, operation)
+        except sqlite3.IntegrityError:
+            conflict = OwnershipConflictError(number)
+            await self._record(principal, AuditOutcome.DENIED, "ownership config", str(conflict))
+            raise conflict from None
         stored = OwnershipVersion(
             number, at, principal, restores, text, None if latest is None else latest.text
         )
@@ -317,3 +418,28 @@ class SqliteOwnershipStore:
             writes=True,
         )
         await self._audit.record(event)
+
+
+def stored_config_problems(data_dir: Path, manifest: Manifest) -> list[str]:
+    """Check the ownership config in force against a manifest, as a write would be checked.
+
+    Args:
+        data_dir: The local-mode data directory holding the store.
+        manifest: The manifest to check the config's tool profile scopes against.
+
+    Returns:
+        One line per problem, each prefixed `ownership config:`, or nothing when no config
+        was ever written or it still holds.
+    """
+    store = SqliteOwnershipStore(data_dir)
+    try:
+        text = store.latest_text()
+    finally:
+        store.close()
+    if text is None:
+        return []
+    try:
+        parse_ownership(_in_force(text), manifest)
+    except OwnershipError as error:
+        return [f"ownership config: {problem}" for problem in error.problems]
+    return []

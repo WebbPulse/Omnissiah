@@ -25,8 +25,15 @@
       },
       "uniqueItems": true
     },
+    "mention_aliases": {
+      "description": "Extra handles, without the @, that summon Omnissiah exactly as its own handle does, such as omni. An alias matches as a whole handle only.",
+      "type": "array",
+      "maxItems": 10,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$", "maxLength": 39 }
+    },
     "areas": {
-      "description": "The areas: each is one or more tracker teams and the repositories they own, resolved to SME scopes. Area ids must be unique.",
+      "description": "The areas: each is one or more tracker teams and the repositories they own. The area's SMEs are the manifest team scopes for its teams and the project scopes they derive. Area ids must be unique.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/area"
@@ -57,9 +64,7 @@
       "additionalProperties": false,
       "required": [
         "id",
-        "teams",
-        "scopes",
-        "default_scope"
+        "teams"
       ],
       "properties": {
         "id": {
@@ -78,22 +83,8 @@
             "minLength": 1
           }
         },
-        "scopes": {
-          "description": "The manifest scope ids whose SMEs work the area, one per project or initiative inside it.",
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "default_scope": {
-          "description": "The scope whose SME takes the area's tickets that sit in no project, such as triage and the loose backlog. Must be one of scopes.",
-          "type": "string",
-          "minLength": 1
-        },
         "repos": {
+          "description": "The repositories the area's teams own, optionally narrowed to paths. Which project inside the area works a change is learned from the paths its linked pull requests touch.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/repo"
@@ -112,8 +103,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "repo",
-        "paths"
+        "repo"
       ],
       "properties": {
         "repo": {
@@ -122,6 +112,7 @@
           "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
         },
         "paths": {
+          "description": "Glob paths the area owns in the repository. The whole repository when left out.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
@@ -129,11 +120,6 @@
             "type": "string",
             "minLength": 1
           }
-        },
-        "scope": {
-          "description": "The area scope that owns these paths. The area's default_scope when left out.",
-          "type": "string",
-          "minLength": 1
         },
         "shared": {
           "description": "Whether another area may own overlapping paths in this repository. Both areas must say so.",

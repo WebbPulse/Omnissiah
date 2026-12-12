@@ -6,12 +6,16 @@ import pytest
 
 from omnissiah.core.manifest import Manifest, parse_manifest
 from omnissiah.core.prompt import (
+    CONFINED_TEXT,
+    GRANTED_SECTION_HEADING,
     LATEST_PROMPT_VERSION,
+    NO_SHELL_SENTENCE,
     PromptRole,
     PromptVersion,
     build_prompt,
     build_sme_prompt,
     build_subagent_prompt,
+    describe_grant,
 )
 
 MANIFEST = """\
@@ -169,11 +173,15 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
 
 
 @pytest.mark.parametrize("scope_id", ["omnissiah", "shared-ui", "watcher"])
-def test_v3_without_a_directive_renders_v2(manifest: Manifest, scope_id: str) -> None:
-    """Without a tracker directive, v3 renders exactly the v2 prompt."""
-    assert build_sme_prompt(manifest, scope_id) == build_sme_prompt(
-        manifest, scope_id, PromptVersion.V2
-    )
+def test_v3_without_a_directive_renders_v2_plus_delegation(
+    manifest: Manifest, scope_id: str
+) -> None:
+    """Without a tracker directive, v3 renders the v2 prompt plus the delegation section."""
+    latest = build_sme_prompt(manifest, scope_id)
+    start = latest.index("## Delegate to the SME that owns it\n")
+    end = latest.index("## When to do nothing\n", start)
+    assert "`delegate` tool" in latest[start:end]
+    assert latest[:start] + latest[end:] == build_sme_prompt(manifest, scope_id, PromptVersion.V2)
 
 
 def test_directive_is_its_own_section_after_the_scope(manifest: Manifest) -> None:
@@ -288,3 +296,65 @@ def test_shadow_autonomy_says_writes_are_recorded() -> None:
     assert "Autonomy: shadow" in prompt
     assert "recorded for review and not performed" in prompt
     assert "Never merge" in prompt
+
+
+@pytest.mark.parametrize("version", [PromptVersion.V2, PromptVersion.V3])
+@pytest.mark.parametrize("scope_id", ["omnissiah", "shared-ui"])
+def test_editing_autonomies_carry_the_no_shell_sentence(
+    manifest: Manifest, scope_id: str, version: PromptVersion
+) -> None:
+    """Propose and act prompts hold the sentence `describe_grant` replaces."""
+    assert NO_SHELL_SENTENCE in build_sme_prompt(manifest, scope_id, version)
+
+
+def test_a_scope_without_grants_keeps_its_prompt(manifest: Manifest) -> None:
+    """With no programs or servers granted, the prompt is returned unchanged."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert describe_grant(prompt, (), ()) is prompt
+    assert "You have no shell and no web access" in prompt
+
+
+def test_a_scope_with_granted_programs_is_told_it_has_them(manifest: Manifest) -> None:
+    """Granted programs replace the no-shell sentence, and everything else is refused."""
+    prompt = describe_grant(build_sme_prompt(manifest, "omnissiah"), ("jq", "gh"), ())
+    assert NO_SHELL_SENTENCE not in prompt
+    assert "You have no shell" not in prompt
+    assert "You have a shell for these programs only: gh, jq." in prompt
+    assert "Bash tool as a single plain command" in prompt
+    assert "any other program is refused and audited" in prompt
+    assert "You have no web access; push_branch commits and verifies your changes." in prompt
+    assert GRANTED_SECTION_HEADING not in prompt
+
+
+def test_programs_that_run_other_programs_are_not_described(manifest: Manifest) -> None:
+    """A launcher the guard always refuses is left out, and alone grants nothing."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert describe_grant(prompt, ("bash", "python3"), ()) is prompt
+    described = describe_grant(prompt, ("jq", "bash"), ())
+    assert "these programs only: jq." in described
+
+
+def test_granted_servers_are_named_without_a_shell(manifest: Manifest) -> None:
+    """Granted MCP servers are named, and the SME still has no shell without programs."""
+    prompt = describe_grant(build_sme_prompt(manifest, "shared-ui"), (), ("browser",))
+    expected = "You have no shell. You may also call the tools of these MCP servers: browser."
+    assert expected in prompt
+    assert "You have no other web access;" in prompt
+
+
+def test_a_prompt_without_the_sentence_gets_a_granted_section() -> None:
+    """A prompt with no no-shell sentence gets the grant as its own closing section."""
+    prompt = describe_grant("You are the OMNI SME.\n", ("jq",), ())
+    assert prompt == (
+        f"You are the OMNI SME.\n\n{GRANTED_SECTION_HEADING}\n\n"
+        "You have a shell for these programs only: jq. Run one with the Bash tool as a "
+        "single plain command, without shell operators, substitutions or redirections; any "
+        "other program is refused and audited.\n"
+    )
+
+
+def test_a_granted_git_or_gh_is_told_where_it_may_write(manifest: Manifest) -> None:
+    """Granting git or gh adds where they may read and write; other programs do not."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert CONFINED_TEXT in describe_grant(prompt, ("gh", "jq"), ())
+    assert CONFINED_TEXT not in describe_grant(prompt, ("jq",), ())

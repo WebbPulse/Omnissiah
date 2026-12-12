@@ -1,10 +1,12 @@
-"""A polling `EventSource` over GitHub pull requests: reviews, comments, CI, conflicts, closes.
+"""A polling `EventSource` over GitHub pull requests: reviews, comments, CI, mergeability, closes.
 
 Each poll walks the open pull requests of the watched repositories and turns what changed
 since the last poll into `Event`s, including check runs that passed or failed and a pull
 request being merged or closed, with `omnissiah.adapters.github.normalize`, the same
 normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
-Events go to the agents that own the files a pull request changes, as `Router` says.
+Events go to the agents that own the files a pull request changes, as `Router` says, and
+to those an `AreaRouter` finds through the ownership config's areas and the project
+footprints learned from linked pull requests.
 
 Given a `discover` callable, the poller also watches every repository the App is installed
 on. On a pull request nobody owns it reads only reviews and conversation comments, and
@@ -19,8 +21,8 @@ last page and leaves the first unchanged.
 
 The cursor is the poller's durable state, encoded as JSON: per pull request the ETags, the
 highest review and comment IDs already reported, the check runs already reported for the
-head commit, and the conflict last reported. The caller persists it once the page's events
-are enqueued, which makes delivery at least once.
+head commit, the conflict last reported and the head last reported mergeable. The caller
+persists it once the page's events are enqueued, which makes delivery at least once.
 
 The poller never sleeps. When GitHub rate limits it, the remaining quota runs low, or
 GitHub fails, it returns what it has so far and answers empty pages until the backoff
@@ -45,6 +47,7 @@ from omnissiah.adapters.github._payload import (
     as_object,
     get_int,
     get_object,
+    get_optional_str,
     get_str,
 )
 from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION, GitHubAuthError
@@ -56,20 +59,37 @@ from omnissiah.adapters.github.normalize import (
     closed_change,
     conflict_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
 )
 from omnissiah.adapters.polling import exponential_backoff
-from omnissiah.core.models import EventPage
+from omnissiah.core.footprints import (
+    Change,
+    change_owners,
+    known_team_issue_keys,
+    known_teams,
+    learn_footprint,
+    linked_issue_keys,
+    linked_scopes,
+)
+from omnissiah.core.models import EventPage, IssueKey
 from omnissiah.core.registry import sme_id
+from omnissiah.core.watches import WorkItem
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
+    from omnissiah.core.footprints import FootprintStore
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import AgentId, Event
+    from omnissiah.core.mentions import AliasProvider
+    from omnissiah.core.models import AgentId, Event, Issue
+    from omnissiah.core.ownership import OwnershipConfig
+    from omnissiah.core.watches import Consulter
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
+type AreaRouter = Callable[[RepoRef, Sequence[str], Sequence[str]], Awaitable[frozenset[AgentId]]]
+type IssueLookup = Callable[[IssueKey], Awaitable[Issue]]
 type Discover = Callable[[], Awaitable[Sequence[RepoRef]]]
 type Clock = Callable[[], datetime]
 type _Resource = Literal["pull", "reviews", "comments", "checks"]
@@ -94,12 +114,17 @@ def _utc_now() -> datetime:
 def manifest_router(manifest: Manifest) -> Router:
     """Route pull requests to the SMEs whose manifest scopes own the files they change.
 
+    The project scopes a team scope derives co-own the team's repositories, so a pull
+    request on them goes to the team hub SME once rather than to every project SME. A
+    project owns paths of its own only through the ownership config, as `area_router` says.
+
     Args:
         manifest: The scope manifest.
 
     Returns:
         A router that maps a repository and changed paths to the owning SMEs' agent IDs.
     """
+    trackers = {scope.id: scope.tracker for scope in manifest.scopes}
 
     def route(repo: RepoRef, paths: Sequence[str]) -> frozenset[AgentId]:
         """Find the SMEs that own any of the paths.
@@ -111,7 +136,86 @@ def manifest_router(manifest: Manifest) -> Router:
         Returns:
             The owning SMEs' agent IDs.
         """
-        return frozenset(sme_id(scope.tracker) for scope in manifest.owners(repo.full_name, paths))
+        return frozenset(
+            sme_id(trackers.get(scope.owner_id, scope.tracker))
+            for scope in manifest.owners(repo.full_name, paths)
+        )
+
+    return route
+
+
+def area_router(
+    manifest: Manifest,
+    areas: Callable[[], Awaitable[OwnershipConfig | None]],
+    *,
+    footprints: FootprintStore | None = None,
+    issues: IssueLookup | None = None,
+) -> AreaRouter:
+    """Route pull requests to one SME in each area that owns their files.
+
+    The ownership config is read afresh for every pull request head, so a change to it
+    applies to the next commit. Inside each owning area the pull request goes to the scope
+    its linked issues route to, otherwise to the project whose learned footprint overlaps
+    it most, otherwise to the area's team scope (`omnissiah.core.footprints.change_owners`).
+    A linked pull request also grows the footprints of the project scopes it works for.
+    Only keys whose team prefix is a known tracker team are looked up.
+
+    Args:
+        manifest: The scope manifest, with any derived scopes.
+        areas: Reads the ownership config in force, or None when there is none.
+        footprints: Where project footprints are learned and read, or None to route
+            without them.
+        issues: Fetches a linked issue by key, raising `KeyError` for an unknown key, or
+            None to ignore linked issues.
+
+    Returns:
+        A router that maps a repository, changed paths and linked issue keys to the
+        owning SMEs' agent IDs.
+    """
+    scopes = {scope.id: scope for scope in manifest.scopes}
+
+    async def linked(keys: Sequence[str]) -> list[Issue]:
+        """Fetch the linked issues the tracker knows.
+
+        Args:
+            keys: The issue keys the pull request names.
+
+        Returns:
+            The issues, skipping keys the tracker does not know.
+        """
+        if issues is None:
+            return []
+        found: list[Issue] = []
+        for key in keys:
+            try:
+                found.append(await issues(IssueKey(key)))
+            except KeyError:
+                continue
+        return found
+
+    async def route(repo: RepoRef, paths: Sequence[str], keys: Sequence[str]) -> frozenset[AgentId]:
+        """Find one SME in each area that owns any of the paths.
+
+        Args:
+            repo: The repository.
+            paths: The paths the pull request changes.
+            keys: The issue keys the pull request names.
+
+        Returns:
+            The owning SMEs' agent IDs, or none when no ownership config is in force.
+        """
+        config = await areas()
+        if config is None:
+            return frozenset()
+        keys = known_team_issue_keys(keys, known_teams(config, manifest))
+        working = linked_scopes(config, manifest, await linked(keys))
+        known: Mapping[str, frozenset[str]] = {}
+        if footprints is not None:
+            await learn_footprint(footprints, manifest, repo.full_name, paths, working)
+            known = await footprints.footprints(repo.full_name)
+        change = Change(repo.full_name, paths, working)
+        owners = change_owners(config, manifest, change, known)
+        return frozenset(sme_id(scopes[scope_id].tracker) for scope_id in owners)
 
     return route
 
@@ -143,6 +247,7 @@ class _PullState:
         comment_mark: The highest conversation comment ID already reported.
         checks: The check run IDs already reported for the head commit.
         conflict: The key parts of the conflict last reported, joined, or None.
+        mergeable: The head last reported mergeable, or None.
         etags: The ETag last returned for each resource.
     """
 
@@ -151,6 +256,7 @@ class _PullState:
     comment_mark: int = 0
     checks: set[int] = field(default_factory=set[int])
     conflict: str | None = None
+    mergeable: str | None = None
     etags: dict[str, str] = field(default_factory=dict[str, str])
 
 
@@ -200,6 +306,9 @@ class GitHubPoller:
         policy: PollPolicy | None = None,
         discover: Discover | None = None,
         mention_fallback: AgentId | None = None,
+        aliases: AliasProvider | None = None,
+        areas: AreaRouter | None = None,
+        consults: Consulter | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -216,14 +325,24 @@ class GitHubPoller:
                 alongside `repos`, or None to watch only `repos`.
             mention_fallback: The agent woken by a mention of the App on a pull request
                 nobody owns, or None to read only pull requests that have owners.
+            aliases: Returns the installation's mention aliases, read on every poll,
+                which mention the App as its slug does; or None for none.
+            areas: Adds the agents of the areas that own a pull request's files, given
+                the issue keys it names, or None to route by `router` alone.
+            consults: Consults the SMEs whose interest watches match an owned pull
+                request, once per head, or None to consult no one.
         """
         self._repos = tuple(repos)
         self._app = app
         self._auths: dict[str, httpx.Auth] = {}
         self._discover = discover
         self._mention_fallback = mention_fallback
+        self._read_aliases = aliases
+        self._aliases = frozenset[str]()
         self._app_slug = app_slug
         self._router = router
+        self._areas = areas
+        self._links: dict[tuple[str, int], tuple[str, ...]] = {}
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._clock = clock
@@ -231,6 +350,9 @@ class GitHubPoller:
         self._resume_at: datetime | None = None
         self._failures = 0
         self._owners: dict[tuple[str, int, str], frozenset[AgentId]] = {}
+        self._paths: dict[tuple[str, int, str], tuple[str, ...]] = {}
+        self._consults = consults
+        self._consulted: set[tuple[str, int, str]] = set()
 
     @property
     def resume_at(self) -> datetime | None:
@@ -256,6 +378,8 @@ class GitHubPoller:
         if self._backing_off():
             return EventPage(events=(), cursor=cursor)
         state = _decode_cursor(cursor)
+        if self._read_aliases is not None:
+            self._aliases = await self._read_aliases()
         repos = await self._watched()
         events: list[Event] = []
         baselining: set[str] = set()
@@ -342,7 +466,13 @@ class GitHubPoller:
         fetched = await self._fetch_object(repo, f"pulls/{number}", pull_state.etags.get("pull"))
         if fetched is not None:
             pull = as_object(fetched.body, "pull request")
-            head_sha = get_str(get_object(pull, "head"), "sha")
+            head = get_object(pull, "head")
+            head_sha = get_str(head, "sha")
+            self._links[repo.full_name, number] = linked_issue_keys(
+                get_optional_str(pull, "title") or "",
+                get_optional_str(pull, "body") or "",
+                get_optional_str(head, "ref") or "",
+            )
             if head_sha != pull_state.head_sha:
                 pull_state.head_sha = head_sha
                 pull_state.checks = set()
@@ -355,6 +485,8 @@ class GitHubPoller:
                 self._forget_owners(repo, number)
                 return
             self._note_conflict(repo, pull, pull_state, owners, events)
+            self._note_mergeable(repo, pull, pull_state, owners, events)
+            await self._consult(repo, pull, head_sha, owners, events)
             _set_etag(pull_state, "pull", fetched.etag)
         owners = await self._owners_of(repo, number, pull_state.head_sha)
         if not owners and self._mention_fallback is None:
@@ -363,6 +495,46 @@ class GitHubPoller:
         await self._poll_comments(repo, number, pull_state, owners, events)
         if owners:
             await self._poll_checks(repo, number, pull_state, owners, events)
+
+    async def _consult(
+        self,
+        repo: RepoRef,
+        pull: Mapping[str, object],
+        head_sha: str,
+        owners: frozenset[AgentId],
+        events: list[Event],
+    ) -> None:
+        """Consult the SMEs whose watches match an owned pull request, once per head.
+
+        Args:
+            repo: The repository.
+            pull: The pull request object.
+            head_sha: The head commit.
+            owners: The agents that own the pull request, never consulted on it.
+            events: Where to append the consult events.
+        """
+        number = get_int(pull, "number")
+        key = (repo.full_name, number, head_sha)
+        if self._consults is None or not owners or key in self._consulted:
+            return
+        self._consulted.add(key)
+        labels = frozenset(
+            get_str(as_object(item, "label"), "name")
+            for item in as_list(pull.get("labels") or [], "labels")
+        )
+        title = get_optional_str(pull, "title") or ""
+        body = get_optional_str(pull, "body") or ""
+        work = WorkItem(
+            repo=repo.full_name,
+            number=number,
+            head_sha=head_sha,
+            paths=self._paths.get(key, ()),
+            labels=labels,
+            issues=tuple(IssueKey(k) for k in self._links.get((repo.full_name, number), ())),
+            text=f"{title}\n{body}",
+            url=get_optional_str(pull, "html_url") or "",
+        )
+        events.extend(await self._consults(work, owners))
 
     def _note_conflict(
         self,
@@ -391,6 +563,30 @@ class GitHubPoller:
             self._emit(conflict, owners, events)
             state.conflict = marker
 
+    def _note_mergeable(
+        self,
+        repo: RepoRef,
+        pull: Mapping[str, object],
+        state: _PullState,
+        owners: frozenset[AgentId],
+        events: list[Event],
+    ) -> None:
+        """Report a pull request turning mergeable once per head commit.
+
+        Args:
+            repo: The repository.
+            pull: The pull request object.
+            state: The pull request's state.
+            owners: The agents that own the pull request.
+            events: Where to append the events.
+        """
+        change = mergeable_change(repo, pull)
+        if change is None:
+            return
+        if state.head_sha != state.mergeable:
+            self._emit(change, owners, events)
+            state.mergeable = state.head_sha
+
     async def _poll_reviews(
         self,
         repo: RepoRef,
@@ -418,7 +614,9 @@ class GitHubPoller:
             review_id = get_int(review, "id")
             if review_id <= state.review_mark:
                 continue
-            change = review_change(repo, number, review, app_slug=self._app_slug)
+            change = review_change(
+                repo, number, review, app_slug=self._app_slug, aliases=self._aliases
+            )
             if change is None:
                 continue
             self._emit(change, owners, events)
@@ -452,7 +650,9 @@ class GitHubPoller:
             comment_id = get_int(comment, "id")
             if comment_id <= state.comment_mark:
                 continue
-            change = issue_comment_change(repo, number, comment, app_slug=self._app_slug)
+            change = issue_comment_change(
+                repo, number, comment, app_slug=self._app_slug, aliases=self._aliases
+            )
             self._emit(change, owners, events)
             state.comment_mark = comment_id
         _set_etag(state, "comments", fetched.etag)
@@ -503,7 +703,8 @@ class GitHubPoller:
             head_sha: The head commit.
 
         Returns:
-            The owning agents, from the router over the files the pull request changes.
+            The owning agents, from the router and the area router over the files the
+            pull request changes and the issue keys it names.
         """
         cache_key = (repo.full_name, number, head_sha)
         cached = self._owners.get(cache_key)
@@ -512,7 +713,11 @@ class GitHubPoller:
         fetched = await self._fetch(repo, f"pulls/{number}/files", etag=None)
         body = [] if fetched is None else as_list(fetched.body, "files")
         paths = [get_str(as_object(item, "file"), "filename") for item in body]
+        self._paths[cache_key] = tuple(paths)
         owners = self._router(repo, paths)
+        if self._areas is not None:
+            keys = self._links.get((repo.full_name, number), ())
+            owners |= await self._areas(repo, paths, keys)
         self._owners[cache_key] = owners
         return owners
 
@@ -526,6 +731,9 @@ class GitHubPoller:
         stale = [key for key in self._owners if key[:2] == (repo.full_name, number)]
         for key in stale:
             del self._owners[key]
+            self._paths.pop(key, None)
+        self._consulted = {key for key in self._consulted if key[:2] != (repo.full_name, number)}
+        self._links.pop((repo.full_name, number), None)
 
     def _emit(self, change: GitHubChange, owners: frozenset[AgentId], events: list[Event]) -> None:
         """Append a change's events for its owners, or a mention's for the fallback agent.
@@ -799,6 +1007,7 @@ def _encode_cursor(state: Mapping[str, _RepoState]) -> str:
                     "comment_mark": pull.comment_mark,
                     "checks": sorted(pull.checks),
                     "conflict": pull.conflict,
+                    "mergeable": pull.mergeable,
                     "etags": dict(sorted(pull.etags.items())),
                 }
                 for number, pull in sorted(repo.pulls.items())
@@ -871,6 +1080,7 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
         GitHubApiError: If a field has the wrong type.
     """
     conflict = raw.get("conflict")
+    mergeable = raw.get("mergeable")
     etags = get_object(raw, "etags")
     checks: set[int] = set()
     for check in as_list(raw.get("checks"), "checks"):
@@ -884,5 +1094,6 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
         comment_mark=get_int(raw, "comment_mark"),
         checks=checks,
         conflict=conflict if isinstance(conflict, str) else None,
+        mergeable=mergeable if isinstance(mergeable, str) else None,
         etags={name: value for name, value in etags.items() if isinstance(value, str)},
     )

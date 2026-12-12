@@ -11,23 +11,29 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from omnissiah.core.interfaces import Forge
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
-from omnissiah.core.models import MergeMethod, Scope
+from omnissiah.core.merging import MergeConventions
+from omnissiah.core.models import Scope
+from omnissiah.core.planning import PlanningPolicy
 from omnissiah.core.registry import AUTONOMY_ORDER, sme_tracker
 from omnissiah.core.traffic import combined_policy
 from omnissiah.observability.redaction import Redactor
 from omnissiah.tools.ownership import caller_scopes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from datetime import timedelta
     from pathlib import Path
 
+    from omnissiah.core.constraints import ConstraintStore
+    from omnissiah.core.delegation import Delegation
     from omnissiah.core.interfaces import Notifier, Tracker, Verifier
     from omnissiah.core.manifest import Manifest
+    from omnissiah.core.merging import MergeLedger, RuleSuite
     from omnissiah.core.models import (
         Actor,
         AgentId,
         CheckReport,
+        Event,
         IssueKey,
         PullRequest,
         RebaseOutcome,
@@ -36,10 +42,13 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.core.summons import SummonsLedger
+    from omnissiah.core.watches import WatchStore
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
+type WakeSink = Callable[[Sequence[Event]], Awaitable[None]]
 
 SHADOW_REACH = Autonomy.PROPOSE
+COORDINATING_KINDS = frozenset({TrackerScopeKind.INITIATIVE, TrackerScopeKind.WORKSPACE})
 
 
 class ReviewingForge(Forge, Protocol):
@@ -141,6 +150,71 @@ class ReviewingForge(Forge, Protocol):
 
         Raises:
             KeyError: If the forge has no such thread.
+        """
+        ...
+
+    async def list_pull_requests(
+        self, *, base_ref: str | None = None, head_ref: str | None = None
+    ) -> Sequence[PullRequest]:
+        """List the repository's open pull requests, optionally by base or head branch.
+
+        Args:
+            base_ref: Only pull requests that merge into this branch, if given.
+            head_ref: Only pull requests from this branch of the repository, if given.
+
+        Returns:
+            The open pull requests, without their merge state.
+        """
+        ...
+
+    async def unresolved_review_threads(self, number: int) -> int:
+        """Count a pull request's review threads nobody has resolved.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            How many review threads are still open.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def retarget(self, number: int, base_ref: str) -> PullRequest:
+        """Change the branch an open pull request merges into.
+
+        Args:
+            number: The pull request number.
+            base_ref: The new base branch.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch of the repository. A branch already gone is not an error.
+
+        Args:
+            branch: The branch's name.
+        """
+        ...
+
+    async def rule_suites(self, branch: str) -> Sequence[RuleSuite]:
+        """Read how the repository's rulesets judged recent pushes to a branch.
+
+        Args:
+            branch: The branch's name.
+
+        Returns:
+            The recent evaluations, newest first.
+
+        Raises:
+            PermissionError: If the forge will not show the evaluations to Omnissiah.
         """
         ...
 
@@ -305,10 +379,8 @@ class RepoAccess:
         required_checks: Check names that must each have passed before a merge, on top of
             every reported check passing.
         subagents: The SME's subagents in this repository, or None if it has none.
-        merge_method: How the repository merges a pull request that is not a release.
-        release_heads: The branches a release pull request comes from, such as
-            `staging` into `main`. A release always merges with a merge commit, so the
-            branches it joins keep a shared history.
+        merge: How the repository merges: the method, release branches and branch
+            cleanup the manifest sets for it.
     """
 
     forge: ReviewingForge
@@ -317,21 +389,7 @@ class RepoAccess:
     worktrees: Path
     required_checks: frozenset[str] = frozenset()
     subagents: SubagentPool | None = None
-    merge_method: MergeMethod = MergeMethod.SQUASH
-    release_heads: frozenset[str] = frozenset({"staging"})
-
-    def merge_method_for(self, pull_request: PullRequest) -> MergeMethod:
-        """Choose how to merge a pull request by the repository's convention.
-
-        Args:
-            pull_request: The pull request.
-
-        Returns:
-            A merge commit for a release pull request, otherwise `merge_method`.
-        """
-        if pull_request.head_ref in self.release_heads:
-            return MergeMethod.MERGE
-        return self.merge_method
+    merge: MergeConventions = field(default_factory=MergeConventions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,10 +412,14 @@ class ToolContext:
             shapes, from every write's arguments and every refusal or failure message.
         code_tools: Whether the SME gets the tools that write code or change a pull
             request's state: branches, pushes, subagents, opening, readying, review
-            requests and merges. With None, a project SME gets them and an initiative SME,
-            which coordinates rather than writes code, does not.
+            requests and merges. With None, a project SME gets them and an initiative or
+            workspace hub SME, which coordinates rather than writes code, does not.
         summoned: The issues the SME was summoned to by delegation, assignment or
-            @mention. Its tracker tools may touch them as well as its tracker scope.
+            @mention, or asked to sign off or advise on this turn. Its tracker tools may
+            touch them as well as its tracker scope.
+        area_projects: The tracker projects the workspace hub SME may route an issue
+            into: those of the project scopes working each area's teams. With None, every
+            project a manifest scope reports to. Unused by any other SME.
         tickets: The issues the turn's wake concerns. A call that names a repository
             the GitHub App cannot reach, and no issue of its own, is reported on the first.
         app_slug: The GitHub App's slug, named in what a missing-access report asks
@@ -373,6 +435,22 @@ class ToolContext:
         escalated_repairs: The pull requests among `exhausted_repairs` that an earlier
             turn already passed the cap on, and so already escalated. Their refusals say
             not to escalate again.
+        merges: Where deferred merges wait for their blockers and where repositories whose
+            merging stopped are recorded. With None, a deferral is only reported and
+            nothing stops merging.
+        wakes: Durably hands the SMEs woken by a merge their events, before the waits
+            that asked for them are dropped. With None, they go out with the turn's
+            requests, which a crash before the turn ends loses.
+        constraints: The cross-area constraints a merge is judged against, which the
+            workspace hub SME records and lifts. With None, no constraint holds and the hub
+            gets no constraint tools.
+        watches: Where the SME keeps its interest watches. With None, it gets no watch
+            tools and is consulted on nothing.
+        delegation: What `delegate` hands requests to other SMEs through and waits for
+            their answers by. With None, the SME gets no `delegate` tool.
+        planning: Where the planning tools may search, move, file, create and edit. With
+            None, the teams the manifest's opted-in team scopes name, with no project
+            marked `omni:off`. When it reaches no team, the SME gets no planning tools.
     """
 
     agent_id: AgentId
@@ -385,6 +463,7 @@ class ToolContext:
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    area_projects: frozenset[str] | None = None
     tickets: tuple[IssueKey, ...] = ()
     app_slug: str | None = None
     ledger: SummonsLedger | None = None
@@ -393,12 +472,48 @@ class ToolContext:
         default_factory=dict[tuple[str, int], int]
     )
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
+    merges: MergeLedger | None = None
+    wakes: WakeSink | None = None
+    constraints: ConstraintStore | None = None
+    watches: WatchStore | None = None
+    delegation: Delegation | None = None
+    planning: PlanningPolicy | None = None
+
+    @property
+    def planning_policy(self) -> PlanningPolicy:
+        """The planning policy the planning tools are gated by."""
+        if self.planning is not None:
+            return self.planning
+        return PlanningPolicy.for_manifest(self.manifest)
 
     @property
     def coordinates(self) -> bool:
-        """Whether the SME stands for a tracker initiative and coordinates its projects."""
+        """Whether the SME coordinates other SMEs: an initiative's or the workspace hub."""
         tracker = sme_tracker(self.agent_id)
-        return tracker is not None and tracker.kind is TrackerScopeKind.INITIATIVE
+        return tracker is not None and tracker.kind in COORDINATING_KINDS
+
+    @property
+    def hub(self) -> bool:
+        """Whether the SME is the workspace hub, which routes work between areas."""
+        tracker = sme_tracker(self.agent_id)
+        return tracker is not None and tracker.kind is TrackerScopeKind.WORKSPACE
+
+    @property
+    def route_projects(self) -> frozenset[str]:
+        """The projects `route_issue` may move an issue into.
+
+        The hub's area projects; an initiative SME's child projects; none for others.
+        """
+        if self.hub:
+            if self.area_projects is not None:
+                return self.area_projects
+            return frozenset(
+                scope.tracker.id
+                for scope in self.manifest.scopes
+                if scope.tracker.kind is TrackerScopeKind.PROJECT
+            )
+        scope = self.issue_scope
+        return scope.project_ids if self.coordinates and scope is not None else frozenset()
 
     @property
     def writes_code(self) -> bool:

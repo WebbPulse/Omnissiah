@@ -54,10 +54,12 @@ class WakeReason(StrEnum):
     CI_FAILED = "ci_failed"
     CI_PASSED = "ci_passed"
     MERGE_CONFLICT = "merge_conflict"
+    PR_MERGEABLE = "pr_mergeable"
     PR_MERGED = "pr_merged"
     PR_CLOSED = "pr_closed"
     SIGNOFF_REQUESTED = "signoff_requested"
     ADVICE_REQUESTED = "advice_requested"
+    ADVICE_GIVEN = "advice_given"
     TIMED_REWAKE = "timed_rewake"
     SUBAGENT_FINISHED = "subagent_finished"
     MANUAL = "manual"
@@ -382,20 +384,30 @@ class RelationKind(StrEnum):
         BLOCKS: The issue must be done before the other can be.
         BLOCKED_BY: The other issue must be done before this one can be.
         RELATES_TO: The issues are related, with no order between them.
+        DUPLICATE_OF: The issue duplicates the other, which is the original.
+        DUPLICATED_BY: The other issue duplicates this one, the original.
     """
 
     BLOCKS = "blocks"
     BLOCKED_BY = "blocked_by"
     RELATES_TO = "relates_to"
+    DUPLICATE_OF = "duplicate_of"
+    DUPLICATED_BY = "duplicated_by"
 
     @property
     def inverse(self) -> "RelationKind":
         """The same relation read from the other issue's side."""
-        if self is RelationKind.BLOCKS:
-            return RelationKind.BLOCKED_BY
-        if self is RelationKind.BLOCKED_BY:
-            return RelationKind.BLOCKS
-        return self
+        match self:
+            case RelationKind.BLOCKS:
+                return RelationKind.BLOCKED_BY
+            case RelationKind.BLOCKED_BY:
+                return RelationKind.BLOCKS
+            case RelationKind.DUPLICATE_OF:
+                return RelationKind.DUPLICATED_BY
+            case RelationKind.DUPLICATED_BY:
+                return RelationKind.DUPLICATE_OF
+            case RelationKind.RELATES_TO:
+                return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,6 +455,66 @@ class IssueDraft:
         if self.parent is not None and self.parent.rpartition("-")[0] != self.team_key:
             msg = f"a sub-issue must be in its parent {self.parent}'s team, not {self.team_key}"
             raise ValueError(msg)
+
+
+class ProjectStatus(StrEnum):
+    """Where a project is in its life, in the stages both Linear and Standupless share."""
+
+    BACKLOG = "backlog"
+    PLANNED = "planned"
+    STARTED = "started"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectDraft:
+    """A project to create in a tracker.
+
+    Attributes:
+        name: The project's name.
+        team_keys: The key prefixes of the teams the project spans, at least one.
+        description: The project's description, as Markdown.
+        status: The stage the project starts in.
+        initiative_id: The initiative to put it in, or None.
+    """
+
+    name: str
+    team_keys: tuple[str, ...]
+    description: str = ""
+    status: ProjectStatus = ProjectStatus.BACKLOG
+    initiative_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the draft.
+
+        Raises:
+            ValueError: If the name is blank, or there is no team key or a blank one.
+        """
+        if not self.name.strip():
+            msg = "a project draft needs a name"
+            raise ValueError(msg)
+        if not self.team_keys or any(not key.strip() for key in self.team_keys):
+            msg = "a project draft needs at least one team key, none of them blank"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class IssueSummary:
+    """An issue as a search lists it, enough to tell whether it duplicates another.
+
+    Attributes:
+        key: The issue's tracker key, such as "OMNI-12".
+        title: The issue's title.
+        status: The issue's workflow status.
+        url: The issue's web URL, or an empty string.
+    """
+
+    key: IssueKey
+    title: str
+    status: Status
+    url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -678,6 +750,8 @@ class PullRequest:
         draft: Whether the pull request is a draft.
         merge_state: Whether the forge would merge it now, or None when the forge did
             not say, as in a list of pull requests.
+        body: The pull request's description, or an empty string.
+        merge_commit_sha: The commit its merge made on the base branch, once merged.
     """
 
     number: int
@@ -692,6 +766,8 @@ class PullRequest:
     state: PullRequestState = PullRequestState.OPEN
     draft: bool = False
     merge_state: MergeState | None = None
+    body: str = ""
+    merge_commit_sha: str | None = None
 
     @property
     def is_fork(self) -> bool:
@@ -1387,6 +1463,8 @@ class TurnResult:
         rate_limit: The latest usage-limit state seen during the turn, if any.
         notes: Free-form notes from the turn.
         summary: The model's final message, when the turn completed with one.
+        absorbed: Events that arrived while the turn ran and were delivered into it, on
+            top of its wake's own.
     """
 
     agent_id: AgentId
@@ -1396,6 +1474,7 @@ class TurnResult:
     rate_limit: RateLimit | None = None
     notes: tuple[str, ...] = field(default=())
     summary: str | None = None
+    absorbed: tuple[Event, ...] = field(default=())
 
 
 def capped(result: TurnResult) -> TurnResult:

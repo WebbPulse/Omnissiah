@@ -177,7 +177,7 @@ def test_sme_tracker_inverts_sme_id(kind: TrackerScopeKind) -> None:
     assert sme_tracker(sme_id(tracker)) == tracker
 
 
-@pytest.mark.parametrize("agent_id", ["OMNI", "team-OMNI", "project-", "subagent-x-1"])
+@pytest.mark.parametrize("agent_id", ["OMNI", "crew-OMNI", "project-", "subagent-x-1"])
 def test_sme_tracker_rejects_ids_sme_id_never_makes(agent_id: str) -> None:
     """An ID that does not start with a tracker scope kind names no tracker scope."""
     assert sme_tracker(AgentId(agent_id)) is None

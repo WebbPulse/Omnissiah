@@ -14,6 +14,7 @@ from omnissiah.core.escalation import (
 from omnissiah.core.hub import (
     HubReason,
     RouteKind,
+    area_projects,
     involved_areas,
     project_scopes,
     route_ticket,
@@ -22,6 +23,7 @@ from omnissiah.core.hub import (
 )
 from omnissiah.core.manifest import (
     ManifestError,
+    Scope,
     TrackerScope,
     TrackerScopeKind,
     parse_manifest,
@@ -59,21 +61,37 @@ scopes:
     checks: []
     model: claude-opus-5-5
   - id: platform
-    tracker: {kind: project, id: P1}
+    tracker: {kind: team, id: PLAT}
     repos:
       - repo: acme/modules
         paths: ["**"]
     checks: []
     model: claude-opus-5-5
   - id: shop
-    tracker: {kind: project, id: P2}
+    tracker: {kind: team, id: SHOP}
     repos:
       - repo: acme/shop
         paths: ["**"]
     checks: []
     model: claude-opus-5-5
 """
-MANIFEST = parse_manifest(MANIFEST_TEXT)
+TEAMS = parse_manifest(MANIFEST_TEXT)
+
+
+def _derived(team_id: str, project_id: str) -> Scope:
+    """Derive a project scope from one of the manifest's team scopes."""
+    team = TEAMS.scope(team_id)
+    return replace(
+        team,
+        id=f"{team_id}--{project_id.lower()}",
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, project_id),
+        derived_from=team_id,
+    )
+
+
+MANIFEST = replace(
+    TEAMS, scopes=(*TEAMS.scopes, _derived("platform", "P1"), _derived("shop", "P2"))
+)
 AREAS = parse_ownership(
     """
 version: 1
@@ -81,18 +99,12 @@ owner: alice
 areas:
   - id: platform
     teams: [PLAT]
-    scopes: [platform]
-    default_scope: platform
     repos:
       - repo: acme/modules
-        paths: ["**"]
   - id: shop
     teams: [SHOP]
-    scopes: [shop]
-    default_scope: shop
     repos:
       - repo: acme/shop
-        paths: ["**"]
 """,
     MANIFEST,
 )
@@ -171,7 +183,7 @@ async def test_the_hub_never_reads_a_tracker_directive() -> None:
 
 def test_a_ticket_no_area_owns_goes_to_the_hub() -> None:
     """An unowned ticket is routed to the hub, with why."""
-    routing = route_ticket(AREAS, _issue("MISC-1"), PROJECTS)
+    routing = route_ticket(AREAS, _issue("MISC-1"), PROJECTS, manifest=MANIFEST)
     assert routing.kind is RouteKind.HUB
     assert routing.reason is HubReason.UNOWNED
     assert routing.scope_id is None
@@ -179,24 +191,33 @@ def test_a_ticket_no_area_owns_goes_to_the_hub() -> None:
 
 
 def test_a_ticket_in_one_area_goes_to_the_scope_of_its_project() -> None:
-    """A ticket one area owns goes to that area's scope."""
-    routing = route_ticket(AREAS, _issue("PLAT-1", "P1"), PROJECTS)
+    """A ticket one area owns goes to the scope of its project."""
+    routing = route_ticket(AREAS, _issue("PLAT-1", "P1"), PROJECTS, manifest=MANIFEST)
     assert routing.kind is RouteKind.AREA
     assert routing.areas == ("platform",)
-    assert routing.scope_id == "platform"
+    assert routing.scope_id == "platform--p1"
     assert routing.reason is None
 
 
-def test_a_loose_area_ticket_goes_to_the_area_default_scope() -> None:
-    """A ticket in an area's team and no project goes to the area's default scope."""
-    routing = route_ticket(AREAS, _issue("SHOP-4"), PROJECTS)
+def test_a_loose_area_ticket_goes_to_the_team_scope() -> None:
+    """A ticket in an area's team and no project goes to the team scope."""
+    routing = route_ticket(AREAS, _issue("SHOP-4"), PROJECTS, manifest=MANIFEST)
     assert routing.kind is RouteKind.AREA
     assert routing.scope_id == "shop"
 
 
+def test_an_area_with_no_team_scope_routes_a_loose_ticket_to_no_scope() -> None:
+    """An area whose team has no manifest scope still owns the ticket, with no scope yet."""
+    bare = replace(MANIFEST, scopes=MANIFEST.scopes[:1])
+    routing = route_ticket(AREAS, _issue("SHOP-4"), PROJECTS, manifest=bare)
+    assert routing.kind is RouteKind.AREA
+    assert routing.scope_id is None
+    assert "worked by no scope yet" in routing.explanation
+
+
 def test_a_ticket_whose_team_and_project_sit_in_two_areas_is_cross_area() -> None:
     """A shop ticket filed in the platform project spans both areas."""
-    routing = route_ticket(AREAS, _issue("SHOP-2", "P1"), PROJECTS)
+    routing = route_ticket(AREAS, _issue("SHOP-2", "P1"), PROJECTS, manifest=MANIFEST)
     assert routing.kind is RouteKind.HUB
     assert routing.reason is HubReason.CROSS_AREA
     assert routing.areas == ("platform", "shop")
@@ -206,9 +227,10 @@ def test_a_ticket_whose_team_and_project_sit_in_two_areas_is_cross_area() -> Non
 def test_a_ticket_touching_another_areas_paths_is_cross_area() -> None:
     """Paths in another area's repository make a ticket cross-area."""
     touched = [("acme/modules", "main.tf"), ("acme/shop", "app.py")]
-    routing = route_ticket(AREAS, _issue("PLAT-7", "P1"), PROJECTS, touched)
+    issue = _issue("PLAT-7", "P1")
+    routing = route_ticket(AREAS, issue, PROJECTS, touched, manifest=MANIFEST)
     assert routing.reason is HubReason.CROSS_AREA
-    assert involved_areas(AREAS, _issue("PLAT-7", "P1"), PROJECTS, touched[:1]) == ("platform",)
+    assert involved_areas(AREAS, issue, PROJECTS, touched[:1], manifest=MANIFEST) == ("platform",)
 
 
 def test_the_registry_gives_the_same_project_scopes_as_the_manifest() -> None:
@@ -219,6 +241,26 @@ def test_the_registry_gives_the_same_project_scopes_as_the_manifest() -> None:
     ]
     sync = plan_sync(projects, [], MANIFEST, [])
     assert sme_project_scopes(sync.smes) == PROJECTS
+
+
+def test_the_hub_routes_into_the_projects_an_area_owns() -> None:
+    """Projects worked by an area's derived scopes are route targets; unowned ones are not."""
+    projects = {**PROJECTS, "P9": frozenset({"loose"})}
+    assert area_projects(AREAS, projects, MANIFEST) == {"P1", "P2"}
+    platform_only = replace(AREAS, areas=AREAS.areas[:1])
+    assert area_projects(platform_only, projects, MANIFEST) == {"P1"}
+
+
+def test_the_hub_routes_into_projects_a_team_scope_will_derive() -> None:
+    """A project scope id a team scope derives is a route target before it is listed."""
+    projects = {**PROJECTS, "P7": frozenset({"platform--p7"}), "P8": frozenset({"loose--p8"})}
+    assert area_projects(AREAS, projects, MANIFEST) == {"P1", "P2", "P7"}
+
+
+def test_without_an_ownership_config_the_hub_routes_into_every_project() -> None:
+    """With no areas declared, every live project SME's project is a route target."""
+    projects = {**PROJECTS, "P9": frozenset({"loose"})}
+    assert area_projects(None, projects, MANIFEST) == {"P1", "P2", "P9"}
 
 
 def test_workspace_sme_skips_retired_and_manifest_paused_hubs() -> None:

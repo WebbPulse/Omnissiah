@@ -17,6 +17,7 @@ from claude_agent_sdk import (
     CLIConnectionError,
     ContextUsageResponse,
     HookContext,
+    HookJSONOutput,
     Message,
     PermissionResultAllow,
     PermissionResultDeny,
@@ -50,6 +51,7 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.prompt import NO_SHELL_SENTENCE
 from omnissiah.core.tool_profiles import (
     CredentialRef,
     CredentialRefKind,
@@ -69,8 +71,10 @@ from omnissiah.runtime.agent_sdk import (
     ToolsetFactory,
     TurnInbox,
     default_client,
+    inbox_hooks,
     log_cli_stderr,
     mirrored_store,
+    render_injected,
     sdk_environment,
 )
 from omnissiah.tools import SERVER_NAME, SmeToolset, ToolContext
@@ -363,6 +367,8 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
     assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert options.env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert options.env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert client.prompts == [render_wake(WAKE)]
     assert client.connected
     assert client.disconnected
@@ -576,6 +582,17 @@ def test_environment_blanks_inherited_conflicting_auth() -> None:
     assert env["CLAUDE_CODE_USE_BEDROCK"] == "1"
     assert env["AWS_REGION"] == "us-east-1"
     assert env["PATH"] == "/usr/bin"
+
+
+def test_environment_blanks_an_inherited_mcp_tool_timeout() -> None:
+    """An operator's MCP tool timeout never cuts a delegation short."""
+    config = RuntimeConfig(
+        model="claude-opus-5-5", auth_mode=AuthMode.BEDROCK, aws_region="us-east-1"
+    )
+    inherited = {"MCP_TOOL_TIMEOUT": "60000", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "60000"}
+    env = sdk_environment(config.sdk_env(None), inherited)
+    assert env["MCP_TOOL_TIMEOUT"] == ""
+    assert env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == ""
 
 
 async def test_bedrock_runtime_uses_the_aws_chain() -> None:
@@ -853,6 +870,8 @@ async def test_child_environment_holds_only_allowlisted_variables() -> None:
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
     }
     assert {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"} <= visible
     for name in ("STANDUPLESS_API_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_PROFILE"):
@@ -860,6 +879,21 @@ async def test_child_environment_holds_only_allowlisted_variables() -> None:
     assert "CLAUDE_CODE_ENTRYPOINT" not in env
     secrets = {"tracker-secret", "gh-secret", "AKIAEXAMPLE", "aws-secret", "operator"}
     assert secrets.isdisjoint(env.values())
+
+
+async def test_child_git_skips_the_operators_global_and_system_config() -> None:
+    """Git run by the CLI child reads no global or system config, whatever the parent set."""
+    parent = PARENT_ENV | {
+        "GIT_CONFIG_GLOBAL": "/home/omni/.gitconfig",
+        "GIT_CONFIG_SYSTEM": "/etc/gitconfig",
+        "GIT_CONFIG_NOSYSTEM": "0",
+    }
+    harness = Harness([_result()], environ=parent)
+    await harness.runtime.run_turn(WAKE, None)
+    env = harness.clients[0].options.env
+    assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CONFIG_SYSTEM"] == ""
 
 
 def test_bedrock_environment_keeps_the_aws_chain() -> None:
@@ -891,6 +925,162 @@ async def test_events_arriving_mid_turn_are_put_to_the_same_session() -> None:
     assert inbox.calls == 2
     assert result.outcome is TurnOutcome.COMPLETED
     assert result.cost_micro_usd == 24_600
+    assert result.absorbed == late.events
+
+
+TOOL_CALL: PostToolUseHookInput = {
+    "hook_event_name": "PostToolUse",
+    "session_id": "s",
+    "transcript_path": "t",
+    "cwd": "/",
+    "tool_name": "mcp__omnissiah__comment",
+    "tool_input": {},
+    "tool_response": "ok",
+    "tool_use_id": "u1",
+}
+LATE = Wake(
+    agent_id=OMNI,
+    events=(Event(event_id="e2", agent_id=OMNI, reason=WakeReason.COMMENT, occurred_at=EPOCH),),
+)
+
+
+class ToolCallingClient(FakeClient):
+    """A stand-in client that runs the PostToolUse hooks once, as after a tool call.
+
+    Attributes:
+        hook_outputs: What each hook returned.
+    """
+
+    def __init__(self, options: ClaudeAgentOptions, messages: Sequence[Message]) -> None:
+        """Create the client.
+
+        Args:
+            options: The options the runtime built.
+            messages: The messages to yield for the turn.
+        """
+        super().__init__(options, messages)
+        self.call: PostToolUseHookInput = TOOL_CALL
+        self.hook_outputs: list[HookJSONOutput] = []
+
+    async def receive_response(self) -> AsyncIterator[Message]:
+        """Run the PostToolUse hooks for the first response, then yield the messages.
+
+        Yields:
+            Each message in order.
+        """
+        if not self.hook_outputs:
+            hooks = self.options.hooks or {}
+            for matcher in hooks.get("PostToolUse", []):
+                for hook in matcher.hooks:
+                    output = await hook(self.call, "u1", {"signal": None})
+                    self.hook_outputs.append(output)
+        async for message in super().receive_response():
+            yield message
+
+
+class ToolCallingHarness(Harness):
+    """A harness whose clients each make one tool call before their messages."""
+
+    def __init__(self, inbox: TurnInbox, call: PostToolUseHookInput = TOOL_CALL) -> None:
+        """Create the runtime.
+
+        Args:
+            inbox: Hands the turn events that arrive while it runs.
+            call: The tool call each client reports to the hooks.
+        """
+        self.call = call
+        super().__init__([_result()], inbox=inbox)
+
+    def client(self, options: ClaudeAgentOptions) -> ToolCallingClient:
+        """Create and record a client that makes one tool call.
+
+        Args:
+            options: The options the runtime built.
+
+        Returns:
+            The client.
+        """
+        client = ToolCallingClient(options, self.messages)
+        client.call = self.call
+        self.clients.append(client)
+        return client
+
+
+async def test_events_waiting_after_a_tool_call_join_the_models_context() -> None:
+    """Events taken after a tool call are added as its context and listed as absorbed."""
+    inbox = ScriptedInbox(LATE)
+    harness = ToolCallingHarness(inbox)
+
+    result = await harness.runtime.run_turn(WAKE, None)
+
+    (client,) = harness.clients
+    assert isinstance(client, ToolCallingClient)
+    assert client.hook_outputs == [
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": render_injected(LATE),
+            }
+        }
+    ]
+    assert client.prompts == [render_wake(WAKE)]
+    assert inbox.calls == 2
+    assert result.outcome is TurnOutcome.COMPLETED
+    assert result.absorbed == LATE.events
+
+
+async def test_a_subagents_tool_call_leaves_events_for_the_sme() -> None:
+    """A tool call inside a subagent takes nothing; the SME gets the events after its result."""
+    inbox = ScriptedInbox(LATE)
+    harness = ToolCallingHarness(inbox, {**TOOL_CALL, "agent_id": "sub-1", "agent_type": "worker"})
+
+    result = await harness.runtime.run_turn(WAKE, None)
+
+    (client,) = harness.clients
+    assert isinstance(client, ToolCallingClient)
+    assert client.hook_outputs == [{}]
+    assert client.prompts == [render_wake(WAKE), render_wake(LATE)]
+    assert result.absorbed == LATE.events
+
+
+def test_injected_context_carries_the_rendered_wake() -> None:
+    """The injected context says events arrived, then carries the rendered wake."""
+    text = render_injected(LATE)
+    assert text.startswith("New events arrived for you while this turn was running.")
+    assert text.endswith(render_wake(LATE))
+
+
+async def test_a_failed_take_after_a_tool_call_adds_nothing() -> None:
+    """A take that raises adds no context, so the events stay queued."""
+
+    async def broken() -> Wake | None:
+        """Fail to read the queue.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        msg = "queue unavailable"
+        raise RuntimeError(msg)
+
+    [matcher] = inbox_hooks(broken)["PostToolUse"]
+    [inject] = matcher.hooks
+    assert await inject(TOOL_CALL, "u1", {"signal": None}) == {}
+
+
+async def test_nothing_waiting_after_a_tool_call_adds_nothing() -> None:
+    """With nothing waiting the hook leaves the tool result alone."""
+
+    async def empty() -> Wake | None:
+        """Find nothing waiting.
+
+        Returns:
+            None.
+        """
+        return None
+
+    [matcher] = inbox_hooks(empty)["PostToolUse"]
+    [inject] = matcher.hooks
+    assert await inject(TOOL_CALL, "u1", {"signal": None}) == {}
 
 
 async def test_a_turn_that_fails_takes_no_more_events() -> None:
@@ -1081,6 +1271,48 @@ async def test_a_profile_grants_nothing_to_an_sme_below_the_edit_floor() -> None
     assert isinstance(bash, PermissionResultDeny)
     browser = await check("mcp__browser__navigate", {}, ToolPermissionContext())
     assert isinstance(browser, PermissionResultDeny)
+
+
+SHELLLESS = TurnProfile(
+    model="claude-opus-5-5", system_prompt=f"You are the OMNI SME. {NO_SHELL_SENTENCE}\n"
+)
+
+
+async def test_a_granted_turn_is_told_its_programs_and_servers() -> None:
+    """The system prompt names the granted programs and servers instead of no shell."""
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        environ=PARENT_ENV,
+        profile=SHELLLESS,
+        grants=_grants(GRANTED),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    prompt = harness.clients[0].options.system_prompt
+    assert isinstance(prompt, str)
+    assert NO_SHELL_SENTENCE not in prompt
+    assert "You have a shell for these programs only: gh." in prompt
+    assert "any other program is refused and audited" in prompt
+    assert "these MCP servers: browser." in prompt
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "resolved"),
+    [(Autonomy.PROPOSE, ResolvedGrant()), (Autonomy.OBSERVE, GRANTED)],
+)
+async def test_a_turn_without_granted_tools_keeps_its_prompt(
+    autonomy: Autonomy, resolved: ResolvedGrant
+) -> None:
+    """A minimal grant, or a grant below the edit floor, leaves the system prompt as is."""
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), autonomy),
+        environ=PARENT_ENV,
+        profile=SHELLLESS,
+        grants=_grants(resolved),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    assert harness.clients[0].options.system_prompt == SHELLLESS.system_prompt
 
 
 async def test_a_granted_server_cannot_replace_omnissiahs_own() -> None:
