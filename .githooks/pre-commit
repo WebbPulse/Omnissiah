@@ -46,7 +46,11 @@ format_group() {
 $list
 EOF
     (cd "$dir" && "$tool" "$@") || printf 'pre-commit: %s reported errors; CI will catch what remains\n' "$tool" >&2
-    (cd "$dir" && git add -- "$@") || printf 'pre-commit: could not re-stage formatted files in %s\n' "$dir" >&2
+    while IFS= read -r path; do
+        git add -- "$path" || printf 'pre-commit: could not re-stage %s\n' "$path" >&2
+    done <<EOF
+$list
+EOF
 }
 
 if command -v uv >/dev/null 2>&1; then
