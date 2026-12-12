@@ -129,6 +129,29 @@ def carries_human_review(wake: Wake) -> bool:
     return any(is_human_review(event) for event in wake.events)
 
 
+def _merged_rewakes(
+    pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
+) -> datetime:
+    """Choose when two merged re-wakes become claimable.
+
+    Args:
+        pending: The agent's pending re-wake.
+        pending_at: When the pending re-wake becomes claimable.
+        incoming: The re-wake being merged into it.
+        incoming_at: When the incoming re-wake asked to become claimable.
+
+    Returns:
+        The agent's own request over a default, otherwise the earlier time.
+    """
+    pending_default = is_default_rewake_only(pending)
+    incoming_default = is_default_rewake_only(incoming)
+    if pending_default and not incoming_default:
+        return incoming_at
+    if incoming_default and not pending_default:
+        return pending_at
+    return min(pending_at, incoming_at)
+
+
 def merged_not_before(
     pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
 ) -> datetime:
@@ -157,13 +180,7 @@ def merged_not_before(
     pending_rewake = is_rewake_only(pending)
     incoming_rewake = is_rewake_only(incoming)
     if pending_rewake and incoming_rewake:
-        pending_default = is_default_rewake_only(pending)
-        incoming_default = is_default_rewake_only(incoming)
-        if pending_default and not incoming_default:
-            return incoming_at
-        if incoming_default and not pending_default:
-            return pending_at
-        return min(pending_at, incoming_at)
+        return _merged_rewakes(pending, pending_at, incoming, incoming_at)
     if pending_rewake:
         return incoming_at
     if incoming_rewake:
