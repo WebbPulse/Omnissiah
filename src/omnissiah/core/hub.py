@@ -113,7 +113,10 @@ def sme_project_scopes(smes: Iterable[Sme]) -> dict[str, frozenset[str]]:
 
 
 def area_projects(
-    config: OwnershipConfig | None, projects: Mapping[str, frozenset[str]], manifest: Manifest
+    config: OwnershipConfig | None,
+    projects: Mapping[str, frozenset[str]],
+    manifest: Manifest,
+    teams: Mapping[str, Iterable[str]] | None = None,
 ) -> frozenset[str]:
     """Find the tracker projects the hub may route a ticket into.
 
@@ -122,16 +125,22 @@ def area_projects(
         projects: The manifest scope ids by tracker project, from `sme_project_scopes`.
         manifest: The scope manifest, with any derived scopes, so each scope's area is
             found through the team scope it was derived from.
+        teams: The tracker team keys of each project, from `Tracker.list_projects`, so a
+            project whose scope the manifest lists, rather than a team scope derives, is
+            found through its teams. None to find areas through scopes only.
 
     Returns:
-        The projects one of whose scopes works an area, or every project without a config.
+        The projects one of whose scopes works an area or that belong to an area's team,
+        or every project without a config.
     """
     if config is None:
         return frozenset(projects)
+    project_teams: Mapping[str, Iterable[str]] = {} if teams is None else teams
     return frozenset(
         project
         for project, scopes in projects.items()
         if _areas_of_scopes(config, scopes, manifest)
+        or any(config.area_of_team(team) is not None for team in project_teams.get(project, ()))
     )
 
 

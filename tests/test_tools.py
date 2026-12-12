@@ -585,6 +585,34 @@ async def test_hub_without_areas_routes_into_any_manifest_project() -> None:
     assert world.tracker.issues[ISSUE].project_id == "WEB"
 
 
+@pytest.mark.parametrize("target", ["WEB", "project-WEB", "web", "project-web"])
+async def test_hub_names_the_route_target_by_project_sme_or_scope(target: str) -> None:
+    """The project id, its SME's agent id and its scope id all name the same target."""
+    world = _hub(Autonomy.PROPOSE, area_projects=frozenset({"WEB"}))
+    result, error = await world.call("route_issue", issue=ISSUE, project_id=target, reason="x")
+    assert not error
+    assert world.tracker.issues[ISSUE].project_id == "WEB"
+    assert '"owner": "project-WEB"' in result
+
+
+async def test_hub_route_refusal_lists_the_projects_it_may_route_into() -> None:
+    """A target outside the areas is refused with the projects the hub may route into."""
+    world = _hub(Autonomy.PROPOSE, area_projects=frozenset({"WEB", "DOCS"}))
+    result, error = await world.call("route_issue", issue=ISSUE, project_id="contract", reason="x")
+    assert error
+    assert "route to one of: DOCS, WEB" in result
+    assert world.tracker.issues[ISSUE].project_id == "OMNI"
+
+
+async def test_hub_with_no_area_projects_says_it_has_none() -> None:
+    """A hub whose areas hold no live project is told so, and nothing moves."""
+    world = _hub(Autonomy.PROPOSE, area_projects=frozenset())
+    result, error = await world.call("route_issue", issue=ISSUE, project_id="WEB", reason="x")
+    assert error
+    assert "area projects: it has none" in result
+    assert world.tracker.comments[ISSUE] == []
+
+
 def _consulting(reason: WakeReason, source: str, issue: str | None) -> Wake:
     """Build a wake carrying one event.
 

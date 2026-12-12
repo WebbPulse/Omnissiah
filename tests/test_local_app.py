@@ -55,6 +55,7 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.ownership import OwnershipConfig, parse_ownership
 from omnissiah.core.prompt import ConventionsFile, with_repo_conventions
 from omnissiah.core.qa_accounts import ProvisioningError, provisioned_accounts
 from omnissiah.core.registry import (
@@ -411,6 +412,56 @@ async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> No
     assert '"project-OMNI"' in routed
     assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
     assert '"WEB-2"' in await _invoke(toolset, "get_issue", issue="WEB-2")
+    store.close()
+
+
+AREA_OWNERSHIP = """\
+version: 1
+owner: tyler
+areas:
+  - id: core
+    teams: [OMNI]
+"""
+
+
+async def test_the_hub_routes_into_a_listed_project_scope_of_an_area(tmp_path: Path) -> None:
+    """The hub routes into an area team's project whose scope the manifest lists itself."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply(
+        [
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE)),
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(HUB, TrackerScopeKind.WORKSPACE)),
+        ]
+    )
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    manifest = parse_manifest(MANIFEST)
+    await control.set_autonomy(overrides, manifest, "omnissiah", Autonomy.ACT)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(
+        TrackerProject(project_id="OMNI", name="Omnissiah", team_keys=frozenset({"OMNI"}))
+    )
+    tracker.add_issue(_elsewhere(1, None))
+    ownership = parse_ownership(AREA_OWNERSHIP, manifest)
+
+    async def areas() -> OwnershipConfig:
+        """Read the ownership config in force.
+
+        Returns:
+            The config.
+        """
+        return ownership
+
+    tools = SmeTools(store, tracker, manifest, InMemoryAuditSink(), overrides, areas=areas)
+    comment = Event(
+        "comment:1", HUB, WakeReason.COMMENT, NOW, actor=PERSON, issue=IssueKey("WEB-1")
+    )
+    tools.expect(Wake(HUB, (comment,)))
+    toolset = await tools(HUB)
+    routed = await _invoke(
+        toolset, "route_issue", issue="WEB-1", project_id="omnissiah", reason="Core owns it"
+    )
+    assert '"project-OMNI"' in routed
+    assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
     store.close()
 
 

@@ -1341,11 +1341,8 @@ class SmeTools:
         summoned: frozenset[IssueKey] = frozenset()
         if self._ledger is not None:
             summoned = await self._ledger.summoned(agent_id)
-        routable: frozenset[str] | None = None
         hub = sme.tracker.kind is TrackerScopeKind.WORKSPACE
-        if hub:
-            config = None if self._areas is None else await self._areas()
-            routable = area_projects(config, sme_project_scopes(smes), self._manifest)
+        routable = await self._routable(smes) if hub else None
         context = ToolContext(
             agent_id=agent_id,
             autonomy=effective_autonomy(sme, self._manifest, await self._overrides.levels()),
@@ -1372,6 +1369,25 @@ class SmeTools:
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
         return toolset
+
+    async def _routable(self, smes: Sequence[Sme]) -> frozenset[str]:
+        """Find the projects the hub SME may route into this turn.
+
+        Args:
+            smes: The registry's SMEs.
+
+        Returns:
+            The projects of live project SMEs that work an area or belong to an area's
+            team, or every live project SME's project when no ownership config is in force.
+        """
+        config = None if self._areas is None else await self._areas()
+        teams: dict[str, frozenset[str]] | None = None
+        if config is not None:
+            teams = {
+                project.project_id: project.team_keys
+                for project in await self._tracker.list_projects()
+            }
+        return area_projects(config, sme_project_scopes(smes), self._manifest, teams)
 
     def expect(self, wake: Wake) -> None:
         """Note the wake an SME's next turn handles, and its tickets.

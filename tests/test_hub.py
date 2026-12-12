@@ -257,6 +257,14 @@ def test_the_hub_routes_into_projects_a_team_scope_will_derive() -> None:
     assert area_projects(AREAS, projects, MANIFEST) == {"P1", "P2", "P7"}
 
 
+def test_the_hub_routes_into_a_listed_project_scope_in_an_area_team() -> None:
+    """A project whose manifest scope no team scope derives is found through its teams."""
+    projects = {**PROJECTS, "P9": frozenset({"loose"}), "P10": frozenset({"misc"})}
+    teams = {"P9": frozenset({"shop"}), "P10": frozenset({"MISC"})}
+    assert area_projects(AREAS, projects, MANIFEST) == {"P1", "P2"}
+    assert area_projects(AREAS, projects, MANIFEST, teams) == {"P1", "P2", "P9"}
+
+
 def test_without_an_ownership_config_the_hub_routes_into_every_project() -> None:
     """With no areas declared, every live project SME's project is a route target."""
     projects = {**PROJECTS, "P9": frozenset({"loose"})}
