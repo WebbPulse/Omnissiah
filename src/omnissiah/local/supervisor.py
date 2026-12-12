@@ -64,6 +64,10 @@ turn, and then pollers stop and `run` returns with `reload_requested` set, so th
 can wire a new supervisor from the changed configuration. A stop during that wait falls
 back to the graceful shutdown below.
 
+When the supervisor is given turn leases, such as `LeaseInbox`, each running turn's lease
+is held there for the turn's length, so events enqueued for its SME meanwhile can be
+delivered into the running turn under that lease rather than waiting for the next claim.
+
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
 new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
 after that is cancelled and its wake released, so it runs again on the next start. The
@@ -110,7 +114,7 @@ from omnissiah.observability import SpanName, extract_context, traced, wake_fiel
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from omnissiah.core import (
         Budget,
@@ -139,6 +143,22 @@ type Clock = Callable[[], datetime]
 type CappedHook = Callable[[AgentId], Awaitable[None]]
 type BudgetPausedHook = Callable[[Wake, BudgetRefusal], Awaitable[None]]
 type TurnScope = Callable[[Wake], AbstractAsyncContextManager[None]]
+
+
+class TurnLeases(Protocol):
+    """Where a running turn's lease is held so events can be delivered into the turn."""
+
+    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> AbstractContextManager[None]:
+        """Hold a running turn's lease while the block runs.
+
+        Args:
+            agent_id: The SME whose turn runs.
+            lease: Reads the turn's current lease.
+
+        Returns:
+            A context that releases the hold when it exits.
+        """
+        ...
 
 
 class Poller(Protocol):
@@ -349,6 +369,7 @@ class Supervisor:
         stop: StopSignal | None = None,
         progress: SessionProgress | None = None,
         turn_scope: TurnScope | None = None,
+        turn_leases: TurnLeases | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -382,6 +403,8 @@ class Supervisor:
                 report nothing.
             turn_scope: Opens a scope around each turn for its wake, such as
                 `TrackerAuditMirror.turn`, or None for no scope.
+            turn_leases: Holds each running turn's lease so events can be delivered
+                into the turn, or None to leave every event for the next claim.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -404,6 +427,7 @@ class Supervisor:
         self._stop = stop
         self._progress = progress
         self._turn_scope = turn_scope
+        self._turn_leases = turn_leases
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -810,9 +834,14 @@ class Supervisor:
         wake = held.lease.wake
         fence = None if self._fenced is None else TurnFence(self._fenced, lambda: held.lease)
         scope = nullcontext() if self._turn_scope is None else self._turn_scope(wake)
+        leases = (
+            nullcontext()
+            if self._turn_leases is None
+            else self._turn_leases.hold(wake.agent_id, lambda: held.lease)
+        )
         fields = wake_fields(wake)
         fields["turn_id"] = uuid4().hex
-        with traced(SpanName.TURN, **fields):
+        with traced(SpanName.TURN, **fields), leases:
             async with scope:
                 return await run_sme_turn(
                     wake,

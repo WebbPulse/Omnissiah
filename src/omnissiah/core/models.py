@@ -1392,6 +1392,8 @@ class TurnResult:
         rate_limit: The latest usage-limit state seen during the turn, if any.
         notes: Free-form notes from the turn.
         summary: The model's final message, when the turn completed with one.
+        absorbed: Events that arrived while the turn ran and were delivered into it, on
+            top of its wake's own.
     """
 
     agent_id: AgentId
@@ -1401,6 +1403,7 @@ class TurnResult:
     rate_limit: RateLimit | None = None
     notes: tuple[str, ...] = field(default=())
     summary: str | None = None
+    absorbed: tuple[Event, ...] = field(default=())
 
 
 def capped(result: TurnResult) -> TurnResult:

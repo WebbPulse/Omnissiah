@@ -37,6 +37,14 @@ model's text as it is written, each tool call, the policy's decision on it and e
 result, all masked like the transcript. Built-in calls report the guard's own decision;
 Omnissiah's own and pre-approved tools report as allowed, since their handlers check
 autonomy themselves and a refusal comes back as an error result.
+
+When the runtime is given an inbox, events that arrive for an SME while its turn runs reach
+that turn rather than waiting for the next wake. After each of the SME's own tool calls,
+not a subagent's, a PostToolUse hook takes them and hands them to the model as additional
+context, so it can react mid-turn, such as by spawning or messaging subagents; after each
+result, events still waiting are sent to the same session as a follow-up message. Every
+event delivered this way is listed in the result's `absorbed`. A failed take delivers
+nothing and leaves the events queued.
 """
 
 from __future__ import annotations
@@ -70,6 +78,7 @@ from claude_agent_sdk import SessionStore as SdkSessionStore
 
 from omnissiah.core.ask import TurnEvent, TurnEventKind, emit_safely
 from omnissiah.core.models import (
+    Event,
     RateLimit,
     RateLimitStatus,
     RuntimeStatus,
@@ -174,6 +183,12 @@ SDK_MANAGED_ENV = frozenset(
 )
 
 CLI_STDERR_LOGGER = logging.getLogger("omnissiah.runtime.cli")
+logger = logging.getLogger(__name__)
+INJECTED_PREAMBLE = (
+    "New events arrived for you while this turn was running. Take them into account "
+    "before you finish: answer them, or hand them to a subagent you spawn or one already "
+    "running."
+)
 
 
 def log_cli_stderr(line: str) -> None:
@@ -673,6 +688,79 @@ def masking_hooks(guard: BuiltinGuard, known: Redactor) -> dict[HookEvent, list[
     return {"PostToolUse": [HookMatcher(hooks=[mask])]}
 
 
+def render_injected(wake: Wake) -> str:
+    """Render events that arrived mid-turn as context added after a tool result.
+
+    Args:
+        wake: The events.
+
+    Returns:
+        A short preamble, then the wake as `render_wake` renders it.
+    """
+    return f"{INJECTED_PREAMBLE}\n\n{render_wake(wake)}"
+
+
+def inbox_hooks(take: Callable[[], Awaitable[Wake | None]]) -> dict[HookEvent, list[HookMatcher]]:
+    """Build the PostToolUse hook that delivers events waiting for a running turn.
+
+    Args:
+        take: Takes the events waiting for the turn's SME, if any.
+
+    Returns:
+        A PostToolUse hook over every tool that adds the waiting events as context.
+    """
+
+    async def inject(
+        hook_input: HookInput, _tool_use_id: str | None, _context: HookContext
+    ) -> HookJSONOutput:
+        """Add the events waiting for the turn to the model's context.
+
+        Args:
+            hook_input: The hook's input.
+            _tool_use_id: The call's id, unused.
+            _context: The hook context, unused.
+
+        Returns:
+            The events as additional context, or nothing when none are waiting, the
+            call ran inside a subagent, or the take failed, which leaves them queued.
+        """
+        if hook_input["hook_event_name"] != "PostToolUse" or "agent_id" in hook_input:
+            return {}
+        try:
+            wake = await take()
+        except Exception:
+            logger.exception("taking events for a running turn failed")
+            return {}
+        if wake is None:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": render_injected(wake),
+            }
+        }
+
+    return {"PostToolUse": [HookMatcher(hooks=[inject])]}
+
+
+def merged_hooks(
+    *groups: dict[HookEvent, list[HookMatcher]],
+) -> dict[HookEvent, list[HookMatcher]]:
+    """Combine hook maps, keeping every matcher of each event in order.
+
+    Args:
+        groups: The hook maps.
+
+    Returns:
+        One map holding all their matchers.
+    """
+    merged: dict[HookEvent, list[HookMatcher]] = {}
+    for group in groups:
+        for event, matchers in group.items():
+            merged.setdefault(event, []).extend(matchers)
+    return merged
+
+
 def mirrored_store(store: SessionStore, known: Redactor | None = None) -> SdkSessionStore:
     """Present a core session store to the SDK.
 
@@ -698,6 +786,7 @@ class _TurnState:
         auth_failed: Whether the API refused the credential or the account.
         rate_limited: Whether the API refused the request for usage limits.
         notes: Why the turn did not complete, for the operator.
+        absorbed: Events delivered into the turn after its wake, in delivery order.
     """
 
     result: ResultMessage | None = None
@@ -706,6 +795,7 @@ class _TurnState:
     auth_failed: bool = False
     rate_limited: bool = False
     notes: list[str] = field(default_factory=list[str])
+    absorbed: list[Event] = field(default_factory=list[Event])
 
     def observe(self, message: Message) -> None:
         """Update the state from one SDK message.
@@ -783,6 +873,7 @@ class _TurnState:
             rate_limit=rate_limit,
             notes=tuple(self.notes),
             summary=self._summary(outcome),
+            absorbed=tuple(self.absorbed),
         )
 
     def _summary(self, outcome: TurnOutcome) -> str | None:
@@ -831,9 +922,10 @@ class AgentSdkRuntime:
             tools: Builds the toolset for each turn of an SME, or None to run turns
                 without Omnissiah's tools.
             max_turns: The most agentic turns in one SME turn, or None for no limit.
-            inbox: Where events that arrive during a turn come from. After each result
-                the runtime takes them and sends them to the same session, so the SME
-                answers them in this turn. None ends the turn at its first result.
+            inbox: Where events that arrive during a turn come from. After each tool call
+                the runtime takes them into the model's context, and after each result
+                it sends them to the same session, so the SME answers them in this turn.
+                None ends the turn at its first result.
             grants: Resolves what each SME's tool profile grants at the start of its
                 turn, or None to run every turn in the minimal environment.
             observers: Opens an observer for each turn that streams what it does, or
@@ -956,7 +1048,9 @@ class AgentSdkRuntime:
             setting_sources=[],
             mcp_servers=granted_servers(granted.grant) | own,
             allowed_tools=[] if toolset is None else list(toolset.allowed_tools),
-            hooks=masking_hooks(guard, known),
+            hooks=merged_hooks(
+                masking_hooks(guard, known), self._inbox_hooks(agent_id, state)
+            ),
             **guarded,
             max_budget_usd=profile.limits.max_budget_usd,
             include_partial_messages=observer is not None,
@@ -993,4 +1087,36 @@ class AgentSdkRuntime:
         """
         if self._inbox is None or state.outcome() is not TurnOutcome.COMPLETED:
             return None
-        return await self._inbox.take(agent_id)
+        wake = await self._inbox.take(agent_id)
+        if wake is not None:
+            state.absorbed.extend(wake.events)
+        return wake
+
+    def _inbox_hooks(
+        self, agent_id: AgentId, state: _TurnState
+    ) -> dict[HookEvent, list[HookMatcher]]:
+        """Build the hook that delivers waiting events into the turn after each tool call.
+
+        Args:
+            agent_id: The agent whose turn is running.
+            state: The turn's state, which records each delivered event.
+
+        Returns:
+            The hook, or no hooks without an inbox.
+        """
+        inbox = self._inbox
+        if inbox is None:
+            return {}
+
+        async def take() -> Wake | None:
+            """Take the agent's waiting events and record them as delivered.
+
+            Returns:
+                The events, or None if none are waiting.
+            """
+            wake = await inbox.take(agent_id)
+            if wake is not None:
+                state.absorbed.extend(wake.events)
+            return wake
+
+        return inbox_hooks(take)
