@@ -50,6 +50,7 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.prompt import NO_SHELL_SENTENCE
 from omnissiah.core.tool_profiles import (
     CredentialRef,
     CredentialRefKind,
@@ -1100,6 +1101,48 @@ async def test_a_profile_grants_nothing_to_an_sme_below_the_edit_floor() -> None
     assert isinstance(bash, PermissionResultDeny)
     browser = await check("mcp__browser__navigate", {}, ToolPermissionContext())
     assert isinstance(browser, PermissionResultDeny)
+
+
+SHELLLESS = TurnProfile(
+    model="claude-opus-5-5", system_prompt=f"You are the OMNI SME. {NO_SHELL_SENTENCE}\n"
+)
+
+
+async def test_a_granted_turn_is_told_its_programs_and_servers() -> None:
+    """The system prompt names the granted programs and servers instead of no shell."""
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        environ=PARENT_ENV,
+        profile=SHELLLESS,
+        grants=_grants(GRANTED),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    prompt = harness.clients[0].options.system_prompt
+    assert isinstance(prompt, str)
+    assert NO_SHELL_SENTENCE not in prompt
+    assert "You have a shell for these programs only: gh." in prompt
+    assert "any other program is refused and audited" in prompt
+    assert "these MCP servers: browser." in prompt
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "resolved"),
+    [(Autonomy.PROPOSE, ResolvedGrant()), (Autonomy.OBSERVE, GRANTED)],
+)
+async def test_a_turn_without_granted_tools_keeps_its_prompt(
+    autonomy: Autonomy, resolved: ResolvedGrant
+) -> None:
+    """A minimal grant, or a grant below the edit floor, leaves the system prompt as is."""
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), autonomy),
+        environ=PARENT_ENV,
+        profile=SHELLLESS,
+        grants=_grants(resolved),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    assert harness.clients[0].options.system_prompt == SHELLLESS.system_prompt
 
 
 async def test_a_granted_server_cannot_replace_omnissiahs_own() -> None:
