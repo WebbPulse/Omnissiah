@@ -15,9 +15,10 @@ or opting out the scope retires it.
 
 An opted-in manifest scope that reports to a tracker team likewise gets the team hub SME,
 `team-<KEY>`, which the manifest alone opens; it takes summonses on the team's issues that
-belong to no project. The team scope also derives a scope for each of the team's Planned
-or Started projects (`omnissiah.core.team_scopes`), so those project SMEs start dormant
-with no per-project config.
+belong to no project. The team scope also derives a scope for each of the team's projects
+that is not canceled, archived or opted out (`omnissiah.core.team_scopes`), so those
+project SMEs start dormant with no per-project config. A completed project such a scope
+covers stays open here, so its SME is kept rather than retired.
 
 Every registry also holds one ad-hoc SME, `ADHOC_AGENT_ID`, which a summons wakes when its
 issue sits outside every enabled scope. It stands for no tracker scope, so no manifest
@@ -62,7 +63,7 @@ from omnissiah.core.team_scopes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
     from datetime import datetime
 
     from omnissiah.core.interfaces import RegistryStore, Tracker
@@ -82,8 +83,8 @@ class TrackerProject:
         project_id: The tracker's identifier for the project.
         name: The project's display name.
         state: Whether the project is open, closed or archived.
-        phase: Where the project is in its workflow. Started when the tracker does not
-            say.
+        phase: Whether the project is completed, canceled or neither. Active when the
+            tracker does not say.
         team_keys: The keys of the teams the project belongs to.
         labels: The names of the project's labels.
     """
@@ -91,7 +92,7 @@ class TrackerProject:
     project_id: str
     name: str
     state: TrackerScopeState = TrackerScopeState.OPEN
-    phase: ProjectPhase = ProjectPhase.STARTED
+    phase: ProjectPhase = ProjectPhase.ACTIVE
     team_keys: frozenset[str] = frozenset()
     labels: frozenset[str] = frozenset()
 
@@ -407,13 +408,16 @@ def combined_model(scopes: Iterable[Scope]) -> Model:
 
 
 def _open_scopes(
-    projects: Iterable[TrackerProject], initiatives: Iterable[TrackerInitiative]
+    projects: Iterable[TrackerProject],
+    initiatives: Iterable[TrackerInitiative],
+    covered: Collection[TrackerScope] = frozenset(),
 ) -> tuple[dict[TrackerScope, str], dict[TrackerScope, tuple[AgentId, ...]]]:
     """Collect the open tracker scopes and each open initiative's open projects.
 
     Args:
         projects: Every project the tracker listed.
         initiatives: Every initiative the tracker listed.
+        covered: The projects a team scope covers, which count as open even when closed.
 
     Returns:
         The display name of each open tracker scope, and the sorted child SME IDs of
@@ -422,7 +426,7 @@ def _open_scopes(
     names: dict[TrackerScope, str] = {}
     open_projects: set[str] = set()
     for project in projects:
-        if project.state is TrackerScopeState.OPEN:
+        if project.state is TrackerScopeState.OPEN or project.tracker_scope in covered:
             names[project.tracker_scope] = project.name
             open_projects.add(project.project_id)
     children: dict[TrackerScope, tuple[AgentId, ...]] = {}
@@ -548,8 +552,9 @@ def plan_sync(
     the SME's session and last wake alone, and its status too, except that a dormant SME
     dropped from the manifest is paused by it and a manifest-paused SME the manifest names
     is resumed. A pause or resume an operator set is never changed. Team scopes first
-    derive a scope for each project they cover, so a project that leaves Planned or
-    Started, or is labelled out, is paused by the manifest.
+    derive a scope for each project they cover, which keeps a covered completed project's
+    SME open; a covered project that is labelled out is paused by the manifest, and one
+    that is canceled, archived or no longer listed is retired.
 
     Args:
         projects: Every project the tracker holds. Archived ones may be left out.
@@ -563,7 +568,8 @@ def plan_sync(
     """
     projects = tuple(projects)
     manifest = derive_project_scopes(manifest, projects)
-    names, children = _open_scopes(projects, initiatives)
+    covered = {scope.tracker for scope in derived_scopes(manifest)}
+    names, children = _open_scopes(projects, initiatives, covered)
     names.update(_workspace_scopes(manifest))
     attached: dict[TrackerScope, list[Scope]] = {}
     orphaned: list[str] = []

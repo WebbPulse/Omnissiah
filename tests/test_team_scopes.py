@@ -1,7 +1,7 @@
 """Tests for team scopes: the project scopes they derive and the SMEs those get."""
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +18,16 @@ from omnissiah.core.manifest import (
     TrackerScopeKind,
     parse_manifest,
 )
-from omnissiah.core.models import Actor, ActorKind, Issue, IssueKey, Status, StatusCategory
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    AgentId,
+    Issue,
+    IssueKey,
+    Status,
+    StatusCategory,
+)
+from omnissiah.core.prompt import PromptVersion, build_sme_prompt
 from omnissiah.core.registry import (
     PauseOrigin,
     SmeStatus,
@@ -34,14 +43,12 @@ from omnissiah.core.team_scopes import (
     derive_project_scopes,
     derived_scope_id,
     derived_scopes,
+    project_phase,
 )
 from omnissiah.local.app import RegistrySyncPoller, team_owner
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.tools.ownership import ownership
 from tests.fakes import InMemoryTracker
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -80,14 +87,17 @@ def _web() -> Scope:
 
 def _project(
     project_id: str,
-    phase: ProjectPhase = ProjectPhase.STARTED,
+    phase: ProjectPhase = ProjectPhase.ACTIVE,
     *,
     teams: frozenset[str] = frozenset({"OMNI"}),
     labels: frozenset[str] = frozenset(),
+    archived: bool = False,
 ) -> TrackerProject:
     """Build a tracker project in the OMNI team."""
     closed = phase in {ProjectPhase.COMPLETED, ProjectPhase.CANCELED}
     state = TrackerScopeState.CLOSED if closed else TrackerScopeState.OPEN
+    if archived:
+        state = TrackerScopeState.ARCHIVED
     return TrackerProject(
         project_id, f"{project_id} project", state, phase=phase, team_keys=teams, labels=labels
     )
@@ -98,24 +108,37 @@ def _manifest(*scopes: Scope) -> Manifest:
     return Manifest(version=1, scopes=scopes)
 
 
-@pytest.mark.parametrize("phase", [ProjectPhase.PLANNED, ProjectPhase.STARTED])
-def test_planned_and_started_projects_of_the_team_are_covered(phase: ProjectPhase) -> None:
-    """A Planned or Started project in the team gets a derived scope."""
+@pytest.mark.parametrize("phase", [ProjectPhase.ACTIVE, ProjectPhase.COMPLETED])
+def test_active_and_completed_projects_of_the_team_are_covered(phase: ProjectPhase) -> None:
+    """An active or completed project in the team gets a derived scope."""
     assert covers(_team(), _project("p1", phase))
 
 
+def test_canceled_and_archived_projects_are_not_covered() -> None:
+    """A canceled project, or an archived one in any phase, gets no derived scope."""
+    assert not covers(_team(), _project("p1", ProjectPhase.CANCELED))
+    assert not covers(_team(), _project("p1", archived=True))
+    assert not covers(_team(), _project("p1", ProjectPhase.COMPLETED, archived=True))
+
+
 @pytest.mark.parametrize(
-    "phase",
+    ("status_type", "phase"),
     [
-        ProjectPhase.BACKLOG,
-        ProjectPhase.PAUSED,
-        ProjectPhase.COMPLETED,
-        ProjectPhase.CANCELED,
+        ("backlog", ProjectPhase.ACTIVE),
+        ("planned", ProjectPhase.ACTIVE),
+        ("started", ProjectPhase.ACTIVE),
+        ("in_progress", ProjectPhase.ACTIVE),
+        ("paused", ProjectPhase.ACTIVE),
+        ("triage", ProjectPhase.ACTIVE),
+        ("completed", ProjectPhase.COMPLETED),
+        ("canceled", ProjectPhase.CANCELED),
     ],
 )
-def test_other_phases_are_not_covered(phase: ProjectPhase) -> None:
-    """Backlog, Paused, Completed and Canceled projects get no derived scope."""
-    assert not covers(_team(), _project("p1", phase))
+def test_phases_key_off_the_status_type_and_unknown_types_stay_active(
+    status_type: str, phase: ProjectPhase
+) -> None:
+    """Only completed and canceled are told apart; every other status type is active."""
+    assert project_phase(status_type) is phase
 
 
 def test_team_keys_match_case_insensitively_and_other_teams_are_not_covered() -> None:
@@ -142,7 +165,7 @@ def test_derived_scopes_inherit_the_team_scope_and_report_to_their_project() -> 
     """Each derived scope copies the team's settings and names its team scope."""
     team = _team()
     manifest = derive_project_scopes(
-        _manifest(team), [_project("p2"), _project("p1", ProjectPhase.PLANNED)]
+        _manifest(team), [_project("p2", ProjectPhase.COMPLETED), _project("p1")]
     )
     derived = derived_scopes(manifest)
     assert [scope.id for scope in derived] == ["omni--p1", "omni--p2"]
@@ -150,6 +173,7 @@ def test_derived_scopes_inherit_the_team_scope_and_report_to_their_project() -> 
     assert first.tracker == TrackerScope(TrackerScopeKind.PROJECT, "p1")
     assert (first.repos, first.autonomy, first.model) == (team.repos, team.autonomy, team.model)
     assert (first.derived_from, first.owner_id, first.qa_charter) == ("omni", "omni", None)
+    assert (first.completed, derived[1].completed, team.completed) == (False, True, False)
     assert (team.derived_from, team.owner_id) == (None, "omni")
     assert manifest.scopes[0] == team
 
@@ -181,28 +205,83 @@ def test_derivation_is_idempotent() -> None:
     assert derive_project_scopes(once, projects) == once
 
 
-def test_sync_opens_the_team_hub_and_a_dormant_sme_per_active_project() -> None:
-    """The team hub is opened by the manifest and each covered project's SME is dormant."""
-    projects = [_project("p1"), _project("p2", ProjectPhase.BACKLOG)]
+def _project_sme_id(project_id: str) -> AgentId:
+    """Name the SME of one tracker project."""
+    return sme_id(TrackerScope(TrackerScopeKind.PROJECT, project_id))
+
+
+def test_sync_opens_the_team_hub_and_a_dormant_sme_per_covered_project() -> None:
+    """The team hub opens, active and completed projects get dormant SMEs, others none."""
+    projects = [
+        _project("p1"),
+        _project("p2", ProjectPhase.COMPLETED),
+        _project("p3", ProjectPhase.CANCELED),
+        _project("p4", archived=True),
+    ]
     result = plan_sync(projects, [], _manifest(_team()), [])
     hub = result.sme(TEAM_ID)
     assert (hub.status, hub.scope_ids, hub.name) == (SmeStatus.DORMANT, ("omni",), "Team hub OMNI")
-    active = result.sme(sme_id(TrackerScope(TrackerScopeKind.PROJECT, "p1")))
+    active = result.sme(_project_sme_id("p1"))
     assert (active.status, active.scope_ids) == (SmeStatus.DORMANT, ("omni--p1",))
-    backlog = result.sme(sme_id(TrackerScope(TrackerScopeKind.PROJECT, "p2")))
-    assert (backlog.status, backlog.paused_by) == (SmeStatus.PAUSED, PauseOrigin.MANIFEST)
-    assert [scope.id for scope in result.derived] == ["omni--p1"]
+    completed = result.sme(_project_sme_id("p2"))
+    assert (completed.status, completed.scope_ids) == (SmeStatus.DORMANT, ("omni--p2",))
+    listed = {sme.agent_id for sme in result.smes}
+    assert _project_sme_id("p3") not in listed
+    assert _project_sme_id("p4") not in listed
+    assert [scope.id for scope in result.derived] == ["omni--p1", "omni--p2"]
     assert result.orphaned_scopes == ()
 
 
-def test_completing_a_project_retires_its_sme() -> None:
-    """A Completed project closes, so its SME is retired."""
+def test_completing_a_project_keeps_its_sme_as_a_consultant() -> None:
+    """A Completed project stays covered, so its SME stays dormant and its scope is marked."""
     manifest = _manifest(_team())
     first = plan_sync([_project("p1")], [], manifest, [])
     done = plan_sync([_project("p1", ProjectPhase.COMPLETED)], [], manifest, first.smes)
-    p1 = sme_id(TrackerScope(TrackerScopeKind.PROJECT, "p1"))
-    assert done.sme(p1).status is SmeStatus.RETIRED
-    assert done.derived == ()
+    sme = done.sme(_project_sme_id("p1"))
+    assert (sme.status, sme.scope_ids) == (SmeStatus.DORMANT, ("omni--p1",))
+    assert [(scope.id, scope.completed) for scope in done.derived] == [("omni--p1", True)]
+
+
+@pytest.mark.parametrize(
+    "gone",
+    [
+        [_project("p1", ProjectPhase.CANCELED)],
+        [_project("p1", archived=True)],
+        [_project("p1", ProjectPhase.COMPLETED, archived=True)],
+        [],
+    ],
+)
+def test_canceling_archiving_or_dropping_a_project_retires_its_sme(
+    gone: list[TrackerProject],
+) -> None:
+    """A canceled, archived or unlisted project loses its scope and its SME is retired."""
+    manifest = _manifest(_team())
+    first = plan_sync([_project("p1", ProjectPhase.COMPLETED)], [], manifest, [])
+    after = plan_sync(gone, [], manifest, first.smes)
+    assert after.sme(_project_sme_id("p1")).status is SmeStatus.RETIRED
+    assert after.derived == ()
+
+
+def test_a_completed_project_labelled_out_is_retired() -> None:
+    """The opt-out label removes coverage, so a closed project's SME is retired."""
+    manifest = _manifest(_team())
+    first = plan_sync([_project("p1", ProjectPhase.COMPLETED)], [], manifest, [])
+    labelled = _project("p1", ProjectPhase.COMPLETED, labels=frozenset({OPT_OUT_LABEL}))
+    after = plan_sync([labelled], [], manifest, first.smes)
+    assert after.sme(_project_sme_id("p1")).status is SmeStatus.RETIRED
+
+
+def test_a_completed_project_sme_is_told_to_act_as_a_consultant() -> None:
+    """Only a completed project's derived scope gets the completed-project section."""
+    manifest = derive_project_scopes(
+        _manifest(_team()), [_project("p1"), _project("p2", ProjectPhase.COMPLETED)]
+    )
+    completed = build_sme_prompt(manifest, "omni--p2")
+    assert "# Completed project" in completed
+    assert "Tracker project p2 is completed." in completed
+    assert "Start no new build work" in completed
+    assert "# Completed project" not in build_sme_prompt(manifest, "omni--p1")
+    assert "# Completed project" not in build_sme_prompt(manifest, "omni--p2", PromptVersion.V2)
 
 
 def test_labelling_a_project_out_pauses_its_sme_and_unlabelling_resumes_it() -> None:
@@ -278,7 +357,7 @@ def test_an_issue_in_no_project_goes_to_its_team_hub() -> None:
 
 
 async def test_the_sync_poller_rewires_when_the_derived_scopes_change(tmp_path: Path) -> None:
-    """A project entering or leaving the team triggers a rewire, and a quiet sync does not."""
+    """A project joining, completing or leaving triggers a rewire, and a quiet sync does not."""
     tracker = InMemoryTracker(BOT)
     tracker.add_project(_project("p1"))
     store = SqliteRegistryStore(tmp_path)
@@ -289,11 +368,14 @@ async def test_the_sync_poller_rewires_when_the_derived_scopes_change(tmp_path: 
     poller.on_rescoped = lambda: rewires.append(None)
     await poller.poll_once()
     assert rewires == []
-    tracker.add_project(_project("p2", ProjectPhase.PLANNED))
+    tracker.add_project(_project("p2"))
     await poller.poll_once()
     assert len(rewires) == 1
     await poller.poll_once()
     assert len(rewires) == 1
-    tracker.add_project(_project("p2", ProjectPhase.CANCELED))
+    tracker.add_project(_project("p2", ProjectPhase.COMPLETED))
     await poller.poll_once()
     assert len(rewires) == 2
+    tracker.add_project(_project("p2", ProjectPhase.CANCELED))
+    await poller.poll_once()
+    assert len(rewires) == 3

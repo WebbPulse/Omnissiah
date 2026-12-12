@@ -51,9 +51,10 @@ verified on the forge only.
 
 One scope may report to a tracker team, `tracker: {kind: team, id: <TEAM KEY>}`
 (Decision, Tyler, 2026-12-11). It opts the whole team in: the team hub SME takes the
-team's issues that belong to no project, and every Planned or Started project of the team
-gets its own SME through a scope derived from this one (`omnissiah.core.team_scopes`),
-unless the project is labelled `omni:off`. The derived scopes co-own the team scope's
+team's issues that belong to no project, and every project of the team gets its own SME
+through a scope derived from this one (`omnissiah.core.team_scopes`), whatever its status,
+unless the project is canceled, archived or labelled `omni:off`. A completed project keeps
+its SME as a consultant for the code it shipped. The derived scopes co-own the team scope's
 repositories and count as one owner with it, so they never need each other's sign-off.
 A manifest holds at most one team scope.
 
@@ -170,7 +171,8 @@ class TrackerScopeKind(StrEnum):
     `WORKSPACE` scope configures the hub SME, which stands above every initiative: it
     routes work that spans areas or that no area owns, and keeps the cross-area
     constraints. A manifest holds at most one. A `TEAM` scope opts a tracker team in, so
-    each of its active projects gets an SME, and configures the team hub SME for the
+    each of its projects that is not canceled, archived or opted out gets an SME, and
+    configures the team hub SME for the
     team's issues outside every project; a manifest holds at most one. `ADHOC` names the
     one ad-hoc SME that summonses outside every enabled scope wake; the manifest schema
     does not accept it on a scope.
@@ -268,6 +270,8 @@ class Scope:
             or None to be bounded by the global daily ceiling only.
         derived_from: The id of the team scope this scope was derived from, or None for
             a scope the manifest lists.
+        completed: Whether the tracker project a derived scope reports to is completed,
+            so its SME acts as a consultant. Always False for a scope the manifest lists.
     """
 
     id: str
@@ -283,6 +287,7 @@ class Scope:
     enabled: bool = True
     daily_budget_usd: float | None = None
     derived_from: str | None = None
+    completed: bool = False
 
     @property
     def owner_id(self) -> str:

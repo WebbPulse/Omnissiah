@@ -44,7 +44,7 @@ from omnissiah.core.models import (
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
-from omnissiah.core.team_scopes import ProjectPhase
+from omnissiah.core.team_scopes import project_phase
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -71,7 +71,6 @@ DIRECTIVE_QUERIES: Final = {
     ),
 }
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
-PROJECT_PHASES: Final = {phase.value: phase for phase in ProjectPhase}
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
 EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
@@ -592,8 +591,11 @@ class LinearTracker:
     async def list_projects(self) -> Sequence[TrackerProject]:
         """List the workspace's unarchived projects, open and closed.
 
+        Linear's `projects` connection leaves archived projects out unless asked to include
+        them, so an archived project drops off the list and its SME is retired.
+
         Returns:
-            The projects, in Linear's order.
+            The projects, in Linear's order, each with its phase, team keys and labels.
         """
         nodes = await self._paginate("Projects", queries.PROJECTS, {}, _root, "projects")
         projects: list[TrackerProject] = []
@@ -604,7 +606,7 @@ class LinearTracker:
                     project_id=field_id(node, "id"),
                     name=field_str(node, "name"),
                     state=_scope_state(node, closed=status in CLOSED_PROJECT_STATUS_TYPES),
-                    phase=PROJECT_PHASES.get(status, ProjectPhase.STARTED),
+                    phase=project_phase(status),
                     team_keys=_connection_strings(node, "teams", "key"),
                     labels=_connection_strings(node, "labels", "name"),
                 )

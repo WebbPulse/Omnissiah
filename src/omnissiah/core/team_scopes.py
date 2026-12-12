@@ -1,17 +1,22 @@
 """Project scopes derived from a team-level manifest scope.
 
 A manifest scope that reports to a tracker team (`tracker: {kind: team, id: <KEY>}`)
-opts the whole team in. Every project of the team that is open, in a Planned or Started
-phase and not labelled `OPT_OUT_LABEL` gets its own SME through a scope derived from the
-team scope, with no per-project config. The derived
-scope reports to the project and inherits the team scope's repositories, checks,
-autonomy, model, traffic, turn limits and daily budget, so the team's repositories are
-co-owned by its project SMEs and a summons is routed by the issue's project.
+opts the whole team in. Every project of the team gets its own SME through a scope derived
+from the team scope, with no per-project config, whatever its status, except a project
+that is canceled, archived or labelled `OPT_OUT_LABEL` (Decision, Tyler, 2026-12-11). A
+completed project stays covered, so its SME stays consultable when new work touches the
+code it shipped; its derived scope is marked completed so the SME acts as a consultant.
+Coverage keys off the tracker's fixed status type, never the user-editable status name,
+and a status type it does not know counts as active. The derived scope reports to the
+project and inherits the team scope's repositories, checks, autonomy, model, traffic, turn
+limits and daily budget, so the team's repositories are co-owned by its project SMEs and a
+summons is routed by the issue's project.
 
-A project that leaves Planned or Started, or gains the opt-out label, loses its derived
-scope, so its SME is paused by the manifest. A Completed or Canceled project is closed,
-so its SME is retired. Derivation is pure and idempotent: a project that an opted-in
-scope already reports to, derived or written in the manifest, derives nothing more.
+A project that is canceled loses its derived scope and its SME is retired, as is one that
+is archived or leaves the tracker's listing. A project that gains the opt-out label loses
+its derived scope, so its SME is paused by the manifest. Derivation is pure and
+idempotent: a project that an opted-in scope already reports to, derived or written in the
+manifest, derives nothing more.
 """
 
 from __future__ import annotations
@@ -39,8 +44,8 @@ class TrackerScopeState(StrEnum):
     """Where a tracker project or initiative is in its life.
 
     Attributes:
-        OPEN: Planned, started or paused on the tracker. It has a live SME.
-        CLOSED: Completed or cancelled. Its SME is retired.
+        OPEN: In any status but completed or canceled. It has a live SME.
+        CLOSED: Completed or canceled. Its SME is retired unless a team scope covers it.
         ARCHIVED: Archived. Its SME is retired.
     """
 
@@ -50,26 +55,35 @@ class TrackerScopeState(StrEnum):
 
 
 class ProjectPhase(StrEnum):
-    """Where a tracker project is in its workflow, as Linear's project status types name it.
+    """Where a tracker project is in its workflow, as far as team coverage cares.
 
     Attributes:
-        BACKLOG: Not yet planned.
-        PLANNED: Planned, so its team's SME scope covers it.
-        STARTED: In progress, so its team's SME scope covers it.
-        PAUSED: Paused.
-        COMPLETED: Completed, so it is closed.
-        CANCELED: Canceled, so it is closed.
+        ACTIVE: Any status type but completed or canceled, unknown ones included.
+        COMPLETED: Completed. Still covered, by an SME that acts as a consultant.
+        CANCELED: Canceled. Not covered.
     """
 
-    BACKLOG = "backlog"
-    PLANNED = "planned"
-    STARTED = "started"
-    PAUSED = "paused"
+    ACTIVE = "active"
     COMPLETED = "completed"
     CANCELED = "canceled"
 
 
-ACTIVE_PHASES: Final = frozenset({ProjectPhase.PLANNED, ProjectPhase.STARTED})
+PROJECT_PHASES: Final = {
+    ProjectPhase.COMPLETED.value: ProjectPhase.COMPLETED,
+    ProjectPhase.CANCELED.value: ProjectPhase.CANCELED,
+}
+
+
+def project_phase(status_type: str) -> ProjectPhase:
+    """Read a project's phase from the tracker's fixed status type.
+
+    Args:
+        status_type: The status type, such as `started` or `completed`, not its name.
+
+    Returns:
+        Completed or canceled for those types, and active for every other.
+    """
+    return PROJECT_PHASES.get(status_type, ProjectPhase.ACTIVE)
 
 
 def derived_scope_id(team: Scope, project_id: str) -> str:
@@ -95,13 +109,13 @@ def covers(team: Scope, project: TrackerProject) -> bool:
         project: The tracker project.
 
     Returns:
-        True if the project is open, belongs to the team, is Planned or Started, and does
+        True if the project belongs to the team, is neither archived nor canceled, and does
         not carry `OPT_OUT_LABEL`. Team keys and labels match case-insensitively.
     """
     key = team.tracker.id.casefold()
     return (
-        project.state is TrackerScopeState.OPEN
-        and project.phase in ACTIVE_PHASES
+        project.state is not TrackerScopeState.ARCHIVED
+        and project.phase is not ProjectPhase.CANCELED
         and key in {team_key.casefold() for team_key in project.team_keys}
         and OPT_OUT_LABEL not in {label.casefold() for label in project.labels}
     )
@@ -115,7 +129,8 @@ def _derive(team: Scope, project: TrackerProject) -> Scope:
         project: The project it covers.
 
     Returns:
-        A project scope with the team scope's settings and no QA charter.
+        A project scope with the team scope's settings and no QA charter, marked completed
+        when the project is.
     """
     return replace(
         team,
@@ -124,6 +139,7 @@ def _derive(team: Scope, project: TrackerProject) -> Scope:
         qa_charter=None,
         enabled=True,
         derived_from=team.id,
+        completed=project.phase is ProjectPhase.COMPLETED,
     )
 
 

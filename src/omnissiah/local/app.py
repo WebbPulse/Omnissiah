@@ -48,7 +48,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, Protocol, TextIO
 
 import boto3
 import httpx
@@ -134,9 +134,9 @@ from omnissiah.core.repair import RepairLedger, RepairLimits, RepairPolicy, repa
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
-from omnissiah.core.team_scopes import derive_project_scopes, derived_scopes
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
+from omnissiah.core.team_scopes import derive_project_scopes, derived_scopes
 from omnissiah.core.tool_profiles import registry_grants
 from omnissiah.core.traffic import (
     ShapedLockQueue,
@@ -229,7 +229,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.ownership import OwnershipConfig
     from omnissiah.core.qa_accounts import SecretRegistrar
-    from omnissiah.core.registry import Sme
+    from omnissiah.core.registry import Sme, TrackerProject
     from omnissiah.core.rewake import OpenWork
     from omnissiah.core.rules import RulesResolver
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
@@ -1186,8 +1186,9 @@ class RegistrySyncPoller:
     """Syncs the registry with the tracker and the manifest on an interval.
 
     When the project scopes the manifest's team scopes derive differ from the ones local
-    mode was wired with, such as when a project starts, completes or is labelled out, the
-    poller calls `on_rescoped` so local mode is wired again with the new scopes.
+    mode was wired with, such as when a project is added, completed, canceled, archived or
+    labelled out, the poller calls `on_rescoped` so local mode is wired again with the new
+    scopes.
     """
 
     def __init__(
@@ -2179,6 +2180,50 @@ def open_repairs(config: LocalConfig, stack: AsyncExitStack) -> SqliteRepairLedg
     return repairs
 
 
+class _Closeable(Protocol):
+    """A resource with a synchronous `close`."""
+
+    def close(self) -> None:
+        """Release the resource."""
+        ...
+
+
+def _closing[T: _Closeable](stack: AsyncExitStack, resource: T) -> T:
+    """Register a resource to close when local mode exits.
+
+    Args:
+        stack: Closes everything opened when local mode exits.
+        resource: The resource.
+
+    Returns:
+        The resource.
+    """
+    stack.callback(resource.close)
+    return resource
+
+
+async def _open_up_tracker(
+    inputs: UpInputs, stack: AsyncExitStack
+) -> tuple[Tracker, LinearClient | None, Sequence[TrackerProject]]:
+    """Open the tracker, warn when it acts as a human, and list its projects.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The tracker, its Linear client if it is Linear, and every project it holds.
+    """
+    config = inputs.config
+    tracker, linear = await inputs.tracker_opener(
+        config, inputs.tracker_token, stack, inputs.redactor
+    )
+    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    if warning is not None:
+        logger.warning(warning)
+    return tracker, linear, await tracker.list_projects()
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2197,24 +2242,13 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """
     listed = inputs.manifest.opted_in()
     config = inputs.config
-    store = SqliteRegistryStore(config.data_dir)
-    stack.callback(store.close)
-    stored_queue = SqliteLockQueue(config.data_dir)
-    stack.callback(stored_queue.close)
-    queue = TracedLockQueue(stored_queue)
-    traffic = SqliteTrafficStore(config.data_dir)
-    stack.callback(traffic.close)
-    ledger = SqliteSummonsLedger(config.data_dir)
-    stack.callback(ledger.close)
+    store = _closing(stack, SqliteRegistryStore(config.data_dir))
+    queue = TracedLockQueue(_closing(stack, SqliteLockQueue(config.data_dir)))
+    traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
+    ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
-    tracker, linear = await inputs.tracker_opener(
-        config, inputs.tracker_token, stack, inputs.redactor
-    )
-    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
-    if warning is not None:
-        logger.warning(warning)
-    projects = await tracker.list_projects()
+    tracker, linear, projects = await _open_up_tracker(inputs, stack)
     inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
     manifest = inputs.manifest
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
@@ -2300,9 +2334,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         ledger=ledger,
         areas=ownership.current,
     )
-    registry_sync = RegistrySyncPoller(
-        tracker, store, listed, wired=derived_scopes(manifest)
-    )
+    registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
     pollers = [registry_sync, *await build_pollers(poller_inputs, stack)]
     shaped = ShapedLockQueue(queue, shaper)
 

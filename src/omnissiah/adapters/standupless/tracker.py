@@ -59,7 +59,7 @@ from omnissiah.core.models import (
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
-from omnissiah.core.team_scopes import ProjectPhase
+from omnissiah.core.team_scopes import project_phase
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -97,14 +97,6 @@ WORKSPACE_KEY_HAS_NO_USER = "WORKSPACE_KEY_HAS_NO_USER"
 SESSION_REFUSED_STATUSES = frozenset({HTTPStatus.FORBIDDEN})
 CLOSED_CATEGORIES = (StatusCategory.COMPLETED.value, StatusCategory.CANCELLED.value)
 CLOSED_PROJECT_STATUSES = frozenset({"completed", "canceled"})
-PROJECT_PHASES = {
-    "backlog": ProjectPhase.BACKLOG,
-    "planned": ProjectPhase.PLANNED,
-    "in_progress": ProjectPhase.STARTED,
-    "paused": ProjectPhase.PAUSED,
-    "completed": ProjectPhase.COMPLETED,
-    "canceled": ProjectPhase.CANCELED,
-}
 CLOSED_INITIATIVE_STATUSES = frozenset({"completed"})
 NEW_LABEL_COLOR = "#8b5cf6"
 
@@ -758,7 +750,7 @@ class StanduplessTracker:
                 project_id=identifier(row, "project_id"),
                 name=string(row, "name"),
                 state=_project_state(row),
-                phase=PROJECT_PHASES.get(string(row, "status"), ProjectPhase.STARTED),
+                phase=project_phase(string(row, "status")),
                 team_keys=frozenset(
                     team_keys[team_id]
                     for team_id in strings(row, "team_ids")

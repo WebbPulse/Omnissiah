@@ -918,17 +918,25 @@ async def test_list_projects_reads_phases_team_keys_and_label_names(
             "labels": {"nodes": [{"name": "omni:off"}]},
         },
         {"id": "p2", "name": "Waiting", "archivedAt": None, "status": {"type": "backlog"}},
+        {"id": "p3", "name": "Shipped", "archivedAt": None, "status": {"type": "completed"}},
+        {"id": "p4", "name": "Dropped", "archivedAt": None, "status": {"type": "canceled"}},
+        {"id": "p5", "name": "Odd", "archivedAt": None, "status": {"type": "triage"}},
     ]
-    first, second = await tracker.list_projects()
+    first, second, third, fourth, fifth = await tracker.list_projects()
     assert (first.phase, first.team_keys, first.labels) == (
-        ProjectPhase.PLANNED,
+        ProjectPhase.ACTIVE,
         frozenset({"OMNI", "WEB"}),
         frozenset({"omni:off"}),
     )
     assert (second.phase, second.team_keys, second.labels) == (
-        ProjectPhase.BACKLOG,
+        ProjectPhase.ACTIVE,
         frozenset(),
         frozenset(),
+    )
+    assert (third.phase, fourth.phase, fifth.phase) == (
+        ProjectPhase.COMPLETED,
+        ProjectPhase.CANCELED,
+        ProjectPhase.ACTIVE,
     )
 
 

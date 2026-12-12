@@ -1034,12 +1034,11 @@ async def test_list_projects_reads_phases_team_keys_and_label_names(
             "p1",
             "Planned",
             TrackerScopeState.OPEN,
-            phase=ProjectPhase.PLANNED,
             team_keys=frozenset({"OMNI"}),
             labels=frozenset({"omni:off"}),
         ),
-        TrackerProject("p2", "Waiting", TrackerScopeState.OPEN, phase=ProjectPhase.BACKLOG),
-        TrackerProject("p3", "Held", TrackerScopeState.OPEN, phase=ProjectPhase.PAUSED),
+        TrackerProject("p2", "Waiting", TrackerScopeState.OPEN, phase=ProjectPhase.ACTIVE),
+        TrackerProject("p3", "Held", TrackerScopeState.OPEN, phase=ProjectPhase.ACTIVE),
     ]
 
 
