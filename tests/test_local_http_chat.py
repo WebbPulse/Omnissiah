@@ -129,7 +129,7 @@ def test_a_message_streams_its_turn_as_server_sent_events(tmp_path: Path) -> Non
         while time.monotonic() < deadline:
             messages = client.get(f"{base}/messages").json()["messages"]
             roles = [message["role"] for message in messages]
-            if roles[-1] != "user":
+            if roles[-1] == "assistant":
                 break
             time.sleep(0.02)
         assert roles == ["user", "tool", "tool", "assistant"]
