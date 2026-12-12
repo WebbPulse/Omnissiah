@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, NoReturn, cast
 
 import pytest
 from typer.testing import CliRunner
@@ -30,8 +31,15 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.local import audit_store, chat_store, delegation_store, journal_store
 from omnissiah.local.audit_store import AuditReader, SqliteAuditSink
-from omnissiah.local.chat_store import ChatMessage, ChatTurn, SqliteChatStore, TurnState
+from omnissiah.local.chat_store import (
+    ChatMessage,
+    ChatTurn,
+    SqliteChatStore,
+    TurnStarted,
+    TurnState,
+)
 from omnissiah.local.delegation_store import DelegationEntry, SqliteDelegationStore
 from omnissiah.local.journal_store import (
     JournaledLockQueue,
@@ -739,3 +747,168 @@ def test_the_trace_command_refuses_bad_arguments(tmp_path: Path) -> None:
     assert code == 1
     assert "cannot read 'soon'" in output
     assert _invoke("trace", "--errors", "-c", str(tmp_path / "missing.toml"))[0] == 1
+
+
+def _delegation(delegation_id: str, sent_at: datetime) -> DelegationEntry:
+    """Build an open delegation from the root to the project SME.
+
+    Args:
+        delegation_id: Its ID.
+        sent_at: When it was sent.
+
+    Returns:
+        The delegation.
+    """
+    return DelegationEntry(
+        delegation_id=delegation_id,
+        caller=ROOT,
+        target=PROJECT,
+        kind=DelegationKind.DELEGATE,
+        request="ship v3",
+        chain=DelegationChain((ROOT,)),
+        sent_at=sent_at,
+    )
+
+
+async def test_read_only_stores_read_but_refuse_every_write(tmp_path: Path) -> None:
+    """Read-only chat and delegation stores read what is stored, write nothing, create nothing."""
+    missing = tmp_path / "none"
+    chat = SqliteChatStore(missing, read_only=True)
+    delegations = SqliteDelegationStore(missing, read_only=True)
+    try:
+        assert await chat.threads() == ()
+        assert await delegations.of_agent(ROOT) == ()
+        with pytest.raises(sqlite3.OperationalError, match="attempt to write a readonly database"):
+            await chat.create_thread("never")
+        with pytest.raises(sqlite3.OperationalError, match="attempt to write a readonly database"):
+            await delegations.open(_delegation("d0", T0))
+    finally:
+        chat.close()
+        delegations.close()
+    assert not missing.exists()
+    writer = SqliteChatStore(tmp_path)
+    thread = await writer.create_thread("kept")
+    writer.close()
+    delegation_writer = SqliteDelegationStore(tmp_path)
+    await delegation_writer.open(_delegation("d3", T0))
+    delegation_writer.close()
+    chat = SqliteChatStore(tmp_path, read_only=True)
+    delegations = SqliteDelegationStore(tmp_path, read_only=True)
+    try:
+        assert [found.id for found in await chat.threads()] == [thread.id]
+        assert [entry.delegation_id for entry in await delegations.of_agent(ROOT)] == ["d3"]
+        with pytest.raises(sqlite3.OperationalError, match="attempt to write a readonly database"):
+            await chat.rename(thread.id, "renamed")
+        with pytest.raises(sqlite3.OperationalError, match="attempt to write a readonly database"):
+            await delegations.answer("d3", DelegationAnswer(ok=True, text="done"), T0)
+    finally:
+        chat.close()
+        delegations.close()
+
+
+def _refuse_read_write(path: Path, *_: object) -> NoReturn:
+    """Stand in for `open_database`, failing any read-write open.
+
+    Args:
+        path: The database the caller tried to open read-write.
+
+    Raises:
+        AssertionError: Always.
+    """
+    msg = f"opened {path} read-write"
+    raise AssertionError(msg)
+
+
+def _snapshot(data_dir: Path) -> dict[str, tuple[bytes, int]]:
+    """Read every store database's bytes and modification time.
+
+    Args:
+        data_dir: The data directory.
+
+    Returns:
+        Each database's bytes and modification time in nanoseconds, by file name.
+    """
+    return {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in sorted(data_dir.glob("*.sqlite3"))
+    }
+
+
+def test_the_trace_command_opens_every_store_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`trace` prints from every store but opens none read-write and changes no database."""
+    config, thread_id = _cli_world(tmp_path)
+    data_dir = tmp_path / "data"
+    now = datetime.now(UTC)
+    stale = SqliteChatStore(data_dir, clock=lambda: now - timedelta(days=30))
+    journal = SqliteJournal(data_dir)
+    delegations = SqliteDelegationStore(data_dir)
+
+    async def record() -> None:
+        """Log a chat event past retention, journal a wake and open a delegation."""
+        await stale.append_event(thread_id, TurnStarted(turn_id="old"))
+        await journal.record(JournalKind.WAKE_QUEUED, ROOT, ("e1",), detail={"reasons": ["ask"]})
+        await delegations.open(_delegation("d1", now))
+
+    try:
+        asyncio.run(record())
+    finally:
+        stale.close()
+        journal.close()
+        delegations.close()
+    before = _snapshot(data_dir)
+    assert set(before) == {
+        "audit.sqlite3",
+        "chat.sqlite3",
+        "delegations.sqlite3",
+        "journal.sqlite3",
+    }
+    for module in (chat_store, delegation_store, journal_store, audit_store):
+        monkeypatch.setattr(module, "open_database", _refuse_read_write)
+    code, output = _invoke("trace", ROOT, "-c", config)
+    assert code == 0, output
+    assert f"trace of agent {ROOT}: 3 steps" in output
+    assert "wake.queued" in output
+    assert "delegation.opened" in output
+    assert "!! tool.call" in output
+    code, output = _invoke("trace", ROOT, "-c", config, "--json")
+    assert code == 0, output
+    items = cast("list[dict[str, object]]", json.loads(output)["items"])
+    assert sorted(str(item["kind"]) for item in items) == [
+        "delegation.opened",
+        "tool.call",
+        "wake.queued",
+    ]
+    code, output = _invoke("trace", thread_id, "-c", config)
+    assert code == 0, output
+    assert f"trace of thread {thread_id}: 2 steps" in output
+    code, output = _invoke("trace", "--errors", "-c", config)
+    assert code == 0, output
+    assert "1x set_issue_status: boom" in output
+    assert _snapshot(data_dir) == before
+    reader = SqliteChatStore(data_dir, read_only=True)
+    try:
+        assert [stored.seq for stored in asyncio.run(reader.events(thread_id, after=0))] == [1]
+    finally:
+        reader.close()
+
+
+def test_the_trace_command_creates_no_store_that_does_not_exist(tmp_path: Path) -> None:
+    """`trace` on a data directory with no stores prints nothing found and creates no file."""
+    (tmp_path / "manifest.yaml").write_text(MANIFEST)
+    config = tmp_path / "config.toml"
+    config.write_text(CONFIG)
+    data_dir = tmp_path / "data"
+    code, output = _invoke("trace", ROOT, "-c", str(config))
+    assert code == 0, output
+    assert f"trace of agent {ROOT}: 0 steps" in output
+    assert not data_dir.exists()
+    data_dir.mkdir()
+    code, output = _invoke("trace", ROOT, "-c", str(config), "--json")
+    assert code == 0, output
+    assert json.loads(output)["items"] == []
+    code, output = _invoke("trace", "--errors", "-c", str(config))
+    assert code == 0, output
+    assert "no failed tool calls since" in output
+    assert list(data_dir.iterdir()) == []

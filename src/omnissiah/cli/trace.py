@@ -114,9 +114,9 @@ def _print_trace(data_dir: Path, target: str, since: datetime | None, *, as_json
         as_json: Print JSON instead of text.
     """
     with ExitStack() as stack:
-        chat = SqliteChatStore(data_dir)
+        chat = SqliteChatStore(data_dir, read_only=True)
         stack.callback(chat.close)
-        delegations = SqliteDelegationStore(data_dir)
+        delegations = SqliteDelegationStore(data_dir, read_only=True)
         stack.callback(delegations.close)
         sources = TraceSources(
             chat=chat,

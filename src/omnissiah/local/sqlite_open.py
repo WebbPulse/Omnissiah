@@ -71,3 +71,35 @@ def open_database(path: Path, busy_timeout: timedelta = BUSY_TIMEOUT) -> sqlite3
         time.sleep(WAL_RETRY_INTERVAL.total_seconds())
     connection.execute("PRAGMA synchronous=FULL")
     return connection
+
+
+def open_reader(
+    path: Path, schema: str, busy_timeout: timedelta = BUSY_TIMEOUT
+) -> sqlite3.Connection:
+    """Open a SQLite database read-only, so reading it never writes, creates or migrates it.
+
+    The connection uses `mode=ro` and skips the schema, the WAL switch and every other
+    write `open_database` makes. A database that does not exist yet is not created: the
+    reader gets an empty in-memory stand-in holding `schema` instead, so every read finds
+    nothing.
+
+    Args:
+        path: The database file.
+        schema: The store's schema, applied only to the in-memory stand-in.
+        busy_timeout: How long a read waits for another connection's lock.
+
+    Returns:
+        A connection that refuses every write, in autocommit mode, usable from any thread.
+    """
+    if not path.exists():
+        connection = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        connection.executescript(schema)
+        connection.execute("PRAGMA query_only=ON")
+        return connection
+    return sqlite3.connect(
+        f"{path.absolute().as_uri()}?mode=ro",
+        uri=True,
+        timeout=busy_timeout.total_seconds(),
+        isolation_level=None,
+        check_same_thread=False,
+    )
