@@ -60,15 +60,16 @@ def test_dogfood_config_loads_against_the_standupless_workspace() -> None:
 
 
 def test_dogfood_manifest_roots_at_the_workspace_and_derives_omni_projects() -> None:
-    """The manifest holds the workspace root and the OMNI team hub, both at propose on CI."""
+    """The manifest holds the workspace root at propose and the OMNI team hub at act."""
     manifest = load_manifest(DOGFOOD / "manifest.yaml")
     kinds = {scope.tracker.kind: scope for scope in manifest.scopes}
     assert set(kinds) == {TrackerScopeKind.WORKSPACE, TrackerScopeKind.TEAM}
     assert kinds[TrackerScopeKind.TEAM].tracker.id == "OMNI"
     assert {rule.repo for rule in kinds[TrackerScopeKind.TEAM].repos} == {REPO}
     assert kinds[TrackerScopeKind.WORKSPACE].repos == ()
+    assert kinds[TrackerScopeKind.WORKSPACE].autonomy is Autonomy.PROPOSE
+    assert kinds[TrackerScopeKind.TEAM].autonomy is Autonomy.ACT
     for scope in manifest.scopes:
-        assert scope.autonomy.value == "propose", scope.id
         assert scope.checks == ("all-checks-passed",), scope.id
 
 

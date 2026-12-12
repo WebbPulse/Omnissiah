@@ -1,4 +1,4 @@
-"""Tests for synchronous delegation between SMEs: the guardrails, events, tool and local path."""
+"""Tests for delegation between SMEs: the guardrails, events, tools and local path."""
 
 from __future__ import annotations
 
@@ -10,31 +10,36 @@ from typing import TYPE_CHECKING, Any, Final
 
 import pytest
 
-from omnissiah.core.ask import (
-    ASK_HEADING,
-    OperatorReplyRuntime,
-    TurnEvent,
-    TurnEventKind,
-    ask_event,
-)
+from omnissiah.core.ask import ASK_HEADING, TurnEvent, TurnEventKind, ask_event
 from omnissiah.core.delegation import (
+    ASK_SME_TOOL,
     DELEGATE_TOOL,
     DELEGATION_HEADING,
+    DELEGATION_REPLY_HEADING,
+    DELEGATION_SOURCE,
+    MAX_CLOSEST_TARGETS,
     MAX_DELEGATION_DEPTH,
+    MAX_DELEGATION_WAIT,
+    QUESTION_PREFIX,
     Delegation,
     DelegationAnswer,
     DelegationChain,
     DelegationDirectory,
     DelegationFailedError,
+    DelegationHandle,
+    DelegationKind,
     DelegationOutcome,
     DelegationRefusedError,
+    DelegationTarget,
     WaitingTurns,
     delegate,
     delegating_sme,
     delegation_directory,
     delegator_actor,
     is_delegated,
+    is_delegation_reply,
     is_operator_asked,
+    reply_event,
 )
 from omnissiah.core.manifest import (
     Autonomy,
@@ -54,6 +59,7 @@ from omnissiah.core.models import (
     TurnOutcome,
     TurnResult,
     Wake,
+    WakeReason,
 )
 from omnissiah.core.prompt import build_sme_prompt
 from omnissiah.core.registry import (
@@ -66,11 +72,12 @@ from omnissiah.core.registry import (
     sme_id,
     sync_registry,
 )
-from omnissiah.core.sme_tree import NodeState, build_sme_tree, with_issue_teams
+from omnissiah.core.sme_tree import NodeKind, NodeState, build_sme_tree, with_issue_teams
 from omnissiah.core.team_scopes import ProjectPhase, TrackerScopeState, derive_project_scopes
 from omnissiah.core.turn import render_wake
 from omnissiah.local.audit_store import SqliteAuditSink
-from omnissiah.local.delegate import LocalDelegator, TreeDirectory, audit_replies
+from omnissiah.local.delegate import LocalDelegations, LocalDelegator, TreeDirectory
+from omnissiah.local.delegation_store import DelegationStatus, SqliteDelegationStore
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.turn_stream import SqliteTurnStream
@@ -135,7 +142,8 @@ class _Delegator:
         answers: The answer each target gives, or None for one that never answers.
         refusal: Why every send is refused, or None to accept them.
         sends: Each request sent, as caller, target, request and chain.
-        waited: Each answer waited for, as target, ask ID and timeout.
+        kinds: The kind of each request sent.
+        waited: Each answer waited for, as target, ask ID and wait.
     """
 
     answers: dict[AgentId, DelegationAnswer | None] = field(
@@ -145,12 +153,18 @@ class _Delegator:
     sends: list[tuple[AgentId, AgentId, str, DelegationChain]] = field(
         default_factory=list[tuple[AgentId, AgentId, str, DelegationChain]]
     )
+    kinds: list[DelegationKind] = field(default_factory=list[DelegationKind])
     waited: list[tuple[AgentId, str, timedelta]] = field(
         default_factory=list[tuple[AgentId, str, timedelta]]
     )
 
     async def send(
-        self, caller: AgentId, target: AgentId, request: str, chain: DelegationChain
+        self,
+        caller: AgentId,
+        target: AgentId,
+        request: str,
+        chain: DelegationChain,
+        kind: DelegationKind,
     ) -> str:
         """Record a request.
 
@@ -159,6 +173,7 @@ class _Delegator:
             target: The SME asked.
             request: What it is asked.
             chain: The chain the target's turn runs under.
+            kind: What it asks of the target.
 
         Returns:
             The ask's ID.
@@ -169,6 +184,7 @@ class _Delegator:
         if self.refusal is not None:
             raise DelegationRefusedError(self.refusal)
         self.sends.append((caller, target, request, chain))
+        self.kinds.append(kind)
         return f"ask-{len(self.sends)}"
 
     async def answer(
@@ -251,18 +267,53 @@ def _delegation(
         directory=_directory,
         chain=DelegationChain() if chain is None else chain,
         observer=observer,
-        timeout=timedelta(minutes=2),
+        max_wait=timedelta(minutes=2),
         clock=_Ticker(),
     )
 
 
-async def test_root_delegates_to_a_project_sme_and_gets_its_answer() -> None:
-    """The root names a project scope, its SME is asked under the root's chain and answers."""
+async def test_a_delegation_returns_its_handle_at_once_without_waiting() -> None:
+    """By default the request is sent under the caller's chain and only its handle returns."""
     delegator = _Delegator(answers={MODULES: DelegationAnswer(ok=True, text="v2 ships Friday")})
-    answer = await delegate(_delegation(delegator), ROOT, "modules", "when does v2 ship?")
-    assert answer.text == "v2 ships Friday"
+    result = await delegate(_delegation(delegator), ROOT, "modules", "when does v2 ship?")
+    assert result.handle == DelegationHandle("ask-1", MODULES, DelegationKind.DELEGATE)
+    assert result.answer is None
     assert delegator.sends == [(ROOT, MODULES, "when does v2 ship?", DelegationChain((ROOT,)))]
-    assert delegator.waited == [(MODULES, "ask-1", timedelta(minutes=2))]
+    assert delegator.kinds == [DelegationKind.DELEGATE]
+    assert delegator.waited == []
+    described = result.describe()
+    assert "ask-1" in described
+    assert "delegation_replied" in described
+
+
+async def test_a_short_wait_returns_an_answer_that_arrives_in_time() -> None:
+    """A caller that asks to wait gets the answer back within its turn."""
+    delegator = _Delegator(answers={MODULES: DelegationAnswer(ok=True, text="v2 ships Friday")})
+    delegation = _delegation(delegator)
+    result = await delegate(delegation, ROOT, "modules", "when?", wait=timedelta(seconds=5))
+    assert result.answer == DelegationAnswer(ok=True, text="v2 ships Friday")
+    assert result.describe() == "v2 ships Friday"
+    assert delegator.waited == [(MODULES, "ask-1", timedelta(seconds=5))]
+
+
+async def test_the_wait_is_capped_at_the_delegation_s_maximum() -> None:
+    """A wait longer than the delegation allows is cut to its maximum."""
+    delegator = _Delegator()
+    delegation = Delegation(delegator=delegator, directory=_directory, clock=_Ticker())
+    await delegate(delegation, ROOT, "modules", "when?", wait=timedelta(hours=1))
+    assert delegator.waited == [(MODULES, "ask-1", MAX_DELEGATION_WAIT)]
+
+
+async def test_an_ask_sends_a_question_only() -> None:
+    """An ask is marked as a question so the target takes on no work for it."""
+    delegator = _Delegator()
+    result = await delegate(
+        _delegation(delegator), ROOT, "shop", "who owns checkout?", kind=DelegationKind.ASK
+    )
+    assert delegator.sends[0][2] == f"{QUESTION_PREFIX}who owns checkout?"
+    assert delegator.kinds == [DelegationKind.ASK]
+    assert result.handle.kind is DelegationKind.ASK
+    assert "question ask-1" in result.describe()
 
 
 async def test_a_target_may_be_named_by_agent_id() -> None:
@@ -288,7 +339,7 @@ async def test_events_are_emitted_started_then_completed() -> None:
         "ask_id": "ask-1",
         "request": "plan?",
     }
-    assert completed["outcome"] == DelegationOutcome.ANSWERED
+    assert completed["outcome"] == DelegationOutcome.SENT
     assert completed["duration_ms"] == 1500
     assert completed["ask_id"] == "ask-1"
 
@@ -304,16 +355,113 @@ async def test_self_delegation_is_refused_before_anything_is_sent() -> None:
     assert observer.events == []
 
 
-async def test_an_unknown_target_lists_valid_targets_children_first() -> None:
-    """An unknown target is refused with the caller's children listed before the rest."""
-    with pytest.raises(DelegationRefusedError, match="is not an SME of the tree") as refused:
-        await delegate(_delegation(_Delegator()), ROOT, "nowhere", "anything?")
+async def test_an_unknown_target_is_refused_with_the_closest_candidates() -> None:
+    """An unknown target names the closest SMEs the caller may ask and never says one is down."""
+    delegator = _Delegator()
+    with pytest.raises(DelegationRefusedError, match="unknown target 'shopp'") as refused:
+        await delegate(_delegation(delegator), ROOT, "shopp", "anything?")
     message = str(refused.value)
-    positions = [message.index(f"- {scope} (") for scope in ("omni-team", "modules", "shop")]
-    assert positions == sorted(positions)
-    assert "- chat (" not in message
+    candidates = [line for line in message.splitlines() if line.startswith("- ")]
+    assert candidates[0].startswith("- shop (")
+    assert len(candidates) <= MAX_CLOSEST_TARGETS
     assert "- legacy (" not in message
     assert "- hub (" not in message
+    assert "running" not in message
+    assert delegator.sends == []
+
+
+def test_a_target_resolves_by_exact_id() -> None:
+    """An agent ID or scope id resolves to its SME alone."""
+    assert DIRECTORY.resolve(str(MODULES)) == DIRECTORY.resolve("modules")
+    (found,) = DIRECTORY.resolve("modules")
+    assert found.agent_id == MODULES
+
+
+@pytest.mark.parametrize(
+    ("name", "agent_id"),
+    [
+        ("CHAT BACKEND", CHAT),
+        ("chat-backend", CHAT),
+        ("Chat", CHAT),
+        ("backend", CHAT),
+        ("shop", SHOP),
+        ("PROJECT-p12", CHAT),
+        ("OMNI-TEAM", TEAM),
+    ],
+)
+def test_a_target_resolves_by_name_case_insensitively(name: str, agent_id: AgentId) -> None:
+    """A name, slug, prefix or substring resolves whatever its case."""
+    assert [found.agent_id for found in DIRECTORY.resolve(name)] == [agent_id]
+
+
+@pytest.mark.parametrize(("key", "agent_id"), [("omni", TEAM), ("p12", CHAT), ("P2", SHOP)])
+def test_a_target_resolves_by_tracker_key(key: str, agent_id: AgentId) -> None:
+    """A team key or project key resolves to the SME that serves it."""
+    assert [found.agent_id for found in DIRECTORY.resolve(key)] == [agent_id]
+
+
+def test_an_unknown_name_resolves_to_nothing() -> None:
+    """A name no SME carries resolves to no target."""
+    assert DIRECTORY.resolve("nowhere") == ()
+    assert DIRECTORY.resolve("  ") == ()
+
+
+FOUNDATIONS: Final = AgentId("project-01ABC")
+FOUNDATION_DOCS: Final = AgentId("project-01DEF")
+
+
+def _named_directory(*projects: tuple[AgentId, str, str]) -> DelegationDirectory:
+    """Build a directory of a root, a team hub and projects under it by id, scope and name."""
+    return DelegationDirectory(
+        (
+            DelegationTarget(
+                ROOT, "hub", "Workspace", NodeKind.ROOT, NodeState.ACTIVE, None, "acme"
+            ),
+            DelegationTarget(TEAM, "omni", "OMNI", NodeKind.TEAM, NodeState.ACTIVE, "hub", "OMNI"),
+            *(
+                DelegationTarget(
+                    agent_id,
+                    scope_id,
+                    name,
+                    NodeKind.PROJECT,
+                    NodeState.ACTIVE,
+                    "omni",
+                    agent_id.removeprefix("project-"),
+                )
+                for agent_id, scope_id, name in projects
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize("name", ["foundations", "Foundations and repo setup", "01abc"])
+async def test_a_project_is_reached_by_name_in_one_delegation(name: str) -> None:
+    """The root reaches a project under a team hub by its name or key, without the hub."""
+    directory = _named_directory((FOUNDATIONS, "omni--01abc", "Foundations and repo setup"))
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), ROOT, name, "file a ticket")
+    assert [(send[0], send[1]) for send in delegator.sends] == [(ROOT, FOUNDATIONS)]
+
+
+async def test_an_ambiguous_name_resolves_nothing_and_lists_the_candidates() -> None:
+    """A name matching several SMEs is refused with each one's id and name."""
+    directory = _named_directory(
+        (FOUNDATIONS, "omni--01abc", "Foundations and repo setup"),
+        (FOUNDATION_DOCS, "omni--01def", "Foundations docs"),
+    )
+    assert {found.agent_id for found in directory.resolve("foundations")} == {
+        FOUNDATIONS,
+        FOUNDATION_DOCS,
+    }
+    delegator = _Delegator()
+    with pytest.raises(DelegationRefusedError, match="'foundations' is ambiguous") as refused:
+        await delegate(_over(directory, delegator), ROOT, "foundations", "file a ticket")
+    message = str(refused.value)
+    assert f"omni--01abc ({FOUNDATIONS}, project: Foundations and repo setup)" in message
+    assert f"omni--01def ({FOUNDATION_DOCS}, project: Foundations docs)" in message
+    assert delegator.sends == []
+    await delegate(_over(directory, delegator), ROOT, "foundations docs", "file a ticket")
+    assert [send[1] for send in delegator.sends] == [FOUNDATION_DOCS]
 
 
 async def test_an_opted_out_target_is_refused() -> None:
@@ -402,7 +550,7 @@ async def test_a_completed_listed_project_under_a_team_is_offered_as_a_consultan
     delegator = _Delegator()
     await delegate(_over(directory, delegator), TEAM, "foundations", "what shipped?")
     assert [send[1] for send in delegator.sends] == [foundations]
-    with pytest.raises(DelegationRefusedError, match="is not an SME of the tree"):
+    with pytest.raises(DelegationRefusedError, match="unknown target 'old-shop'"):
         await delegate(_over(directory, _Delegator()), ROOT, "old-shop", "status?")
 
 
@@ -417,6 +565,17 @@ async def test_a_paused_team_hub_is_not_listed_in_the_workspace_hub_s_prompt() -
     prompt = build_sme_prompt(listed, "hub", delegates=directory)
     assert "# Team hubs" not in prompt
     assert str(TEAM) not in prompt
+
+
+def test_root_and_team_hub_prompts_send_work_straight_to_its_owner() -> None:
+    """The root and team hubs are told to delegate to the owning SME, not relay via hubs."""
+    root = build_sme_prompt(MANIFEST, "hub", delegates=DIRECTORY)
+    assert "Name the deepest SME that clearly owns the work" in root
+    assert "one level at a time" not in root
+    hub = build_sme_prompt(MANIFEST, "omni-team", delegates=DIRECTORY)
+    assert "# Routing as a team hub" in hub
+    assert "not a required relay" in hub
+    assert "# Routing as a team hub" not in build_sme_prompt(MANIFEST, "modules")
 
 
 LINEAR_TEXT: Final = "version: 1\nscopes:\n" + "".join(
@@ -472,50 +631,51 @@ def _over(
         directory=read,
         chain=chain or DelegationChain(),
         observer=None,
-        timeout=timedelta(minutes=2),
+        max_wait=timedelta(minutes=2),
         clock=_Ticker(),
     )
 
 
-def test_root_may_delegate_only_to_the_team_hub_on_a_linear_shaped_tree() -> None:
-    """On a Linear-shaped tree the root's only target is the team hub, never its project."""
-    assert [target.agent_id for target in LINEAR_DIRECTORY.valid_for(WORKSPACE)] == [E2E_HUB]
+def test_root_may_delegate_to_the_hub_or_its_project_on_a_linear_shaped_tree() -> None:
+    """On a Linear-shaped tree the root may name the team hub or the project under it."""
+    assert [target.agent_id for target in LINEAR_DIRECTORY.valid_for(WORKSPACE)] == [
+        E2E_HUB,
+        LINEAR_SANDBOX,
+    ]
     assert [target.agent_id for target in LINEAR_DIRECTORY.valid_for(E2E_HUB)] == [
         LINEAR_SANDBOX,
         WORKSPACE,
     ]
 
 
-async def test_root_naming_a_project_below_a_team_hub_is_sent_to_the_hub() -> None:
-    """Naming the project skips the team hub, so it is refused with the hub to go through."""
+async def test_root_naming_a_project_below_a_team_hub_reaches_it_directly() -> None:
+    """Naming the project skips the team hub: one delegation reaches the owning SME."""
     delegator = _Delegator()
     delegation = _over(LINEAR_DIRECTORY, delegator)
-    with pytest.raises(DelegationRefusedError, match="sits below e2e-team") as refused:
-        await delegate(delegation, WORKSPACE, "sandbox", "add is_even")
-    assert "delegate to e2e-team" in str(refused.value)
-    with pytest.raises(DelegationRefusedError, match="sits below e2e-team"):
-        await delegate(delegation, WORKSPACE, str(LINEAR_SANDBOX), "add is_even")
-    await delegate(delegation, WORKSPACE, "e2e-team", "add is_even")
-    await delegate(delegation, E2E_HUB, "sandbox", "add is_even")
+    await delegate(delegation, WORKSPACE, "sandbox", "add is_even")
+    await delegate(delegation, WORKSPACE, str(LINEAR_SANDBOX), "add is_even")
+    await delegate(delegation, WORKSPACE, "e2e-team", "who owns is_even?")
     assert [(send[0], send[1]) for send in delegator.sends] == [
+        (WORKSPACE, LINEAR_SANDBOX),
+        (WORKSPACE, LINEAR_SANDBOX),
         (WORKSPACE, E2E_HUB),
-        (E2E_HUB, LINEAR_SANDBOX),
     ]
+    assert [send[3] for send in delegator.sends[:2]] == [DelegationChain((WORKSPACE,))] * 2
 
 
-async def test_a_standupless_shaped_tree_goes_hub_then_initiative_then_project() -> None:
-    """Each level reaches only the next: root to hub, hub to initiative, initiative to project."""
+async def test_a_standupless_shaped_tree_reaches_any_level_directly() -> None:
+    """The root and the hub reach the initiative and the project without relays."""
     directory = STANDUPLESS_DIRECTORY
-    assert [target.agent_id for target in directory.valid_for(WORKSPACE)] == [OMNI_HUB]
+    assert directory.valid_for(WORKSPACE)[0].agent_id == OMNI_HUB
+    assert {LIVE, STANDUPLESS_SANDBOX} <= {t.agent_id for t in directory.valid_for(WORKSPACE)}
     assert directory.valid_for(OMNI_HUB)[0].agent_id == LIVE
-    assert STANDUPLESS_SANDBOX not in {t.agent_id for t in directory.valid_for(OMNI_HUB)}
     assert directory.valid_for(LIVE)[0].agent_id == STANDUPLESS_SANDBOX
-    delegation = _over(directory, _Delegator())
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(delegation, WORKSPACE, "live", "status?")
-    with pytest.raises(DelegationRefusedError, match="sits below live"):
-        await delegate(delegation, OMNI_HUB, "sandbox", "status?")
-    await delegate(delegation, LIVE, "sandbox", "status?")
+    delegator = _Delegator()
+    delegation = _over(directory, delegator)
+    await delegate(delegation, WORKSPACE, "live", "status?")
+    await delegate(delegation, WORKSPACE, "Sandbox", "status?")
+    await delegate(delegation, OMNI_HUB, "sandbox", "status?")
+    assert [send[1] for send in delegator.sends] == [LIVE, STANDUPLESS_SANDBOX, STANDUPLESS_SANDBOX]
 
 
 def test_an_sme_below_an_opted_out_one_is_reached_past_it() -> None:
@@ -572,30 +732,28 @@ def _first(directory: DelegationDirectory, caller: AgentId) -> AgentId:
     return directory.valid_for(caller)[0].agent_id
 
 
-async def test_a_sub_initiative_project_is_reached_one_level_at_a_time() -> None:
-    """Root goes hub, initiative, sub-initiative, project, within the depth limit."""
+async def test_a_sub_initiative_project_is_reached_directly() -> None:
+    """Each SME lists its child first, and the root names the deep project straight away."""
     directory = _loose_directory()
-    assert [target.agent_id for target in directory.valid_for(WORKSPACE)] == [OMNI_HUB]
+    assert _first(directory, WORKSPACE) == OMNI_HUB
     assert _first(directory, OMNI_HUB) == PLATFORM
     assert _first(directory, PLATFORM) == AGENTS
     assert _first(directory, AGENTS) == DEEP
-    delegation = _over(directory, _Delegator())
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(delegation, WORKSPACE, "deep", "status?")
-    with pytest.raises(DelegationRefusedError, match="sits below agents"):
-        await delegate(delegation, PLATFORM, "deep", "status?")
     delegator = _Delegator()
+    await delegate(_over(directory, delegator), WORKSPACE, "deep", "status?")
+    assert [(send[1], send[3].depth) for send in delegator.sends] == [(DEEP, 1)]
     deepest = _over(directory, delegator, DelegationChain((WORKSPACE, OMNI_HUB, PLATFORM)))
     await delegate(deepest, AGENTS, "deep", "status?")
-    assert delegator.sends[0][3].depth == MAX_DELEGATION_DEPTH
+    assert delegator.sends[-1][3].depth == MAX_DELEGATION_DEPTH
 
 
-async def test_a_project_without_an_initiative_is_reached_through_its_team_hub() -> None:
-    """A project no initiative holds sits under its team hub, so root goes through the hub."""
+async def test_a_project_without_an_initiative_is_reached_without_its_team_hub() -> None:
+    """A project no initiative holds sits under its team hub, and the root may still name it."""
     directory = _loose_directory()
     assert LOOSE in {target.agent_id for target in directory.valid_for(OMNI_HUB)}
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(_over(directory, _Delegator()), WORKSPACE, "loose", "status?")
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), WORKSPACE, "loose", "status?")
+    assert [send[1] for send in delegator.sends] == [LOOSE]
 
 
 async def test_a_project_whose_team_comes_only_from_its_issues_sits_under_the_hub() -> None:
@@ -609,10 +767,14 @@ async def test_a_project_whose_team_comes_only_from_its_issues_sits_under_the_hu
     tracker.add_issue(Issue(IssueKey("OMNI-7"), "Orphaned", todo, project_id="P3"))
     reader = TreeDirectory(parse_manifest(LOOSE_TEXT), tracker)
     directory = await reader()
-    assert [target.agent_id for target in directory.valid_for(WORKSPACE)] == [OMNI_HUB]
+    orphan = directory.find("orphan")
+    assert orphan is not None
+    assert orphan.parent_id == "omni-team"
+    assert _first(directory, WORKSPACE) == OMNI_HUB
     assert ORPHAN in {target.agent_id for target in directory.valid_for(OMNI_HUB)}
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(_over(directory, _Delegator()), WORKSPACE, "orphan", "status?")
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), WORKSPACE, "Orphan", "status?")
+    assert [send[1] for send in delegator.sends] == [ORPHAN]
 
 
 async def test_a_cycle_is_refused() -> None:
@@ -647,21 +809,24 @@ async def test_a_refused_send_streams_a_refused_outcome() -> None:
     assert observer.bodies[1][1]["outcome"] == DelegationOutcome.REFUSED
 
 
-async def test_no_answer_in_time_fails_as_timed_out() -> None:
-    """A target that does not answer in time fails the delegation as timed out."""
+async def test_no_answer_within_the_wait_leaves_the_delegation_open() -> None:
+    """A target that does not answer within the wait leaves the caller with the handle."""
     observer = _Observer()
     delegator = _Delegator(answers={MODULES: None})
-    with pytest.raises(DelegationFailedError, match="did not answer within 120s"):
-        await delegate(_delegation(delegator, observer), ROOT, "modules", "status?")
-    assert observer.bodies[-1][1]["outcome"] == DelegationOutcome.TIMED_OUT
+    delegation = _delegation(delegator, observer)
+    result = await delegate(delegation, ROOT, "modules", "status?", wait=timedelta(seconds=5))
+    assert result.answer is None
+    assert result.handle.delegation_id == "ask-1"
+    assert observer.bodies[-1][1]["outcome"] == DelegationOutcome.SENT
 
 
 async def test_a_failed_turn_fails_the_delegation() -> None:
     """A target whose turn ended without completing fails the delegation."""
     observer = _Observer()
     delegator = _Delegator(answers={MODULES: DelegationAnswer(ok=False, text="capped")})
+    delegation = _delegation(delegator, observer)
     with pytest.raises(DelegationFailedError, match="capped"):
-        await delegate(_delegation(delegator, observer), ROOT, "modules", "status?")
+        await delegate(delegation, ROOT, "modules", "status?", wait=timedelta(seconds=5))
     assert observer.bodies[-1][1]["outcome"] == DelegationOutcome.FAILED
 
 
@@ -677,27 +842,53 @@ def _toolset(delegation: Delegation | None, agent_id: AgentId = ROOT) -> SmeTool
     return SmeToolset(context, InMemoryAuditSink())
 
 
-async def _call(toolset: SmeToolset, **arguments: object) -> tuple[str, bool]:
-    """Call the delegate tool the way the SDK does."""
-    (tool,) = [tool for tool in toolset.tools if tool.name == DELEGATE_TOOL]
+async def _call(
+    toolset: SmeToolset, name: str = DELEGATE_TOOL, **arguments: object
+) -> tuple[str, bool]:
+    """Call a delegation tool the way the SDK does."""
+    (tool,) = [tool for tool in toolset.tools if tool.name == name]
     result: dict[str, Any] = await tool.handler(dict(arguments))
     (content,) = result["content"]
     return content["text"], bool(result.get("is_error", False))
 
 
-def test_the_tool_is_offered_only_with_a_delegation() -> None:
-    """A turn with nothing to delegate through has no delegate tool."""
-    assert DELEGATE_TOOL not in {tool.name for tool in _toolset(None).tools}
+def test_the_tools_are_offered_only_with_a_delegation() -> None:
+    """A turn with nothing to delegate through has neither the delegate nor the ask tool."""
+    tools = {DELEGATE_TOOL, ASK_SME_TOOL}
+    assert not tools & {tool.name for tool in _toolset(None).tools}
     with_delegation = _toolset(_delegation(_Delegator()))
-    assert DELEGATE_TOOL in {tool.name for tool in with_delegation.tools}
+    assert tools <= {tool.name for tool in with_delegation.tools}
 
 
-async def test_the_tool_returns_the_answer_as_its_result() -> None:
-    """The delegate tool's result is the target's answer, even at observe."""
+async def test_the_tool_returns_the_handle_without_waiting() -> None:
+    """The delegate tool returns at once with the delegation's handle, even at observe."""
     delegator = _Delegator(answers={CHAT: DelegationAnswer(ok=True, text="chat is green")})
     toolset = _toolset(_delegation(delegator), TEAM)
     text, error = await _call(toolset, target="chat", request="health?")
+    assert not error
+    assert "ask-1" in text
+    assert "delegation_replied" in text
+    assert delegator.waited == []
+
+
+async def test_the_tool_returns_an_answer_that_arrives_within_its_wait() -> None:
+    """Asked to wait, the delegate tool's result is the target's answer."""
+    delegator = _Delegator(answers={CHAT: DelegationAnswer(ok=True, text="chat is green")})
+    toolset = _toolset(_delegation(delegator), TEAM)
+    text, error = await _call(toolset, target="chat", request="health?", wait_seconds=5)
     assert (text, error) == ("chat is green", False)
+    assert delegator.waited == [(CHAT, "ask-1", timedelta(seconds=5))]
+
+
+async def test_the_ask_tool_sends_a_question() -> None:
+    """The ask tool sends a question by name and returns its handle."""
+    delegator = _Delegator()
+    toolset = _toolset(_delegation(delegator), TEAM)
+    text, error = await _call(toolset, ASK_SME_TOOL, target="Shop", question="who owns it?")
+    assert not error
+    assert "question ask-1" in text
+    assert delegator.sends[0][1:3] == (SHOP, f"{QUESTION_PREFIX}who owns it?")
+    assert delegator.kinds == [DelegationKind.ASK]
 
 
 async def test_the_tool_denies_a_refused_target_with_the_reason() -> None:
@@ -777,12 +968,16 @@ class _Answering:
         )
 
 
-async def _register(store: SqliteRegistryStore, status: SmeStatus = SmeStatus.DORMANT) -> None:
-    """Register the modules SME."""
+async def _register(
+    store: SqliteRegistryStore,
+    status: SmeStatus = SmeStatus.DORMANT,
+    agent_id: AgentId = MODULES,
+) -> None:
+    """Register an SME of the test tree."""
     sme = Sme(
-        agent_id=MODULES,
+        agent_id=agent_id,
         tracker=TrackerScope(TrackerScopeKind.PROJECT, "P1"),
-        name="Modules",
+        name=str(agent_id),
         status=status,
         autonomy=Autonomy.PROPOSE,
         model=Model.OPUS,
@@ -791,91 +986,274 @@ async def _register(store: SqliteRegistryStore, status: SmeStatus = SmeStatus.DO
     await store.apply([SmeChange(kind=ChangeKind.CREATED, after=sme)])
 
 
-async def test_local_delegation_queues_the_ask_and_reads_the_target_s_reply(
-    tmp_path: Path,
-) -> None:
-    """The local path queues a delegated ask, frees the caller's slot and returns the reply."""
-    store = SqliteRegistryStore(tmp_path)
+async def _claim_all(queue: SqliteLockQueue) -> dict[AgentId, Wake]:
+    """Claim and complete every wake now claimable, by the SME it wakes."""
+    wakes: dict[AgentId, Wake] = {}
+    while (lease := await queue.claim("worker", timedelta(minutes=1))) is not None:
+        wakes[lease.wake.agent_id] = lease.wake
+        await queue.complete(lease)
+    return wakes
+
+
+async def _ended(wake: Wake, summary: str) -> TurnResult:
+    """End a turn on a wake with a final message."""
+    return await _Answering(summary).run_turn(wake, None)
+
+
+async def test_local_delegation_hands_a_waiting_caller_the_reply(tmp_path: Path) -> None:
+    """A caller waiting within its turn gets the reply, and no reply wake is queued."""
+    registry = SqliteRegistryStore(tmp_path)
     queue = SqliteLockQueue(tmp_path)
     stream = SqliteTurnStream(tmp_path)
     audit = SqliteAuditSink(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
     waiting = WaitingTurns()
     try:
-        await _register(store)
+        await _register(registry)
         delegator = LocalDelegator(
-            registry=store,
+            registry=registry,
             queue=queue,
             stream=stream,
             audit=audit,
-            replies=audit_replies(tmp_path),
+            store=delegations,
             waiting=waiting,
-            poll_interval=FAST,
         )
         chain = DelegationChain((ROOT,))
-        ask_id = await delegator.send(ROOT, MODULES, "when does v2 ship?", chain)
-        lease = await queue.claim("worker", timedelta(minutes=1))
-        assert lease is not None
-        assert [event.event_id for event in lease.wake.events] == [ask_id]
-        assert delegator.chain_for(lease.wake) == chain
-        assert DELEGATION_HEADING in render_wake(lease.wake)
+        ask_id = await delegator.send(ROOT, MODULES, "when?", chain, DelegationKind.DELEGATE)
+        wake = (await _claim_all(queue))[MODULES]
+        assert [event.event_id for event in wake.events] == [ask_id]
+        assert await delegator.chain_for(wake) == chain
+        assert DELEGATION_HEADING in render_wake(wake)
         waiter = asyncio.create_task(delegator.answer(MODULES, ask_id, timedelta(seconds=5)))
         await asyncio.sleep(FAST.total_seconds())
         assert waiting.count == 1
-        await OperatorReplyRuntime(_Answering("v2 ships Friday"), audit).run_turn(lease.wake, None)
+        assert await delegator.settle(wake, await _ended(wake, "v2 ships Friday")) == ()
         answer = await asyncio.wait_for(waiter, 5)
         assert answer is not None
         assert answer.ok
         assert "v2 ships Friday" in answer.text
         assert waiting.count == 0
+        assert await _claim_all(queue) == {}
+        entry = await delegations.get(ask_id)
+        assert entry is not None
+        assert entry.status is DelegationStatus.ANSWERED
     finally:
-        store.close()
+        registry.close()
         queue.close()
         stream.close()
         audit.close()
+        delegations.close()
+
+
+async def test_a_reply_nobody_waits_for_comes_back_as_a_wake(tmp_path: Path) -> None:
+    """With no caller waiting, the reply is queued to the caller as a reply wake, once."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+        )
+        chain = DelegationChain((ROOT,))
+        ask_id = await delegator.send(ROOT, MODULES, "who owns it?", chain, DelegationKind.ASK)
+        wake = (await _claim_all(queue))[MODULES]
+        result = await _ended(wake, "the modules team")
+        (settled,) = await delegator.settle(wake, result)
+        assert settled.entry.delegation_id == ask_id
+        assert settled.entry.status is DelegationStatus.ANSWERED
+        assert not settled.further
+        reply = (await _claim_all(queue))[ROOT]
+        assert is_delegation_reply(reply)
+        (event,) = reply.events
+        assert event.event_id == settled.event_id
+        assert event.reason is WakeReason.DELEGATION_REPLIED
+        assert event.source == DELEGATION_SOURCE
+        assert f"replied to question {ask_id}" in event.subject
+        assert "the modules team" in event.subject
+        assert DELEGATION_REPLY_HEADING in render_wake(reply)
+        assert await delegator.settle(wake, result) == ()
+        assert await _claim_all(queue) == {}
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
+
+
+async def test_a_passed_on_request_s_outcome_reaches_the_original_caller(tmp_path: Path) -> None:
+    """An SME that passes a request on relays what came of it upstream as a further reply."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry)
+        await _register(registry, agent_id=TEAM)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+        )
+        first = await delegator.send(
+            ROOT, TEAM, "ship v2", DelegationChain((ROOT,)), DelegationKind.DELEGATE
+        )
+        team_wake = (await _claim_all(queue))[TEAM]
+        team_turn = await LocalDelegations(delegator, _directory)(team_wake)
+        assert team_turn.chain == DelegationChain((ROOT,))
+        sent = await delegate(team_turn, TEAM, "modules", "ship v2")
+        second = sent.handle.delegation_id
+        stored = await delegations.get(second)
+        assert stored is not None
+        assert stored.parents == (first,)
+        assert stored.cause == (first,)
+        await delegator.settle(team_wake, await _ended(team_wake, "asked modules"))
+        woken = await _claim_all(queue)
+        assert set(woken) == {ROOT, MODULES}
+        modules_wake = woken[MODULES]
+        await delegator.settle(modules_wake, await _ended(modules_wake, "v2 shipped"))
+        reply = (await _claim_all(queue))[TEAM]
+        assert await delegator.chain_for(reply) == DelegationChain((ROOT,))
+        assert await delegator.parents_for(reply) == (first,)
+        (passed,) = await delegator.settle(reply, await _ended(reply, "modules shipped v2"))
+        assert passed.further
+        assert passed.entry.delegation_id == first
+        further = (await _claim_all(queue))[ROOT]
+        (event,) = further.events
+        assert event.event_id == passed.event_id
+        assert f"sent more on delegation {first}" in event.subject
+        assert "modules shipped v2" in event.subject
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
+
+
+async def test_work_started_for_a_delegation_reports_back_to_its_caller(tmp_path: Path) -> None:
+    """A turn woken by work a delegation started passes its reply on to that caller."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry, agent_id=TEAM)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+        )
+        first = await delegator.send(
+            ROOT, TEAM, "ship v2", DelegationChain((ROOT,)), DelegationKind.DELEGATE
+        )
+        team_wake = (await _claim_all(queue))[TEAM]
+        await delegator.settle(team_wake, await _ended(team_wake, "a subagent is on it"))
+        assert set(await _claim_all(queue)) == {ROOT}
+        finished = Wake(agent_id=TEAM, events=(ask_event(TEAM, NOW, "subagent finished"),))
+        result = await _ended(finished, "v2 is merged")
+        assert await delegator.settle(finished, result) == ()
+        (passed,) = await delegator.settle(finished, result, (first,))
+        assert passed.further
+        assert passed.entry.delegation_id == first
+        (event,) = (await _claim_all(queue))[ROOT].events
+        assert "v2 is merged" in event.subject
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
 
 
 async def test_local_delegation_refuses_a_paused_target(tmp_path: Path) -> None:
-    """A paused target is refused before anything is queued."""
-    store = SqliteRegistryStore(tmp_path)
+    """A paused target is refused before anything is queued or kept open."""
+    registry = SqliteRegistryStore(tmp_path)
     queue = SqliteLockQueue(tmp_path)
     stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
     try:
-        await _register(store, SmeStatus.PAUSED)
+        await _register(registry, SmeStatus.PAUSED)
         delegator = LocalDelegator(
-            registry=store,
+            registry=registry,
             queue=queue,
             stream=stream,
             audit=InMemoryAuditSink(),
-            replies=audit_replies(tmp_path),
+            store=delegations,
         )
+        chain = DelegationChain((ROOT,))
         with pytest.raises(DelegationRefusedError, match="paused"):
-            await delegator.send(ROOT, MODULES, "status?", DelegationChain((ROOT,)))
+            await delegator.send(ROOT, MODULES, "status?", chain, DelegationKind.DELEGATE)
         assert await queue.claim("worker", timedelta(minutes=1)) is None
     finally:
-        store.close()
+        registry.close()
         queue.close()
         stream.close()
+        delegations.close()
 
 
-async def test_a_wake_from_before_a_restart_falls_back_to_its_caller(tmp_path: Path) -> None:
-    """A delegated ask whose chain was lost still runs under its caller."""
-    store = SqliteRegistryStore(tmp_path)
+async def test_a_wake_the_store_does_not_know_falls_back_to_its_caller(tmp_path: Path) -> None:
+    """A delegated ask with no stored delegation still runs under its caller."""
+    registry = SqliteRegistryStore(tmp_path)
     queue = SqliteLockQueue(tmp_path)
     stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
     try:
         delegator = LocalDelegator(
-            registry=store,
+            registry=registry,
             queue=queue,
             stream=stream,
             audit=InMemoryAuditSink(),
-            replies=audit_replies(tmp_path),
+            store=delegations,
         )
         lost = ask_event(MODULES, NOW, "hi", delegator_actor(TEAM))
         wake = Wake(agent_id=MODULES, events=(lost,))
-        assert delegator.chain_for(wake) == DelegationChain((TEAM,))
+        assert await delegator.chain_for(wake) == DelegationChain((TEAM,))
         operator = Wake(agent_id=MODULES, events=(ask_event(MODULES, NOW, "hi"),))
-        assert delegator.chain_for(operator) == DelegationChain()
+        assert await delegator.chain_for(operator) == DelegationChain()
     finally:
-        store.close()
+        registry.close()
         queue.close()
         stream.close()
+        delegations.close()
+
+
+def test_a_reply_event_keys_a_first_reply_once_and_further_ones_by_time() -> None:
+    """A first reply is keyed by its delegation alone; further replies also by time."""
+    answer = DelegationAnswer(ok=True, text="done")
+    first = reply_event(
+        caller=ROOT, target=TEAM, handle="d-1", kind=DelegationKind.DELEGATE, answer=answer, at=NOW
+    )
+    again = reply_event(
+        caller=ROOT, target=TEAM, handle="d-1", kind=DelegationKind.DELEGATE, answer=answer, at=NOW
+    )
+    later = NOW + timedelta(minutes=1)
+    further = reply_event(
+        caller=ROOT,
+        target=TEAM,
+        handle="d-1",
+        kind=DelegationKind.DELEGATE,
+        answer=answer,
+        at=later,
+        further=True,
+    )
+    assert first.event_id == again.event_id
+    assert further.event_id != first.event_id
+    assert first.agent_id == ROOT
+    assert delegating_sme(first) is None
+    failed = reply_event(
+        caller=ROOT,
+        target=TEAM,
+        handle="d-1",
+        kind=DelegationKind.ASK,
+        answer=DelegationAnswer(ok=False, text="capped"),
+        at=NOW,
+    )
+    assert "question d-1 ended without a reply" in failed.subject

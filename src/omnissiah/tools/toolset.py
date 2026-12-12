@@ -148,11 +148,12 @@ the distinctive token shapes before the call is made, so nothing the process hol
 published to the tracker or forge; the audit trail records how many were masked, never
 what. Refusal and failure messages are cleaned the same way.
 
-`delegate` is the synchronous counterpart of an advice request, offered when
-`ToolContext.delegation` is set: it hands a request to another SME of the tree, runs that
-SME's turn through the ask path and returns its answer within the caller's turn, as
-`omnissiah.core.delegation` describes. Its guardrails refuse the caller itself, a target
-already waiting upstream and a chain past the depth limit, listing valid targets with the
+`delegate` and `ask` are offered when `ToolContext.delegation` is set: `delegate` hands
+a request to another SME of the tree and `ask` puts a question to one, each running that
+SME's turn through the ask path, as `omnissiah.core.delegation` describes. Both return a
+handle at once and the reply comes back later as a `delegation_replied` wake, unless the
+caller asks to wait briefly for it. Their guardrails refuse the caller itself, a target
+already upstream and a chain past the depth limit, listing valid targets with the
 caller's children first.
 
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
@@ -175,8 +176,12 @@ from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 from omnissiah.core.check_logs import filter_log
 from omnissiah.core.constraints import LiftRefusedError
 from omnissiah.core.delegation import (
+    ASK_SME_TOOL,
     DELEGATE_TOOL,
     MAX_DELEGATION_DEPTH,
+    MAX_DELEGATION_WAIT,
+    DelegationFailedError,
+    DelegationKind,
     DelegationRefusedError,
     delegate,
 )
@@ -489,6 +494,44 @@ def _string(description: str) -> dict[str, object]:
         The argument's schema.
     """
     return {"type": "string", "description": description}
+
+
+def _wait_seconds() -> dict[str, object]:
+    """Describe the optional wait for a delegation's answer within the caller's turn.
+
+    Returns:
+        The argument's schema.
+    """
+    limit = int(MAX_DELEGATION_WAIT.total_seconds())
+    return {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": limit,
+        "description": "Seconds to wait for the answer within this turn, at most "
+        f"{limit}; leave it out to get the handle at once, which is almost always right",
+    }
+
+
+def _seconds(arguments: Arguments, name: str) -> int:
+    """Read an optional count of seconds, zero when absent.
+
+    Args:
+        arguments: The tool's arguments.
+        name: The argument's name.
+
+    Returns:
+        The value, or zero if it is absent.
+
+    Raises:
+        ValueError: If the argument is present but not a non-negative integer.
+    """
+    value = arguments.get(name)
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        msg = f"{name} must be a non-negative integer"
+        raise ValueError(msg)
+    return value
 
 
 def _enum(description: str, values: list[str]) -> dict[str, object]:
@@ -1103,6 +1146,7 @@ class SmeToolset:
         self._mergeability = mergeability
         self._rewakes: list[Rewake] = []
         self._requests: list[Event] = []
+        self._spawned: list[tuple[str, str]] = []
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
@@ -1133,6 +1177,11 @@ class SmeToolset:
     def requests(self) -> tuple[Event, ...]:
         """The sign-off and advice requests the SME sent, as events for their targets."""
         return tuple(self._requests)
+
+    @property
+    def spawned(self) -> tuple[tuple[str, str], ...]:
+        """The subagents the SME spawned during the turn, as repository and name, in order."""
+        return tuple(self._spawned)
 
     @property
     def tools(self) -> tuple[SdkMcpTool[Any], ...]:
@@ -1346,7 +1395,7 @@ class SmeToolset:
             (OWN_PROJECT_TOOLS, lambda: not context.coordinates),
             (INITIATIVE_TOOLS, lambda: policy.projects is None and policy.reaches_any_team),
             (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
-            (frozenset({DELEGATE_TOOL}), lambda: context.delegation is not None),
+            (frozenset({DELEGATE_TOOL, ASK_SME_TOOL}), lambda: context.delegation is not None),
         )
         return next((allowed() for tools, allowed in gates if name in tools), True)
 
@@ -2205,25 +2254,53 @@ class SmeToolset:
             ),
             _Tool(
                 DELEGATE_TOOL,
-                "Hand a request to another SME of the tree and get its answer back in this "
-                "turn. Use it to get work done or knowledge retrieved by the SME that owns "
-                "the topic, and prefer the closest child of yours that owns it over a more "
-                "distant SME. The target runs a turn on the request with its own tools and "
-                "autonomy, and its final message is returned as the result. Write a "
-                "self-contained request; it cannot ask you follow-up questions. A chain "
-                f"of at most {MAX_DELEGATION_DEPTH} delegations is allowed, and an SME "
-                "already waiting on the chain cannot be asked again. Use request_advice "
-                "instead for a question that can wait and belongs on an issue.",
+                "Hand a request to another SME of the tree. Use it to get work done by the "
+                "deepest SME that clearly owns the topic, wherever it sits in the tree. The "
+                "target runs a turn on the request with its own tools and autonomy. The "
+                "call returns a delegation ID at once and does "
+                "not wait: the target's final message comes back to you later as a "
+                "`delegation_replied` wake naming that ID, so end your turn or carry on "
+                "with other work. Write a self-contained request; it cannot ask you "
+                f"follow-up questions. A chain of at most {MAX_DELEGATION_DEPTH} "
+                "delegations is allowed, and an SME already upstream of you cannot be "
+                "asked. Use ask instead for a question that needs no work done, and "
+                "request_advice for one that can wait and belongs on an issue.",
                 _schema(
                     {
-                        "target": _string("The scope id or agent ID of the SME to ask"),
-                        "request": _string("What you need done or answered, in full"),
+                        "target": _string(
+                            "The SME to ask: its id, or a team or project key or name"
+                        ),
+                        "request": _string("What you need done, in full"),
+                        "wait_seconds": _wait_seconds(),
                     },
                     "target",
                     "request",
                 ),
                 observe,
                 self._delegate,
+                writes=False,
+            ),
+            _Tool(
+                ASK_SME_TOOL,
+                "Put a question to another SME of the tree, anywhere in it, when you need "
+                "its knowledge but no work done or deliverable produced. The target runs a "
+                "turn to answer it. The call returns a question ID at once and does not "
+                "wait: the answer comes back to you later as a `delegation_replied` wake "
+                "naming that ID, so end your turn or carry on with other work. Write a "
+                "self-contained question; it cannot ask you follow-up questions.",
+                _schema(
+                    {
+                        "target": _string(
+                            "The SME to ask: its id, or a team or project key or name"
+                        ),
+                        "question": _string("What you want to know, in full"),
+                        "wait_seconds": _wait_seconds(),
+                    },
+                    "target",
+                    "question",
+                ),
+                observe,
+                self._ask_sme,
                 writes=False,
             ),
             _Tool(
@@ -6175,30 +6252,58 @@ class SmeToolset:
         return render({"removed": watch_id})
 
     async def _delegate(self, arguments: Arguments) -> str:
-        """Hand a request to another SME and wait for its answer.
+        """Hand a request to another SME without waiting for its answer, unless asked to.
 
         Args:
-            arguments: `target` and `request`.
+            arguments: `target`, `request` and optionally `wait_seconds`.
 
         Returns:
-            The target's answer.
+            The delegation's handle, or the target's answer when it came within the wait.
+        """
+        return await self._send(arguments, "request", DelegationKind.DELEGATE)
+
+    async def _ask_sme(self, arguments: Arguments) -> str:
+        """Put a question to another SME without waiting for its answer, unless asked to.
+
+        Args:
+            arguments: `target`, `question` and optionally `wait_seconds`.
+
+        Returns:
+            The question's handle, or the target's answer when it came within the wait.
+        """
+        return await self._send(arguments, "question", DelegationKind.ASK)
+
+    async def _send(self, arguments: Arguments, field: str, kind: DelegationKind) -> str:
+        """Send a delegation of either kind to another SME.
+
+        Args:
+            arguments: `target`, the field holding what is asked, and optionally
+                `wait_seconds`.
+            field: The argument holding what is asked.
+            kind: What it asks of the target.
+
+        Returns:
+            The delegation's handle, or the target's answer when it came within the wait.
 
         Raises:
             ToolDeniedError: If the turn has nothing to delegate through, a guardrail
-                refuses the target, or the target cannot take a turn now.
+                refuses the target, the target cannot take a turn now, or its turn ended
+                without an answer within the wait.
         """
         delegation = self._context.delegation
         if delegation is None:
             msg = "this turn cannot delegate"
             raise ToolDeniedError(msg)
-        request = redact_text(text(arguments, "request"), self._context.redactor)
+        request = redact_text(text(arguments, field), self._context.redactor)
+        wait = timedelta(seconds=_seconds(arguments, "wait_seconds"))
+        target = text(arguments, "target")
         try:
-            answer = await delegate(
-                delegation, self._context.agent_id, text(arguments, "target"), request
+            result = await delegate(
+                delegation, self._context.agent_id, target, request, kind=kind, wait=wait
             )
-        except DelegationRefusedError as error:
+        except (DelegationRefusedError, DelegationFailedError) as error:
             raise ToolDeniedError(str(error)) from error
-        return answer.text
+        return result.describe()
 
     def _worktree(self, access: RepoAccess, branch: str) -> Path:
         """Find a branch's worktree: a subagent's, or the one create_branch made.
@@ -6265,6 +6370,7 @@ class SmeToolset:
             report = pool.spawn(spec)
         except ValueError as error:
             raise ToolDeniedError(str(error)) from error
+        self._spawned.append((repo, spec.name))
         fields: dict[str, object] = json.loads(render(report))
         fields["note"] = SPAWNED_NOTE
         return json.dumps(fields, ensure_ascii=False)

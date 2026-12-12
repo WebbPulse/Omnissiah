@@ -984,6 +984,8 @@ export interface components {
          *         task: What was asked of it.
          *         result_summary: What it answered, shortened, or None while it runs.
          *         is_error: Whether it ended in an error.
+         *         status: `open` while its reply is still to come, `answered` once it arrived, or
+         *             None for a delegation that was refused before it was sent.
          */
         DelegationRecord: {
             /** Delegation Id */
@@ -998,9 +1000,12 @@ export interface components {
             /** Result Summary */
             result_summary?: string | null;
             sme: components["schemas"]["SmeRef"];
+            status?: components["schemas"]["DelegationStatus"] | null;
             /** Task */
             task: string;
         };
+        /** @enum {string} */
+        DelegationStatus: "open" | "answered";
         /**
          * DirectiveSource
          * @description Where the directive a turn ran under came from.

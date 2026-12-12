@@ -1,42 +1,50 @@
-"""Synchronous delegation: one SME hands a request to another and uses its answer.
+"""Delegation: one SME hands a request or a question to another and carries on.
 
 The root SME a person talks to answers as one agent by passing work and questions down the
-SME tree (`omnissiah.core.sme_tree`) with the `delegate` tool and using each answer within
-the same turn. A delegated request travels the ask path (`omnissiah.core.ask`): it is an
-ask from the calling SME, queued as a wake for the target, whose final message is the
-answer. A `Delegator` sends it and waits, for a bounded time, for that answer.
+SME tree (`omnissiah.core.sme_tree`) with the `delegate` and `ask` tools. A delegated
+request travels the ask path (`omnissiah.core.ask`): it is an ask from the calling SME,
+queued as a wake for the target, whose final message is the reply. The caller does not
+wait for it: the tool returns a handle naming the delegation and the target, the caller's
+turn may end, and when the target's turn ends its reply comes back to the caller as a
+`delegation_replied` wake carrying the handle, the target and the reply text. A caller may
+wait briefly, at most `MAX_DELEGATION_WAIT`, to use a quick reply within its own turn.
+`delegate` hands over work; `ask` puts a question only, whose target answers without
+taking on work or producing a deliverable.
 
-Delegation down the tree goes one level at a time: an SME below the caller is reached
-through the caller's child that stands over it, so the root hands a team's work to the team
-hub, the team hub to the initiative or project SME under it, and so on down. Naming an SME
-further below is refused with the child to go through, unless no SME between them takes
-work. SMEs outside the caller's subtree stay open to it for consults. Read with the
-registry, the directory lists only the SMEs that are registered and could take a turn, so
-a hub never offers or names a target that has no SME running.
+A delegation goes straight to the SME that owns the work, however deep in the tree it
+sits, so the root files a ticket in a named project with one delegation instead of relaying
+it through the team hub. A target is named by its agent ID or scope id, or, case
+insensitively, by its tracker key, name or slug; a unique prefix or substring of a name
+also resolves, and a name matching several SMEs resolves to none and lists them. Read with
+the registry, the directory lists only the SMEs that are registered and could take a turn.
 
-Every delegation carries its chain: the SMEs upstream whose turns wait on it. Delegating
-to the caller itself, to an SME already in the chain, or past `MAX_DELEGATION_DEPTH` is
-refused before anything is sent, so delegation never loops or runs away. Each delegation
-that is sent shows on the caller's turn stream as a `delegation.started` event carrying the
-request and a `delegation.completed` event carrying the answer, both naming the caller and
-the target, the latter also the duration and the outcome.
+Every delegation carries its chain: the SMEs upstream it was passed down through.
+Delegating to the caller itself, to an SME already in the chain, or past
+`MAX_DELEGATION_DEPTH` is refused before anything is sent, so delegation never loops or
+runs away. Each delegation that is sent shows on the caller's turn stream as a
+`delegation.started` event carrying the request and a `delegation.completed` event, both
+naming the caller and the target, the latter also the duration and the outcome: `sent`
+when the caller carried on without the reply, which arrives later as a wake.
 
-`request_advice` stays the asynchronous counterpart: it posts on an issue and wakes the
-other SME later, without waiting.
+`request_advice` stays the issue-based counterpart: it posts on an issue and wakes the
+other SME to consent or object there.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
 from omnissiah.core.ask import TurnEvent, TurnEventKind, emit_safely, is_ask
-from omnissiah.core.models import Actor, ActorKind, AgentId
+from omnissiah.core.events import event_key
+from omnissiah.core.models import Actor, ActorKind, AgentId, Event, WakeReason
 from omnissiah.core.registry import SmeStatus, sme_id
 from omnissiah.core.sme_tree import NodeKind, NodeState
 
@@ -45,36 +53,75 @@ if TYPE_CHECKING:
 
     from omnissiah.core.ask import TurnObserver
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import Event, Wake
+    from omnissiah.core.models import Wake
     from omnissiah.core.registry import Sme
     from omnissiah.core.sme_tree import SmeNode, SmeTree
 
 DELEGATE_TOOL: Final = "delegate"
+ASK_SME_TOOL: Final = "ask"
+DELEGATION_SOURCE: Final = "omnissiah:delegations"
+QUESTION_PREFIX: Final = "Question: "
 MAX_DELEGATION_DEPTH: Final = 4
-DEFAULT_DELEGATION_TIMEOUT: Final = timedelta(minutes=10)
+MAX_DELEGATION_WAIT: Final = timedelta(seconds=60)
 DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
 MAX_LISTED_TARGETS: Final = 25
+MAX_CLOSEST_TARGETS: Final = 5
 TURNLESS: Final = frozenset({SmeStatus.RETIRED, SmeStatus.PAUSED})
 MAX_EVENT_TEXT: Final = 4_000
 DELEGATION_HEADING: Final = (
-    "Another SME delegated a request to you in the events whose source is `omnissiah:ask` "
-    "and whose actor is that SME. It is waiting for your answer within its own turn. "
-    "Answer fully in your final message, which is returned to it as your answer; it "
-    "cannot reply with follow-up questions. Act only within your normal rules and autonomy."
+    "Another SME sent you a request in the events whose source is `omnissiah:ask` and "
+    "whose actor is that SME. It does not wait for you: when your turn ends, your final "
+    "message goes back to it as its reply, so answer fully there; it cannot ask follow-up "
+    "questions within this turn. A request whose subject starts with `Question:` is a "
+    "question only: answer it from what you know or can read, and do not take on work or "
+    "produce a deliverable for it. Any other request may be work to take on or a question "
+    "to answer; reply with what you did or found. Act only within your normal rules and "
+    "autonomy."
 )
+DELEGATION_REPLY_HEADING: Final = (
+    "An SME you delegated to or asked has replied, in the events whose reason is "
+    "`delegation_replied`; each subject names the delegation, the SME and its reply. "
+    "Carry on the work the delegation was for. When you passed on a request another SME "
+    "sent you, your final message goes back to that SME as a further reply, so say there "
+    "what came of it."
+)
+
+
+class DelegationKind(StrEnum):
+    """What a delegation asks of its target.
+
+    Attributes:
+        DELEGATE: Work or a question, whatever the request says.
+        ASK: A question only, answered without taking on work.
+    """
+
+    DELEGATE = "delegate"
+    ASK = "ask"
+
+    @property
+    def tool(self) -> str:
+        """The tool that sends this kind."""
+        return DELEGATE_TOOL if self is DelegationKind.DELEGATE else ASK_SME_TOOL
+
+    @property
+    def noun(self) -> str:
+        """What a delegation of this kind is called to the SMEs."""
+        return "delegation" if self is DelegationKind.DELEGATE else "question"
 
 
 class DelegationOutcome(StrEnum):
     """How a delegation ended.
 
     Attributes:
+        SENT: The request was sent and the caller carried on; the reply arrives as a wake.
         ANSWERED: The target's turn completed and its final message is the answer.
         FAILED: The target's turn ended without completing.
         TIMED_OUT: No answer arrived within the timeout.
         REFUSED: The target could not take a turn, so nothing was asked.
     """
 
+    SENT = "sent"
     ANSWERED = "answered"
     FAILED = "failed"
     TIMED_OUT = "timed_out"
@@ -91,10 +138,10 @@ class DelegationFailedError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class DelegationChain:
-    """The SMEs upstream of a turn whose own turns wait on its answer.
+    """The SMEs upstream of a turn that passed its request down to it.
 
     Attributes:
-        waiting: The waiting SMEs, outermost first. Empty for a turn nobody delegated.
+        waiting: The upstream SMEs, outermost first. Empty for a turn nobody delegated.
     """
 
     waiting: tuple[AgentId, ...] = ()
@@ -116,6 +163,18 @@ class DelegationChain:
         return DelegationChain((*self.waiting, caller))
 
 
+def slug(text: str) -> str:
+    """Reduce a name to its slug: lower case, every run of other characters one hyphen.
+
+    Args:
+        text: The name.
+
+    Returns:
+        The slug, such as `foundations-and-repo-setup`.
+    """
+    return re.sub(r"[^0-9a-z]+", "-", text.casefold()).strip("-")
+
+
 @dataclass(frozen=True, slots=True)
 class DelegationTarget:
     """An SME of the tree that a delegation may name.
@@ -127,6 +186,8 @@ class DelegationTarget:
         kind: What the node stands for.
         state: Whether the SME takes work.
         parent_id: The parent node's id, or None for the root.
+        key: The tracker's identifier for the node: the team key, or the project's or
+            initiative's id or key. Empty when unknown.
     """
 
     agent_id: AgentId
@@ -135,6 +196,7 @@ class DelegationTarget:
     kind: NodeKind
     state: NodeState
     parent_id: str | None
+    key: str = ""
 
     def line(self) -> str:
         """Render the target for a list of valid targets.
@@ -143,6 +205,39 @@ class DelegationTarget:
             The scope id, then the agent ID, kind and name.
         """
         return f"{self.scope_id} ({self.agent_id}, {self.kind}: {self.name})"
+
+    def exact_names(self) -> frozenset[str]:
+        """List what names this target exactly, case folded.
+
+        Returns:
+            The agent ID, scope id, tracker key, name and the name's slug.
+        """
+        names = {self.agent_id, self.scope_id, self.key, self.name, slug(self.name)}
+        return frozenset(name.casefold() for name in names if name)
+
+    def loose_names(self) -> tuple[str, ...]:
+        """List what a prefix or substring of a name may match, case folded.
+
+        Returns:
+            The name and its slug.
+        """
+        names = (self.name.casefold(), slug(self.name))
+        return tuple(dict.fromkeys(name for name in names if name))
+
+
+def _unique(targets: Iterable[DelegationTarget]) -> tuple[DelegationTarget, ...]:
+    """Keep the first target of each SME.
+
+    Args:
+        targets: The targets, in order.
+
+    Returns:
+        One target per agent ID, in first-seen order.
+    """
+    found: dict[AgentId, DelegationTarget] = {}
+    for target in targets:
+        found.setdefault(target.agent_id, target)
+    return tuple(found.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,29 +265,41 @@ class DelegationDirectory:
                 return target
         return None
 
-    def via(self, caller: AgentId, target: DelegationTarget) -> DelegationTarget | None:
-        """Find the SME a target below the caller must be reached through.
+    def resolve(self, name: str) -> tuple[DelegationTarget, ...]:
+        """Find the SMEs a name could mean, most specific match first.
+
+        An exact agent ID or scope id wins; then a case-insensitive agent ID, scope id,
+        tracker key, name or slug; then a prefix of a name or slug; then a substring of
+        one. Only SMEs that take work are matched by prefix or substring.
 
         Args:
-            caller: The delegating SME.
-            target: The SME it names.
+            name: What the caller named.
 
         Returns:
-            The SME nearest the caller that takes work and stands between the caller's node
-            and the target, or None when the target is not below the caller or no SME
-            between them takes work.
+            One target when the name resolves, several when it is ambiguous, none when
+            nothing matches.
         """
-        own = {item.scope_id for item in self.targets if item.agent_id == caller}
-        by_scope = {item.scope_id: item for item in self.targets}
-        between: list[DelegationTarget] = []
-        node_id = target.parent_id
-        while node_id is not None and node_id in by_scope and len(between) < len(by_scope):
-            if node_id in own:
-                return next((item for item in reversed(between) if item.state in DELEGATABLE), None)
-            node = by_scope[node_id]
-            between.append(node)
-            node_id = node.parent_id
-        return None
+        wanted = name.strip()
+        folded = wanted.casefold()
+        if not folded:
+            return ()
+        exact = self.find(wanted)
+        if exact is not None:
+            return (exact,)
+        named = _unique(target for target in self.targets if folded in target.exact_names())
+        if named:
+            return named
+        working = [target for target in self.targets if target.state in DELEGATABLE]
+        prefixed = _unique(
+            target
+            for target in working
+            if any(loose.startswith(folded) for loose in target.loose_names())
+        )
+        if prefixed:
+            return prefixed
+        return _unique(
+            target for target in working if any(folded in loose for loose in target.loose_names())
+        )
 
     def valid_for(self, caller: AgentId) -> tuple[DelegationTarget, ...]:
         """List what an SME may delegate to, its own children first.
@@ -201,23 +308,17 @@ class DelegationDirectory:
             caller: The delegating SME.
 
         Returns:
-            Every SME that takes work other than the caller and is not reached through
-            another SME below the caller, once each: those directly below the caller's
-            nodes first, then the rest in tree order.
+            Every SME that takes work other than the caller, once each: those directly
+            below the caller's nodes first, then the rest in tree order.
         """
         own = {target.scope_id for target in self.targets if target.agent_id == caller}
         open_ = [
             target
             for target in self.targets
-            if target.state in DELEGATABLE
-            and target.agent_id != caller
-            and self.via(caller, target) is None
+            if target.state in DELEGATABLE and target.agent_id != caller
         ]
         children = [target for target in open_ if target.parent_id in own]
-        ordered: dict[AgentId, DelegationTarget] = {}
-        for target in (*children, *open_):
-            ordered.setdefault(target.agent_id, target)
-        return tuple(ordered.values())
+        return _unique((*children, *open_))
 
 
 type DirectoryReader = Callable[[], Awaitable[DelegationDirectory]]
@@ -263,6 +364,7 @@ def delegation_directory(
                 kind=node.kind,
                 state=node.state,
                 parent_id=node.parent_id,
+                key=scope.tracker.id,
             )
         )
     return DelegationDirectory(tuple(found))
@@ -286,6 +388,68 @@ def _listing(targets: Sequence[DelegationTarget]) -> str:
     return "Valid targets, your children first:\n" + "\n".join(lines)
 
 
+def _closest(name: str, among: Sequence[DelegationTarget]) -> tuple[DelegationTarget, ...]:
+    """Rank targets by how closely any of their names resembles a name.
+
+    Args:
+        name: What the caller named.
+        among: The targets to rank.
+
+    Returns:
+        Up to `MAX_CLOSEST_TARGETS` targets, the closest first.
+    """
+    folded = name.strip().casefold()
+
+    def score(target: DelegationTarget) -> float:
+        """Score a target by its best-matching name.
+
+        Args:
+            target: The target.
+
+        Returns:
+            The highest similarity ratio of any of its names to the wanted one.
+        """
+        return max(
+            (SequenceMatcher(None, folded, known).ratio() for known in target.exact_names()),
+            default=0.0,
+        )
+
+    return tuple(sorted(among, key=score, reverse=True)[:MAX_CLOSEST_TARGETS])
+
+
+def _unknown(target: str, valid: Sequence[DelegationTarget]) -> str:
+    """Explain that a name matches no SME, with the closest it might have meant.
+
+    Args:
+        target: What the caller named.
+        valid: The targets the caller may delegate to.
+
+    Returns:
+        The refusal, listing the closest valid targets.
+    """
+    if not valid:
+        return f"unknown target {target!r}. There are no SMEs you can delegate to."
+    lines = "\n".join(f"- {found.line()}" for found in _closest(target, valid))
+    return (
+        f"unknown target {target!r}. Name an SME by its id, or a team or project by its key "
+        f"or name. Closest candidates:\n{lines}"
+    )
+
+
+def _ambiguous(target: str, matches: Sequence[DelegationTarget]) -> str:
+    """Explain that a name matches several SMEs, so none was chosen.
+
+    Args:
+        target: What the caller named.
+        matches: The SMEs it matches.
+
+    Returns:
+        The refusal, listing every match with its id and name.
+    """
+    lines = "\n".join(f"- {found.line()}" for found in matches[:MAX_LISTED_TARGETS])
+    return f"target {target!r} is ambiguous; name one of these by its id:\n{lines}"
+
+
 def choose_target(
     directory: DelegationDirectory, chain: DelegationChain, caller: AgentId, target: str
 ) -> DelegationTarget:
@@ -295,39 +459,32 @@ def choose_target(
         directory: The SMEs of the tree.
         chain: The chain the caller's turn runs under.
         caller: The delegating SME.
-        target: The scope id or agent ID the caller named.
+        target: The agent ID, scope id, tracker key, name or slug the caller named.
 
     Returns:
         The target to ask.
 
     Raises:
-        DelegationRefusedError: If the target is unknown, opted out or the caller itself,
-            sits below an SME under the caller that must be asked instead, already waits
-            upstream in the chain, or the chain is already at `MAX_DELEGATION_DEPTH`.
+        DelegationRefusedError: If the target is unknown, ambiguous, opted out or the
+            caller itself, already waits upstream in the chain, or the chain is already at
+            `MAX_DELEGATION_DEPTH`.
     """
     valid = directory.valid_for(caller)
-    found = directory.find(target)
-    if found is None:
-        msg = f"{target!r} is not an SME of the tree. {_listing(valid)}"
-        raise DelegationRefusedError(msg)
+    matches = directory.resolve(target)
+    if len(matches) != 1:
+        reason = _ambiguous(target, matches) if matches else _unknown(target, valid)
+        raise DelegationRefusedError(reason)
+    (found,) = matches
     if found.agent_id == caller:
         msg = f"{target!r} is this SME; answer it yourself. {_listing(valid)}"
         raise DelegationRefusedError(msg)
     if found.state not in DELEGATABLE:
         msg = f"{target!r} is {found.state.value} and takes no requests. {_listing(valid)}"
         raise DelegationRefusedError(msg)
-    through = directory.via(caller, found)
-    if through is not None:
-        msg = (
-            f"{target!r} sits below {through.scope_id} ({through.kind}: {through.name}), "
-            f"so delegate to {through.scope_id} and ask it to pass the request down. "
-            f"{_listing(valid)}"
-        )
-        raise DelegationRefusedError(msg)
     if found.agent_id in chain.waiting:
         path = " -> ".join((*chain.waiting, caller))
         msg = (
-            f"{found.agent_id} is already waiting on this delegation ({path}), so "
+            f"{found.agent_id} is already upstream of this delegation ({path}), so "
             "delegating to it would loop. Answer with what you know."
         )
         raise DelegationRefusedError(msg)
@@ -420,11 +577,68 @@ class DelegationAnswer:
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class DelegationHandle:
+    """Names a delegation that was sent, for the caller to match its reply against.
+
+    Attributes:
+        delegation_id: The delegation's ID: the event ID of the ask that carries it.
+        target: The SME asked.
+        kind: What it asks of the target.
+    """
+
+    delegation_id: str
+    target: AgentId
+    kind: DelegationKind = DelegationKind.DELEGATE
+
+    def describe(self) -> str:
+        """Tell the caller what was sent and how its reply comes back.
+
+        Returns:
+            The handle as the tool's result.
+        """
+        return (
+            f"Sent {self.kind.noun} {self.delegation_id} to {self.target}. Its reply arrives "
+            f"as a new `delegation_replied` wake naming {self.delegation_id}, after this turn "
+            "if this turn is still running. Carry on with other work or end your turn; do "
+            "not wait or poll for it."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationResult:
+    """What the caller gets back from sending a delegation.
+
+    Attributes:
+        handle: The delegation sent.
+        answer: The target's completed answer when it arrived within the caller's wait,
+            or None when it arrives later as a wake.
+    """
+
+    handle: DelegationHandle
+    answer: DelegationAnswer | None = None
+
+    def describe(self) -> str:
+        """Render the result for the caller.
+
+        Returns:
+            The answer when there is one, otherwise the handle.
+        """
+        if self.answer is None:
+            return self.handle.describe()
+        return self.answer.text
+
+
 class Delegator(Protocol):
-    """Sends a delegated request to an SME and waits for its answer."""
+    """Sends a delegated request to an SME and lets the caller wait briefly for its answer."""
 
     async def send(
-        self, caller: AgentId, target: AgentId, request: str, chain: DelegationChain
+        self,
+        caller: AgentId,
+        target: AgentId,
+        request: str,
+        chain: DelegationChain,
+        kind: DelegationKind,
     ) -> str:
         """Queue a request as an ask from the caller for the target's next turn.
 
@@ -433,6 +647,7 @@ class Delegator(Protocol):
             target: The SME asked.
             request: What it is asked, already redacted.
             chain: The chain the target's turn runs under, the caller included.
+            kind: What it asks of the target.
 
         Returns:
             The ask's event ID.
@@ -445,7 +660,7 @@ class Delegator(Protocol):
     async def answer(
         self, target: AgentId, ask_id: str, max_wait: timedelta
     ) -> DelegationAnswer | None:
-        """Wait for the target's answer to an ask.
+        """Wait for the target's answer to an ask, so it comes back within the caller's turn.
 
         Args:
             target: The SME asked.
@@ -453,7 +668,8 @@ class Delegator(Protocol):
             max_wait: How long to wait.
 
         Returns:
-            The answer, or None if none arrived in time.
+            The answer, or None if none arrived in time, in which case it reaches the
+            caller later as a `delegation_replied` wake.
         """
         ...
 
@@ -463,12 +679,12 @@ class Delegation:
     """What one SME's turn delegates through.
 
     Attributes:
-        delegator: Sends requests and waits for answers.
+        delegator: Sends requests and waits briefly for answers.
         directory: Reads the SMEs of the tree when a delegation names one.
-        chain: The SMEs upstream waiting on this turn.
+        chain: The SMEs upstream that passed this turn's request down.
         observer: The turn's observer, which sees each delegation start and complete,
             or None when nobody watches the turn.
-        timeout: How long to wait for each answer.
+        max_wait: The longest a caller may wait for an answer within its turn.
         clock: Reads a monotonic time in seconds, for durations.
     """
 
@@ -476,7 +692,7 @@ class Delegation:
     directory: DirectoryReader
     chain: DelegationChain = field(default_factory=DelegationChain)
     observer: TurnObserver | None = None
-    timeout: timedelta = DEFAULT_DELEGATION_TIMEOUT
+    max_wait: timedelta = MAX_DELEGATION_WAIT
     clock: Callable[[], float] = field(default=time.monotonic)
 
 
@@ -552,25 +768,33 @@ def completed_event(
     return _event(TurnEventKind.DELEGATION_COMPLETED, caller, target, fields)
 
 
-async def delegate(
-    delegation: Delegation, caller: AgentId, target: str, request: str
-) -> DelegationAnswer:
-    """Hand a request to another SME and wait for its answer.
+async def delegate(  # noqa: PLR0913
+    delegation: Delegation,
+    caller: AgentId,
+    target: str,
+    request: str,
+    *,
+    kind: DelegationKind = DelegationKind.DELEGATE,
+    wait: timedelta = timedelta(0),
+) -> DelegationResult:
+    """Hand a request or a question to another SME, waiting for its answer at most briefly.
 
     Args:
         delegation: What the caller's turn delegates through.
         caller: The delegating SME.
-        target: The scope id or agent ID of the SME to ask.
+        target: The agent ID, scope id, tracker key, name or slug of the SME to ask.
         request: What to ask, already redacted.
+        kind: Whether it hands over work or asks a question only.
+        wait: How long to wait for the answer within the caller's turn, capped at the
+            delegation's `max_wait`. Zero sends it and returns at once.
 
     Returns:
-        The target's completed answer.
+        The handle, with the target's answer when it completed within the wait.
 
     Raises:
         DelegationRefusedError: If a guardrail refuses the target, or it cannot take a
             turn now.
-        DelegationFailedError: If its turn ended without completing or no answer came in
-            time.
+        DelegationFailedError: If its turn ended without completing within the wait.
     """
     chosen = choose_target(await delegation.directory(), delegation.chain, caller, target)
     started = delegation.clock()
@@ -588,32 +812,91 @@ async def delegate(
         await emit_safely(delegation.observer, event)
 
     chain = delegation.chain.extend(caller)
+    sent = request if kind is DelegationKind.DELEGATE else f"{QUESTION_PREFIX}{request}"
     try:
-        ask_id = await delegation.delegator.send(caller, chosen.agent_id, request, chain)
+        ask_id = await delegation.delegator.send(caller, chosen.agent_id, sent, chain, kind)
     except DelegationRefusedError as error:
-        await emit_safely(delegation.observer, started_event(caller, chosen, "", request))
+        await emit_safely(delegation.observer, started_event(caller, chosen, "", sent))
         await complete("", DelegationOutcome.REFUSED, str(error))
         raise
-    await emit_safely(delegation.observer, started_event(caller, chosen, ask_id, request))
-    try:
-        answer = await delegation.delegator.answer(chosen.agent_id, ask_id, delegation.timeout)
-    except asyncio.CancelledError:
-        await complete(ask_id, DelegationOutcome.FAILED, "the delegating turn was stopped")
-        raise
+    await emit_safely(delegation.observer, started_event(caller, chosen, ask_id, sent))
+    handle = DelegationHandle(ask_id, chosen.agent_id, kind)
+    waited = min(max(wait, timedelta(0)), delegation.max_wait)
+    answer = None
+    if waited > timedelta(0):
+        try:
+            answer = await delegation.delegator.answer(chosen.agent_id, ask_id, waited)
+        except asyncio.CancelledError:
+            await complete(ask_id, DelegationOutcome.SENT, "")
+            raise
     if answer is None:
-        seconds = int(delegation.timeout.total_seconds())
-        msg = (
-            f"{chosen.agent_id} did not answer within {seconds}s. Its turn is still queued "
-            "or running and its answer will appear in its own chat; carry on without it."
-        )
-        await complete(ask_id, DelegationOutcome.TIMED_OUT, msg)
-        raise DelegationFailedError(msg)
+        await complete(ask_id, DelegationOutcome.SENT, "")
+        return DelegationResult(handle)
     if not answer.ok:
         msg = f"{chosen.agent_id}'s turn ended without an answer: {answer.text}"
         await complete(ask_id, DelegationOutcome.FAILED, msg)
         raise DelegationFailedError(msg)
     await complete(ask_id, DelegationOutcome.ANSWERED, answer.text)
-    return answer
+    return DelegationResult(handle, answer)
+
+
+def reply_event(  # noqa: PLR0913
+    *,
+    caller: AgentId,
+    target: AgentId,
+    handle: str,
+    kind: DelegationKind,
+    answer: DelegationAnswer,
+    at: datetime,
+    further: bool = False,
+) -> Event:
+    """Build the wake event that brings a delegation's reply back to its caller.
+
+    Args:
+        caller: The SME that sent the delegation, which the event wakes.
+        target: The SME that replied.
+        handle: The delegation's ID.
+        kind: What the delegation asked.
+        answer: The reply, or why the target's turn ended without one.
+        at: When the reply was given.
+        further: Whether this passes on more from the target after its first reply, such
+            as what came of a request it delegated onward.
+
+    Returns:
+        A `delegation_replied` event for the caller, keyed by the delegation alone for its
+        first reply and by the delegation and time for a further one.
+    """
+    noun = kind.noun
+    if further:
+        parts: tuple[str, ...] = (handle, at.isoformat())
+        subject = f"{target} sent more on {noun} {handle}: {answer.text}"
+    elif answer.ok:
+        parts = (handle,)
+        subject = f"{target} replied to {noun} {handle}: {answer.text}"
+    else:
+        parts = (handle,)
+        subject = f"{target}'s turn on {noun} {handle} ended without a reply: {answer.text}"
+    return Event(
+        event_id=event_key(WakeReason.DELEGATION_REPLIED, DELEGATION_SOURCE, *parts),
+        agent_id=caller,
+        reason=WakeReason.DELEGATION_REPLIED,
+        occurred_at=at,
+        subject=subject,
+        actor=delegator_actor(target),
+        source=DELEGATION_SOURCE,
+    )
+
+
+def is_delegation_reply(wake: Wake) -> bool:
+    """Tell whether a wake brings back a delegation's reply.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if any of its events is a `delegation_replied` event.
+    """
+    return WakeReason.DELEGATION_REPLIED in wake.reasons
 
 
 class WaitingTurns:
