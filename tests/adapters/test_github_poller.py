@@ -36,7 +36,7 @@ from omnissiah.adapters.github.normalize import (
     review_comment_change,
 )
 from omnissiah.core.events import event_key
-from omnissiah.core.manifest import TrackerScope, TrackerScopeKind, parse_manifest
+from omnissiah.core.manifest import Manifest, TrackerScope, TrackerScopeKind, parse_manifest
 from omnissiah.core.models import ActorKind, AgentId, AuthMode, Secret, WakeReason
 from omnissiah.core.ownership import OwnershipConfig, parse_ownership
 from tests.fakes import EPOCH, ManualClock, StaticCredentialProvider
@@ -811,8 +811,37 @@ async def test_area_routing_without_a_config_routes_to_no_one() -> None:
     assert await route(REPO, ["docs/guide.md"]) == frozenset()
 
 
-async def test_a_derived_scope_owning_a_path_routes_to_its_team_sme() -> None:
-    """A derived project scope stands for its team scope's hub SME."""
+TEAM_AREAS = """
+version: 1
+owner: alice
+areas:
+  - id: web
+    teams: [WEB]
+    scopes: [web, web--proj-site, web--proj-gone]
+    default_scope: web
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["docs/**"]
+      - repo: WebbPulse/omnissiah
+        paths: ["ghost/**"]
+        scope: web--proj-site
+      - repo: WebbPulse/omnissiah
+        paths: ["gone/**"]
+        scope: web--proj-gone
+"""
+TEAM_HUB = AgentId("team-WEB")
+SITE = AgentId("project-proj-site")
+
+
+def _team_manifest(*, completed: bool = False) -> Manifest:
+    """Build a manifest with a team scope and one project scope derived from it.
+
+    Args:
+        completed: Whether the derived project is completed.
+
+    Returns:
+        The manifest, with the derived scope after the team scope.
+    """
     manifest = parse_manifest(SHARED_MANIFEST)
     web = next(scope for scope in manifest.scopes if scope.id == "web")
     team = replace(web, tracker=TrackerScope(TrackerScopeKind.TEAM, "WEB"))
@@ -821,13 +850,51 @@ async def test_a_derived_scope_owning_a_path_routes_to_its_team_sme() -> None:
         id="web--proj-site",
         tracker=TrackerScope(TrackerScopeKind.PROJECT, "proj-site"),
         derived_from="web",
+        completed=completed,
     )
-    text = AREAS.replace("scopes: [web, ghost]", "scopes: [web, web--proj-site]").replace(
-        "scope: ghost", "scope: web--proj-site"
-    )
-    route = area_router(replace(manifest, scopes=(team, derived)), _areas(text))
+    return replace(manifest, scopes=(manifest.scopes[0], team, derived))
 
-    assert await route(REPO, ["ghost/x.py"]) == {AgentId("team-WEB")}
+
+async def test_a_path_a_derived_project_owns_wakes_that_projects_sme() -> None:
+    """A derived project's own paths wake its SME directly, completed or not."""
+    for manifest in (_team_manifest(), _team_manifest(completed=True)):
+        route = area_router(manifest, _areas(TEAM_AREAS))
+
+        assert await route(REPO, ["ghost/x.py"]) == {SITE}
+        assert await route(REPO, ["ghost/x.py", "docs/guide.md"]) == {SITE, TEAM_HUB}
+
+
+async def test_paths_no_project_owns_go_to_the_team_hub() -> None:
+    """Team-owned paths, and paths of a project with no SME, wake the team hub SME."""
+    route = area_router(_team_manifest(), _areas(TEAM_AREAS))
+
+    assert await route(REPO, ["docs/guide.md"]) == {TEAM_HUB}
+    assert await route(REPO, ["gone/x.py"]) == {TEAM_HUB}
+
+
+async def test_a_pull_request_on_a_project_path_wakes_the_project_and_the_hub(
+    private_pem: str, github: respx.MockRouter
+) -> None:
+    """A pull request wakes the owning project SME alongside the manifest's team hub."""
+    _serve(github, Served(files=["web/index.ts", "ghost/x.py"], reviews=[_review(11, HUMAN_USER)]))
+    manifest = _team_manifest(completed=True)
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(TEAM_AREAS)),
+        )
+        page = await routed.poll(None)
+
+    assert {event.agent_id for event in page.events} == {SITE, TEAM_HUB}
 
 
 async def test_a_pull_request_on_an_area_owned_path_wakes_that_scopes_sme(

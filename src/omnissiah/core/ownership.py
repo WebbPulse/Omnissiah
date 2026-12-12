@@ -28,7 +28,10 @@ An area resolves to the manifest scopes that work it. A ticket in one of those s
 tracker projects goes to that scope; a ticket in one of the area's teams that sits in no
 project, such as triage or the loose backlog, goes to the area's `default_scope`. A path
 goes to the area repository rule whose matching glob is the most specific, as in the
-manifest, and to that rule's `scope`, or the area's default.
+manifest, and to that rule's `scope`, or the area's default. An area may name a project
+scope a team scope derives, `<team scope>--<project>`, to give that project paths of its
+own: a pull request touching them wakes the project's SME, whatever the project's status,
+and goes to the team hub SME while the project has no SME.
 
 Two areas may not hold globs that can match the same path in the same repository unless
 both rules say `shared: true`. Only people may write the config: an SME never can, for its
@@ -64,6 +67,7 @@ from omnissiah.core.rules import (
     RuleSource,
     RuleSourceKind,
 )
+from omnissiah.core.team_scopes import deriving_team
 from omnissiah.core.tool_profiles import (
     CredentialRef,
     CredentialRefKind,
@@ -242,7 +246,8 @@ class OwnershipConfig:
             target = TrackerScope(TrackerScopeKind.PROJECT, project_id)
             for area in self.areas:
                 for scope in manifest.scopes:
-                    if scope.owner_id in area.scopes and scope.tracker == target:
+                    named = scope.id in area.scopes or scope.owner_id in area.scopes
+                    if named and scope.tracker == target:
                         return scope.id
         area = self.area_of_team(team_key)
         return None if area is None else area.default_scope
@@ -670,8 +675,8 @@ def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
         manifest: The scope manifest.
 
     Returns:
-        One line per area scope, and per scope given a tool profile, that names no
-        manifest scope.
+        One line per area scope that names neither a manifest scope nor a project scope a
+        team scope derives, and per scope given a tool profile that names no manifest scope.
     """
     known = {scope.id for scope in manifest.scopes}
     return [
@@ -679,7 +684,7 @@ def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
             f"areas[{index}].scopes: {scope_id!r} is not a scope in the manifest"
             for index, area in enumerate(config.areas)
             for scope_id in area.scopes
-            if scope_id not in known
+            if scope_id not in known and deriving_team(manifest, scope_id) is None
         ),
         *(
             f"tools.scopes.{scope_id}: {scope_id!r} is not a scope in the manifest"

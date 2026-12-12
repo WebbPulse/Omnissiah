@@ -148,6 +148,65 @@ def test_routes_a_ticket_in_a_derived_project_to_the_derived_scope() -> None:
     assert config.route_issue("PLAT", None, manifest) == "modules"
 
 
+TEAM_AREA = """
+version: 1
+owner: alice
+areas:
+  - id: platform
+    teams: [PLAT]
+    scopes: [modules, modules--proj-new, modules--proj-later]
+    default_scope: modules
+    repos:
+      - repo: example/modules
+        paths: ["**"]
+      - repo: example/modules
+        paths: ["billing/**"]
+        scope: modules--proj-new
+"""
+
+
+def _team_manifest() -> Manifest:
+    """Build a manifest with a PLAT team scope and one project scope derived from it."""
+    team = Scope(
+        id="modules",
+        tracker=TrackerScope(TrackerScopeKind.TEAM, "PLAT"),
+        repos=(RepoRule(repo="example/modules", paths=("**",)),),
+        checks=(),
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+    )
+    derived = Scope(
+        id="modules--proj-new",
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "proj-new"),
+        repos=team.repos,
+        checks=(),
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+        derived_from="modules",
+    )
+    return Manifest(version=1, scopes=(team, derived))
+
+
+def test_an_area_may_name_project_scopes_a_team_scope_derives() -> None:
+    """Derived ids pass the manifest check whether or not that project is covered now."""
+    manifest = _team_manifest()
+    config = parse_ownership(TEAM_AREA, manifest)
+    assert config.owners_of("example/modules", "billing/a.py") == {"modules--proj-new"}
+    assert config.owners_of("example/modules", "main.tf") == {"modules"}
+    assert config.route_issue("PLAT", "proj-new", manifest) == "modules--proj-new"
+    base = Manifest(version=1, scopes=manifest.scopes[:1])
+    assert parse_ownership(TEAM_AREA, base).area_of_team("PLAT") is not None
+
+
+def test_an_area_may_not_name_a_scope_no_team_scope_derives() -> None:
+    """An id with a derived shape but no team scope behind it is still unknown."""
+    text = TEAM_AREA.replace("modules--proj-later", "other--proj-later")
+    with pytest.raises(OwnershipError, match="other--proj-later"):
+        parse_ownership(text, _team_manifest())
+    with pytest.raises(OwnershipError, match="modules--proj-later"):
+        parse_ownership(TEAM_AREA, MANIFEST)
+
+
 def test_path_owners_is_the_union_over_the_changed_paths() -> None:
     """Path owners is the union of each changed path's owners."""
     config = parse_ownership(PLATFORM)

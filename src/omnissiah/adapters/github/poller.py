@@ -63,6 +63,7 @@ from omnissiah.adapters.github.normalize import (
 from omnissiah.adapters.polling import exponential_backoff
 from omnissiah.core.models import EventPage
 from omnissiah.core.registry import sme_id
+from omnissiah.core.team_scopes import deriving_team
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -100,7 +101,8 @@ def manifest_router(manifest: Manifest) -> Router:
     """Route pull requests to the SMEs whose manifest scopes own the files they change.
 
     The project scopes a team scope derives co-own the team's repositories, so a pull
-    request on them goes to the team hub SME once rather than to every project SME.
+    request on them goes to the team hub SME once rather than to every project SME. A
+    project owns paths of its own only through the ownership config, as `area_router` says.
 
     Args:
         manifest: The scope manifest.
@@ -134,8 +136,10 @@ def area_router(
     """Route pull requests to the SMEs of the area scopes whose path rules own their files.
 
     The ownership config is read afresh for every pull request head, so a change to it
-    applies to the next commit. A scope the manifest does not wire owns nothing here, and a
-    scope derived from a team scope stands for the team hub SME, as in `manifest_router`.
+    applies to the next commit. A project scope a team scope derives wakes its own SME
+    directly, whatever the project's status, completed included; while that project has
+    no SME its paths go to the team hub SME. Any other scope the manifest does not wire
+    owns nothing here.
 
     Args:
         manifest: The scope manifest, with any derived scopes.
@@ -161,11 +165,9 @@ def area_router(
             return frozenset()
         owners: set[AgentId] = set()
         for scope_id in config.path_owners(repo.full_name, paths):
-            scope = scopes.get(scope_id)
-            if scope is None:
-                continue
-            owner = scopes.get(scope.owner_id, scope)
-            owners.add(sme_id(owner.tracker))
+            scope = scopes.get(scope_id) or deriving_team(manifest, scope_id)
+            if scope is not None:
+                owners.add(sme_id(scope.tracker))
         return frozenset(owners)
 
     return route
