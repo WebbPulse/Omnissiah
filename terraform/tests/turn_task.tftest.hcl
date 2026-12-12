@@ -92,6 +92,14 @@ override_resource {
 }
 
 override_resource {
+  target          = aws_iam_role.turn_model
+  override_during = plan
+  values = {
+    arn = "arn:aws:iam::123456789012:role/omnissiah-turn-model"
+  }
+}
+
+override_resource {
   target          = aws_s3_bucket.config
   override_during = plan
   values = {
@@ -160,7 +168,7 @@ run "the_turn_task_runs_on_fargate_with_sized_storage" {
   assert {
     condition = toset([for env in jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment : env.name]) == toset([
       "SESSIONS_BUCKET", "LEASE_TABLE", "AGENT_QUEUE_PREFIX", "BEDROCK_OPUS_MODEL", "BEDROCK_FABLE_MODEL",
-      "CONFIG_BUCKET", "REGISTRY_TABLE", "OMNISSIAH_MODEL_INVOCATION_ENABLED",
+      "CONFIG_BUCKET", "REGISTRY_TABLE", "OMNISSIAH_MODEL_INVOCATION_ENABLED", "MODEL_ROLE_ARN",
     ])
     error_message = "The entrypoint reads exactly these settings from its environment."
   }
@@ -347,7 +355,7 @@ run "each_org_gets_a_role_scoped_by_its_tag" {
   }
 
   assert {
-    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.resources if statement.sid == "BedrockProfiles"]) == toset(["arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-5-5", "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-fable-5-2"])
+    condition     = one([for statement in data.aws_iam_policy_document.turn_model.statement : statement.resources if statement.sid == "BedrockProfiles"]) == toset(["arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-5-5", "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-fable-5-2"])
     error_message = "A turn invokes only the configured Opus and Fable inference profiles."
   }
 
@@ -414,5 +422,59 @@ run "turn_task_egress_is_https_only" {
   assert {
     condition     = aws_vpc_security_group_egress_rule.turns_https.security_group_id == aws_security_group.turns.id && aws_lambda_function.router.environment[0].variables["TURN_SECURITY_GROUP"] == aws_security_group.turns.id
     error_message = "The router launches turns in the security group that carries the HTTPS-only rule."
+  }
+}
+
+run "the_cli_signs_with_a_bedrock_only_role_and_no_turn_role_reads_secrets" {
+  command = plan
+
+  variables {
+    turn_image_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+
+  assert {
+    condition     = alltrue(flatten([for statement in data.aws_iam_policy_document.turn_org.statement : [for action in statement.actions : !startswith(action, "bedrock:")]]))
+    error_message = "The task role holds no Bedrock action: only the model role, which the CLI signs with, invokes models."
+  }
+
+  assert {
+    condition     = one([for statement in data.aws_iam_policy_document.turn_org.statement : statement.actions if statement.sid == "ModelRole"]) == toset(["sts:AssumeRole"]) && length([for statement in data.aws_iam_policy_document.turn_org.statement : statement if anytrue([for action in statement.actions : startswith(action, "sts:")])]) == 1
+    error_message = "The task role's only STS grant is assuming the model role."
+  }
+
+  assert {
+    condition     = toset(flatten([for statement in data.aws_iam_policy_document.turn_model.statement : statement.actions])) == toset(["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"])
+    error_message = "The model role can invoke the configured models and nothing else, so the CLI and anything it runs cannot read a parameter, session, registry or queue."
+  }
+
+  assert {
+    condition     = toset(one([for statement in data.aws_iam_policy_document.turn_model_assume.statement : one(statement.condition).values])) == toset(["arn:aws:iam::123456789012:role/omnissiah-turn-org-*"]) && one([for statement in data.aws_iam_policy_document.turn_model_assume.statement : one(statement.condition).variable]) == "aws:PrincipalArn"
+    error_message = "Only the per-org turn roles may assume the model role."
+  }
+
+  assert {
+    condition     = aws_iam_role.turn_model.max_session_duration == 3600
+    error_message = "A model role session lasts at most an hour, the role-chaining limit; the task refreshes it."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for document in [data.aws_iam_policy_document.turn_org, data.aws_iam_policy_document.turn_model, data.aws_iam_policy_document.turn_execution] : [
+        for statement in document.statement : [
+          for action in statement.actions : !can(regex("^(ssm|secretsmanager|kms):", lower(action)))
+        ]
+      ]
+    ]))
+    error_message = "No role a turn task runs with, or pulls its image with, reads SSM parameters or Secrets Manager secrets, or decrypts with KMS."
+  }
+
+  assert {
+    condition     = alltrue([for container in jsondecode(aws_ecs_task_definition.turn[0].container_definitions) : !contains(keys(container), "secrets")])
+    error_message = "The turn container is injected no secret: the execution role resolves no parameter or secret into it."
+  }
+
+  assert {
+    condition     = jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment[index([for env in jsondecode(aws_ecs_task_definition.turn[0].container_definitions)[0].environment : env.name], "MODEL_ROLE_ARN")].value == aws_iam_role.turn_model.arn
+    error_message = "The task learns the model role from its environment."
   }
 }
