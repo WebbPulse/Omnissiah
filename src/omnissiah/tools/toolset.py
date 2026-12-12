@@ -1603,23 +1603,29 @@ class SmeToolset:
             _Tool(
                 "create_sub_issue",
                 "Split part of an issue into a sub-issue under it, in the issue's team. It "
-                "lands in the issue's project unless you name another project in your scope. You "
-                "may keep working the sub-issue afterwards.",
+                "lands in the issue's project unless you name another project in your scope. "
+                "Every sub-issue needs a T-shirt estimate, XS to XL. You may keep working the "
+                "sub-issue afterwards.",
                 _schema(
                     {
                         "issue": _string("The parent issue's key, such as OMNI-12"),
                         "title": _string("The sub-issue's title"),
                         "body": BODY,
                         "priority": _enum("The sub-issue's priority", priorities),
+                        "estimate": _enum(
+                            "The sub-issue's T-shirt estimate", list(ISSUE_ESTIMATES)
+                        ),
                         "project_id": _string(
                             "A project in your tracker scope to file it in instead"
                         ),
                     },
                     "issue",
                     "title",
+                    "estimate",
                 ),
                 propose,
                 self._create_sub_issue,
+                check=self._check_create_sub_issue,
             ),
             _Tool(
                 "file_follow_up",
@@ -3109,18 +3115,28 @@ class SmeToolset:
             }
         )
 
+    async def _check_create_sub_issue(self, arguments: Arguments) -> None:
+        """Refuse filing an unestimated sub-issue.
+
+        Args:
+            arguments: `estimate`.
+        """
+        _issue_estimate(arguments)
+
     async def _create_sub_issue(self, arguments: Arguments) -> str:
         """File a sub-issue under an issue.
 
         Args:
-            arguments: `issue`, `title`, and optionally `body`, `priority` and
-                `project_id`.
+            arguments: `issue`, `title` and `estimate`, and optionally `body`, `priority`
+                and `project_id`.
 
         Returns:
-            The created sub-issue.
+            The created sub-issue, with its estimate.
         """
+        estimate = _issue_estimate(arguments)
         parent = await self._issue(IssueKey(text(arguments, "issue")))
-        return render(await self._file_issue(parent, arguments, under=True))
+        created = await self._file_issue(parent, arguments, under=True, estimate=estimate)
+        return render({"issue": created, "estimate": estimate})
 
     async def _file_follow_up(self, arguments: Arguments) -> str:
         """File a follow-up issue and relate it to the issue it came from.
@@ -4304,13 +4320,16 @@ class SmeToolset:
         await self._watch(receipt.issue)
         return render(receipt)
 
-    async def _file_issue(self, origin: Issue, arguments: Arguments, *, under: bool) -> Issue:
+    async def _file_issue(
+        self, origin: Issue, arguments: Arguments, *, under: bool, estimate: str | None = None
+    ) -> Issue:
         """Create an issue in an origin issue's team, and adopt it as summoned.
 
         Args:
             origin: The issue the new one comes from, already checked to be in reach.
             arguments: `title`, and optionally `body`, `priority` and `project_id`.
             under: Whether to file it as the origin's sub-issue.
+            estimate: The new issue's T-shirt estimate, or None for none.
 
         Returns:
             The created issue.
@@ -4335,6 +4354,7 @@ class SmeToolset:
             body=optional_text(arguments, "body") or "",
             priority=priority,
             project_id=project_id,
+            estimate=estimate,
             parent=origin.key if under else None,
         )
         created = await self._context.tracker.create_issue(draft)

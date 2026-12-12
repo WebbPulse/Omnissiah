@@ -684,11 +684,28 @@ def _elsewhere(world: World) -> IssueKey:
     return key
 
 
+def _sized(tool: str) -> dict[str, object]:
+    """Give the estimate a tool that files issues needs, if it takes one.
+
+    Args:
+        tool: The tool's name.
+
+    Returns:
+        An S estimate for create_sub_issue, else no arguments.
+    """
+    return {"estimate": "S"} if tool == "create_sub_issue" else {}
+
+
 async def test_create_sub_issue_files_under_the_issue_and_adopts_it() -> None:
     """A sub-issue lands in its parent's team and project, and the SME keeps it."""
     world = World(Autonomy.PROPOSE)
     result, error = await world.call(
-        "create_sub_issue", issue=ISSUE, title="Part one", body="Do it", priority="high"
+        "create_sub_issue",
+        issue=ISSUE,
+        title="Part one",
+        body="Do it",
+        priority="high",
+        estimate="M",
     )
     assert not error
     child = IssueKey("OMNI-2")
@@ -701,6 +718,24 @@ async def test_create_sub_issue_files_under_the_issue_and_adopts_it() -> None:
     assert world.audit.events[-1].detail == f"created {child}"
     assert world.audit.events[-1].issue == ISSUE
     assert await world.ledger.summoned(SME) == frozenset({child})
+
+
+async def test_create_sub_issue_needs_a_t_shirt_estimate() -> None:
+    """A sub-issue with no estimate is refused with the sizes to pass, filing nothing."""
+    world = World(Autonomy.PROPOSE)
+    result, error = await world.call("create_sub_issue", issue=ISSUE, title="Unsized")
+    assert error
+    assert "pass estimate as one of XS, S, M, L, XL" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("create_sub_issue", AuditOutcome.DENIED)]
+
+
+async def test_create_sub_issue_stores_the_estimate_upper_cased() -> None:
+    """A lower-case size is stored on the sub-issue as its T-shirt size."""
+    world = World(Autonomy.PROPOSE)
+    _, error = await world.call("create_sub_issue", issue=ISSUE, title="Sized", estimate="s")
+    assert not error
+    assert world.tracker.estimates[IssueKey("OMNI-2")] == "S"
 
 
 async def test_file_follow_up_relates_it_to_the_issue() -> None:
@@ -725,7 +760,7 @@ async def test_file_follow_up_relates_it_to_the_issue() -> None:
 async def test_relate_issues_links_issues_in_reach_including_new_ones() -> None:
     """An issue the SME created this turn may be related like one in its scope."""
     world = World(Autonomy.PROPOSE)
-    await world.call("create_sub_issue", issue=ISSUE, title="Part")
+    await world.call("create_sub_issue", issue=ISSUE, title="Part", estimate="S")
     result, error = await world.call("relate_issues", issue="OMNI-2", target=ISSUE, kind="blocks")
     assert not error
     assert '"kind": "blocks"' in result
@@ -751,7 +786,7 @@ async def test_new_issues_are_refused_from_an_issue_outside_the_scope(tool: str)
     """An SME cannot file into a team or project it cannot see by naming its issue."""
     world = World(Autonomy.PROPOSE)
     elsewhere = _elsewhere(world)
-    result, error = await world.call(tool, issue=elsewhere, title="Sneak")
+    result, error = await world.call(tool, issue=elsewhere, title="Sneak", **_sized(tool))
     assert error
     assert "outside this SME's tracker scope" in result
     assert world.tracker.drafts == []
@@ -762,10 +797,12 @@ async def test_new_issues_are_refused_from_an_issue_outside_the_scope(tool: str)
 async def test_new_issues_go_only_to_projects_the_sme_owns(tool: str) -> None:
     """Another of the SME's projects is allowed, and a project it does not own is not."""
     world = _initiative(Autonomy.PROPOSE)
-    _, error = await world.call(tool, issue=ISSUE, title="Docs", project_id="DOCS")
+    _, error = await world.call(tool, issue=ISSUE, title="Docs", project_id="DOCS", **_sized(tool))
     assert not error
     assert world.tracker.issues[IssueKey("OMNI-2")].project_id == "DOCS"
-    result, error = await world.call(tool, issue=ISSUE, title="Web", project_id="WEB")
+    result, error = await world.call(
+        tool, issue=ISSUE, title="Web", project_id="WEB", **_sized(tool)
+    )
     assert error
     assert "project WEB is not one of this SME's projects" in result
     assert len(world.tracker.drafts) == 1
@@ -775,7 +812,7 @@ async def test_a_summoned_sme_keeps_the_issues_it_files() -> None:
     """Outside its scope, a summoned SME files in the summoned issue's team and keeps them."""
     world = World(Autonomy.PROPOSE, summoned=frozenset({IssueKey("WEB-1")}))
     _elsewhere(world)
-    _, error = await world.call("create_sub_issue", issue="WEB-1", title="Part")
+    _, error = await world.call("create_sub_issue", issue="WEB-1", title="Part", estimate="S")
     assert not error
     child = IssueKey("WEB-2")
     assert world.tracker.issues[child].project_id == "WEB"
@@ -793,7 +830,7 @@ async def test_issue_creation_and_relations_need_propose(
 ) -> None:
     """Below propose, nothing is filed or related, and each call is refused or recorded."""
     world = World(autonomy)
-    await world.call("create_sub_issue", issue=ISSUE, title="Part")
+    await world.call("create_sub_issue", issue=ISSUE, title="Part", estimate="S")
     await world.call("file_follow_up", issue=ISSUE, title="Later")
     await world.call("relate_issues", issue=ISSUE, target=ISSUE, kind="blocks")
     assert world.tracker.drafts == []
