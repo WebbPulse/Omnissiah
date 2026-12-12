@@ -246,6 +246,7 @@ class TreeDirectory:
         manifest: Manifest,
         tracker: Tracker,
         *,
+        registry: RegistryStore | None = None,
         ttl: timedelta = DIRECTORY_TTL,
         clock: Callable[[], datetime] = _now,
     ) -> None:
@@ -254,11 +255,14 @@ class TreeDirectory:
         Args:
             manifest: The manifest whose scopes are the tree's nodes.
             tracker: The tracker, read for projects and initiatives.
+            registry: The SME registry, read so the directory lists only the SMEs that
+                could take a turn, or None to list every node of the tree.
             ttl: How long a tree read stays fresh.
             clock: Returns the current time.
         """
         self._manifest = manifest
         self._tracker = tracker
+        self._registry = registry
         self._ttl = ttl
         self._clock = clock
         self._cached: tuple[datetime, DelegationDirectory] | None = None
@@ -275,7 +279,8 @@ class TreeDirectory:
         projects = await self._issue_teamed(await self._tracker.list_projects())
         initiatives = await self._tracker.list_initiatives()
         tree = build_sme_tree(self._manifest, projects, initiatives)
-        directory = delegation_directory(tree, self._manifest)
+        smes = None if self._registry is None else await self._registry.list_smes()
+        directory = delegation_directory(tree, self._manifest, smes)
         self._cached = (now, directory)
         return directory
 

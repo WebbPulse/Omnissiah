@@ -151,7 +151,7 @@ from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
-from omnissiah.core.team_scopes import derive_project_scopes, derived_scopes
+from omnissiah.core.team_scopes import covered_scopes, derive_project_scopes
 from omnissiah.core.tool_profiles import registry_grants
 from omnissiah.core.traffic import (
     ShapedLockQueue,
@@ -1388,10 +1388,10 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
 class RegistrySyncPoller:
     """Syncs the registry with the tracker and the manifest on an interval.
 
-    When the project scopes the manifest's team scopes derive differ from the ones local
-    mode was wired with, such as when a project is added, completed, canceled, archived or
-    labelled out, the poller calls `on_rescoped` so local mode is wired again with the new
-    scopes.
+    When the project scopes the manifest's team scopes derive or mark completed differ from
+    the ones local mode was wired with, such as when a project is added, completed,
+    canceled, archived or labelled out, the poller calls `on_rescoped` so local mode is
+    wired again with the new scopes.
     """
 
     def __init__(
@@ -1409,7 +1409,8 @@ class RegistrySyncPoller:
             store: The registry, without overrides, so an override is never a change.
             manifest: The scope manifest, without derived scopes.
             interval: The wait between syncs.
-            wired: The derived project scopes local mode was wired with.
+            wired: The derived and completed-marked project scopes local mode was wired
+                with, as `covered_scopes` lists them.
         """
         self._tracker = tracker
         self._store = store
@@ -1426,12 +1427,12 @@ class RegistrySyncPoller:
     async def poll_once(self) -> None:
         """Sync once, log what changed, and report a change to the derived scopes."""
         result = await sync_and_log(self._tracker, self._store, self._manifest)
-        if result.derived != self._wired and self.on_rescoped is not None:
+        if result.covered != self._wired and self.on_rescoped is not None:
             logger.info(
                 "derived project scopes changed; rewiring",
-                extra={"scopes": [scope.id for scope in result.derived]},
+                extra={"scopes": [scope.id for scope in result.covered]},
             )
-            self._wired = result.derived
+            self._wired = result.covered
             self.on_rescoped()
 
 
@@ -2838,7 +2839,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     observers = StreamObservers(turn_stream)
     delegator, waiting = _local_delegator(config.data_dir, store, queue, turn_stream, audit)
-    tree = TreeDirectory(manifest, tracker)
+    tree = TreeDirectory(manifest, tracker, registry=store)
     tools = SmeTools(
         store,
         tracker,
@@ -2912,7 +2913,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         issues=tracker.get_issue,
         watches=watches,
     )
-    registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
+    registry_sync = RegistrySyncPoller(tracker, store, listed, wired=covered_scopes(manifest))
     pollers, shaped = await _open_up_pollers(
         poller_inputs, (registry_sync, InterruptPoller(turn_stream, stop)), shaper, stack
     )

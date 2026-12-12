@@ -46,12 +46,13 @@ from omnissiah.core.delegation import DELEGATABLE
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.registry import sme_id
 from omnissiah.core.rules import RuleLayer
+from omnissiah.core.sme_tree import NodeState
 from omnissiah.core.tool_profiles import runs_programs
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from omnissiah.core.delegation import DelegationDirectory
+    from omnissiah.core.delegation import DelegationDirectory, DelegationTarget
     from omnissiah.core.manifest import Manifest, Scope
     from omnissiah.core.rules import OperatingRules
 
@@ -287,17 +288,25 @@ def _completed_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]
     return (_render(version, "project_completed", tracker_id=scope.tracker.id),)
 
 
-def _team_hub_sections(manifest: Manifest, scope: Scope, version: PromptVersion) -> tuple[str, ...]:
+def _team_hub_sections(
+    manifest: Manifest,
+    scope: Scope,
+    version: PromptVersion,
+    delegates: DelegationDirectory | None = None,
+) -> tuple[str, ...]:
     """Render the team hubs section for the workspace hub SME.
 
     Args:
         manifest: The manifest.
         scope: The scope whose SME the prompt is for.
         version: The prompt version.
+        delegates: The SME tree's SMEs, which leave out every team hub that could not take
+            a turn, or None to list every opted-in team scope's hub.
 
     Returns:
-        The section listing each opted-in team scope's hub SME, or nothing when the scope
-        is not the workspace's, no team is opted in, or the version has no such section.
+        The section listing each opted-in team scope's hub SME that takes work, or nothing
+        when the scope is not the workspace's, no such team hub is left, or the version has
+        no such section.
     """
     if scope.tracker.kind is not TrackerScopeKind.WORKSPACE or version not in TEAM_HUB_VERSIONS:
         return ()
@@ -305,7 +314,7 @@ def _team_hub_sections(manifest: Manifest, scope: Scope, version: PromptVersion)
         (
             other
             for other in manifest.opted_in().scopes
-            if other.tracker.kind is TrackerScopeKind.TEAM
+            if other.tracker.kind is TrackerScopeKind.TEAM and _takes_work(other, delegates)
         ),
         key=lambda other: other.tracker.id.casefold(),
     )
@@ -316,6 +325,39 @@ def _team_hub_sections(manifest: Manifest, scope: Scope, version: PromptVersion)
         for team in teams
     )
     return (_render(version, "team_hubs", hubs=hubs),)
+
+
+def _takes_work(scope: Scope, delegates: DelegationDirectory | None) -> bool:
+    """Report whether a scope's SME may be offered as a delegation target.
+
+    Args:
+        scope: The scope.
+        delegates: The SME tree's SMEs, or None when the tree was not read.
+
+    Returns:
+        True when the tree was not read, or it lists the scope in a state that takes work.
+    """
+    if delegates is None:
+        return True
+    found = delegates.find(scope.id)
+    return found is not None and found.state in DELEGATABLE
+
+
+def _state_note(target: DelegationTarget) -> str:
+    """Note how a tree line's SME takes work when it is not an active SME.
+
+    Args:
+        target: The SME the line lists.
+
+    Returns:
+        Nothing for an active SME, a consultant note for a completed project's SME, or
+        the state of an SME that takes no work.
+    """
+    if target.state is NodeState.ACTIVE:
+        return ""
+    if target.state is NodeState.CONSULTANT:
+        return ", consultant: its project is completed, ask it only about what shipped"
+    return f", {target.state}, takes no work"
 
 
 def _tree_lines(scope: Scope, delegates: DelegationDirectory) -> str:
@@ -348,9 +390,7 @@ def _tree_lines(scope: Scope, delegates: DelegationDirectory) -> str:
 
     base = depth(scope.id) + 1 if scope.id in parents else 0
     lines = [
-        "  " * max(depth(target.scope_id) - base, 0)
-        + f"- {target.line()}"
-        + ("" if target.state in DELEGATABLE else f", {target.state}, takes no work")
+        "  " * max(depth(target.scope_id) - base, 0) + f"- {target.line()}{_state_note(target)}"
         for target in delegates.targets
         if target.scope_id != scope.id
     ]
@@ -421,7 +461,7 @@ def build_sme_prompt(  # noqa: PLR0913
     sections = (
         _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
         *_completed_sections(scope, version),
-        *_team_hub_sections(manifest, scope, version),
+        *_team_hub_sections(manifest, scope, version, delegates),
         *_root_sections(scope, version, delegates),
         _render(
             version,
