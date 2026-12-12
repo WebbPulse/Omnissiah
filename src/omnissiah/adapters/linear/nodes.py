@@ -9,6 +9,7 @@ from omnissiah.adapters.linear.parse import (
     connection_nodes,
     field_bool,
     field_datetime,
+    field_float,
     field_id,
     field_object,
     field_optional_id,
@@ -103,6 +104,7 @@ def issue_from_node(node: Mapping[str, object]) -> Issue:
     """
     state = field_object(node, "state")
     project = field_optional_object(node, "project")
+    milestone = field_optional_object(node, "projectMilestone")
     parent = field_optional_object(node, "parent")
     return Issue(
         key=IssueKey(field_id(node, "identifier")),
@@ -117,7 +119,26 @@ def issue_from_node(node: Mapping[str, object]) -> Issue:
         labels=tuple(field_str(label, "name") for label in connection_nodes(node, "labels")),
         project_id=None if project is None else field_id(project, "id"),
         parent=None if parent is None else IssueKey(field_id(parent, "identifier")),
+        project_name=None if project is None else field_optional_str(project, "name"),
+        milestone_id=None if milestone is None else field_id(milestone, "id"),
+        milestone_name=None if milestone is None else field_optional_str(milestone, "name"),
+        estimate=_estimate(node),
     )
+
+
+def _estimate(node: Mapping[str, object]) -> str | None:
+    """Read an issue's estimate as text.
+
+    Args:
+        node: The issue node.
+
+    Returns:
+        The estimate's points, such as "3" or "0.5", or None when it has none.
+    """
+    if node.get("estimate") is None:
+        return None
+    points = field_float(node, "estimate")
+    return str(int(points)) if points.is_integer() else str(points)
 
 
 def is_open(issue: Issue) -> bool:

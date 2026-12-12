@@ -153,6 +153,8 @@ class FakeLinear:
             "delegate": None,
             "labels": {"nodes": []},
             "project": None,
+            "projectMilestone": None,
+            "estimate": None,
             "parent": None,
             "updatedAt": self.stamp(),
             "team_key": key.rpartition("-")[0],
@@ -602,7 +604,7 @@ async def test_api_keys_are_sent_bare(linear: FakeLinear) -> None:
 
 
 async def test_get_issue_maps_linear_fields(linear: FakeLinear, tracker: LinearTracker) -> None:
-    """An issue's state, people, labels, project and parent are mapped."""
+    """An issue's state, people, labels, project, milestone, estimate and parent are mapped."""
     linear.add_issue(
         "ENG-1",
         description="Body",
@@ -610,17 +612,50 @@ async def test_get_issue_maps_linear_fields(linear: FakeLinear, tracker: LinearT
         assignee=_user("u1", "Tyler"),
         delegate=_user(APP_ID, "Omnissiah", app=True),
         labels={"nodes": [{"name": "Bug"}]},
-        project={"id": "proj-1"},
+        project={"id": "proj-1", "name": "Planner"},
+        projectMilestone={"id": "ms-1", "name": "Beta"},
+        estimate=3.0,
         parent={"identifier": "ENG-0"},
     )
     issue = await tracker.get_issue(IssueKey("ENG-1"))
+    assert issue.status.name == "Doing"
     assert issue.status.category is StatusCategory.STARTED
     assert issue.body == "Body"
     assert issue.assignee == Actor("u1", "Tyler", ActorKind.HUMAN)
     assert issue.delegate == Actor(APP_ID, "Omnissiah", ActorKind.APP)
     assert issue.labels == ("Bug",)
     assert issue.project_id == "proj-1"
+    assert issue.project_name == "Planner"
+    assert issue.milestone_id == "ms-1"
+    assert issue.milestone_name == "Beta"
+    assert issue.estimate == "3"
     assert issue.parent == IssueKey("ENG-0")
+
+
+async def test_get_issue_selects_the_planning_fields(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """The issue query asks Linear for the project and milestone names and the estimate."""
+    linear.add_issue("ENG-1")
+    await tracker.get_issue(IssueKey("ENG-1"))
+    body = as_object(json.loads(linear.requests[-1].content), "body")
+    query = " ".join(field_str(body, "query").split())
+    assert "project { id name }" in query
+    assert "projectMilestone { id name }" in query
+    assert "estimate" in query
+
+
+@pytest.mark.parametrize(("points", "estimate"), [(None, None), (0.5, "0.5"), (8, "8")])
+async def test_get_issue_reads_the_estimate_as_text(
+    linear: FakeLinear, tracker: LinearTracker, points: float | None, estimate: str | None
+) -> None:
+    """Whole points read without a decimal point, fractions keep theirs, and none is None."""
+    linear.add_issue("ENG-1", estimate=points)
+    issue = await tracker.get_issue(IssueKey("ENG-1"))
+    assert issue.estimate == estimate
+    assert issue.milestone_id is None
+    assert issue.milestone_name is None
+    assert issue.project_name is None
 
 
 async def test_get_issue_raises_key_error_for_a_missing_issue(

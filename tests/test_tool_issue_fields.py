@@ -1,4 +1,4 @@
-"""Tests for the milestone and status an SME files an issue with, and `list_milestones`."""
+"""Tests for the fields an SME files an issue with and reads back, and `list_milestones`."""
 
 from __future__ import annotations
 
@@ -189,3 +189,30 @@ async def test_list_milestones_outside_the_smes_scope_is_denied() -> None:
     assert "project WEB is outside this SME's tracker scope" in text
     assert "Their plan" not in text
     assert world.outcomes == [("list_milestones", AuditOutcome.DENIED)]
+
+
+async def test_get_issue_returns_its_planning_fields() -> None:
+    """An issue reads with its status, project, milestone and estimate, each with a name."""
+    world = _world(Autonomy.OBSERVE)
+    world.tracker.milestones[ISSUE] = "ms-open"
+    world.tracker.estimates[ISSUE] = "M"
+    text, error = await world.call("get_issue", issue=ISSUE)
+    assert not error
+    issue = json.loads(text)
+    assert issue["status"] == {"name": "Todo", "category": "unstarted"}
+    assert (issue["project_id"], issue["project_name"]) == ("OMNI", "Omnissiah")
+    assert (issue["milestone_id"], issue["milestone_name"]) == ("ms-open", "Next")
+    assert issue["estimate"] == "M"
+    assert world.outcomes == [("get_issue", AuditOutcome.DONE)]
+
+
+async def test_get_issue_reports_an_unplanned_issue_as_such() -> None:
+    """An issue with no milestone or estimate reads them as null."""
+    world = _world(Autonomy.OBSERVE)
+    text, error = await world.call("get_issue", issue=ISSUE)
+    assert not error
+    issue = json.loads(text)
+    assert issue["project_name"] == "Omnissiah"
+    assert issue["milestone_id"] is None
+    assert issue["milestone_name"] is None
+    assert issue["estimate"] is None
