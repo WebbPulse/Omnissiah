@@ -19,7 +19,8 @@
     },
     "verification": { "$ref": "#/$defs/verification" },
     "adhoc": { "$ref": "#/$defs/adhoc" },
-    "escalation": { "$ref": "#/$defs/escalation" }
+    "escalation": { "$ref": "#/$defs/escalation" },
+    "merge": { "$ref": "#/$defs/merge" }
   },
   "$defs": {
     "escalation": {
@@ -66,6 +67,43 @@
           }
         }
       }
+    },
+    "merge": {
+      "title": "merge conventions",
+      "description": "How each repository merges its pull requests, by owner/name. A repository left out merges with a merge commit, keeps its head branches and treats staging as its release branch.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/repoName" },
+      "additionalProperties": { "$ref": "#/$defs/mergeConventions" }
+    },
+    "mergeConventions": {
+      "title": "merge conventions for one repository",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "$ref": "#/$defs/mergeMethod",
+          "description": "How a pull request that is not a release merges. Defaults to merge."
+        },
+        "release_heads": {
+          "description": "The branches a release pull request comes from. A release always merges with a merge commit and its head branch is never deleted. Defaults to [staging].",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "release_method": {
+          "description": "How a release pull request merges: only a merge commit, so the branches it joins keep a shared history.",
+          "const": "merge"
+        },
+        "delete_branch": {
+          "description": "Delete a merged pull request's head branch, after retargeting the pull requests stacked on it onto its base. Defaults to false.",
+          "type": "boolean"
+        }
+      }
+    },
+    "mergeMethod": {
+      "title": "merge method",
+      "type": "string",
+      "enum": ["merge", "squash", "rebase"]
     },
     "adhoc": {
       "title": "ad-hoc SME",

@@ -83,6 +83,12 @@ several scopes reserves against each one's budget, so the strictest binds. A sco
 one is bounded by the ceiling only, as is the ad-hoc SME, which has no budget of its own.
 `scope_budget_problems` finds budgets that cannot all be spent under the ceiling, which
 the local config treats as a warning or, if it says so, an error.
+
+`merge` sets each repository's merge conventions, by `owner/name`: the merge method, the
+release branches, and whether a merged head branch is deleted. A release pull request
+always merges with a merge commit. A repository left out merges with a merge commit, keeps
+its branches and treats `staging` as its release branch; `Manifest.merge_conventions`
+reads them.
 """
 
 from __future__ import annotations
@@ -113,7 +119,8 @@ from omnissiah.core.charter import (
     web_host,
 )
 from omnissiah.core.escalation import EscalationSettings, HumanActionQueue
-from omnissiah.core.models import IssuePriority, TurnLimits
+from omnissiah.core.merging import MergeConventions
+from omnissiah.core.models import IssuePriority, MergeMethod, TurnLimits
 from omnissiah.core.traffic import TrafficPolicy
 
 if TYPE_CHECKING:
@@ -321,6 +328,7 @@ class Manifest:
         adhoc: How the ad-hoc SME runs. The defaults when the manifest leaves it out.
         escalation: How SMEs escalate to the owner. The defaults when the manifest
             leaves it out.
+        merge: Each repository's merge conventions, by `owner/name` in lower case.
     """
 
     version: int
@@ -328,6 +336,23 @@ class Manifest:
     verification: tuple[VerificationCheck, ...] = ()
     adhoc: AdhocSettings = AdhocSettings()
     escalation: EscalationSettings = field(default_factory=EscalationSettings)
+    merge: tuple[tuple[str, MergeConventions], ...] = ()
+
+    def merge_conventions(self, repo: str) -> MergeConventions:
+        """Read how a repository merges its pull requests.
+
+        Args:
+            repo: The repository as `owner/name`, in any case.
+
+        Returns:
+            The repository's conventions, or the neutral defaults when the manifest
+            sets none.
+        """
+        wanted = repo.lower()
+        for name, conventions in self.merge:
+            if name == wanted:
+                return conventions
+        return MergeConventions()
 
     def opted_in(self) -> Manifest:
         """View the manifest as runtime sees it: only the scopes that are opted in.
@@ -1002,6 +1027,27 @@ def _escalation(settings: dict[str, Any]) -> EscalationSettings:
     )
 
 
+def _merge(settings: dict[str, Any]) -> tuple[tuple[str, MergeConventions], ...]:
+    """Build each repository's merge conventions from the `merge` block.
+
+    Args:
+        settings: The validated block, by repository.
+
+    Returns:
+        Each repository's conventions, by lower-case `owner/name`, in name order.
+    """
+    defaults = MergeConventions()
+    built = {
+        repo.lower(): MergeConventions(
+            method=MergeMethod(conventions.get("method", defaults.method)),
+            release_heads=frozenset(conventions.get("release_heads", defaults.release_heads)),
+            delete_branch=bool(conventions.get("delete_branch", defaults.delete_branch)),
+        )
+        for repo, conventions in settings.items()
+    }
+    return tuple(sorted(built.items()))
+
+
 def _build(document: dict[str, Any]) -> Manifest:
     """Build a manifest from a document that has passed `validate`.
 
@@ -1017,6 +1063,7 @@ def _build(document: dict[str, Any]) -> Manifest:
         verification=_verification(document.get("verification")),
         adhoc=_adhoc(document.get("adhoc", {})),
         escalation=_escalation(document.get("escalation", {})),
+        merge=_merge(document.get("merge", {})),
     )
 
 

@@ -36,6 +36,7 @@ from omnissiah.adapters.github.normalize import (
     closed_change,
     conflict_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
     review_comment_change,
     source_of,
@@ -139,7 +140,9 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
         case "pull_request", "closed":
             found.append((closed_change(repo, _obj(payload, "pull_request")), head))
         case "pull_request", _:
-            found.append((conflict_change(repo, _obj(payload, "pull_request")), head))
+            pull = _obj(payload, "pull_request")
+            found.append((conflict_change(repo, pull), head))
+            found.append((mergeable_change(repo, pull), head))
         case _:
             return []
     return [_from_github(origin, change, body, sha) for change, sha in found if change is not None]

@@ -19,6 +19,8 @@ The key recipe for each reason, as the parts passed to `event_key`:
 | `pr_review` | repository, review ID |
 | `ci_failed`, `ci_passed` | repository, check run ID |
 | `merge_conflict` | repository, pull request number, head SHA, base SHA |
+| `pr_mergeable`, from the forge | repository, pull request number, head SHA |
+| `pr_mergeable`, from a released merge wait | repository, waiting and merged pull request numbers |
 | `pr_merged`, `pr_closed` | repository, pull request number |
 | `signoff_requested` | the request's upstream ID, such as its comment or activity ID |
 | `advice_requested` | the request's upstream ID, such as its comment or activity ID |

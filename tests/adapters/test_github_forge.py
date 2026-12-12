@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from omnissiah.adapters.github import GitHubApiError, GitHubAppAuth, GitHubForge, RepoRef
+from omnissiah.core.merging import RuleSuiteResult
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -832,3 +833,184 @@ async def test_thread_mutation_errors_surface(forge: GitHubForge, router: respx.
 
     with pytest.raises(GitHubApiError, match="Could not resolve"):
         await forge.resolve_review_thread("PRRT_x")
+
+
+async def test_a_pull_request_reads_its_body_and_only_a_merged_commit(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """The body is read, and the merge commit only once the pull request has merged."""
+    open_pull = {**_pull(), "body": "Merge after #4.", "merge_commit_sha": "d" * 40}
+    merged = {**_pull(6, state="closed", merged_at="2026-12-10T00:00:00Z"), "body": None}
+    router.get(f"{PULLS}/5").respond(200, json={**open_pull})
+    router.get(f"{PULLS}/6").respond(200, json={**merged, "merge_commit_sha": "e" * 40})
+
+    opened = await forge.get_pull_request(5)
+    done = await forge.get_pull_request(6)
+
+    assert (opened.body, opened.merge_commit_sha) == ("Merge after #4.", None)
+    assert (done.body, done.merge_commit_sha) == ("", "e" * 40)
+
+
+async def test_list_pull_requests_filters_open_ones_by_base_and_head(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Listing asks for open pull requests, naming the head branch with the owner."""
+    route = router.get(PULLS).respond(200, json=[_pull(5), _pull(6)])
+
+    found = await forge.list_pull_requests(base_ref="tw/a", head_ref="tw/b")
+
+    assert [pull.number for pull in found] == [5, 6]
+    params = route.calls.last.request.url.params
+    assert {key: params[key] for key in ("state", "base", "head")} == {
+        "state": "open",
+        "base": "tw/a",
+        "head": "WebbPulse:tw/b",
+    }
+
+
+async def test_unresolved_review_threads_counts_open_threads(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Only threads GitHub has not resolved are counted."""
+    threads = [{"isResolved": False}, {"isResolved": True}, {"isResolved": False}]
+    route = router.post("/graphql").respond(
+        200,
+        json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": threads}}}}},
+    )
+
+    assert await forge.unresolved_review_threads(5) == 2
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["variables"] == {"owner": "WebbPulse", "name": "omnissiah", "number": 5}
+
+
+async def test_unresolved_review_threads_of_a_missing_pull_request(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request GraphQL cannot find raises KeyError."""
+    router.post("/graphql").respond(200, json={"data": {"repository": {"pullRequest": None}}})
+
+    with pytest.raises(KeyError):
+        await forge.unresolved_review_threads(5)
+
+
+async def test_retarget_patches_the_base(forge: GitHubForge, router: respx.MockRouter) -> None:
+    """Retargeting sends only the new base and returns the pull request afterwards."""
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull())
+
+    moved = await forge.retarget(5, "staging")
+
+    assert _body(route) == {"base": "staging"}
+    assert moved.base_ref == "staging"
+
+
+@pytest.mark.parametrize("status", [204, 404, 422])
+async def test_delete_branch_tolerates_a_branch_already_gone(
+    forge: GitHubForge, router: respx.MockRouter, status: int
+) -> None:
+    """Deleting a branch that is gone already is not an error."""
+    route = router.delete("/repos/WebbPulse/omnissiah/git/refs/heads/tw/x").respond(status)
+
+    await forge.delete_branch("tw/x")
+
+    assert route.called
+
+
+async def test_delete_branch_surfaces_other_errors(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A refusal other than a missing branch is raised."""
+    router.delete("/repos/WebbPulse/omnissiah/git/refs/heads/tw/x").respond(
+        403, json={"message": "Resource not accessible by integration"}
+    )
+
+    with pytest.raises(GitHubApiError):
+        await forge.delete_branch("tw/x")
+
+
+async def test_rule_suites_reads_with_an_administration_read_token(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Rule suites are read under a token narrowed to administration read; unknowns stay."""
+    suites = [
+        {"ref": "refs/heads/staging", "after_sha": HEAD, "result": "bypass", "actor_name": "T"},
+        {"ref": "refs/heads/staging", "after_sha": MOVED, "result": "pass", "actor_name": None},
+        {"ref": "refs/heads/staging", "after_sha": MOVED, "result": "later", "actor_name": None},
+    ]
+    tokens = router.post("/app/installations/42/access_tokens").respond(
+        201, json={"token": "ghs_rules", "expires_at": "2099-01-01T00:00:00Z"}
+    )
+    route = router.get("/repos/WebbPulse/omnissiah/rulesets/rule-suites").respond(200, json=suites)
+
+    found = await forge.rule_suites("staging")
+
+    assert [(suite.after_sha, suite.result, suite.actor_name) for suite in found] == [
+        (HEAD, RuleSuiteResult.BYPASS, "T"),
+        (MOVED, RuleSuiteResult.PASS, None),
+        (MOVED, RuleSuiteResult.UNKNOWN, None),
+    ]
+    params = dict(route.calls.last.request.url.params)
+    assert params == {"ref": "refs/heads/staging", "time_period": "day", "per_page": "100"}
+    assert _body(tokens) == {
+        "repositories": [REPO.name],
+        "permissions": {"administration": "read"},
+    }
+
+
+async def test_rule_suites_are_read_across_pages(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A merge's suite on a later page is found, read under the same narrowed token."""
+    rules = "/repos/WebbPulse/omnissiah/rulesets/rule-suites"
+    router.post("/app/installations/42/access_tokens").respond(
+        201, json={"token": "ghs_rules", "expires_at": "2099-01-01T00:00:00Z"}
+    )
+    next_page = f'<{API}{rules}?ref=refs%2Fheads%2Fstaging&page=2>; rel="next"'
+    route = router.get(rules).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=[{"ref": "staging", "after_sha": HEAD, "result": "pass", "actor_name": None}],
+                headers={"Link": next_page},
+            ),
+            httpx.Response(
+                200,
+                json=[
+                    {"ref": "staging", "after_sha": MOVED, "result": "bypass", "actor_name": "T"}
+                ],
+            ),
+        ]
+    )
+
+    found = await forge.rule_suites("staging")
+
+    assert [(suite.after_sha, suite.result) for suite in found] == [
+        (HEAD, RuleSuiteResult.PASS),
+        (MOVED, RuleSuiteResult.BYPASS),
+    ]
+    assert route.call_count == 2
+    assert route.calls.last.request.headers["Authorization"] == "Bearer ghs_rules"
+
+
+@pytest.mark.parametrize("status", [403, 404])
+async def test_rule_suites_hidden_from_the_app_is_a_permission_error(
+    forge: GitHubForge, router: respx.MockRouter, status: int
+) -> None:
+    """GitHub refusing to show rule suites is a PermissionError, not a pass."""
+    router.get("/repos/WebbPulse/omnissiah/rulesets/rule-suites").respond(
+        status, json={"message": "Resource not accessible by integration"}
+    )
+
+    with pytest.raises(PermissionError, match=str(status)):
+        await forge.rule_suites("staging")
+
+
+async def test_rule_suites_without_administration_read_is_a_permission_error(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """An installation that cannot mint an administration read token cannot verify."""
+    router.post("/app/installations/42/access_tokens").respond(
+        422, json={"message": "The permissions requested are not granted to this installation."}
+    )
+
+    with pytest.raises(PermissionError, match="cannot read rule suites"):
+        await forge.rule_suites("staging")

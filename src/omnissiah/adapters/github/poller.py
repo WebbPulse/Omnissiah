@@ -1,4 +1,4 @@
-"""A polling `EventSource` over GitHub pull requests: reviews, comments, CI, conflicts, closes.
+"""A polling `EventSource` over GitHub pull requests: reviews, comments, CI, mergeability, closes.
 
 Each poll walks the open pull requests of the watched repositories and turns what changed
 since the last poll into `Event`s, including check runs that passed or failed and a pull
@@ -19,8 +19,8 @@ last page and leaves the first unchanged.
 
 The cursor is the poller's durable state, encoded as JSON: per pull request the ETags, the
 highest review and comment IDs already reported, the check runs already reported for the
-head commit, and the conflict last reported. The caller persists it once the page's events
-are enqueued, which makes delivery at least once.
+head commit, the conflict last reported and the head last reported mergeable. The caller
+persists it once the page's events are enqueued, which makes delivery at least once.
 
 The poller never sleeps. When GitHub rate limits it, the remaining quota runs low, or
 GitHub fails, it returns what it has so far and answers empty pages until the backoff
@@ -56,6 +56,7 @@ from omnissiah.adapters.github.normalize import (
     closed_change,
     conflict_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
 )
 from omnissiah.adapters.polling import exponential_backoff
@@ -151,6 +152,7 @@ class _PullState:
         comment_mark: The highest conversation comment ID already reported.
         checks: The check run IDs already reported for the head commit.
         conflict: The key parts of the conflict last reported, joined, or None.
+        mergeable: The head last reported mergeable, or None.
         etags: The ETag last returned for each resource.
     """
 
@@ -159,6 +161,7 @@ class _PullState:
     comment_mark: int = 0
     checks: set[int] = field(default_factory=set[int])
     conflict: str | None = None
+    mergeable: str | None = None
     etags: dict[str, str] = field(default_factory=dict[str, str])
 
 
@@ -370,6 +373,7 @@ class GitHubPoller:
                 self._forget_owners(repo, number)
                 return
             self._note_conflict(repo, pull, pull_state, owners, events)
+            self._note_mergeable(repo, pull, pull_state, owners, events)
             _set_etag(pull_state, "pull", fetched.etag)
         owners = await self._owners_of(repo, number, pull_state.head_sha)
         if not owners and self._mention_fallback is None:
@@ -405,6 +409,30 @@ class GitHubPoller:
         if marker != state.conflict:
             self._emit(conflict, owners, events)
             state.conflict = marker
+
+    def _note_mergeable(
+        self,
+        repo: RepoRef,
+        pull: Mapping[str, object],
+        state: _PullState,
+        owners: frozenset[AgentId],
+        events: list[Event],
+    ) -> None:
+        """Report a pull request turning mergeable once per head commit.
+
+        Args:
+            repo: The repository.
+            pull: The pull request object.
+            state: The pull request's state.
+            owners: The agents that own the pull request.
+            events: Where to append the events.
+        """
+        change = mergeable_change(repo, pull)
+        if change is None:
+            return
+        if state.head_sha != state.mergeable:
+            self._emit(change, owners, events)
+            state.mergeable = state.head_sha
 
     async def _poll_reviews(
         self,
@@ -818,6 +846,7 @@ def _encode_cursor(state: Mapping[str, _RepoState]) -> str:
                     "comment_mark": pull.comment_mark,
                     "checks": sorted(pull.checks),
                     "conflict": pull.conflict,
+                    "mergeable": pull.mergeable,
                     "etags": dict(sorted(pull.etags.items())),
                 }
                 for number, pull in sorted(repo.pulls.items())
@@ -890,6 +919,7 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
         GitHubApiError: If a field has the wrong type.
     """
     conflict = raw.get("conflict")
+    mergeable = raw.get("mergeable")
     etags = get_object(raw, "etags")
     checks: set[int] = set()
     for check in as_list(raw.get("checks"), "checks"):
@@ -903,5 +933,6 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
         comment_mark=get_int(raw, "comment_mark"),
         checks=checks,
         conflict=conflict if isinstance(conflict, str) else None,
+        mergeable=mergeable if isinstance(mergeable, str) else None,
         etags={name: value for name, value in etags.items() if isinstance(value, str)},
     )

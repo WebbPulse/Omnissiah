@@ -30,6 +30,7 @@ from omnissiah.adapters.github.normalize import (
     check_run_change,
     closed_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
     review_comment_change,
 )
@@ -153,13 +154,14 @@ async def poller(private_pem: str, clock: ManualClock) -> AsyncIterator[GitHubPo
         )
 
 
-def _pull(
+def _pull(  # noqa: PLR0913
     number: int = 5,
     *,
     state: str = "open",
     merged_at: str | None = None,
     mergeable: bool | None = True,
     head_sha: str = HEAD,
+    mergeable_state: str | None = None,
 ) -> dict[str, object]:
     """Build a GitHub pull request payload.
 
@@ -169,10 +171,14 @@ def _pull(
         merged_at: When it merged, or None.
         mergeable: GitHub's mergeability, or None while it computes it.
         head_sha: The head commit.
+        mergeable_state: GitHub's `mergeable_state`, or None for `dirty` when it cannot
+            merge, `unknown` while computing, and `blocked` by pending checks otherwise.
 
     Returns:
         The payload.
     """
+    if mergeable_state is None:
+        mergeable_state = {False: "dirty", None: "unknown"}.get(mergeable, "blocked")
     return {
         "number": number,
         "state": state,
@@ -181,7 +187,7 @@ def _pull(
         "merged_by": HUMAN_USER if merged_at else None,
         "updated_at": "2026-01-01T00:05:00Z",
         "mergeable": mergeable,
-        "mergeable_state": "dirty" if mergeable is False else "clean",
+        "mergeable_state": mergeable_state,
         "user": APP_USER,
         "head": {"ref": "tw/x", "sha": head_sha},
         "base": {"ref": "staging", "sha": BASE_SHA},
@@ -393,6 +399,83 @@ async def test_a_new_head_commit_reports_its_checks_afresh(
     assert [event.event_id for event in second.events] == [
         event_key(WakeReason.CI_FAILED, SOURCE, "WebbPulse/omnissiah", 41)
     ]
+
+
+async def test_a_pull_request_turning_mergeable_wakes_the_owner_once_per_head(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """Mergeability turning clean wakes the owner once; a new head that turns clean again."""
+    _serve(github)
+    blocked = await poller.poll(None)
+    assert blocked.events == ()
+    _serve(github, Served(pull=_pull(mergeable_state="clean")))
+
+    clean = await poller.poll(blocked.cursor)
+    again = await poller.poll(clean.cursor)
+    moved = "b" * 40
+    _serve(github, Served(head_sha=moved, pull=_pull(head_sha=moved, mergeable_state="unstable")))
+    pushed = await poller.poll(again.cursor)
+
+    (event,) = clean.events
+    assert event.reason is WakeReason.PR_MERGEABLE
+    assert event.agent_id == OWNER
+    assert event.pull_request == 5
+    assert event.event_id == event_key(
+        WakeReason.PR_MERGEABLE, SOURCE, "WebbPulse/omnissiah", 5, HEAD
+    )
+    assert again.events == ()
+    assert [event.event_id for event in pushed.events] == [
+        event_key(WakeReason.PR_MERGEABLE, SOURCE, "WebbPulse/omnissiah", 5, moved)
+    ]
+    assert pushed.cursor is not None
+    assert (
+        json.loads(pushed.cursor)["repos"]["WebbPulse/omnissiah"]["pulls"]["5"]["mergeable"]
+        == moved
+    )
+
+
+@pytest.mark.parametrize("state", ["blocked", "behind", "dirty", "draft", "unknown"])
+def test_a_pull_request_the_forge_would_not_merge_is_not_mergeable(state: str) -> None:
+    """Only `clean`, `has_hooks` and `unstable` count as turning mergeable."""
+    assert mergeable_change(REPO, _pull(mergeable_state=state)) is None
+
+
+def test_a_draft_or_closed_pull_request_is_not_mergeable() -> None:
+    """A draft or closed pull request never wakes anyone as mergeable."""
+    draft = {**_pull(mergeable_state="clean"), "draft": True}
+    closed = _pull(state="closed", mergeable_state="clean")
+    assert mergeable_change(REPO, draft) is None
+    assert mergeable_change(REPO, closed) is None
+
+
+async def test_a_cursor_written_before_mergeability_still_reads(
+    poller: GitHubPoller, github: respx.MockRouter
+) -> None:
+    """A cursor without the `mergeable` field reads as nothing reported mergeable yet."""
+    _serve(github, Served(pull=_pull(mergeable_state="clean")))
+    cursor = json.dumps(
+        {
+            "version": 1,
+            "repos": {
+                "WebbPulse/omnissiah": {
+                    "etag": None,
+                    "pulls": {
+                        "5": {
+                            "head_sha": HEAD,
+                            "review_mark": 0,
+                            "comment_mark": 0,
+                            "checks": [],
+                            "conflict": None,
+                            "etags": {},
+                        }
+                    },
+                }
+            },
+        }
+    )
+    page = await poller.poll(cursor)
+
+    assert [event.reason for event in page.events] == [WakeReason.PR_MERGEABLE]
 
 
 async def test_a_merged_pull_request_wakes_the_owner_and_is_dropped_from_the_cursor(

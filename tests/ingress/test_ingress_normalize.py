@@ -20,6 +20,7 @@ from omnissiah.adapters.github.normalize import (
     closed_change,
     conflict_change,
     issue_comment_change,
+    mergeable_change,
     review_change,
     review_comment_change,
 )
@@ -196,6 +197,21 @@ def test_github_keys_match_the_poller(event: str) -> None:
     assert change.source == "github:WebbPulse/omnissiah"
     assert change.origin.org_id == ORG
     assert change.origin.delivery_id == "d-1"
+
+
+def test_a_mergeable_pull_request_webhook_matches_the_poller() -> None:
+    """A pull request webhook reporting it mergeable wakes as the poller would."""
+    payload = github_payload("pull_request")
+    pull = payload["pull_request"]
+    assert isinstance(pull, dict)
+    pull["mergeable"] = True
+    pull["mergeable_state"] = "clean"
+    pull["draft"] = False
+
+    change = only(changes_of(Provider.GITHUB, payload, "pull_request"))
+
+    assert change.reason is WakeReason.PR_MERGEABLE
+    assert change.event_id == poller_key(mergeable_change(REPO, pull))
 
 
 def test_a_check_run_yields_one_change_per_pull_request() -> None:

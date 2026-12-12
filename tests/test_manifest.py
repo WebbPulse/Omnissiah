@@ -32,7 +32,15 @@ from omnissiah.core.manifest import (
     specificity,
     validate,
 )
-from omnissiah.core.models import IssuePriority, TurnLimits
+from omnissiah.core.merging import MergeConventions
+from omnissiah.core.models import (
+    Actor,
+    ActorKind,
+    IssuePriority,
+    MergeMethod,
+    PullRequest,
+    TurnLimits,
+)
 from omnissiah.core.traffic import TrafficPolicy
 
 REPO = "WebbPulse/web"
@@ -489,6 +497,81 @@ def test_adhoc_block_sets_autonomy_model_and_turn_limits() -> None:
 )
 def test_invalid_adhoc_block_is_a_problem(block: str) -> None:
     """An unknown autonomy, model or key in `adhoc` is reported, not parsed."""
+    assert _problems(EXAMPLE + block)
+
+
+def _pull_request(head_ref: str) -> PullRequest:
+    """Build an open pull request from a branch into `main`.
+
+    Args:
+        head_ref: The branch it comes from.
+
+    Returns:
+        The pull request.
+    """
+    return PullRequest(
+        number=1,
+        title="change",
+        url="https://github.com/WebbPulse/Omnissiah/pull/1",
+        head_ref=head_ref,
+        base_ref="main",
+        head_sha="a" * 40,
+        head_repo_id=1,
+        base_repo_id=1,
+        author=Actor(actor_id="1", name="omnissiah[bot]", kind=ActorKind.APP),
+    )
+
+
+def test_merge_conventions_default_to_merge_commits_and_a_staging_release() -> None:
+    """A repository the manifest leaves out merges with a merge commit and keeps branches."""
+    conventions = parse_manifest(EXAMPLE).merge_conventions("WebbPulse/omnissiah")
+    assert conventions == MergeConventions()
+    assert conventions.method is MergeMethod.MERGE
+    assert conventions.release_heads == frozenset({"staging"})
+    assert not conventions.delete_branch
+
+
+def test_a_release_merges_with_a_merge_commit_whatever_the_method() -> None:
+    """A staging release never squashes, even in a repository that squashes features."""
+    text = EXAMPLE + "merge:\n  WebbPulse/Omnissiah: {method: squash}\n"
+    conventions = parse_manifest(text).merge_conventions("WebbPulse/Omnissiah")
+    release = _pull_request(head_ref="staging")
+    feature = _pull_request(head_ref="tw/feature")
+    assert conventions.method_for(release) is MergeMethod.MERGE
+    assert conventions.method_for(feature) is MergeMethod.SQUASH
+
+
+def test_merge_block_sets_a_repositorys_conventions() -> None:
+    """The `merge` block sets method, release branches and branch cleanup per repository."""
+    text = EXAMPLE + (
+        "merge:\n"
+        "  WebbPulse/Omnissiah:\n"
+        "    method: squash\n"
+        "    release_heads: [staging]\n"
+        "    release_method: merge\n"
+        "    delete_branch: true\n"
+    )
+    manifest = parse_manifest(text)
+    assert manifest.merge_conventions("webbpulse/omnissiah") == MergeConventions(
+        method=MergeMethod.SQUASH,
+        release_heads=frozenset({"staging"}),
+        delete_branch=True,
+    )
+    assert manifest.merge_conventions("WebbPulse/web") == MergeConventions()
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "merge: {WebbPulse/x: {method: fast-forward}}\n",
+        "merge: {not-a-repo: {method: squash}}\n",
+        "merge: {WebbPulse/x: {retarget: true}}\n",
+        "merge: {WebbPulse/x: {release_method: squash}}\n",
+        "merge: {WebbPulse/x: {release_method: rebase}}\n",
+    ],
+)
+def test_invalid_merge_block_is_a_problem(block: str) -> None:
+    """An unknown method, a malformed repository or an unknown key in `merge` is reported."""
     assert _problems(EXAMPLE + block)
 
 

@@ -112,6 +112,7 @@ from omnissiah.core.hub import (
     workspace_sme,
 )
 from omnissiah.core.manifest import Model, TrackerScopeKind
+from omnissiah.core.merging import released_event
 from omnissiah.core.models import (
     Event,
     RuntimeConfig,
@@ -169,6 +170,7 @@ from omnissiah.local.config import (
 )
 from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.lock_queue import SqliteLockQueue
+from omnissiah.local.merge_store import SqliteMergeLedger
 from omnissiah.local.ownership_store import SqliteOwnershipStore
 from omnissiah.local.recovery import recover_after_restart
 from omnissiah.local.registry_store import SqliteRegistryStore
@@ -225,6 +227,7 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import Autonomy, Manifest
     from omnissiah.core.manifest import Scope as ManifestScope
     from omnissiah.core.mentions import AliasProvider
+    from omnissiah.core.merging import MergeLedger
     from omnissiah.core.models import (
         Actor,
         AgentId,
@@ -256,6 +259,7 @@ audit_logger = logging.getLogger("omnissiah.audit")
 
 LOG_FILE = Path("logs") / "omnissiah.jsonl"
 REGISTRY_SYNC_INTERVAL = timedelta(minutes=5)
+GITHUB_SOURCE_PREFIX = "github:"
 RELOAD_INTERVAL = timedelta(seconds=2)
 
 
@@ -910,6 +914,7 @@ class LocalRepos:
             workspace=clone,
             worktrees=worktrees,
             subagents=pool,
+            merge=self._manifest.merge_conventions(repo.full_name),
         )
 
 
@@ -935,6 +940,8 @@ class SmeTools:
         app_slug: str | None = None,
         repairs: RepairLedger | None = None,
         repair_policy: RepairPolicy | None = None,
+        merges: MergeLedger | None = None,
+        wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
     ) -> None:
         """Create the factory.
@@ -957,6 +964,10 @@ class SmeTools:
             repairs: Counts each SME's capped repair attempts on each pull request, or
                 None to cap none.
             repair_policy: The repair attempt cap, or None for the default.
+            merges: Where deferred merges wait and merge stops are kept, or None to keep
+                neither.
+            wakes: Durably delivers the wakes a merge releases, or None to send them with
+                the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
         """
@@ -965,6 +976,8 @@ class SmeTools:
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
         self._ledger = ledger
+        self._merges = merges
+        self._wake_sink = wakes
         self._app_slug = app_slug
         self._tickets: dict[AgentId, tuple[IssueKey, ...]] = {}
         self._repos = repos
@@ -1022,6 +1035,8 @@ class SmeTools:
             ledger=self._ledger,
             exhausted_repairs=limits.exhausted,
             escalated_repairs=limits.escalated,
+            merges=self._merges,
+            wakes=self._wake_sink,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -1810,6 +1825,48 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     return pollers
 
 
+def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
+    """Wake the SMEs whose deferred pull requests waited on one a person merged or closed.
+
+    The merge tool releases the waits on a merge it makes itself, since the GitHub poller
+    drops the App's own changes; this releases them for every other merge or close. A
+    wait is dropped only after its event is handed to the sink, so a failure in between
+    wakes the SME twice, which the event's stable id lets the queue fold, rather than never.
+
+    Args:
+        merges: The merge ledger holding the waits.
+        sink: Where each released wait's `pr_mergeable` event is durably delivered.
+
+    Returns:
+        A sink for the GitHub poller's events.
+    """
+    finished = {WakeReason.PR_MERGED, WakeReason.PR_CLOSED}
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Release the waits on each merged or closed pull request.
+
+        Args:
+            events: Events from the GitHub poller.
+        """
+        for event in events:
+            repo = event.source.removeprefix(GITHUB_SOURCE_PREFIX)
+            if event.reason not in finished or event.pull_request is None or repo == event.source:
+                continue
+            waits = await merges.waiting_on(repo, event.pull_request)
+            if not waits:
+                continue
+            closed = event.reason is WakeReason.PR_CLOSED
+            await sink(
+                [
+                    released_event(wait, event.pull_request, event.occurred_at, closed=closed)
+                    for wait in waits
+                ]
+            )
+            await merges.forget(waits)
+
+    return deliver
+
+
 def tee_sink(first: EventSink, then: EventSink) -> EventSink:
     """Deliver events to one sink and then another.
 
@@ -2299,6 +2356,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     queue = TracedLockQueue(_closing(stack, SqliteLockQueue(config.data_dir)))
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
+    merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
@@ -2345,6 +2403,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         app_slug=None if config.github is None else config.github.app_slug,
         repairs=open_repairs(config, stack),
         repair_policy=RepairPolicy(max_attempts=config.repair_max_attempts),
+        merges=merges,
+        wakes=lock_queue_sink(queue),
         areas=ownership.current,
     )
     workdir = local_workdir(config.data_dir)
@@ -2384,7 +2444,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         inputs.redactor,
         app,
         stop=stop,
-        github_events=subagents.release_merged,
+        github_events=tee_sink(
+            subagents.release_merged, merge_release_sink(merges, lock_queue_sink(queue))
+        ),
         ledger=ledger,
         areas=ownership.current,
     )

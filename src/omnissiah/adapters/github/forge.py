@@ -1,14 +1,19 @@
 """The GitHub `Forge`: one repository's pull requests, reviews and checks over the REST API.
 
 Taking a pull request out of draft and working review threads have no REST endpoint, so
-`mark_ready_for_review` and the review thread methods use the GraphQL API, under the same
-token.
+`mark_ready_for_review`, `unresolved_review_threads` and the review thread methods use the
+GraphQL API, under the same token.
 
 A check run's job log is read under a separate token narrowed to `actions: read`, which
 the App may not hold. Without it the report carries the run's output and annotations, read
 under `checks: read`, and no log. GitHub answers a log request with a redirect to a signed
 storage URL, which is fetched without the token and only up to `LOG_BYTE_LIMIT` bytes from
 its end.
+
+`rule_suites` reads how the repository's rulesets judged recent pushes, which GitHub shows
+only to a token with administration read. It mints that token separately, narrowed to
+administration read alone, so an installation without the permission fails only that one
+call, as a `PermissionError`, and every other call goes on as before.
 
 Every request carries an installation token scoped to the forge's one repository, minted by
 `GitHubAppAuth`, so the forge acts as the App and can touch nothing else. A pull request
@@ -37,7 +42,8 @@ from omnissiah.adapters.github._payload import (
     get_optional_str,
     get_str,
 )
-from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION
+from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION, GitHubAuthError
+from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import (
     MERGEABLE_STATES,
     Actor,
@@ -100,6 +106,15 @@ _MARK_READY_MUTATION = (
     "{ pullRequest { isDraft } } }"
 )
 
+RULE_SUITE_PERMISSIONS: Mapping[str, PermissionLevel] = {"administration": "read"}
+RULE_SUITE_PAGES = 10
+
+_REVIEW_THREADS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
+    "name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) "
+    "{ nodes { isResolved } } } } }"
+)
+
 _REVIEW_STATES = {
     "APPROVED": ReviewState.APPROVED,
     "CHANGES_REQUESTED": ReviewState.CHANGES_REQUESTED,
@@ -153,6 +168,34 @@ def _pull_request(payload: Mapping[str, object]) -> PullRequest:
         state=state,
         draft=get_bool(payload, "draft", default=False),
         merge_state=None if reported is None else _merge_state(reported),
+        body=get_optional_str(payload, "body") or "",
+        merge_commit_sha=(
+            get_optional_str(payload, "merge_commit_sha")
+            if state is PullRequestState.MERGED
+            else None
+        ),
+    )
+
+
+def _rule_suite(payload: Mapping[str, object]) -> RuleSuite:
+    """Read one rule suite.
+
+    Args:
+        payload: The rule suite object.
+
+    Returns:
+        The rule suite, with `RuleSuiteResult.UNKNOWN` for a result GitHub added after this
+        was written, which never counts as a pass.
+    """
+    try:
+        result = RuleSuiteResult(get_str(payload, "result"))
+    except ValueError:
+        result = RuleSuiteResult.UNKNOWN
+    return RuleSuite(
+        ref=get_str(payload, "ref"),
+        after_sha=get_str(payload, "after_sha"),
+        result=result,
+        actor_name=get_optional_str(payload, "actor_name"),
     )
 
 
@@ -325,6 +368,7 @@ class GitHubForge:
         self.repo = repo
         self._auth = app.httpx_auth(repo, permissions=permissions)
         self._log_auth = app.httpx_auth(repo, permissions=LOG_PERMISSIONS)
+        self._rules_auth = app.httpx_auth(repo, permissions=RULE_SUITE_PERMISSIONS)
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._base = f"{self._api_root}repos/{repo.owner}/{repo.name}"
@@ -360,6 +404,150 @@ class GitHubForge:
         )
         found = as_list(response.json(), "pull requests")
         return _pull_request(as_object(found[0], "pull request")) if found else None
+
+    async def list_pull_requests(
+        self, *, base_ref: str | None = None, head_ref: str | None = None
+    ) -> Sequence[PullRequest]:
+        """List the repository's open pull requests, optionally by base or head branch.
+
+        Args:
+            base_ref: Only pull requests that merge into this branch, if given.
+            head_ref: Only pull requests from this branch of the repository, if given.
+
+        Returns:
+            The open pull requests, without their merge state, which GitHub leaves out of
+            lists.
+        """
+        params = {"state": "open"}
+        if base_ref is not None:
+            params["base"] = base_ref
+        if head_ref is not None:
+            params["head"] = f"{self.repo.owner}:{head_ref}"
+        found = await self._paginate("/pulls", params=params)
+        return [_pull_request(as_object(item, "pull request")) for item in found]
+
+    async def unresolved_review_threads(self, number: int) -> int:
+        """Count the unresolved threads among a pull request's first 100 review threads.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            How many review threads are still open.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+        """
+        result = await self._request(
+            "POST",
+            f"{self._api_root}graphql",
+            json={
+                "query": _REVIEW_THREADS_QUERY,
+                "variables": {"owner": self.repo.owner, "name": self.repo.name, "number": number},
+            },
+        )
+        _raise_for_graphql_errors(result, f"reading review threads of pull request {number}")
+        data = get_object(as_object(result.json(), "GraphQL result"), "data")
+        pull = get_optional_object(get_object(data, "repository"), "pullRequest")
+        if pull is None:
+            msg = f"pull request {number}"
+            raise KeyError(msg)
+        threads = as_list(get_object(pull, "reviewThreads").get("nodes"), "review threads")
+        return sum(
+            1
+            for thread in threads
+            if not get_bool(as_object(thread, "review thread"), "isResolved", default=False)
+        )
+
+    async def retarget(self, number: int, base_ref: str) -> PullRequest:
+        """Change the branch an open pull request merges into.
+
+        Args:
+            number: The pull request number.
+            base_ref: The new base branch.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+        """
+        response = await self._request(
+            "PATCH", f"/pulls/{number}", json={"base": base_ref}, missing=f"pull request {number}"
+        )
+        return _pull_request(as_object(response.json(), "pull request"))
+
+    async def delete_branch(self, branch: str) -> None:
+        """Delete a branch. A branch already gone is not an error.
+
+        Args:
+            branch: The branch's name.
+        """
+        response = await self._send("DELETE", f"/git/refs/heads/{branch}")
+        if response.status_code in {HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_ENTITY}:
+            return
+        _raise_for_status(response, f"deleting branch {branch}")
+
+    async def rule_suites(self, branch: str) -> Sequence[RuleSuite]:
+        """Read how the repository's rulesets judged pushes to a branch in the last day.
+
+        Args:
+            branch: The branch's name.
+
+        Returns:
+            The evaluations GitHub reports, newest first, from up to `RULE_SUITE_PAGES`
+            pages.
+
+        Raises:
+            PermissionError: If the installation cannot read rule suites, because it lacks
+                administration read or GitHub refuses the request.
+        """
+        suites: list[RuleSuite] = []
+        next_path: str | None = "/rulesets/rule-suites"
+        params: Mapping[str, str] | None = {
+            "ref": f"refs/heads/{branch}",
+            "time_period": "day",
+            "per_page": str(PAGE_SIZE),
+        }
+        for _ in range(RULE_SUITE_PAGES):
+            if next_path is None:
+                break
+            response = await self._rule_suite_page(next_path, params)
+            _raise_for_status(response, f"reading rule suites of {branch}")
+            suites.extend(
+                _rule_suite(as_object(item, "rule suite"))
+                for item in as_list(response.json(), "rule suites")
+            )
+            next_path = response.links.get("next", {}).get("url")
+            params = None
+        return suites
+
+    async def _rule_suite_page(self, path: str, params: Mapping[str, str] | None) -> httpx.Response:
+        """Read one page of rule suites under the administration read token.
+
+        Args:
+            path: The path under the repository, or the next page's URL.
+            params: Query parameters for the first page, or None for a next page.
+
+        Returns:
+            The response.
+
+        Raises:
+            PermissionError: If the installation cannot read rule suites, because it lacks
+                administration read or GitHub refuses the request.
+        """
+        try:
+            response = await self._send("GET", path, params=params, auth=self._rules_auth)
+        except GitHubAuthError as error:
+            msg = f"cannot read rule suites of {self.repo.full_name}: {error}"
+            raise PermissionError(msg) from error
+        if response.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND}:
+            msg = (
+                f"GitHub refused to show rule suites of {self.repo.full_name} "
+                f"({response.status_code})"
+            )
+            raise PermissionError(msg)
+        return response
 
     async def open_pull_request(self, draft: PullRequestDraft) -> PullRequest:
         """Open a pull request from a branch of this repository.
@@ -784,6 +972,7 @@ class GitHubForge:
         *,
         params: Mapping[str, str] | None = None,
         json: object = None,
+        auth: httpx.Auth | None = None,
     ) -> httpx.Response:
         """Send an authenticated request to the repository's API.
 
@@ -792,6 +981,7 @@ class GitHubForge:
             path: The path under the repository, or an absolute URL for a next page.
             params: Query parameters.
             json: The JSON body, or None for no body.
+            auth: The token to send, or None for the forge's own.
 
         Returns:
             The response, whatever its status.
@@ -813,7 +1003,7 @@ class GitHubForge:
                 url,
                 params=params,
                 json=json,
-                auth=self._auth,
+                auth=self._auth if auth is None else auth,
                 headers={
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": GITHUB_API_VERSION,

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import pytest
 
 from omnissiah.core import (
@@ -37,8 +39,17 @@ from omnissiah.core import (
     event_key,
 )
 from omnissiah.core.manifest import Autonomy, Manifest, parse_manifest
+from omnissiah.core.merging import (
+    RULE_SUITE_DELAYS_SECONDS,
+    HaltKind,
+    MergeConventions,
+    RuleSuite,
+    RuleSuiteResult,
+    await_mergeability,
+)
 from omnissiah.core.models import CheckAnnotation, CheckReport, ReviewThread, ThreadComment
 from omnissiah.core.registry import ADHOC_AGENT_ID
+from omnissiah.core.turn import render_wake
 from omnissiah.core.verification import CheckStatus as VerificationStatus
 from omnissiah.observability import REDACTED, Redactor, TrackerAuditMirror
 from omnissiah.tools import (
@@ -75,6 +86,7 @@ from tests.fakes import (
     EPOCH,
     InMemoryAuditSink,
     InMemoryForge,
+    InMemoryMergeLedger,
     InMemorySummonsLedger,
     InMemoryTracker,
     InMemoryWorkspace,
@@ -83,9 +95,12 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from omnissiah.adapters.github import GitHubForge
     from omnissiah.adapters.github.git import GitWorkspace
     from omnissiah.tools import BranchWorkspace, ReviewingForge
+    from omnissiah.tools.context import WakeSink
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -141,6 +156,43 @@ verification:
 )
 
 
+SQUASH_STAGING = MergeConventions(
+    method=MergeMethod.SQUASH,
+    release_heads=frozenset({"staging"}),
+)
+
+
+@dataclass(slots=True)
+class Stopwatch:
+    """A monotonic clock that only sleeping moves.
+
+    Attributes:
+        elapsed: The seconds slept so far.
+        on_sleep: Called after each sleep, such as to let the forge finish computing.
+    """
+
+    elapsed: float = 0.0
+    on_sleep: Callable[[], None] | None = None
+
+    def __call__(self) -> float:
+        """Read the clock.
+
+        Returns:
+            The seconds slept so far.
+        """
+        return self.elapsed
+
+    async def sleep(self, seconds: float) -> None:
+        """Sleep without waiting.
+
+        Args:
+            seconds: How long to sleep.
+        """
+        self.elapsed += seconds
+        if self.on_sleep is not None:
+            self.on_sleep()
+
+
 @dataclass(slots=True)
 class World:
     """An SME's toolset wired to fakes it can be checked against.
@@ -160,6 +212,10 @@ class World:
         workspace: The git workspace.
         audit: The audit sink.
         ledger: The summons ledger the toolset records created issues in.
+        conventions: How the repository merges.
+        merges: The merge ledger of deferrals and merge stops.
+        stopwatch: The clock and sleep the merge tool waits on mergeability with.
+        wakes: Where the merge tool durably delivers the wakes it releases, or None.
         context: The SME's tool context.
         verifier: The verifier, or None to build the toolset without one.
         exhausted_repairs: The pull requests over the repair attempt cap.
@@ -181,6 +237,10 @@ class World:
         default_factory=dict[tuple[str, int], int]
     )
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
+    conventions: MergeConventions = SQUASH_STAGING
+    merges: InMemoryMergeLedger = field(default_factory=InMemoryMergeLedger)
+    stopwatch: Stopwatch = field(default_factory=Stopwatch)
+    wakes: WakeSink | None = None
     tracker: InMemoryTracker = field(init=False)
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
@@ -206,6 +266,7 @@ class World:
             workspace=self.workspace,
             worktrees=ROOT,
             required_checks=frozenset({"pytest"}),
+            merge=self.conventions,
         )
         self.context = ToolContext(
             agent_id=self.agent_id,
@@ -222,8 +283,18 @@ class World:
             ledger=self.ledger,
             exhausted_repairs=self.exhausted_repairs,
             escalated_repairs=self.escalated_repairs,
+            merges=self.merges,
+            wakes=self.wakes,
         )
-        self.toolset = SmeToolset(self.context, self.audit, clock=self.clock)
+        self.toolset = SmeToolset(
+            self.context,
+            self.audit,
+            clock=self.clock,
+            mergeability=partial(
+                await_mergeability, sleep=self.stopwatch.sleep, clock=self.stopwatch
+            ),
+            sleep=self.stopwatch.sleep,
+        )
 
     def add_pull_request(self, number: int = 1, *, author: Actor = BOT) -> PullRequest:
         """Store a pull request in the forge, changing `src/a.py` unless told otherwise.
@@ -1074,7 +1145,15 @@ async def test_act_merges_its_own_passing_pull_request_at_the_checked_head() -> 
     world.forge.checks[HEAD] = [_passing("pytest"), _passing("ruff")]
     merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert not error
-    assert json.loads(merged) == {"merged": 1, "sha": HEAD, "method": "squash"}
+    assert json.loads(merged) == {
+        "merged": 1,
+        "sha": HEAD,
+        "method": "squash",
+        "retargeted": [],
+        "deleted": None,
+        "rules": "pass",
+        "woke": [],
+    }
     assert world.forge.merges == [(1, MergeMethod.SQUASH)]
     assert world.forge.pull_requests[1].state is PullRequestState.MERGED
 
@@ -1113,23 +1192,40 @@ async def test_a_release_pull_request_merges_with_a_merge_commit() -> None:
     ("head_ref", "expected"),
     [("tw/x", MergeMethod.REBASE), ("release", MergeMethod.MERGE)],
 )
-def test_the_repository_convention_picks_the_merge_method(
+async def test_the_repository_convention_picks_the_merge_method(
     head_ref: str, expected: MergeMethod
 ) -> None:
-    """A repository's own method applies, except to its release heads."""
-    world = World(Autonomy.ACT)
-    access = replace(
-        world.context.repos[REPO],
-        merge_method=MergeMethod.REBASE,
-        release_heads=frozenset({"release"}),
+    """A repository's configured method applies, except to its release heads."""
+    world = World(
+        Autonomy.ACT,
+        conventions=MergeConventions(
+            method=MergeMethod.REBASE, release_heads=frozenset({"release"})
+        ),
     )
-    pull_request = replace(world.add_pull_request(), head_ref=head_ref)
-    assert access.merge_method_for(pull_request) is expected
+    world.forge.add_pull_request(replace(world.add_pull_request(), head_ref=head_ref))
+    world.check_out(head_ref, HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.forge.merges == [(1, expected)]
+
+
+async def test_a_repository_without_conventions_merges_with_a_merge_commit() -> None:
+    """Core assumes no organization's convention: unconfigured, it merges and keeps the branch."""
+    world = World(Autonomy.ACT, conventions=MergeConventions())
+    world.add_pull_request()
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.forge.merges == [(1, MergeMethod.MERGE)]
+    assert json.loads(merged)["deleted"] is None
+    assert "delete tw/x" not in world.forge.actions
 
 
 @pytest.mark.parametrize(
     "state",
-    [MergeState.BLOCKED, MergeState.BEHIND, MergeState.DIRTY, MergeState.UNKNOWN],
+    [MergeState.BLOCKED, MergeState.BEHIND, MergeState.DIRTY],
 )
 async def test_a_merge_the_forge_would_refuse_is_denied(state: MergeState) -> None:
     """Omnissiah's gates passing is not enough: the forge must report it mergeable."""
@@ -2721,3 +2817,556 @@ async def test_read_check_log_masks_secrets() -> None:
 def test_branch_repairs_are_code_tools() -> None:
     """An SME that writes no code gets neither checkout nor rebase."""
     assert {"checkout_branch", "rebase_branch"} <= CODE_TOOLS
+
+
+def _clean_pull_request(
+    world: World,
+    number: int = 1,
+    *,
+    head_ref: str = "tw/x",
+    base_ref: str = "staging",
+    body: str = "",
+) -> PullRequest:
+    """Store the SME's own ready pull request that the forge reports clean.
+
+    Args:
+        world: The world.
+        number: Its number.
+        head_ref: The branch it comes from.
+        base_ref: The branch it merges into.
+        body: Its description.
+
+    Returns:
+        The pull request.
+    """
+    pull_request = replace(
+        world.add_pull_request(number),
+        head_ref=head_ref,
+        base_ref=base_ref,
+        body=body,
+        merge_state=MergeState.CLEAN,
+    )
+    world.forge.add_pull_request(pull_request)
+    return pull_request
+
+
+def _ready_to_merge(world: World, head_ref: str = "tw/x") -> None:
+    """Give a branch a worktree and passing checks at `HEAD`.
+
+    Args:
+        world: The world.
+        head_ref: The branch.
+    """
+    world.check_out(head_ref, HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+
+
+async def test_a_merge_waits_for_the_forge_to_compute_mergeability() -> None:
+    """An uncomputed mergeability is waited for, then the merge goes ahead."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world), merge_state=MergeState.UNKNOWN)
+    )
+    _ready_to_merge(world)
+
+    def computed() -> None:
+        world.forge.add_pull_request(
+            replace(world.forge.pull_requests[1], merge_state=MergeState.CLEAN)
+        )
+
+    world.stopwatch.on_sleep = computed
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.stopwatch.elapsed > 0
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+
+
+async def test_a_mergeability_the_forge_never_computes_is_refused() -> None:
+    """Unknown at the deadline is a refusal, whatever the SME asks."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world), merge_state=MergeState.UNKNOWN)
+    )
+    _ready_to_merge(world)
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert error
+    assert "mergeability as unknown" in text
+    assert world.forge.merges == []
+
+
+async def test_a_blocked_pull_request_is_refused_even_with_every_gate_of_omnissiahs_open() -> None:
+    """The forge's floor holds: a blocked pull request never merges."""
+    world = World(Autonomy.ACT)
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world), merge_state=MergeState.BLOCKED)
+    )
+    _ready_to_merge(world)
+    text, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert error
+    assert "blocked, not mergeable" in text
+    assert world.forge.merges == []
+
+
+async def test_merge_context_shows_a_stack_child_waits_on_its_unmerged_base() -> None:
+    """A pull request stacked on an open one has a blocker and something to wait for."""
+    world = World(Autonomy.OBSERVE)
+    _clean_pull_request(world, 1, head_ref="tw/base")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/base")
+    context, error = await world.call("merge_context", repo=REPO, number=2)
+    assert not error, context
+    found = json.loads(context)
+    assert found["stack"] == {"below": [1], "above": [], "base_merged": False}
+    assert found["blockers"] == ["stacked on #1, which has not merged"]
+    assert found["waiting_for"] == [1]
+    base, _ = await world.call("merge_context", repo=REPO, number=1)
+    assert json.loads(base)["stack"] == {"below": [], "above": [2], "base_merged": True}
+
+
+async def test_merge_context_reads_merge_after_from_the_pull_request_and_its_issue() -> None:
+    """A "merge after #N" in the description or the issue names a pull request to wait on."""
+    world = World(Autonomy.OBSERVE)
+    _clean_pull_request(world, 1, head_ref="tw/one")
+    _clean_pull_request(world, 2, head_ref="tw/two")
+    _clean_pull_request(world, 3, head_ref="tw/three", body="Merge after #1.")
+    world.tracker.add_issue(replace(world.tracker.issues[ISSUE], body="Depends on #2"))
+    world.forge.review_threads[3] = 2
+    context, error = await world.call("merge_context", repo=REPO, number=3, issue=ISSUE)
+    assert not error, context
+    found = json.loads(context)
+    assert found["dependencies"] == [
+        {"repo": REPO, "number": 1, "state": "open"},
+        {"repo": REPO, "number": 2, "state": "open"},
+    ]
+    assert found["waiting_for"] == [1, 2]
+    assert found["unresolved_review_threads"] == 2
+    assert "2 review threads are unresolved" in found["blockers"]
+    assert found["conventions"] == {"method": "squash", "release": False, "delete_branch": False}
+
+
+async def test_merge_context_clears_a_dependency_once_it_merged() -> None:
+    """A dependency that merged no longer argues for waiting."""
+    world = World(Autonomy.OBSERVE)
+    merged = _clean_pull_request(world, 1, head_ref="tw/one")
+    world.forge.add_pull_request(replace(merged, state=PullRequestState.MERGED))
+    _clean_pull_request(world, 2, head_ref="tw/two", body="merge after #1")
+    context, _ = await world.call("merge_context", repo=REPO, number=2)
+    found = json.loads(context)
+    assert found["blockers"] == []
+    assert found["waiting_for"] == []
+
+
+async def test_deferring_a_merge_records_the_reason_on_the_pull_request_and_issue() -> None:
+    """A deferral says why on the forge and the tracker, and waits durably."""
+    world = World(Autonomy.PROPOSE)
+    _clean_pull_request(world, 1, head_ref="tw/base")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/base")
+    result, error = await world.call(
+        "defer_merge",
+        repo=REPO,
+        number=2,
+        reason="It is stacked on #1.",
+        waiting_for=[1],
+        issue=ISSUE,
+    )
+    assert not error, result
+    assert json.loads(result) == {"deferred": 2, "waiting_for": [1], "rewake": True}
+    assert world.forge.comments[2] == ["**Merge deferred** until #1 merge: It is stacked on #1."]
+    (comment,) = world.tracker.comments[ISSUE]
+    assert "https://forge.invalid/pull/2 waits on #1" in comment.body
+    (wait,) = world.merges.waits
+    assert (wait.agent_id, wait.repo, wait.number, wait.waiting_for) == (SME, REPO, 2, (1,))
+    assert wait.issue == ISSUE
+
+
+@pytest.mark.parametrize(
+    ("state", "number"),
+    [(PullRequestState.MERGED, 1), (PullRequestState.OPEN, 2)],
+)
+async def test_a_deferral_that_could_never_wake_is_refused(
+    state: PullRequestState, number: int
+) -> None:
+    """Waiting on a pull request that is not open, or on itself, is refused."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world, 1, head_ref="tw/one"), state=state)
+    )
+    _clean_pull_request(world, 2, head_ref="tw/two")
+    text, error = await world.call(
+        "defer_merge", repo=REPO, number=2, reason="r", waiting_for=[number]
+    )
+    assert error, text
+    assert world.merges.waits == []
+
+
+async def test_only_the_smes_own_pull_request_is_deferred() -> None:
+    """Someone else's pull request is not the SME's to defer."""
+    world = World(Autonomy.PROPOSE)
+    _clean_pull_request(world, 1, head_ref="tw/one")
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world, 2, head_ref="tw/two"), author=HUMAN)
+    )
+    text, error = await world.call("defer_merge", repo=REPO, number=2, reason="r", waiting_for=[1])
+    assert error
+    assert "yours to decide" in text
+
+
+async def test_declining_a_merge_records_the_reason() -> None:
+    """A decline says why on the pull request and the issue, and merges nothing."""
+    world = World(Autonomy.PROPOSE)
+    _clean_pull_request(world)
+    result, error = await world.call(
+        "decline_merge", repo=REPO, number=1, reason="Superseded by #4.", issue=ISSUE
+    )
+    assert not error, result
+    assert world.forge.comments[1] == ["**Merge declined**: Superseded by #4."]
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body == "**Merge declined** for https://forge.invalid/pull/1: Superseded by #4."
+    assert world.forge.merges == []
+
+
+async def test_a_deferred_pull_request_wakes_when_its_blocker_merges() -> None:
+    """Merging the blocker wakes the SME that deferred on it, about the deferred one."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/x")
+    _, error = await world.call(
+        "defer_merge", repo=REPO, number=2, reason="stacked", waiting_for=[1], issue=ISSUE
+    )
+    assert not error
+    _ready_to_merge(world)
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert json.loads(merged)["woke"] == [2]
+    (event,) = world.toolset.requests
+    assert event.reason is WakeReason.PR_MERGEABLE
+    assert (event.agent_id, event.pull_request, event.issue) == (SME, 2, ISSUE)
+    assert world.merges.waits == []
+
+
+async def test_an_sme_defers_on_a_dependency_then_merges_once_it_wakes() -> None:
+    """The scripted judgment: read the context, defer, wake on the blocker, then merge."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/one")
+    _clean_pull_request(world, 2, head_ref="tw/two", body="Merge after #1.")
+    context, _ = await world.call("merge_context", repo=REPO, number=2, issue=ISSUE)
+    assert json.loads(context)["waiting_for"] == [1]
+    deferred, error = await world.call(
+        "defer_merge", repo=REPO, number=2, reason="merge after #1", waiting_for=[1], issue=ISSUE
+    )
+    assert not error, deferred
+    _ready_to_merge(world, "tw/one")
+    _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error
+    (woken,) = world.toolset.requests
+    rendered = json.loads(render_wake(Wake(agent_id=SME, events=(woken,))).split("\n\n", 1)[1])
+    assert [(event["reason"], event["pull_request"]) for event in rendered["events"]] == [
+        ("pr_mergeable", 2)
+    ]
+    context, _ = await world.call("merge_context", repo=REPO, number=2, issue=ISSUE)
+    assert json.loads(context)["blockers"] == []
+    _ready_to_merge(world, "tw/two")
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=2, issue=ISSUE)
+    assert not error, merged
+    assert [number for number, _ in world.forge.merges] == [1, 2]
+
+
+async def test_a_stacked_child_is_retargeted_before_its_base_branch_is_deleted() -> None:
+    """With delete_branch set, the child moves onto the base's target first, so it stays open."""
+    world = World(Autonomy.ACT, conventions=replace(SQUASH_STAGING, delete_branch=True))
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/x")
+    _ready_to_merge(world)
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.forge.actions == ["merge 1", "retarget 2 onto staging", "delete tw/x"]
+    found = json.loads(merged)
+    assert (found["retargeted"], found["deleted"]) == ([2], "tw/x")
+    child = world.forge.pull_requests[2]
+    assert (child.state, child.base_ref) == (PullRequestState.OPEN, "staging")
+
+
+async def test_a_release_branch_is_never_deleted() -> None:
+    """A release pull request merges with a merge commit and keeps its head branch."""
+    world = World(Autonomy.ACT, conventions=replace(SQUASH_STAGING, delete_branch=True))
+    _clean_pull_request(world, 1, head_ref="staging", base_ref="main")
+    _ready_to_merge(world, "staging")
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.forge.merges == [(1, MergeMethod.MERGE)]
+    assert world.forge.actions == ["merge 1"]
+
+
+async def test_a_merge_that_bypassed_the_rules_files_an_issue_and_stops_merging() -> None:
+    """A bypass recorded by the forge files an urgent triage issue and halts the repository."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/y")
+    _ready_to_merge(world)
+    world.forge.suites["staging"] = [
+        RuleSuite("refs/heads/staging", format(1, "040x"), RuleSuiteResult.BYPASS, "omnissiah")
+    ]
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert json.loads(merged)["rules"] == "bypass"
+    (filed,) = world.tracker.drafts
+    assert filed.title == f"Merge of {REPO}#1 bypassed the forge's rules"
+    assert (filed.team_key, filed.priority, filed.triage) == ("OMNI", IssuePriority.URGENT, True)
+    assert await world.merges.halted(REPO) is not None
+    assert "**Merging stopped**" in world.tracker.comments[ISSUE][-1].body
+    _ready_to_merge(world, "tw/y")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=2, issue=ISSUE)
+    assert error
+    assert "has stopped until it is cleared" in text
+    assert world.forge.merges == [(1, MergeMethod.SQUASH)]
+    halt = await world.merges.halted(REPO)
+    assert halt is not None
+    assert halt.kind is HaltKind.BYPASS
+
+
+async def test_a_merge_that_passed_the_rules_files_nothing() -> None:
+    """A rule suite that passed is reported and changes nothing."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world)
+    _ready_to_merge(world)
+    world.forge.suites["staging"] = [
+        RuleSuite("refs/heads/staging", format(1, "040x"), RuleSuiteResult.PASS)
+    ]
+    merged, _ = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert json.loads(merged)["rules"] == "pass"
+    assert world.tracker.drafts == []
+    assert await world.merges.halted(REPO) is None
+
+
+async def test_rule_suites_the_forge_hides_stop_merging_until_verified() -> None:
+    """A merge whose rule suites cannot be read stops the repository, not just the issue."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/y")
+    _ready_to_merge(world)
+    world.forge.suites_hidden = True
+    merged, _ = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert json.loads(merged)["rules"] == "unverified"
+    assert "**Unverified merge**" in world.tracker.comments[ISSUE][-1].body
+    halt = await world.merges.halted(REPO)
+    assert halt is not None
+    assert (halt.kind, halt.pull_request, halt.merge_sha) == (
+        HaltKind.UNVERIFIED,
+        1,
+        format(1, "040x"),
+    )
+    _ready_to_merge(world, "tw/y")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=2, issue=ISSUE)
+    assert error
+    assert "has stopped until it is cleared" in text
+    assert [number for number, _ in world.forge.merges] == [1]
+
+
+async def test_an_unverified_stop_lifts_once_the_forge_shows_the_merge_passed() -> None:
+    """The next merge re-reads the stopped merge's suites, and a pass lets it go ahead."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/y")
+    _ready_to_merge(world)
+    world.forge.suites_hidden = True
+    await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    world.forge.suites_hidden = False
+    _ready_to_merge(world, "tw/y")
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=2, issue=ISSUE)
+    assert not error, merged
+    assert json.loads(merged)["rules"] == "pass"
+    assert await world.merges.halted(REPO) is None
+
+
+async def test_an_unverified_stop_becomes_a_bypass_once_the_forge_shows_one() -> None:
+    """A stopped merge later shown to have bypassed files the bypass issue and stays stopped."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/y")
+    _ready_to_merge(world)
+    world.forge.suite_on_merge = None
+    await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    world.forge.suites["staging"] = [
+        RuleSuite("refs/heads/staging", format(1, "040x"), RuleSuiteResult.BYPASS, "omnissiah")
+    ]
+    _ready_to_merge(world, "tw/y")
+    text, error = await world.call("merge_pull_request", repo=REPO, number=2, issue=ISSUE)
+    assert error
+    assert "bypassed the forge's rules" in text
+    (filed,) = world.tracker.drafts
+    assert filed.priority is IssuePriority.URGENT
+    halt = await world.merges.halted(REPO)
+    assert halt is not None
+    assert halt.kind is HaltKind.BYPASS
+
+
+async def test_a_merge_the_forge_has_not_recorded_is_retried_then_stops_merging() -> None:
+    """No rule suite for the merge commit is read again a bounded number of times, then halts."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world)
+    _ready_to_merge(world)
+    world.forge.suite_on_merge = None
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert json.loads(merged)["rules"] == "unverified"
+    assert world.stopwatch.elapsed == sum(RULE_SUITE_DELAYS_SECONDS)
+    halt = await world.merges.halted(REPO)
+    assert halt is not None
+    assert halt.kind is HaltKind.UNVERIFIED
+
+
+async def test_a_suite_recorded_while_waiting_is_found() -> None:
+    """A rule suite the forge records during the bounded wait counts, and nothing stops."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world)
+    _ready_to_merge(world)
+    world.forge.suite_on_merge = None
+
+    def recorded() -> None:
+        world.forge.suites["staging"] = [
+            RuleSuite("refs/heads/staging", format(1, "040x"), RuleSuiteResult.PASS)
+        ]
+
+    world.stopwatch.on_sleep = recorded
+    merged, _ = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert json.loads(merged)["rules"] == "pass"
+    assert world.stopwatch.elapsed == RULE_SUITE_DELAYS_SECONDS[0]
+    assert await world.merges.halted(REPO) is None
+
+
+@pytest.mark.parametrize("result", [RuleSuiteResult.UNKNOWN, RuleSuiteResult.FAIL])
+async def test_a_rule_suite_result_other_than_pass_stops_merging(result: RuleSuiteResult) -> None:
+    """A result the merge tool cannot read as a pass never counts as one."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world)
+    _ready_to_merge(world)
+    world.forge.suite_on_merge = result
+    merged, _ = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert json.loads(merged)["rules"] == "unverified"
+    halt = await world.merges.halted(REPO)
+    assert halt is not None
+    assert halt.kind is HaltKind.UNVERIFIED
+
+
+async def test_a_failing_post_merge_read_still_stops_merging_and_wakes_waiters() -> None:
+    """The forge failing after the merge leaves it unverified, and waiters still wake."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/x")
+    await world.call(
+        "defer_merge", repo=REPO, number=2, reason="stacked", waiting_for=[1], issue=ISSUE
+    )
+    _ready_to_merge(world)
+    world.forge.break_on_merge = {"get_pull_request"}
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    found = json.loads(merged)
+    assert (found["rules"], found["woke"]) == ("unverified", [2])
+    halt = await world.merges.halted(REPO)
+    assert halt is not None
+    assert halt.kind is HaltKind.UNVERIFIED
+
+
+async def test_a_failing_branch_delete_still_checks_rules_and_wakes_waiters() -> None:
+    """Deleting the head branch failing is reported, and every later step still runs."""
+    world = World(Autonomy.ACT, conventions=replace(SQUASH_STAGING, delete_branch=True))
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/y")
+    await world.call(
+        "defer_merge", repo=REPO, number=2, reason="after #1", waiting_for=[1], issue=ISSUE
+    )
+    world.forge.suites["staging"] = [
+        RuleSuite("refs/heads/staging", format(1, "040x"), RuleSuiteResult.BYPASS, "omnissiah")
+    ]
+    _ready_to_merge(world)
+    world.forge.broken = {"delete_branch"}
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    found = json.loads(merged)
+    assert found["rules"] == "bypass"
+    assert found["woke"] == [2]
+    assert set(found["failed"]) == {"tidy"}
+    assert await world.merges.halted(REPO) is not None
+
+
+async def test_the_halt_is_checked_again_under_the_merge_lock() -> None:
+    """The last stop check before the merge runs while the repository's merge lock is held."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world)
+    _ready_to_merge(world)
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.merges.held_during[-1]
+    assert world.merges.locked == set()
+
+
+async def test_concurrent_merges_in_one_repository_see_each_others_bypass() -> None:
+    """A second merge waiting on the lock is refused once the first one's bypass stops it."""
+    world = World(Autonomy.ACT)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/y")
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.check_out("tw/y", HEAD, "src/a.py")
+    world.forge.checks[HEAD] = [_passing("pytest")]
+    world.forge.suite_on_merge = RuleSuiteResult.BYPASS
+    world.forge.yield_on_merge = True
+    results: dict[int, bool] = {}
+
+    async def merge(number: int) -> None:
+        _, error = await world.call("merge_pull_request", repo=REPO, number=number, issue=ISSUE)
+        results[number] = error
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(merge, 1)
+        group.start_soon(merge, 2)
+    assert sorted(results.values()) == [False, True]
+    assert len(world.forge.merges) == 1
+
+
+async def test_a_release_never_squashes_without_release_branches_configured() -> None:
+    """A staging release merges with a merge commit in a repository that squashes features."""
+    world = World(Autonomy.ACT, conventions=MergeConventions(method=MergeMethod.SQUASH))
+    _clean_pull_request(world, 1, head_ref="staging", base_ref="main")
+    _ready_to_merge(world, "staging")
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert world.forge.merges == [(1, MergeMethod.MERGE)]
+
+
+async def test_waiters_wake_through_the_durable_sink_before_their_waits_drop() -> None:
+    """With a durable wake sink, the wakes go there at once, then the waits are forgotten."""
+    delivered: list[Event] = []
+
+    async def wakes(events: Sequence[Event]) -> None:
+        delivered.extend(events)
+
+    world = World(Autonomy.ACT, wakes=wakes)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/x")
+    await world.call(
+        "defer_merge", repo=REPO, number=2, reason="stacked", waiting_for=[1], issue=ISSUE
+    )
+    _ready_to_merge(world)
+    await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert [event.pull_request for event in delivered] == [2]
+    assert world.toolset.requests == ()
+    assert world.merges.waits == []
+
+
+async def test_a_wake_the_sink_refuses_keeps_its_wait() -> None:
+    """A wake that cannot be delivered leaves the wait, so a later merge or close retries it."""
+
+    async def wakes(events: Sequence[Event]) -> None:
+        msg = f"queue is down for {len(events)} wakes"
+        raise ConnectionError(msg)
+
+    world = World(Autonomy.ACT, wakes=wakes)
+    _clean_pull_request(world, 1, head_ref="tw/x")
+    _clean_pull_request(world, 2, head_ref="tw/child", base_ref="tw/x")
+    await world.call(
+        "defer_merge", repo=REPO, number=2, reason="stacked", waiting_for=[1], issue=ISSUE
+    )
+    _ready_to_merge(world)
+    merged, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert not error, merged
+    assert "wake" in json.loads(merged)["failed"]
+    assert [wait.number for wait in world.merges.waits] == [2]
