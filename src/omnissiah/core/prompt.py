@@ -17,6 +17,11 @@ manifest description in the scope section; without one, v3 renders exactly what 
 From v3, an SME prompt can also carry the operator's operating rules (see
 `omnissiah.core.rules`): workspace rules, then area rules, then operational gotchas, each
 as its own section ahead of the directive. Without them, v3 renders as before.
+
+A scope's tool profile can grant an SME programs it runs with the shell tool and extra MCP
+servers. `describe_grant` rewrites the prompt's no-shell sentence to name exactly what was
+granted and that every other program is refused; with nothing granted the prompt is
+returned unchanged.
 """
 
 from __future__ import annotations
@@ -29,8 +34,11 @@ from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
 from omnissiah.core.rules import RuleLayer
+from omnissiah.core.tool_profiles import runs_programs
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from omnissiah.core.manifest import Manifest, Scope
     from omnissiah.core.rules import OperatingRules
 
@@ -80,6 +88,10 @@ SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
+NO_SHELL_SENTENCE = (
+    "You have no shell and no web access; push_branch commits and verifies your changes."
+)
+GRANTED_SECTION_HEADING = "# Granted tools"
 AUTONOMY_TEMPLATES: dict[Autonomy, str] = {
     Autonomy.SHADOW: "autonomy_shadow",
     Autonomy.OBSERVE: "autonomy_observe",
@@ -358,3 +370,51 @@ def build_prompt(  # noqa: PLR0913
         msg = f"scope {scope_id!r} reports to a {expected.value} tracker scope, not {role.value}"
         raise ValueError(msg)
     return build_sme_prompt(manifest, scope_id, version, directive=directive, rules=rules)
+
+
+def _granted_text(programs: tuple[str, ...], servers: tuple[str, ...]) -> str:
+    """Describe the programs and MCP servers a tool profile grants.
+
+    Args:
+        programs: The programs the shell tool may run, sorted.
+        servers: The granted MCP servers' names, sorted.
+
+    Returns:
+        Sentences naming each, and that any other program is refused.
+    """
+    shell = (
+        f"You have a shell for these programs only: {', '.join(programs)}. Run one with the "
+        "Bash tool as a single plain command, without shell operators, substitutions or "
+        "redirections; any other program is refused and audited."
+        if programs
+        else "You have no shell."
+    )
+    if not servers:
+        return shell
+    return f"{shell} You may also call the tools of these MCP servers: {', '.join(servers)}."
+
+
+def describe_grant(prompt: str, programs: Iterable[str], servers: Iterable[str]) -> str:
+    """Tell an SME's prompt which programs and MCP servers its tool profile grants.
+
+    Args:
+        prompt: The SME's system prompt.
+        programs: The programs the turn's shell tool may run. Programs that run other
+            programs are always refused, so they are left out.
+        servers: The names of the MCP servers the turn's tool profile grants.
+
+    Returns:
+        The prompt with its no-shell sentence replaced by what is granted, or with a
+        `Granted tools` section appended when it has no such sentence. With nothing
+        granted, the prompt unchanged.
+    """
+    allowed = tuple(sorted({name for name in programs if not runs_programs(name)}))
+    granted_servers = tuple(sorted(set(servers)))
+    if not allowed and not granted_servers:
+        return prompt
+    text = _granted_text(allowed, granted_servers)
+    if NO_SHELL_SENTENCE in prompt:
+        web = "no other web access" if granted_servers else "no web access"
+        replacement = f"{text} You have {web}; push_branch commits and verifies your changes."
+        return prompt.replace(NO_SHELL_SENTENCE, replacement, 1)
+    return f"{prompt.rstrip()}\n\n{GRANTED_SECTION_HEADING}\n\n{text}\n"
