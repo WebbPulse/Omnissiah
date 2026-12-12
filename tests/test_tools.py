@@ -327,7 +327,7 @@ class World:
         self.forge.files.setdefault(number, ("src/a.py",))
         return pull_request
 
-    async def call(self, name: str, **arguments: object) -> tuple[str, bool]:
+    async def call(self, name: str, /, **arguments: object) -> tuple[str, bool]:
         """Call a tool the way the SDK does.
 
         Args:
