@@ -79,7 +79,10 @@ const SECTION_ROUTES: Readonly<Record<SectionId, readonly RouteObject[]>> = {
   budgets: [{ path: 'budgets', lazy: page(() => import('../features/budgets/BudgetsPage')) }],
   constraints: [
     { path: 'constraints', lazy: page(() => import('../features/constraints/ConstraintsPage')) },
-    { path: 'constraints/new', lazy: page(() => import('../features/constraints/ConstraintsPage')) },
+    {
+      path: 'constraints/new',
+      lazy: page(() => import('../features/constraints/ConstraintsPage')),
+    },
   ],
   settings: [{ path: 'settings', lazy: page(() => import('../features/settings/SettingsPage')) }],
 };
