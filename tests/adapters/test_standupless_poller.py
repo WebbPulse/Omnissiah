@@ -198,9 +198,7 @@ class FakeWorkspace:
     sessions: list[Json] = field(default_factory=list[Json])
     session_activities: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     session_status: int = 200
-    session_reads: list[dict[str, list[str]]] = field(
-        default_factory=list[dict[str, list[str]]]
-    )
+    session_reads: list[dict[str, list[str]]] = field(default_factory=list[dict[str, list[str]]])
 
     def add(self, issue: Json) -> None:
         """Put an issue in the open list.
