@@ -779,9 +779,9 @@ class StanduplessTracker:
             StanduplessAPIError: If the API refuses the request.
         """
         path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/milestones"
-        listing = await self._http.request("GET", path, missing=project_id)
+        rows = await self._http.pages(path, "milestones", {"limit": PAGE_LIMIT})
         milestones: list[ProjectMilestone] = []
-        for row in objects(listing, "items"):
+        for row in rows:
             counts = as_object(row.get("counts"), "a milestone's counts")
             remaining = integer(counts, "todo") + integer(counts, "in_progress")
             milestones.append(
