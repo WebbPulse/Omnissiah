@@ -232,7 +232,7 @@ class SqliteOwnershipStore:
         """Load the config in force, parsed afresh so every call sees the latest write.
 
         Args:
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
 
         Returns:
             The config, or None if nothing was ever written.
@@ -251,7 +251,7 @@ class SqliteOwnershipStore:
         Args:
             text: The config's YAML text.
             principal: Who is writing.
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
 
         Returns:
             The stored version.
@@ -272,7 +272,7 @@ class SqliteOwnershipStore:
         Args:
             version: The version to restore.
             principal: Who is restoring it.
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
 
         Returns:
             The stored version.
@@ -296,7 +296,7 @@ class SqliteOwnershipStore:
         Args:
             text: The config's YAML text.
             principal: Who is writing.
-            manifest: The scope manifest to check area scopes against, or None.
+            manifest: The scope manifest to check tool profile scopes against, or None.
             restores: The version being restored, or None.
 
         Returns:
@@ -370,7 +370,7 @@ def stored_config_problems(data_dir: Path, manifest: Manifest) -> list[str]:
 
     Args:
         data_dir: The local-mode data directory holding the store.
-        manifest: The manifest to check the config's area and tool scopes against.
+        manifest: The manifest to check the config's tool profile scopes against.
 
     Returns:
         One line per problem, each prefixed `ownership config:`, or nothing when no config
