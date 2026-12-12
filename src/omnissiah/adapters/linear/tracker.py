@@ -1052,9 +1052,12 @@ def _majority_team_key(
         key for project_id in project_ids for key in project_teams.get(project_id, ())
     )
     ranked = counts.most_common(2)
-    if not ranked or (len(ranked) == 2 and ranked[0][1] == ranked[1][1]):
+    if not ranked:
         return None
-    return ranked[0][0]
+    leader, top = ranked[0]
+    if any(count == top for _, count in ranked[1:]):
+        return None
+    return leader
 
 
 def _activity_content(activity: AgentActivity) -> dict[str, str]:

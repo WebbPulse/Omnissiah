@@ -1093,11 +1093,12 @@ async def test_list_initiatives_without_lead_teams_skips_the_teams_read(
     api.get(f"{BASE}/initiatives").respond(
         json={"initiatives": [{"initiative_id": "i1", "name": "All", "status": "active"}]}
     )
+    teams = api.get(f"{BASE}/teams").respond(json={"teams": []})
 
     initiatives = await tracker.list_initiatives()
 
     assert [initiative.lead_team_key for initiative in initiatives] == [None]
-    assert not any(call.request.url.path.endswith("/teams") for call in api.calls)
+    assert not teams.called
 
 
 async def test_malformed_fields_are_protocol_errors(

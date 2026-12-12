@@ -1003,7 +1003,7 @@ async def test_list_initiatives_leads_with_the_team_owning_most_projects(
             "name": "Mostly omni",
             "archivedAt": None,
             "status": "Active",
-            "project_ids": ["p1", "p2", "p3"],
+            "project_ids": ["p1", "p2", "p4"],
         },
         {
             "id": "i2",
