@@ -113,7 +113,7 @@ describe('AgentDetailPage', () => {
     const read = calls.find((url) => url.includes('/audit?'));
     expect(read).toContain('agent=project-OMNI');
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Overview' }));
     await waitFor(() => {
       expect(router.state.location.search).toBe('');
     });
