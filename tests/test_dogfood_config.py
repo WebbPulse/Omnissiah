@@ -232,6 +232,21 @@ def test_prototype_config_check_names_each_missing_keychain_account(
         assert any(repr(account) in problem for problem in problems), account
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        DOGFOOD / "config.toml",
+        PROTOTYPE / "standupless.toml",
+        PROTOTYPE / "standupless-staging.toml",
+    ],
+)
+def test_standupless_dogfood_configs_require_an_agent_key(path: Path) -> None:
+    """Every Standupless dogfood config refuses a person's key, whose handovers wake no SME."""
+    config = load_config(path, {})
+    assert config.tracker.kind is TrackerKind.STANDUPLESS
+    assert config.tracker.require_agent is True
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("name", PROTOTYPES)
 async def test_prototype_plan_reports_one_sme(name: str) -> None:

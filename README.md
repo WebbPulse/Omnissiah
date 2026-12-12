@@ -79,6 +79,17 @@ security add-generic-password -s omnissiah -a linear-client-secret -w
 security add-generic-password -s omnissiah -a standupless-api-token -w
 ```
 
+### Setting up the Standupless agent
+
+SMEs wake when an issue is delegated or assigned to the identity Omnissiah acts as, when that identity is mentioned, and on Standupless agent sessions. A person's key acts as that person, so their own delegations and assignments read as self-authored and wake nothing. Give Omnissiah a Standupless agent of its own:
+
+1. In Standupless, under Settings, Agents, create an agent (a workspace admin can), or reuse the workspace's `omnissiah` agent, and add it to each team whose issues it should pick up.
+2. On that agent, mint an API key with the scopes below. Minting needs a signed-in admin; an API key cannot mint one.
+3. Store the key in the keychain account the config reads, `standupless-api-token` unless `tracker.keychain_account` names another.
+4. Set `require_agent = true` under `[tracker]`. `omnissiah config check` then fails, and `omnissiah up` refuses to start, when the key's `/users/me` reports a person rather than `kind` `app`, naming the keychain account to fix.
+
+Nothing in local mode needs to act as a person, so no personal key is read. Keep a personal key only for your own CLI or MCP use, in an account the config does not name.
+
 A Standupless key needs the scopes `issues:read`, `issues:write`, `comments:write`, `projects:read`, `teams:read`, `members:read` and `notifications:read`; Standupless has no `comments:read`. `omnissiah config check` reads once with each read scope, using only `GET` requests, and fails naming every one the key lacks. It cannot check the write scopes without writing, so it lists them as not probed.
 
 Before each keychain read, `omnissiah` prints `reading <service>/<account> from the keychain…` to stderr. On macOS it always reads the macOS Keychain, whatever backend `~/.config/python_keyring/keyringrc.cfg` names, unless `PYTHON_KEYRING_BACKEND` names another. A backend that cannot be loaded is reported in one line naming where its name came from.
@@ -138,7 +149,7 @@ The structured log is `~/.local/share/omnissiah/logs/omnissiah.jsonl`. Every too
 
 `dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: one scope per OMNI project, each owning its slice of this repository, all at `propose`: agents may open any pull request, review and CI gates still apply, and no agent merges its own. Agents act only as their own identities, never a person's keys. To run it:
 
-1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above. The Standupless token must be an agent API key, whose `/users/me` reports `kind` `app`, not a person's key.
+1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above. The Standupless token must be an agent API key, whose `/users/me` reports `kind` `app`, not a person's key; the config sets `require_agent = true`, so a person's key fails `config check` and `up`.
 2. Save the Omnissiah Agent GitHub App's private key from 1Password to `~/.config/omnissiah/github-app.pem`, readable only by you.
 3. `omnissiah config check -c dogfood/omni/config.toml` confirms the config and credentials.
 4. `omnissiah plan -c dogfood/omni/config.toml` reads the OMNI projects and shows the SME each scope attaches to, and confirms the App can reach the repository. It writes nothing and starts no turn.
@@ -176,13 +187,17 @@ The config holds team to repository ownership only; `scopes`, `default_scope` an
 3. `omnissiah plan -c dogfood/prototype/standupless.toml` should show the one scope attached to one SME.
 4. `omnissiah up -c dogfood/prototype/standupless.toml` starts it. File a ticket in the scope's project, and the SME answers in comments and opens a draft pull request in the sandbox.
 
-`standupless.toml` reads the production agent key from keychain account `standupless-prod-agent-token`, or from `STANDUPLESS_PROD_API_TOKEN`, and never from the default `standupless-api-token`, which may hold an operator's personal key:
+Both Standupless prototypes set `require_agent = true`: the key must be one minted for a Standupless agent, as in "Setting up the Standupless agent", so delegating or assigning a sandbox ticket to that agent wakes the SME. A person's key fails `config check` and `up`.
+
+`standupless.toml` reads the production agent key from keychain account `standupless-prod-agent-token`, or from `STANDUPLESS_PROD_API_TOKEN`, and never from the default `standupless-api-token`, which may hold an operator's personal key. Mint it on the production workspace's `omnissiah` agent, which must be a member of the OMNI team:
 
 ```
 security add-generic-password -s omnissiah -a standupless-prod-agent-token -w
 ```
 
-`standupless-staging.toml` runs the same prototype against Standupless staging. It reads the staging agent key from keychain account `standupless-staging-agent-token`, or from `STANDUPLESS_STAGING_API_TOKEN`, and never from `standupless-api-token`, so storing it leaves the production key alone:
+To replace a key already stored there, add `-U` to update the entry in place.
+
+`standupless-staging.toml` runs the same prototype against Standupless staging. It reads the staging agent key from keychain account `standupless-staging-agent-token`, or from `STANDUPLESS_STAGING_API_TOKEN`, and never from `standupless-api-token`, so storing it leaves the production key alone. Mint it on an agent in the staging workspace "test":
 
 ```
 security add-generic-password -s omnissiah -a standupless-staging-agent-token -w

@@ -7,6 +7,7 @@ api_url = "https://api.staging.standupless.dev"
 workspace_id = "01M2W4X0X0W3N82C29A3Q2AXAN"
 keychain_account = "standupless-staging-agent-token"
 credential_env = "STANDUPLESS_STAGING_API_TOKEN"
+require_agent = true
 
 [auth]
 mode = "oauth_token"

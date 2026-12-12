@@ -82,6 +82,7 @@ from omnissiah.local.app import (
     SyncingWorkspace,
     UpError,
     UpInputs,
+    agent_identity_problem,
     assemble,
     aws_clients,
     build_pollers,
@@ -1662,6 +1663,52 @@ async def test_open_tracker_reports_a_refused_linear_grant_without_the_secret(
             with pytest.raises(UpError, match="invalid_client") as raised:
                 await open_tracker(_linear_app_config(tmp_path), credentials, stack)
     assert LINEAR_CLIENT_SECRET not in str(raised.value)
+
+
+def test_agent_identity_problem_names_the_keychain_entry_for_a_person(tmp_path: Path) -> None:
+    """A config that requires an agent refuses a person's key and says where the key goes."""
+    config = _config(tmp_path)
+    required = replace(config, tracker=replace(config.tracker, require_agent=True))
+    problem = agent_identity_problem(required, PERSON)
+    assert problem is not None
+    assert "acts as 'tyler' (user-1), a human member" in problem
+    assert f"omnissiah/{config.tracker.keychain_account}" in problem
+    assert config.tracker.credential_env in problem
+    assert agent_identity_problem(required, BOT) is None
+    assert agent_identity_problem(config, PERSON) is None
+
+
+async def test_up_refuses_a_person_key_when_an_agent_is_required(tmp_path: Path) -> None:
+    """`up` stops before polling when the config requires an agent and the key is a person's."""
+    config = _config(tmp_path)
+    required = replace(config, tracker=replace(config.tracker, require_agent=True))
+    tracker = InMemoryTracker(PERSON)
+
+    async def opener(
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    inputs = UpInputs(
+        config=required,
+        manifest=parse_manifest(MANIFEST),
+        claude=_credentials(),
+        tracker_token=_credentials(),
+        redactor=Redactor(["t"]),
+        runtime_factory=lambda runtime: ScriptedRuntime(runtime.config, runtime.credentials),
+        tracker_opener=opener,
+    )
+    async with AsyncExitStack() as stack:
+        with pytest.raises(UpError, match="tracker.require_agent"):
+            await assemble(inputs, stack)
 
 
 async def test_run_up_refuses_an_unsupported_traces_exporter(tmp_path: Path) -> None:

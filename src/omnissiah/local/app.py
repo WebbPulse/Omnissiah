@@ -117,6 +117,7 @@ from omnissiah.core.hub import (
 from omnissiah.core.manifest import Manifest, Model, TrackerScopeKind
 from omnissiah.core.merging import released_event
 from omnissiah.core.models import (
+    ActorKind,
     Event,
     RuntimeConfig,
     Scope,
@@ -487,6 +488,31 @@ def tracker_credentials(
         config.tracker.keychain_account,
         config.tracker.credential_env,
         environ,
+    )
+
+
+def agent_identity_problem(config: LocalConfig, me: Actor) -> str | None:
+    """Explain why a tracker identity breaks a config that requires an agent.
+
+    A person's key acts as that person, so the person's own delegations and assignments
+    to the agent read as self-authored and never wake an SME.
+
+    Args:
+        config: The local configuration.
+        me: The actor the tracker credential acts as.
+
+    Returns:
+        The problem, or None when the config does not require an agent or the identity
+        is one.
+    """
+    if not config.tracker.require_agent or me.kind is ActorKind.APP:
+        return None
+    return (
+        f"tracker.require_agent: the {config.tracker.kind} credential acts as {me.name!r} "
+        f"({me.actor_id}), a human member, so handing an issue to the agent cannot wake an "
+        f"SME; store a key minted for a {config.tracker.kind} agent in keychain account "
+        f"{config.auth.keychain_service}/{config.tracker.keychain_account} or in "
+        f"{config.tracker.credential_env}"
     )
 
 
@@ -2556,7 +2582,7 @@ def _open_up_queue(stack: AsyncExitStack, data_dir: Path) -> tuple[TracedLockQue
 async def _open_up_tracker(
     inputs: UpInputs, stack: AsyncExitStack
 ) -> tuple[Tracker, LinearClient | None, Sequence[TrackerProject]]:
-    """Open the tracker, warn when it acts as a human, and list its projects.
+    """Open the tracker, check who it acts as, and list its projects.
 
     Args:
         inputs: The configuration and collaborators.
@@ -2564,12 +2590,19 @@ async def _open_up_tracker(
 
     Returns:
         The tracker, its Linear client if it is Linear, and every project it holds.
+
+    Raises:
+        UpError: If the config requires an agent and the credential acts as a person.
     """
     config = inputs.config
     tracker, linear = await inputs.tracker_opener(
         config, inputs.tracker_token, stack, inputs.redactor
     )
-    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    me = await tracker.whoami()
+    problem = agent_identity_problem(config, me)
+    if problem is not None:
+        raise UpError(problem)
+    warning = human_identity_warning(me, config.tracker.kind)
     if warning is not None:
         logger.warning(warning)
     return tracker, linear, await tracker.list_projects()

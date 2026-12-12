@@ -41,14 +41,17 @@ mode instead mints its own app-actor token from an OAuth app's client ID, in the
 account `linear-client-id` or `LINEAR_CLIENT_ID`, and client secret, in the keychain
 account `linear-client-secret` or `LINEAR_CLIENT_SECRET`. Only an app-actor token
 receives agent sessions, so mentions and delegation wake an SME only in `oauth` mode with
-such a token, or in `app` mode. An optional `[github]` table with `app_id`, `app_slug` and
-`private_key_file` turns on the GitHub pull request poller for the manifest's repositories.
-An optional `daily_budget_usd` is the global daily ceiling on what every SME together may
-spend in one UTC day; once it is used up no turn starts anywhere, ad-hoc summons included,
-until midnight UTC. Without it there is no ceiling. Each manifest scope may also set its own
-`daily_budget_usd` beneath it. Scope budgets that add up to more than the ceiling are a
-warning, or a start-up error when `strict_scope_budgets = true`. `audit_retention_days`, 30
-unless set, is how many days the local audit trail keeps each agent action.
+such a token, or in `app` mode. `tracker.require_agent = true` refuses a tracker credential
+that acts as a person rather than an app or agent, since a person's key sees that person's
+own delegations and assignments as self-authored and never wakes an SME. An optional
+`[github]` table with `app_id`, `app_slug` and `private_key_file` turns on the GitHub pull
+request poller for the manifest's repositories. An optional `daily_budget_usd` is the
+global daily ceiling on what every SME together may spend in one UTC day; once it is used
+up no turn starts anywhere, ad-hoc summons included, until midnight UTC. Without it there
+is no ceiling. Each manifest scope may also set its own `daily_budget_usd` beneath it.
+Scope budgets that add up to more than the ceiling are a warning, or a start-up error when
+`strict_scope_budgets = true`. `audit_retention_days`, 30 unless set, is how many days the
+local audit trail keeps each agent action.
 `repair_max_attempts`, 3 unless set, is how many wakes may ask an SME to fix the failed
 checks of, or rebase, one of its pull requests before its pushes and rebases there are
 refused and it must escalate through the tracker instead.
@@ -132,6 +135,7 @@ KNOWN_KEYS = frozenset(
         "tracker.api_url",
         "tracker.linear_auth",
         "tracker.keychain_account",
+        "tracker.require_agent",
         "auth.mode",
         "auth.aws_region",
         "auth.keychain_service",
@@ -144,7 +148,7 @@ KNOWN_KEYS = frozenset(
 )
 NUMERIC_KEYS = frozenset({"daily_budget_usd", "audit_retention_days", "repair_max_attempts"})
 DEFAULT_AUDIT_RETENTION_DAYS = 30
-BOOLEAN_KEYS = frozenset({"strict_scope_budgets"})
+BOOLEAN_KEYS = frozenset({"strict_scope_budgets", "tracker.require_agent"})
 BOOLEAN_TEXT = {"true": True, "false": False}
 GITHUB_KEYS = ("github.app_id", "github.app_slug", "github.private_key_file")
 SECRET_WORDS = ("secret", "password", "passwd", "token", "api_key", "apikey", "credential")
@@ -442,6 +446,8 @@ class TrackerConfig:
         workspace_id: The Standupless workspace, which `up` needs for a Standupless tracker.
         api_url: The tracker API's base URL, or None for the tracker's default.
         linear_auth: How a Linear credential is presented.
+        require_agent: Whether the credential must act as an app or agent, never a person,
+            so `up` refuses to start and `config check` fails on a person's key.
     """
 
     kind: TrackerKind
@@ -450,6 +456,7 @@ class TrackerConfig:
     workspace_id: str | None = None
     api_url: str | None = None
     linear_auth: LinearAuth = LinearAuth.API_KEY
+    require_agent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -788,6 +795,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
     strict_scope_budgets = _flag("strict_scope_budgets", value_of("strict_scope_budgets"), problems)
     audit_retention_days = _retention_days(value_of("audit_retention_days"), problems)
     repair_max_attempts = _repair_max_attempts(value_of("repair_max_attempts"), problems)
+    require_agent = _flag("tracker.require_agent", value_of("tracker.require_agent"), problems)
 
     if problems or kind is None or mode is None or manifest is None or linear_auth is None:
         raise ConfigError(problems)
@@ -806,6 +814,7 @@ def load_config(path: Path | None = None, environ: Mapping[str, str] | None = No
             workspace_id=value_of("tracker.workspace_id"),
             api_url=value_of("tracker.api_url"),
             linear_auth=linear_auth,
+            require_agent=require_agent,
         ),
         auth=AuthConfig(
             mode=mode,
