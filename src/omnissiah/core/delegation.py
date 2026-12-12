@@ -26,6 +26,10 @@ runs away. Each delegation that is sent shows on the caller's turn stream as a
 naming the caller and the target, the latter also the duration and the outcome: `sent`
 when the caller carried on without the reply, which arrives later as a wake.
 
+Each SME in the directory carries the autonomy its tools enforce, from the manifest with
+any runtime overrides applied, so the root's tree and every delegation's result say how far
+that SME acts alone, merging included, and the caller never reads its own level onto it.
+
 `request_advice` stays the issue-based counterpart: it posts on an issue and wakes the
 other SME to consent or object there.
 """
@@ -44,12 +48,13 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from omnissiah.core.ask import TurnEvent, TurnEventKind, emit_safely, is_ask
 from omnissiah.core.events import event_key
+from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import Actor, ActorKind, AgentId, Event, WakeReason
-from omnissiah.core.registry import SmeStatus, sme_id
+from omnissiah.core.registry import SmeStatus, combined_autonomy, effective_autonomy, sme_id
 from omnissiah.core.sme_tree import NodeKind, NodeState
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     from omnissiah.core.ask import TurnObserver
     from omnissiah.core.manifest import Manifest
@@ -77,8 +82,53 @@ DELEGATION_HEADING: Final = (
     "question only: answer it from what you know or can read, and do not take on work or "
     "produce a deliverable for it. Any other request may be work to take on or a question "
     "to answer; reply with what you did or found. Act only within your normal rules and "
-    "autonomy."
+    "autonomy. Your autonomy is the one your system prompt states, not the caller's: an "
+    "SME that may not merge cannot stop you merging, so when your autonomy lets you merge "
+    "your own pull requests, say you will merge once the checks and any sign-offs pass."
 )
+MERGE_AUTHORITY: Final[dict[Autonomy, str]] = {
+    Autonomy.SHADOW: ("its writes are recorded for review and not performed, and it never merges"),
+    Autonomy.OBSERVE: ("it reads and comments; it does not push, open pull requests or merge"),
+    Autonomy.PROPOSE: (
+        "it pushes branches and opens pull requests but never merges them; a human or "
+        "another process merges"
+    ),
+    Autonomy.ACT: (
+        "it merges its own pull requests once the required checks pass; one that also "
+        "changes another scope's paths waits for that scope's sign-off first, which is a "
+        "pending review, not a limit on its autonomy"
+    ),
+}
+
+
+def describe_autonomy(level: Autonomy) -> str:
+    """Say what an autonomy level lets an SME do, merging included.
+
+    Args:
+        level: The level.
+
+    Returns:
+        The level's name, then what it lets the SME do.
+    """
+    return f"{level.value}: {MERGE_AUTHORITY[level]}"
+
+
+def autonomy_note(target: AgentId, level: Autonomy) -> str:
+    """Tell a caller how far the SME it delegated to acts alone.
+
+    Args:
+        target: The SME delegated to.
+        level: That SME's autonomy.
+
+    Returns:
+        A sentence naming the SME's own level and what it means, apart from the caller's.
+    """
+    return (
+        f"{target} runs at autonomy {describe_autonomy(level)}. That is its own level, "
+        "not yours: describe what happens to its work from it."
+    )
+
+
 DELEGATION_REPLY_HEADING: Final = (
     "An SME you delegated to or asked has replied, in the events whose reason is "
     "`delegation_replied`; each subject names the delegation, the SME and its reply. "
@@ -188,6 +238,7 @@ class DelegationTarget:
         parent_id: The parent node's id, or None for the root.
         key: The tracker's identifier for the node: the team key, or the project's or
             initiative's id or key. Empty when unknown.
+        autonomy: The autonomy the SME's tools enforce, or None when unknown.
     """
 
     agent_id: AgentId
@@ -197,14 +248,16 @@ class DelegationTarget:
     state: NodeState
     parent_id: str | None
     key: str = ""
+    autonomy: Autonomy | None = None
 
     def line(self) -> str:
         """Render the target for a list of valid targets.
 
         Returns:
-            The scope id, then the agent ID, kind and name.
+            The scope id, then the agent ID, kind and name, and its autonomy when known.
         """
-        return f"{self.scope_id} ({self.agent_id}, {self.kind}: {self.name})"
+        level = "" if self.autonomy is None else f", autonomy {self.autonomy.value}"
+        return f"{self.scope_id} ({self.agent_id}, {self.kind}: {self.name}{level})"
 
     def exact_names(self) -> frozenset[str]:
         """List what names this target exactly, case folded.
@@ -325,23 +378,31 @@ type DirectoryReader = Callable[[], Awaitable[DelegationDirectory]]
 
 
 def delegation_directory(
-    tree: SmeTree, manifest: Manifest, smes: Iterable[Sme] | None = None
+    tree: SmeTree,
+    manifest: Manifest,
+    smes: Iterable[Sme] | None = None,
+    overrides: Mapping[str, Autonomy] | None = None,
 ) -> DelegationDirectory:
-    """List the SMEs of a tree with the agent ID each runs as.
+    """List the SMEs of a tree with the agent ID and autonomy each runs with.
 
     Args:
         tree: The SME tree.
         manifest: The manifest the tree was built from, which maps scopes to SMEs.
         smes: The registry's SMEs, or None to list every node without checking them.
+        overrides: Runtime autonomy levels by scope id, or None for the manifest's.
 
     Returns:
-        Every node a manifest scope's SME serves, depth first from the root. With the
-        registry's SMEs, a node whose SME is not registered, is retired or is paused is
-        left out, since it could not take a turn.
+        Every node a manifest scope's SME serves, depth first from the root, each with
+        the autonomy its SME's tools enforce. With the registry's SMEs, a node whose SME
+        is not registered, is retired or is paused is left out, since it could not take a
+        turn.
     """
+    levels = overrides or {}
     running: set[AgentId] | None = None
+    registered: dict[AgentId, Sme] = {}
     if smes is not None:
-        running = {sme.agent_id for sme in smes if sme.status not in TURNLESS}
+        registered = {sme.agent_id: sme for sme in smes}
+        running = {sme.agent_id for sme in registered.values() if sme.status not in TURNLESS}
     found: list[DelegationTarget] = []
     pending: list[SmeNode] = [tree.root]
     while pending:
@@ -356,6 +417,12 @@ def delegation_directory(
         agent_id = sme_id(scope.tracker)
         if running is not None and agent_id not in running:
             continue
+        sme = registered.get(agent_id)
+        autonomy = (
+            combined_autonomy((scope,), levels)
+            if sme is None
+            else effective_autonomy(sme, manifest, levels)
+        )
         found.append(
             DelegationTarget(
                 agent_id=agent_id,
@@ -365,6 +432,7 @@ def delegation_directory(
                 state=node.state,
                 parent_id=node.parent_id,
                 key=scope.tracker.id,
+                autonomy=autonomy,
             )
         )
     return DelegationDirectory(tuple(found))
@@ -585,24 +653,36 @@ class DelegationHandle:
         delegation_id: The delegation's ID: the event ID of the ask that carries it.
         target: The SME asked.
         kind: What it asks of the target.
+        autonomy: The target's autonomy, or None when unknown.
     """
 
     delegation_id: str
     target: AgentId
     kind: DelegationKind = DelegationKind.DELEGATE
+    autonomy: Autonomy | None = None
+
+    def note(self) -> str:
+        """Say how far the target acts alone.
+
+        Returns:
+            The target's autonomy and what it means, or an empty string when unknown.
+        """
+        return "" if self.autonomy is None else autonomy_note(self.target, self.autonomy)
 
     def describe(self) -> str:
-        """Tell the caller what was sent and how its reply comes back.
+        """Tell the caller what was sent, how its reply comes back and the target's autonomy.
 
         Returns:
             The handle as the tool's result.
         """
-        return (
+        text = (
             f"Sent {self.kind.noun} {self.delegation_id} to {self.target}. Its reply arrives "
             f"as a new `delegation_replied` wake naming {self.delegation_id}, after this turn "
             "if this turn is still running. Carry on with other work or end your turn; do "
             "not wait or poll for it."
         )
+        note = self.note()
+        return f"{text} {note}" if note else text
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,11 +702,13 @@ class DelegationResult:
         """Render the result for the caller.
 
         Returns:
-            The answer when there is one, otherwise the handle.
+            The answer when there is one, followed by the target's autonomy when known,
+            otherwise the handle.
         """
         if self.answer is None:
             return self.handle.describe()
-        return self.answer.text
+        note = self.handle.note()
+        return f"{self.answer.text}\n\n{note}" if note else self.answer.text
 
 
 class Delegator(Protocol):
@@ -820,7 +902,7 @@ async def delegate(  # noqa: PLR0913
         await complete("", DelegationOutcome.REFUSED, str(error))
         raise
     await emit_safely(delegation.observer, started_event(caller, chosen, ask_id, sent))
-    handle = DelegationHandle(ask_id, chosen.agent_id, kind)
+    handle = DelegationHandle(ask_id, chosen.agent_id, kind, chosen.autonomy)
     waited = min(max(wait, timedelta(0)), delegation.max_wait)
     answer = None
     if waited > timedelta(0):

@@ -179,6 +179,22 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
 
 V3_EDITS_GO_TO_SUBAGENTS = (
     (
+        "a human or another process merges.",
+        (
+            "a human or another process merges. This limit is yours alone: every SME you "
+            "delegate to runs at its own autonomy, and one at act merges its own pull requests."
+        ),
+    ),
+    (
+        "decide what may merge; never bypass them.",
+        (
+            "decide what may merge; never bypass them. A pull request that also changes "
+            "another scope's paths waits for that scope's sign-off before you merge it; that "
+            "is a pending review, not a limit on your autonomy, so merge it yourself once they "
+            "sign off. Never say you will not merge a pull request your autonomy lets you merge."
+        ),
+    ),
+    (
         ", and Edit and Write, only inside the worktrees create_branch gives you.",
         (
             ". You have no Edit or Write: every code change goes to a subagent, and you review "
@@ -466,3 +482,18 @@ def test_a_file_past_a_spent_limit_is_dropped_and_marked() -> None:
 
     assert ".claude/CLAUDE.md" not in section
     assert section.endswith(REPO_CONVENTIONS_TRUNCATED.format(limit=10))
+
+
+def test_act_autonomy_keeps_pending_sign_off_apart_from_merging(manifest: Manifest) -> None:
+    """An act SME is told cross-scope sign-off delays its merge, not that it will not merge."""
+    prompt = build_sme_prompt(manifest, "shared-ui")
+    assert "Autonomy: act" in prompt
+    assert "pending review, not a limit on your autonomy" in prompt
+    assert "Never say you will not merge a pull request your autonomy lets you merge" in prompt
+
+
+def test_propose_autonomy_is_its_own_limit_not_its_delegates(manifest: Manifest) -> None:
+    """A propose SME is told the SMEs it delegates to merge at their own levels."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert "Never merge" in prompt
+    assert "This limit is yours alone" in prompt

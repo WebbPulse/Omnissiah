@@ -3230,7 +3230,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     delegator, waiting = _local_delegator(
         stack, config.data_dir, store=store, queue=queue, stream=turn_stream, audit=audit
     )
-    tree = TreeDirectory(manifest, tracker, registry=store)
+    tree = TreeDirectory(manifest, tracker, registry=store, overrides=overrides)
     tools = SmeTools(
         store,
         tracker,
