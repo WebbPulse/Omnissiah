@@ -1,0 +1,65 @@
+#!/bin/sh
+set -u
+
+root=$(git rev-parse --show-toplevel) || exit 0
+cd "$root" || exit 0
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -n "$staged" ] || exit 0
+
+select_paths() {
+    printf '%s\n' "$staged" | while IFS= read -r path; do
+        case $1:$path in
+            python:saas/*) continue ;;
+            python:*.py) ;;
+            saas:saas/*.py) ;;
+            frontend:frontend/*) ;;
+            *) continue ;;
+        esac
+        if git diff --quiet -- "$path"; then
+            printf '%s\n' "$path"
+        else
+            printf 'pre-commit: %s is partially staged; left unformatted\n' "$path" >&2
+        fi
+    done
+}
+
+run_ruff() {
+    uv run --frozen ruff format --force-exclude "$@"
+    uv run --frozen ruff check --fix --exit-zero --force-exclude "$@"
+}
+
+run_prettier() {
+    npx --no-install prettier --write --ignore-unknown "$@"
+}
+
+format_group() {
+    group=$1
+    dir=$2
+    tool=$3
+    list=$(select_paths "$group")
+    [ -n "$list" ] || return 0
+    set --
+    while IFS= read -r path; do
+        set -- "$@" "./${path#"$dir"/}"
+    done <<EOF
+$list
+EOF
+    (cd "$dir" && "$tool" "$@") || printf 'pre-commit: %s reported errors; CI will catch what remains\n' "$tool" >&2
+    (cd "$dir" && git add -- "$@") || printf 'pre-commit: could not re-stage formatted files in %s\n' "$dir" >&2
+}
+
+if command -v uv >/dev/null 2>&1; then
+    format_group python . run_ruff
+    format_group saas saas run_ruff
+else
+    printf 'pre-commit: uv not found; skipping ruff\n' >&2
+fi
+
+if [ -d frontend/node_modules ] && command -v npx >/dev/null 2>&1; then
+    format_group frontend frontend run_prettier
+else
+    printf 'pre-commit: frontend/node_modules or npx missing; skipping prettier\n' >&2
+fi
+
+exit 0
