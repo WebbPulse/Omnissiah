@@ -3,7 +3,7 @@
  * recorded actions and the server's health.
  */
 
-import { expect, screenshot, test } from './harness';
+import { cli, expect, screenshot, test } from './harness';
 
 test('summarises spend, running agents and the latest actions', async ({ page }, testInfo) => {
   await page.goto('/overview');
@@ -14,7 +14,9 @@ test('summarises spend, running agents and the latest actions', async ({ page },
   const spend = page.getByRole('region', { name: 'Spend today' });
   await expect(spend.getByRole('definition').first()).toHaveText('$1.25');
   await expect(spend).toContainText('$0.50');
-  await expect(spend).toContainText('$20.00');
+  const ceiling = /^global: \$[\d.,]+ of (\$[\d.,]+)/m.exec(cli('budgets'))?.[1];
+  expect(ceiling).toBeDefined();
+  await expect(spend).toContainText(`Daily cap${ceiling ?? ''}`);
 
   const running = page.getByRole('list', { name: 'Running now' });
   await expect(running.getByRole('link', { name: 'Omnissiah' })).toBeVisible();
