@@ -125,6 +125,7 @@ from omnissiah.core.qa_accounts import (
 from omnissiah.core.registry import (
     ADHOC_AGENT_ID,
     PauseOrigin,
+    RegistrySync,
     SmeStatus,
     effective_autonomy,
     sync_registry,
@@ -133,6 +134,7 @@ from omnissiah.core.repair import RepairLedger, RepairLimits, RepairPolicy, repa
 from omnissiah.core.rewake import any_open_work, schedule_rewake
 from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
+from omnissiah.core.team_scopes import derive_project_scopes, derived_scopes
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries
 from omnissiah.core.tool_profiles import registry_grants
@@ -215,6 +217,7 @@ if TYPE_CHECKING:
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
+    from omnissiah.core.manifest import Scope as ManifestScope
     from omnissiah.core.models import (
         Actor,
         AgentId,
@@ -1180,7 +1183,12 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
 
 
 class RegistrySyncPoller:
-    """Syncs the registry with the tracker and the manifest on an interval."""
+    """Syncs the registry with the tracker and the manifest on an interval.
+
+    When the project scopes the manifest's team scopes derive differ from the ones local
+    mode was wired with, such as when a project starts, completes or is labelled out, the
+    poller calls `on_rescoped` so local mode is wired again with the new scopes.
+    """
 
     def __init__(
         self,
@@ -1188,19 +1196,23 @@ class RegistrySyncPoller:
         store: SqliteRegistryStore,
         manifest: Manifest,
         interval: timedelta = REGISTRY_SYNC_INTERVAL,
+        wired: tuple[ManifestScope, ...] = (),
     ) -> None:
         """Create the poller.
 
         Args:
             tracker: The tracker to list projects and initiatives from.
             store: The registry, without overrides, so an override is never a change.
-            manifest: The scope manifest.
+            manifest: The scope manifest, without derived scopes.
             interval: The wait between syncs.
+            wired: The derived project scopes local mode was wired with.
         """
         self._tracker = tracker
         self._store = store
         self._manifest = manifest
         self._interval = interval
+        self._wired = wired
+        self.on_rescoped: Callable[[], None] | None = None
 
     @property
     def interval(self) -> timedelta:
@@ -1208,17 +1220,29 @@ class RegistrySyncPoller:
         return self._interval
 
     async def poll_once(self) -> None:
-        """Sync once and log what changed."""
-        await sync_and_log(self._tracker, self._store, self._manifest)
+        """Sync once, log what changed, and report a change to the derived scopes."""
+        result = await sync_and_log(self._tracker, self._store, self._manifest)
+        if result.derived != self._wired and self.on_rescoped is not None:
+            logger.info(
+                "derived project scopes changed; rewiring",
+                extra={"scopes": [scope.id for scope in result.derived]},
+            )
+            self._wired = result.derived
+            self.on_rescoped()
 
 
-async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifest) -> None:
+async def sync_and_log(
+    tracker: Tracker, store: RegistryStore, manifest: Manifest
+) -> RegistrySync:
     """Sync the registry and log its changes and orphaned scopes.
 
     Args:
         tracker: The tracker to list projects and initiatives from.
         store: The registry to update.
         manifest: The scope manifest.
+
+    Returns:
+        The sync's outcome, including the project scopes team scopes derived.
     """
     result = await sync_registry(tracker, store, manifest)
     logger.info(
@@ -1227,8 +1251,10 @@ async def sync_and_log(tracker: Tracker, store: RegistryStore, manifest: Manifes
             "smes": len(result.smes),
             "changes": [change.agent_id for change in result.changes],
             "orphaned_scopes": list(result.orphaned_scopes),
+            "derived_scopes": [scope.id for scope in result.derived],
         },
     )
+    return result
 
 
 def tracker_scopes(smes: Sequence[Sme]) -> dict[AgentId, Scope]:
@@ -1333,6 +1359,32 @@ def area_default_owner(
     return serving[0] if serving else None
 
 
+def team_owner(issue: Issue, smes: Sequence[Sme]) -> AgentId | None:
+    """Find the team hub SME for an issue that belongs to no project.
+
+    Args:
+        issue: The issue, which sits in no enabled scope.
+        smes: The registry's SMEs.
+
+    Returns:
+        The SME of the opted-in team scope whose key is the issue's team, matched
+        case-insensitively, when the issue has no project and that SME is neither retired
+        nor paused by the manifest; otherwise None.
+    """
+    if issue.project_id is not None:
+        return None
+    key = issue.team_key.casefold()
+    candidates = sorted(
+        sme.agent_id
+        for sme in smes
+        if sme.tracker.kind is TrackerScopeKind.TEAM
+        and sme.tracker.id.casefold() == key
+        and sme.status is not SmeStatus.RETIRED
+        and sme.paused_by is not PauseOrigin.MANIFEST
+    )
+    return candidates[0] if candidates else None
+
+
 def hub_owner(
     config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme], routed: AgentId
 ) -> AgentId | None:
@@ -1370,9 +1422,10 @@ def summons_router(
     the next one. The issue is recorded against the SME it wakes, so that SME's tools may
     act on it and its follow-ups keep reaching it after the issue leaves every scope. An
     issue in no enabled scope whose team an area owns, such as a triage ticket, wakes the
-    SME of that area's default scope instead of the ad-hoc SME. When the manifest
-    configures a workspace hub SME and an ownership config is in force, an issue that
-    spans areas, or that no area owns, wakes the hub instead (`hub_owner`).
+    SME of that area's default scope instead of the ad-hoc SME. An issue in no project of
+    a team that a team scope opts in wakes that team's hub SME (`team_owner`). When the
+    manifest configures a workspace hub SME and an ownership config is in force, an issue
+    that spans areas, or that no area owns, wakes the hub instead (`hub_owner`).
 
     Args:
         registry: The SME registry.
@@ -1394,6 +1447,9 @@ def summons_router(
         """
         smes = await registry.list_smes()
         event = route_summons(summons, summons_owners(smes))
+        team = team_owner(summons.issue, smes) if event.agent_id == ADHOC_AGENT_ID else None
+        if team is not None:
+            event = summons_event(summons, team)
         config = None if areas is None else await areas()
         hub = hub_owner(config, summons.issue, smes, event.agent_id)
         if hub is not None:
@@ -2128,7 +2184,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
 
     Everything is wired from the manifest's opted-in scopes only, so an opted-out scope
     gets no SME, owns no code, has its repositories polled only if another scope names
-    them, and a summons on its issues goes to the ad-hoc SME.
+    them, and a summons on its issues goes to the ad-hoc SME. A team scope's derived
+    project scopes are wired as if the manifest listed them; when the registry sync
+    finds they changed, the supervisor drains and local mode is wired again.
 
     Args:
         inputs: The configuration and collaborators.
@@ -2137,9 +2195,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     Returns:
         The supervisor, and how to swap its daily budgets.
     """
-    inputs = replace(inputs, manifest=inputs.manifest.opted_in())
+    listed = inputs.manifest.opted_in()
     config = inputs.config
-    manifest = inputs.manifest
     store = SqliteRegistryStore(config.data_dir)
     stack.callback(store.close)
     stored_queue = SqliteLockQueue(config.data_dir)
@@ -2157,8 +2214,11 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
     if warning is not None:
         logger.warning(warning)
+    projects = await tracker.list_projects()
+    inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
+    manifest = inputs.manifest
     shaper = TrafficShaper(queue, traffic, traffic_policies(tracker, store, manifest), system_clock)
-    await sync_and_log(tracker, store, manifest)
+    await sync_and_log(tracker, store, listed)
     overrides = FileAutonomyOverrides(overrides_path(config.data_dir))
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
@@ -2240,10 +2300,10 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         ledger=ledger,
         areas=ownership.current,
     )
-    pollers = [
-        RegistrySyncPoller(tracker, store, manifest),
-        *await build_pollers(poller_inputs, stack),
-    ]
+    registry_sync = RegistrySyncPoller(
+        tracker, store, listed, wired=derived_scopes(manifest)
+    )
+    pollers = [registry_sync, *await build_pollers(poller_inputs, stack)]
     shaped = ShapedLockQueue(queue, shaper)
 
     def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
@@ -2284,6 +2344,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         progress=SessionProgress(tracker, live, inputs.redactor),
         turn_scope=mirror.turn,
     )
+    registry_sync.on_rescoped = supervisor.request_reload
 
     def swap_budgets(config: LocalConfig, manifest: Manifest) -> None:
         """Hand the supervisor the daily budgets a changed config and manifest set.
@@ -2292,7 +2353,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             config: The changed config.
             manifest: The changed manifest, opted-out scopes included.
         """
-        supervisor.replace_budget(*budgets(config, manifest.opted_in()))
+        supervisor.replace_budget(
+            *budgets(config, derive_project_scopes(manifest.opted_in(), projects))
+        )
 
     return Assembly(supervisor, swap_budgets)
 

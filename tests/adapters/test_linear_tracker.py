@@ -40,6 +40,7 @@ from omnissiah.core.models import (
     TrackerCapability,
 )
 from omnissiah.core.registry import TrackerScopeState
+from omnissiah.core.team_scopes import ProjectPhase
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -901,6 +902,34 @@ async def test_list_projects_maps_open_closed_and_archived(
         ("p2", TrackerScopeState.CLOSED),
         ("p3", TrackerScopeState.ARCHIVED),
     ]
+
+
+async def test_list_projects_reads_phases_team_keys_and_label_names(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Each project carries its status type as a phase, its teams' keys and its labels."""
+    linear.projects = [
+        {
+            "id": "p1",
+            "name": "Planned",
+            "archivedAt": None,
+            "status": {"type": "planned"},
+            "teams": {"nodes": [{"key": "OMNI"}, {"key": "WEB"}]},
+            "labels": {"nodes": [{"name": "omni:off"}]},
+        },
+        {"id": "p2", "name": "Waiting", "archivedAt": None, "status": {"type": "backlog"}},
+    ]
+    first, second = await tracker.list_projects()
+    assert (first.phase, first.team_keys, first.labels) == (
+        ProjectPhase.PLANNED,
+        frozenset({"OMNI", "WEB"}),
+        frozenset({"omni:off"}),
+    )
+    assert (second.phase, second.team_keys, second.labels) == (
+        ProjectPhase.BACKLOG,
+        frozenset(),
+        frozenset(),
+    )
 
 
 async def test_list_initiatives_reads_every_project_page(

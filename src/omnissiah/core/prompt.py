@@ -77,6 +77,7 @@ SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
     TrackerScopeKind.WORKSPACE: PromptRole.WORKSPACE_SME,
+    TrackerScopeKind.TEAM: PromptRole.PROJECT_SME,
     TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 

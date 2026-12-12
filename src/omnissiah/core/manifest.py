@@ -49,6 +49,14 @@ work in a worktree before it opens a pull request. A repository rule may overrid
 definition for its own repository. A required check with no definition anywhere is
 verified on the forge only.
 
+One scope may report to a tracker team, `tracker: {kind: team, id: <TEAM KEY>}`
+(Decision, Tyler, 2026-12-11). It opts the whole team in: the team hub SME takes the
+team's issues that belong to no project, and every Planned or Started project of the team
+gets its own SME through a scope derived from this one (`omnissiah.core.team_scopes`),
+unless the project is labelled `omni:off`. The derived scopes co-own the team scope's
+repositories and count as one owner with it, so they never need each other's sign-off.
+A manifest holds at most one team scope.
+
 `qa_charter` opts a scope into exploratory QA; see `omnissiah.core.charter`.
 
 `enabled` opts a scope in or out (Decision, Tyler, 2026-12-09: an agent goes on a project
@@ -158,16 +166,20 @@ class Model(StrEnum):
 class TrackerScopeKind(StrEnum):
     """The kinds of tracker scope an SME stands for.
 
-    A manifest scope reports to a project, an initiative or the workspace. A `WORKSPACE`
-    scope configures the hub SME, which stands above every initiative: it routes work that
-    spans areas or that no area owns, and keeps the cross-area constraints. A manifest
-    holds at most one. `ADHOC` names the one ad-hoc SME that summonses outside every
-    enabled scope wake; the manifest schema does not accept it on a scope.
+    A manifest scope reports to a project, an initiative, a team or the workspace. A
+    `WORKSPACE` scope configures the hub SME, which stands above every initiative: it
+    routes work that spans areas or that no area owns, and keeps the cross-area
+    constraints. A manifest holds at most one. A `TEAM` scope opts a tracker team in, so
+    each of its active projects gets an SME, and configures the team hub SME for the
+    team's issues outside every project; a manifest holds at most one. `ADHOC` names the
+    one ad-hoc SME that summonses outside every enabled scope wake; the manifest schema
+    does not accept it on a scope.
     """
 
     PROJECT = "project"
     INITIATIVE = "initiative"
     WORKSPACE = "workspace"
+    TEAM = "team"
     ADHOC = "adhoc"
 
 
@@ -254,6 +266,8 @@ class Scope:
         enabled: Whether the scope is opted in. True when the manifest leaves it out.
         daily_budget_usd: What the scope's SME may spend in one UTC day, in US dollars,
             or None to be bounded by the global daily ceiling only.
+        derived_from: The id of the team scope this scope was derived from, or None for
+            a scope the manifest lists.
     """
 
     id: str
@@ -268,6 +282,12 @@ class Scope:
     qa_charter: QaCharter | None = None
     enabled: bool = True
     daily_budget_usd: float | None = None
+    derived_from: str | None = None
+
+    @property
+    def owner_id(self) -> str:
+        """The id this scope owns code under: its team scope's for a derived scope."""
+        return self.derived_from or self.id
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,30 +619,34 @@ def _duplicate_problems(document: object) -> list[str]:
 
 
 def _workspace_problems(document: object) -> list[str]:
-    """Find every workspace scope after the first, since a workspace has one hub SME.
+    """Find every workspace or team scope after the first of its kind.
+
+    A workspace has one hub SME, and one team scope is all local mode runs.
 
     Args:
         document: The parsed document, of any shape.
 
     Returns:
-        One line per extra workspace scope.
+        One line per extra workspace or team scope.
     """
     root = _mapping(document)
     if root is None:
         return []
-    first: int | None = None
+    first: dict[str, int] = {}
     problems: list[str] = []
+    singletons = {TrackerScopeKind.WORKSPACE.value, TrackerScopeKind.TEAM.value}
     for index, item in enumerate(_items(root.get("scopes"))):
         scope = _mapping(item)
         tracker = _mapping(scope.get("tracker")) if scope is not None else None
-        if tracker is None or tracker.get("kind") != TrackerScopeKind.WORKSPACE.value:
+        kind = None if tracker is None else tracker.get("kind")
+        if not isinstance(kind, str) or kind not in singletons:
             continue
-        if first is None:
-            first = index
+        if kind not in first:
+            first[kind] = index
         else:
             problems.append(
-                f"scopes[{index}].tracker: the workspace is already configured by "
-                f"scopes[{first}]; a manifest holds one workspace scope"
+                f"scopes[{index}].tracker: the {kind} is already configured by "
+                f"scopes[{first[kind]}]; a manifest holds one {kind} scope"
             )
     return problems
 

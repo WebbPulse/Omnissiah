@@ -13,6 +13,12 @@ An opted-in manifest scope that reports to the workspace gets the hub SME,
 `workspace-<id>`, which the tracker never lists: the manifest alone opens it, and dropping
 or opting out the scope retires it.
 
+An opted-in manifest scope that reports to a tracker team likewise gets the team hub SME,
+`team-<KEY>`, which the manifest alone opens; it takes summonses on the team's issues that
+belong to no project. The team scope also derives a scope for each of the team's Planned
+or Started projects (`omnissiah.core.team_scopes`), so those project SMEs start dormant
+with no per-project config.
+
 Every registry also holds one ad-hoc SME, `ADHOC_AGENT_ID`, which a summons wakes when its
 issue sits outside every enabled scope. It stands for no tracker scope, so no manifest
 scope attaches to it, the manifest never pauses it and a sync never retires it; its
@@ -48,6 +54,12 @@ from omnissiah.core.manifest import (
     TrackerScopeKind,
 )
 from omnissiah.core.models import AgentId
+from omnissiah.core.team_scopes import (
+    ProjectPhase,
+    TrackerScopeState,
+    derive_project_scopes,
+    derived_scopes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -62,20 +74,6 @@ AUTONOMY_ORDER = tuple(Autonomy)
 MODEL_PREFERENCE = tuple(Model)
 
 
-class TrackerScopeState(StrEnum):
-    """Where a tracker project or initiative is in its life.
-
-    Attributes:
-        OPEN: Planned, started or paused on the tracker. It has a live SME.
-        CLOSED: Completed or cancelled. Its SME is retired.
-        ARCHIVED: Archived. Its SME is retired.
-    """
-
-    OPEN = "open"
-    CLOSED = "closed"
-    ARCHIVED = "archived"
-
-
 @dataclass(frozen=True, slots=True)
 class TrackerProject:
     """A project on the tracker.
@@ -84,11 +82,18 @@ class TrackerProject:
         project_id: The tracker's identifier for the project.
         name: The project's display name.
         state: Whether the project is open, closed or archived.
+        phase: Where the project is in its workflow. Started when the tracker does not
+            say.
+        team_keys: The keys of the teams the project belongs to.
+        labels: The names of the project's labels.
     """
 
     project_id: str
     name: str
     state: TrackerScopeState = TrackerScopeState.OPEN
+    phase: ProjectPhase = ProjectPhase.STARTED
+    team_keys: frozenset[str] = frozenset()
+    labels: frozenset[str] = frozenset()
 
     @property
     def tracker_scope(self) -> TrackerScope:
@@ -269,11 +274,14 @@ class RegistrySync:
         changes: The changes from the current registry, sorted by agent ID.
         orphaned_scopes: Opted-in manifest scopes whose tracker scope is not open on the
             tracker, sorted. They attach to no SME until it is.
+        derived: The project scopes the manifest's team scopes derived from the tracker,
+            in manifest order.
     """
 
     smes: tuple[Sme, ...]
     changes: tuple[SmeChange, ...]
     orphaned_scopes: tuple[str, ...] = field(default=())
+    derived: tuple[Scope, ...] = field(default=())
 
     def sme(self, agent_id: AgentId) -> Sme:
         """Look up an SME in the next registry.
@@ -309,6 +317,7 @@ ADHOC_TRACKER = TrackerScope(TrackerScopeKind.ADHOC, "summons")
 ADHOC_AGENT_ID = sme_id(ADHOC_TRACKER)
 ADHOC_NAME = "Ad-hoc summons"
 WORKSPACE_NAME = "Workspace hub"
+TEAM_NAME_PREFIX = "Team hub"
 
 
 def adhoc_sme(settings: AdhocSettings) -> Sme:
@@ -430,22 +439,25 @@ def _open_scopes(
 
 
 def _workspace_scopes(manifest: Manifest) -> dict[TrackerScope, str]:
-    """Collect the workspace tracker scope an opted-in workspace scope configures.
+    """Collect the workspace and team tracker scopes that opted-in hub scopes configure.
 
-    The workspace is never listed by the tracker, so the manifest alone opens it.
+    The tracker never lists the workspace or a team as a scope, so the manifest alone opens
+    their hub SMEs.
 
     Args:
         manifest: The scope manifest.
 
     Returns:
-        The hub SME's display name by its tracker scope, or nothing when no opted-in
-        manifest scope reports to the workspace.
+        Each hub SME's display name by its tracker scope, or nothing when no opted-in
+        manifest scope reports to the workspace or a team.
     """
-    return {
-        scope.tracker: WORKSPACE_NAME
-        for scope in manifest.opted_in().scopes
-        if scope.tracker.kind is TrackerScopeKind.WORKSPACE
-    }
+    names: dict[TrackerScope, str] = {}
+    for scope in manifest.opted_in().scopes:
+        if scope.tracker.kind is TrackerScopeKind.WORKSPACE:
+            names[scope.tracker] = WORKSPACE_NAME
+        elif scope.tracker.kind is TrackerScopeKind.TEAM:
+            names[scope.tracker] = f"{TEAM_NAME_PREFIX} {scope.tracker.id}"
+    return names
 
 
 def _desired(
@@ -535,7 +547,9 @@ def plan_sync(
     session pointer so that reopening it revives the same SME. A definition change leaves
     the SME's session and last wake alone, and its status too, except that a dormant SME
     dropped from the manifest is paused by it and a manifest-paused SME the manifest names
-    is resumed. A pause or resume an operator set is never changed.
+    is resumed. A pause or resume an operator set is never changed. Team scopes first
+    derive a scope for each project they cover, so a project that leaves Planned or
+    Started, or is labelled out, is paused by the manifest.
 
     Args:
         projects: Every project the tracker holds. Archived ones may be left out.
@@ -544,9 +558,11 @@ def plan_sync(
         current: The current registry, retired SMEs included.
 
     Returns:
-        The next registry, the changes that lead to it, and the opted-in manifest scopes
-        that attach to no SME.
+        The next registry, the changes that lead to it, the opted-in manifest scopes that
+        attach to no SME, and the project scopes team scopes derived.
     """
+    projects = tuple(projects)
+    manifest = derive_project_scopes(manifest, projects)
     names, children = _open_scopes(projects, initiatives)
     names.update(_workspace_scopes(manifest))
     attached: dict[TrackerScope, list[Scope]] = {}
@@ -579,6 +595,7 @@ def plan_sync(
         smes=tuple(next_registry[agent_id] for agent_id in sorted(next_registry)),
         changes=tuple(sorted(changes, key=lambda change: change.agent_id)),
         orphaned_scopes=tuple(sorted(orphaned)),
+        derived=derived_scopes(manifest),
     )
 
 

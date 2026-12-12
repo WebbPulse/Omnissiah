@@ -44,6 +44,7 @@ from omnissiah.core.models import (
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+from omnissiah.core.team_scopes import ProjectPhase
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -70,6 +71,7 @@ DIRECTIVE_QUERIES: Final = {
     ),
 }
 CLOSED_PROJECT_STATUS_TYPES: Final = frozenset({"completed", "canceled"})
+PROJECT_PHASES: Final = {phase.value: phase for phase in ProjectPhase}
 CLOSED_INITIATIVE_STATUSES: Final = frozenset({"Completed", "Canceled"})
 OPEN_SESSION_STATUSES: Final = frozenset({"pending", "active", "awaitingInput"})
 EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
@@ -594,18 +596,20 @@ class LinearTracker:
             The projects, in Linear's order.
         """
         nodes = await self._paginate("Projects", queries.PROJECTS, {}, _root, "projects")
-        return [
-            TrackerProject(
-                project_id=field_id(node, "id"),
-                name=field_str(node, "name"),
-                state=_scope_state(
-                    node,
-                    closed=field_str(field_object(node, "status"), "type")
-                    in CLOSED_PROJECT_STATUS_TYPES,
-                ),
+        projects: list[TrackerProject] = []
+        for node in nodes:
+            status = field_str(field_object(node, "status"), "type")
+            projects.append(
+                TrackerProject(
+                    project_id=field_id(node, "id"),
+                    name=field_str(node, "name"),
+                    state=_scope_state(node, closed=status in CLOSED_PROJECT_STATUS_TYPES),
+                    phase=PROJECT_PHASES.get(status, ProjectPhase.STARTED),
+                    team_keys=_connection_strings(node, "teams", "key"),
+                    labels=_connection_strings(node, "labels", "name"),
+                )
             )
-            for node in nodes
-        ]
+        return projects
 
     async def list_initiatives(self) -> Sequence[TrackerInitiative]:
         """List the workspace's unarchived initiatives, open and closed, with their projects.
@@ -980,6 +984,22 @@ def _scope_state(node: Mapping[str, object], *, closed: bool) -> TrackerScopeSta
     if field_optional_str(node, "archivedAt") is not None:
         return TrackerScopeState.ARCHIVED
     return TrackerScopeState.CLOSED if closed else TrackerScopeState.OPEN
+
+
+def _connection_strings(node: Mapping[str, object], key: str, field: str) -> frozenset[str]:
+    """Read one string field from every node of an optional connection.
+
+    Args:
+        node: The object holding the connection.
+        key: The connection field's name.
+        field: The string field to read from each of its nodes.
+
+    Returns:
+        The values, or none when the connection is absent.
+    """
+    if node.get(key) is None:
+        return frozenset()
+    return frozenset(field_str(child, field) for child in connection_nodes(node, key))
 
 
 def _activity_content(activity: AgentActivity) -> dict[str, str]:
