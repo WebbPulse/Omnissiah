@@ -142,6 +142,7 @@ from omnissiah.core.registry import (
 )
 from omnissiah.core.repair import RepairLedger, RepairLimits, RepairPolicy, repair_limits
 from omnissiah.core.rewake import any_open_work, schedule_rewake
+from omnissiah.core.root_input import is_human, to_root
 from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
@@ -240,7 +241,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.ask import TurnObservers
     from omnissiah.core.constraints import ConstraintStore
-    from omnissiah.core.delegation import Delegation
+    from omnissiah.core.delegation import Delegation, DirectoryReader
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.footprints import FootprintStore
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
@@ -1167,12 +1168,13 @@ def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> M
     return replace(manifest, scopes=scopes)
 
 
-def overridden_profiles(
+def overridden_profiles(  # noqa: PLR0913, PLR0917
     registry: RegistryStore,
     manifest: Manifest,
     overrides: FileAutonomyOverrides,
     directives: DirectiveResolver | None = None,
     rules: RulesResolver | None = None,
+    tree: DirectoryReader | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile with the autonomy overrides in force at its turn.
 
@@ -1185,6 +1187,7 @@ def overridden_profiles(
         directives: Reads each SME's directive from the tracker for every turn, or None
             to use the manifest descriptions.
         rules: Reads each SME's operating rules for every turn, or None for none.
+        tree: Reads the SME tree listed in the workspace hub's prompt, or None.
 
     Returns:
         The profile resolver.
@@ -1200,9 +1203,9 @@ def overridden_profiles(
             Its model and system prompt.
         """
         current = overridden_manifest(manifest, await overrides.levels())
-        return await registry_profiles(registry, current, directives=directives, rules=rules)(
-            agent_id
-        )
+        return await registry_profiles(
+            registry, current, directives=directives, rules=rules, tree=tree
+        )(agent_id)
 
     return resolve
 
@@ -1509,7 +1512,9 @@ def summons_router(
     instead of the ad-hoc SME. An issue in no project of a team that a team scope
     opts in wakes that team's hub SME (`team_owner`). When the manifest configures a
     workspace hub SME and an ownership config is in force, an issue that spans areas, or
-    that no area owns, wakes the hub instead (`hub_owner`).
+    that no area owns, wakes the hub instead (`hub_owner`). A summons a person made wakes
+    the root SME (`omnissiah.core.root_input`), which delegates to the SME routing picked;
+    both are recorded, so that SME's tools may act on the issue it is delegated.
 
     Args:
         registry: The SME registry.
@@ -1546,7 +1551,11 @@ def summons_router(
             if owner is not None:
                 event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
-        return event
+        root = workspace_sme(smes)
+        if root is None or not is_human(summons.actor) or root == event.agent_id:
+            return event
+        await ledger.record(root, summons.issue.key, summons.occurred_at)
+        return summons_event(summons, root)
 
     return route
 
@@ -1745,6 +1754,32 @@ class PollerInputs:
     watches: WatchStore | None = None
 
 
+def root_input_sink(sink: EventSink, registry: RegistryStore) -> EventSink:
+    """Send the comments, mentions and delegations people make to the root SME.
+
+    Machine events pass through to the SMEs they were routed to (`to_root`). The root is
+    read from the registry for every page, so enabling or retiring it applies at once.
+
+    Args:
+        sink: Where the events are delivered.
+        registry: The SME registry the root is read from.
+
+    Returns:
+        The retargeting sink.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Retarget a page's human input to the root, then deliver it.
+
+        Args:
+            events: One polled page of events.
+        """
+        root = workspace_sme(await registry.list_smes()) if events else None
+        await sink(to_root(events, root))
+
+    return deliver
+
+
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
     """Show every page of events to a stop board before delivering it.
 
@@ -1838,7 +1873,9 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     The GitHub poller watches the manifest's repositories and every repository the App is
     installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
     with an ownership config in force, the SME of each owning area's linked or footprint
-    project, else its team. A mention on a pull request no scope owns wakes the ad-hoc SME.
+    project, else its team. A mention of the App on a pull request no scope owns wakes
+    the ad-hoc SME. A comment, mention or delegation a person makes wakes the root SME
+    instead, when there is one.
 
     Args:
         inputs: The configuration and collaborators.
@@ -1854,6 +1891,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     sink = summons_only_sink(sink)
     if inputs.stop is not None:
         sink = noticing_sink(sink, inputs.stop)
+    sink = root_input_sink(sink, inputs.registry)
     pollers: list[Poller] = []
     if inputs.linear is not None:
         source = linear_source(
@@ -2555,7 +2593,6 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
-    footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
     watches = _closing(stack, SqliteWatchStore(config.data_dir))
     stored_sessions, sessions = _local_sessions(config.data_dir)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
@@ -2592,6 +2629,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     observers = StreamObservers(turn_stream)
     delegator, waiting = _local_delegator(config.data_dir, store, queue, turn_stream, audit)
+    tree = TreeDirectory(manifest, tracker)
     tools = SmeTools(
         store,
         tracker,
@@ -2610,7 +2648,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         areas=ownership.current,
         constraints=_closing(stack, SqliteConstraintStore(config.data_dir)),
         watches=watches,
-        delegations=LocalDelegations(delegator, TreeDirectory(manifest, tracker), observers),
+        delegations=LocalDelegations(delegator, tree, observers),
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(
@@ -2630,6 +2668,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                     manifest=manifest,
                     audit=audit,
                 ),
+                tree,
             ),
             workdir=workdir,
             tools=tools,
@@ -2657,7 +2696,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         ),
         ledger=ledger,
         areas=ownership.current,
-        footprints=footprints,
+        footprints=_closing(stack, SqliteFootprintStore(config.data_dir)),
         issues=tracker.get_issue,
         watches=watches,
     )
