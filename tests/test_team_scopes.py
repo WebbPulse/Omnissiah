@@ -39,6 +39,8 @@ from omnissiah.core.team_scopes import (
     OPT_OUT_LABEL,
     ProjectPhase,
     TrackerScopeState,
+    covered_projects,
+    covered_scopes,
     covers,
     derive_project_scopes,
     derived_scope_id,
@@ -196,6 +198,56 @@ def test_an_explicit_project_scope_wins_over_derivation() -> None:
     )
     manifest = derive_project_scopes(_manifest(_team(), explicit), [_project("p1")])
     assert derived_scopes(manifest) == ()
+
+
+def _explicit(project_id: str) -> Scope:
+    """Build a project scope the manifest lists for one tracker project."""
+    return Scope(
+        id=f"{project_id}-own",
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, project_id),
+        repos=(RepoRule(REPO, ("docs/**",)),),
+        checks=(),
+        autonomy=Autonomy.ACT,
+        model=Model.OPUS,
+    )
+
+
+def test_an_explicit_scope_for_a_covered_completed_project_is_marked_completed() -> None:
+    """A listed scope on a completed project the team covers becomes a consultant's."""
+    projects = [
+        _project("p1", ProjectPhase.COMPLETED),
+        _project("p2", ProjectPhase.COMPLETED, teams=frozenset({"WEB"})),
+        _project("p3"),
+    ]
+    manifest = derive_project_scopes(
+        _manifest(_team(), _explicit("p1"), _explicit("p2"), _explicit("p3")), projects
+    )
+    assert derived_scopes(manifest) == ()
+    marked = {scope.id: scope.completed for scope in manifest.scopes}
+    assert marked == {"omni": False, "p1-own": True, "p2-own": False, "p3-own": False}
+    assert [scope.id for scope in covered_scopes(manifest)] == ["p1-own"]
+    assert covered_projects(manifest, projects) == frozenset(
+        {_project("p1").tracker_scope, _project("p3").tracker_scope}
+    )
+    assert derive_project_scopes(manifest, projects) == manifest
+
+
+def test_an_explicit_scope_for_a_covered_completed_project_keeps_a_consultant_sme() -> None:
+    """The listed scope attaches to a live SME instead of being orphaned or retired."""
+    manifest = _manifest(_team(), _explicit("p1"), _explicit("p2"))
+    projects = [
+        _project("p1", ProjectPhase.COMPLETED),
+        _project("p2", ProjectPhase.COMPLETED, teams=frozenset({"WEB"})),
+    ]
+    first = plan_sync([_project("p1")], [], manifest, [])
+    result = plan_sync(projects, [], manifest, first.smes)
+    sme = result.sme(_project_sme_id("p1"))
+    assert (sme.status, sme.scope_ids) == (SmeStatus.DORMANT, ("p1-own",))
+    assert result.orphaned_scopes == ("p2-own",)
+    assert [(scope.id, scope.completed) for scope in result.covered] == [("p1-own", True)]
+    assert "# Completed project" in build_sme_prompt(
+        derive_project_scopes(manifest, projects), "p1-own"
+    )
 
 
 def test_derivation_is_idempotent() -> None:
@@ -381,3 +433,22 @@ async def test_the_sync_poller_rewires_when_the_derived_scopes_change(tmp_path: 
     tracker.add_project(_project("p2", ProjectPhase.CANCELED))
     await poller.poll_once()
     assert len(rewires) == 3
+
+
+async def test_the_sync_poller_rewires_when_a_listed_scope_s_project_completes(
+    tmp_path: Path,
+) -> None:
+    """A listed project scope turning consultant rewires local mode."""
+    tracker = InMemoryTracker(BOT)
+    tracker.add_project(_project("p1"))
+    store = SqliteRegistryStore(tmp_path)
+    manifest = _manifest(_team(), _explicit("p1"))
+    wired = covered_scopes(derive_project_scopes(manifest, [_project("p1")]))
+    poller = RegistrySyncPoller(tracker, store, manifest, wired=wired)
+    rewires: list[None] = []
+    poller.on_rescoped = lambda: rewires.append(None)
+    await poller.poll_once()
+    assert rewires == []
+    tracker.add_project(_project("p1", ProjectPhase.COMPLETED))
+    await poller.poll_once()
+    assert len(rewires) == 1

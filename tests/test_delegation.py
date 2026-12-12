@@ -55,6 +55,7 @@ from omnissiah.core.models import (
     TurnResult,
     Wake,
 )
+from omnissiah.core.prompt import build_sme_prompt
 from omnissiah.core.registry import (
     ChangeKind,
     Sme,
@@ -62,9 +63,11 @@ from omnissiah.core.registry import (
     SmeStatus,
     TrackerInitiative,
     TrackerProject,
+    sme_id,
+    sync_registry,
 )
-from omnissiah.core.sme_tree import build_sme_tree, with_issue_teams
-from omnissiah.core.team_scopes import derive_project_scopes
+from omnissiah.core.sme_tree import NodeState, build_sme_tree, with_issue_teams
+from omnissiah.core.team_scopes import ProjectPhase, TrackerScopeState, derive_project_scopes
 from omnissiah.core.turn import render_wake
 from omnissiah.local.audit_store import SqliteAuditSink
 from omnissiah.local.delegate import LocalDelegator, TreeDirectory, audit_replies
@@ -72,7 +75,7 @@ from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.turn_stream import SqliteTurnStream
 from omnissiah.tools import SmeToolset, ToolContext
-from tests.fakes import InMemoryAuditSink, InMemoryTracker
+from tests.fakes import InMemoryAuditSink, InMemoryRegistryStore, InMemoryTracker
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -325,6 +328,95 @@ def test_valid_targets_put_a_caller_s_children_first() -> None:
     assert valid[0] == CHAT
     assert TEAM not in valid
     assert set(valid) == {ROOT, MODULES, SHOP, CHAT}
+
+
+def _registered(agent_id: AgentId, status: SmeStatus) -> Sme:
+    """Build a registry entry for one SME in a status."""
+    tracker = TrackerScope(TrackerScopeKind.PROJECT, agent_id.removeprefix("project-"))
+    return Sme(agent_id, tracker, str(agent_id), status, Autonomy.PROPOSE, Model.OPUS)
+
+
+def test_the_directory_with_the_registry_lists_only_smes_that_could_take_a_turn() -> None:
+    """Unregistered, retired and paused SMEs are left out of the directory."""
+    smes = [
+        _registered(ROOT, SmeStatus.DORMANT),
+        _registered(TEAM, SmeStatus.RUNNING),
+        _registered(MODULES, SmeStatus.DORMANT),
+        _registered(SHOP, SmeStatus.RETIRED),
+        _registered(CHAT, SmeStatus.PAUSED),
+    ]
+    tree = build_sme_tree(MANIFEST, PROJECTS)
+    directory = delegation_directory(tree, MANIFEST, smes)
+    assert {target.agent_id for target in directory.targets} == {ROOT, TEAM, MODULES}
+    everything = delegation_directory(tree, MANIFEST)
+    assert {target.scope_id for target in everything.targets} >= {"shop", "chat", "legacy"}
+
+
+def _section(prompt: str, start: str) -> str:
+    """Cut a prompt from a section's opening text to the next heading."""
+    return prompt.split(start, 1)[1].split("\n# ", 1)[0]
+
+
+COMPLETED_TEXT: Final = "version: 1\nscopes:\n" + "".join(
+    [
+        _scope("hub", "workspace", "acme"),
+        _scope("omni-team", "team", "OMNI"),
+        _scope("foundations", "project", "P1"),
+        _scope("old-shop", "project", "P2"),
+    ]
+)
+
+
+async def test_a_completed_listed_project_under_a_team_is_offered_as_a_consultant() -> None:
+    """A team-covered completed project keeps its SME; an uncovered closed one is not offered."""
+    tracker = InMemoryTracker(BOT)
+    for project_id, name, team in (("P1", "Foundations", "OMNI"), ("P2", "Old shop", "SHOP")):
+        tracker.add_project(
+            TrackerProject(
+                project_id,
+                name,
+                TrackerScopeState.CLOSED,
+                phase=ProjectPhase.COMPLETED,
+                team_keys=frozenset({team}),
+            )
+        )
+    store = InMemoryRegistryStore()
+    listed = parse_manifest(COMPLETED_TEXT)
+    result = await sync_registry(tracker, store, listed)
+    foundations = sme_id(TrackerScope(TrackerScopeKind.PROJECT, "P1"))
+    assert (await store.get(foundations)).status is SmeStatus.DORMANT
+    assert result.orphaned_scopes == ("old-shop",)
+    manifest = derive_project_scopes(listed, await tracker.list_projects())
+    directory = await TreeDirectory(manifest, tracker, registry=store)()
+    found = directory.find("foundations")
+    assert found is not None
+    assert (found.agent_id, found.state) == (foundations, NodeState.CONSULTANT)
+    assert directory.find("old-shop") is None
+    prompt = build_sme_prompt(manifest, "hub", delegates=directory)
+    tree = _section(prompt, "The SMEs below you")
+    assert f"foundations ({foundations}, project: Foundations), consultant" in tree
+    assert "old-shop" not in tree
+    hubs = _section(prompt, "# Team hubs")
+    assert f"- {TEAM}: team OMNI, configured by scope omni-team" in hubs
+    assert "old-shop" not in hubs
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), TEAM, "foundations", "what shipped?")
+    assert [send[1] for send in delegator.sends] == [foundations]
+    with pytest.raises(DelegationRefusedError, match="is not an SME of the tree"):
+        await delegate(_over(directory, _Delegator()), ROOT, "old-shop", "status?")
+
+
+async def test_a_paused_team_hub_is_not_listed_in_the_workspace_hub_s_prompt() -> None:
+    """The team hubs section leaves out a hub the registry says cannot take a turn."""
+    tracker = InMemoryTracker(BOT)
+    store = InMemoryRegistryStore()
+    listed = parse_manifest(COMPLETED_TEXT)
+    await sync_registry(tracker, store, listed)
+    await store.set_status(TEAM, SmeStatus.PAUSED)
+    directory = await TreeDirectory(listed, tracker, registry=store)()
+    prompt = build_sme_prompt(listed, "hub", delegates=directory)
+    assert "# Team hubs" not in prompt
+    assert str(TEAM) not in prompt
 
 
 LINEAR_TEXT: Final = "version: 1\nscopes:\n" + "".join(
