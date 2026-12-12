@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -366,6 +367,44 @@ async def test_a_turn_with_an_ask_records_the_reply() -> None:
     assert record.at == NOW
     assert CREDENTIAL not in record.detail
     assert record.detail.startswith("fine, key ")
+
+
+async def test_an_ask_delivered_into_a_running_turn_gets_its_reply() -> None:
+    """An ask absorbed by a turn woken for something else is answered by that turn."""
+    audit = InMemoryAuditSink()
+    operator = Actor(actor_id="u-1", name="Ada")
+    other = _other_event()
+    asked = ask_event(CORE, NOW, "status?", operator)
+    absorbed = replace(_completed("on it"), absorbed=(asked,))
+    runtime = OperatorReplyRuntime(_Runtime(absorbed), audit, clock=lambda: NOW)
+    await runtime.run_turn(Wake(agent_id=CORE, events=(other,)), None)
+    [record] = audit.events
+    assert record.tool == REPLY_TOOL
+    assert record.target == "Ada"
+    assert record.cause == (other.event_id, asked.event_id)
+    assert record.detail == "on it"
+
+
+async def test_a_turn_with_an_ask_names_absorbed_asks_in_its_reply() -> None:
+    """An ask that joined a turn already answering one shares that turn's reply."""
+    audit = InMemoryAuditSink()
+    operator = Actor(actor_id="u-1", name="Ada")
+    first = ask_event(CORE, NOW, "status?", operator)
+    second = ask_event(CORE, NOW + timedelta(seconds=1), "and the PR?", operator)
+    absorbed = replace(_completed("both done"), absorbed=(second,))
+    runtime = OperatorReplyRuntime(_Runtime(absorbed), audit, clock=lambda: NOW)
+    await runtime.run_turn(Wake(agent_id=CORE, events=(first,)), None)
+    [record] = audit.events
+    assert record.cause == (first.event_id, second.event_id)
+
+
+async def test_absorbed_events_without_an_ask_record_no_reply() -> None:
+    """A turn that absorbed only non-ask events still records nothing."""
+    audit = InMemoryAuditSink()
+    absorbed = replace(_completed("done"), absorbed=(_other_event(),))
+    runtime = OperatorReplyRuntime(_Runtime(absorbed), audit)
+    await runtime.run_turn(Wake(agent_id=CORE, events=(_other_event(),)), None)
+    assert audit.events == []
 
 
 async def test_a_failed_turn_records_a_failed_reply() -> None:

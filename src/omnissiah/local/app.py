@@ -197,6 +197,7 @@ from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, ShutdownSignals, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
+from omnissiah.local.turn_inbox import LeaseInbox
 from omnissiah.local.turn_stream import InterruptPoller, SqliteTurnStream, StreamObservers
 from omnissiah.observability import (
     JsonFormatter,
@@ -264,7 +265,7 @@ if TYPE_CHECKING:
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
     from omnissiah.local.supervisor import BudgetPausedHook, SupervisorConfig
-    from omnissiah.runtime.agent_sdk import WorkdirResolver
+    from omnissiah.runtime.agent_sdk import TurnInbox, WorkdirResolver
     from omnissiah.verification import Sandbox
 
 LOCAL_SERVICE_NAME = "omnissiah-local"
@@ -1205,6 +1206,7 @@ class RuntimeInputs:
         grants: Resolves what each SME's tool profile grants, or None for the minimal
             environment.
         observers: Opens an observer for each turn that streams its events, if any.
+        inbox: Hands a running turn the events that arrive for its SME, if any.
     """
 
     config: RuntimeConfig
@@ -1215,6 +1217,7 @@ class RuntimeInputs:
     tools: SmeTools
     grants: GrantResolver | None = None
     observers: TurnObservers | None = None
+    inbox: TurnInbox | None = None
 
 
 type RuntimeFactory = Callable[[RuntimeInputs], Runtime]
@@ -1238,6 +1241,7 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
         tools=inputs.tools,
         grants=inputs.grants,
         observers=inputs.observers,
+        inbox=inputs.inbox,
     )
 
 
@@ -2386,6 +2390,20 @@ def _closing[T: _Closeable](stack: AsyncExitStack, resource: T) -> T:
     return resource
 
 
+def _open_up_queue(stack: AsyncExitStack, data_dir: Path) -> tuple[TracedLockQueue, LeaseInbox]:
+    """Open the lock queue, traced, and the inbox that leases its events to running turns.
+
+    Args:
+        stack: Closes everything opened when local mode exits.
+        data_dir: The data directory that holds the queue.
+
+    Returns:
+        The traced queue, and the inbox over the same stored queue.
+    """
+    stored = _closing(stack, SqliteLockQueue(data_dir))
+    return TracedLockQueue(stored), LeaseInbox(stored)
+
+
 async def _open_up_tracker(
     inputs: UpInputs, stack: AsyncExitStack
 ) -> tuple[Tracker, LinearClient | None, Sequence[TrackerProject]]:
@@ -2472,7 +2490,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     listed = inputs.manifest.opted_in()
     config = inputs.config
     store = _closing(stack, SqliteRegistryStore(config.data_dir))
-    queue = TracedLockQueue(_closing(stack, SqliteLockQueue(config.data_dir)))
+    queue, inbox = _open_up_queue(stack, config.data_dir)
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
@@ -2556,6 +2574,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                 store, ownership.current, LocalCredentialSource(os.environ), inputs.redactor.add
             ),
             observers=observers,
+            inbox=inbox,
         )
     )
     poller_inputs = PollerInputs(
@@ -2623,6 +2642,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         stop=stop,
         progress=SessionProgress(tracker, live, inputs.redactor),
         turn_scope=mirror.turn,
+        turn_leases=inbox,
         waiting=waiting,
     )
     registry_sync.on_rescoped = supervisor.request_reload
