@@ -509,11 +509,13 @@ class ToolKey:
         thread_id: The thread.
         turn_id: The turn that made the call.
         call_id: The call.
+        delegation_id: The delegation the call happened inside, or None for the root's own.
     """
 
     thread_id: str
     turn_id: str
     call_id: str
+    delegation_id: str | None = None
 
 
 def _thread(row: sqlite3.Row) -> ChatThread:
@@ -774,6 +776,7 @@ class SqliteChatStore:
                 id=uuid.uuid4().hex,
                 role="tool",
                 tool=change(None),
+                delegation_id=key.delegation_id,
                 created_at=self._clock(),
                 turn_id=key.turn_id,
             )
@@ -797,6 +800,56 @@ class SqliteChatStore:
         """
         await asyncio.to_thread(
             self._transact, lambda connection: self._upsert_tool(connection, key, change)
+        )
+
+    def _upsert_delegation(
+        self,
+        connection: sqlite3.Connection,
+        key: ToolKey,
+        change: Callable[[DelegationRecord | None], DelegationRecord],
+    ) -> None:
+        """Create or update the delegation message of one delegation.
+
+        Args:
+            connection: The connection, inside a transaction.
+            key: The delegation, its `call_id` the delegation's ID.
+            change: Turns the delegation's record so far, if any, into its new record.
+        """
+        call_id = f"delegation:{key.call_id}"
+        row = connection.execute(
+            "SELECT message_id, body FROM messages WHERE turn_id = ? AND call_id = ?",
+            (key.turn_id, call_id),
+        ).fetchone()
+        if row is None:
+            message = ChatMessage(
+                id=uuid.uuid4().hex,
+                role="delegation",
+                delegation=change(None),
+                delegation_id=key.delegation_id,
+                created_at=self._clock(),
+                turn_id=key.turn_id,
+            )
+            self._add_message(connection, key.thread_id, message, call_id)
+            return
+        before = ChatMessage.model_validate_json(row["body"])
+        after = before.model_copy(update={"delegation": change(before.delegation)})
+        connection.execute(
+            "UPDATE messages SET body = ? WHERE message_id = ?",
+            (after.model_dump_json(), row["message_id"]),
+        )
+
+    async def record_delegation(
+        self, key: ToolKey, change: Callable[[DelegationRecord | None], DelegationRecord]
+    ) -> None:
+        """Create or update the delegation message of one delegation.
+
+        Args:
+            key: The delegation, its `call_id` the delegation's ID and its `delegation_id`
+                the delegation it was made from.
+            change: Turns the delegation's record so far, if any, into its new record.
+        """
+        await asyncio.to_thread(
+            self._transact, lambda connection: self._upsert_delegation(connection, key, change)
         )
 
     async def append_event(self, thread_id: str, event: ChatEvent) -> int:

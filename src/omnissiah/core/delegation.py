@@ -9,8 +9,9 @@ answer. A `Delegator` sends it and waits, for a bounded time, for that answer.
 Every delegation carries its chain: the SMEs upstream whose turns wait on it. Delegating
 to the caller itself, to an SME already in the chain, or past `MAX_DELEGATION_DEPTH` is
 refused before anything is sent, so delegation never loops or runs away. Each delegation
-that is sent shows on the caller's turn stream as a `delegation.started` event and a
-`delegation.completed` event naming the caller, the target, the duration and the outcome.
+that is sent shows on the caller's turn stream as a `delegation.started` event carrying the
+request and a `delegation.completed` event carrying the answer, both naming the caller and
+the target, the latter also the duration and the outcome.
 
 `request_advice` stays the asynchronous counterpart: it posts on an issue and wakes the
 other SME later, without waiting.
@@ -45,6 +46,7 @@ DEFAULT_DELEGATION_TIMEOUT: Final = timedelta(minutes=10)
 DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
 MAX_LISTED_TARGETS: Final = 25
+MAX_EVENT_TEXT: Final = 4_000
 DELEGATION_HEADING: Final = (
     "Another SME delegated a request to you in the events whose source is `omnissiah:ask` "
     "and whose actor is that SME. It is waiting for your answer within its own turn. "
@@ -337,6 +339,19 @@ def is_operator_asked(wake: Wake) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class DelegationEnd:
+    """How a delegation ended, for its completed event.
+
+    Attributes:
+        outcome: How it ended.
+        answer: The target's answer, or why there is none.
+    """
+
+    outcome: DelegationOutcome
+    answer: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class DelegationAnswer:
     """What came back from a delegated request.
 
@@ -428,12 +443,15 @@ def _event(
         "target": target.agent_id,
         "scope": target.scope_id,
         "name": target.name,
+        "kind": target.kind.value,
         **fields,
     }
     return TurnEvent(kind=kind, text=json.dumps(body), tool=DELEGATE_TOOL)
 
 
-def started_event(caller: AgentId, target: DelegationTarget, ask_id: str) -> TurnEvent:
+def started_event(
+    caller: AgentId, target: DelegationTarget, ask_id: str, request: str = ""
+) -> TurnEvent:
     """Build the event that a delegation started.
 
     Args:
@@ -441,11 +459,13 @@ def started_event(caller: AgentId, target: DelegationTarget, ask_id: str) -> Tur
         target: The SME asked.
         ask_id: The ask's event ID, whose turn streams under the target, or an empty
             string if none was sent.
+        request: What was asked, already redacted.
 
     Returns:
         A `delegation.started` event.
     """
-    return _event(TurnEventKind.DELEGATION_STARTED, caller, target, {"ask_id": ask_id})
+    fields: dict[str, object] = {"ask_id": ask_id, "request": request[:MAX_EVENT_TEXT]}
+    return _event(TurnEventKind.DELEGATION_STARTED, caller, target, fields)
 
 
 def completed_event(
@@ -453,7 +473,7 @@ def completed_event(
     target: DelegationTarget,
     ask_id: str,
     duration: timedelta,
-    outcome: DelegationOutcome,
+    end: DelegationEnd,
 ) -> TurnEvent:
     """Build the event that a delegation completed.
 
@@ -462,7 +482,7 @@ def completed_event(
         target: The SME asked.
         ask_id: The ask's event ID, or an empty string if none was sent.
         duration: How long the delegation took.
-        outcome: How it ended.
+        end: How it ended, with the answer or why there is none.
 
     Returns:
         A `delegation.completed` event.
@@ -470,7 +490,8 @@ def completed_event(
     fields: dict[str, object] = {
         "ask_id": ask_id,
         "duration_ms": int(duration.total_seconds() * 1000),
-        "outcome": outcome.value,
+        "outcome": end.outcome.value,
+        "answer": end.answer[:MAX_EVENT_TEXT],
     }
     return _event(TurnEventKind.DELEGATION_COMPLETED, caller, target, fields)
 
@@ -498,43 +519,44 @@ async def delegate(
     chosen = choose_target(await delegation.directory(), delegation.chain, caller, target)
     started = delegation.clock()
 
-    async def complete(ask_id: str, outcome: DelegationOutcome) -> None:
+    async def complete(ask_id: str, outcome: DelegationOutcome, answer: str) -> None:
         """Emit the completed event.
 
         Args:
             ask_id: The ask's event ID, or an empty string.
             outcome: How the delegation ended.
+            answer: The answer, or why there is none.
         """
         duration = timedelta(seconds=max(delegation.clock() - started, 0.0))
-        event = completed_event(caller, chosen, ask_id, duration, outcome)
+        event = completed_event(caller, chosen, ask_id, duration, DelegationEnd(outcome, answer))
         await emit_safely(delegation.observer, event)
 
     chain = delegation.chain.extend(caller)
     try:
         ask_id = await delegation.delegator.send(caller, chosen.agent_id, request, chain)
-    except DelegationRefusedError:
-        await emit_safely(delegation.observer, started_event(caller, chosen, ""))
-        await complete("", DelegationOutcome.REFUSED)
+    except DelegationRefusedError as error:
+        await emit_safely(delegation.observer, started_event(caller, chosen, "", request))
+        await complete("", DelegationOutcome.REFUSED, str(error))
         raise
-    await emit_safely(delegation.observer, started_event(caller, chosen, ask_id))
+    await emit_safely(delegation.observer, started_event(caller, chosen, ask_id, request))
     try:
         answer = await delegation.delegator.answer(chosen.agent_id, ask_id, delegation.timeout)
     except asyncio.CancelledError:
-        await complete(ask_id, DelegationOutcome.FAILED)
+        await complete(ask_id, DelegationOutcome.FAILED, "the delegating turn was stopped")
         raise
     if answer is None:
-        await complete(ask_id, DelegationOutcome.TIMED_OUT)
         seconds = int(delegation.timeout.total_seconds())
         msg = (
             f"{chosen.agent_id} did not answer within {seconds}s. Its turn is still queued "
             "or running and its answer will appear in its own chat; carry on without it."
         )
+        await complete(ask_id, DelegationOutcome.TIMED_OUT, msg)
         raise DelegationFailedError(msg)
     if not answer.ok:
-        await complete(ask_id, DelegationOutcome.FAILED)
         msg = f"{chosen.agent_id}'s turn ended without an answer: {answer.text}"
+        await complete(ask_id, DelegationOutcome.FAILED, msg)
         raise DelegationFailedError(msg)
-    await complete(ask_id, DelegationOutcome.ANSWERED)
+    await complete(ask_id, DelegationOutcome.ANSWERED, answer.text)
     return answer
 
 

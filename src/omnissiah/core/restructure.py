@@ -1,7 +1,8 @@
 """Restructure plans, and the owning SMEs' verdicts on them, kept on the origin issue.
 
-A restructure is a batch of planning writes: moves into projects, new projects, sub-issues
-and duplicates. When it touches a project another SME owns, the acting SME does not apply
+A restructure is a batch of planning writes: moves into projects, new projects, sub-issues,
+duplicates and edits. When it touches a project another SME owns, or an initiative another
+SME owns that holds a touched project or that a step names, the acting SME does not apply
 it at once. It posts the plan as one comment on the origin issue and asks each owning SME
 for advice; each owner answers with a consent or an objection. The plan is applied once
 every owner consented, or once the consultation window has passed with no objection, since
@@ -44,6 +45,7 @@ STEP_TOOLS = (
     "create_project",
     "link_initiative",
     "mark_duplicate",
+    "edit_issue",
 )
 
 _RECORD = re.compile(r"^<!-- omnissiah:restructure (\{.*\}) -->$", re.MULTILINE)
