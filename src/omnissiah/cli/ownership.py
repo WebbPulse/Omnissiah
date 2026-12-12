@@ -27,7 +27,7 @@ from omnissiah.core.ownership import (
 )
 from omnissiah.local.audit_store import SqliteAuditSink
 from omnissiah.local.config import ConfigError, load_config
-from omnissiah.local.ownership_store import SqliteOwnershipStore
+from omnissiah.local.ownership_store import OwnershipConflictError, SqliteOwnershipStore
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -99,13 +99,14 @@ def _run[T](call: Coroutine[None, None, T]) -> T:
         What the call returns.
 
     Raises:
-        typer.Exit: With exit code 1 if the write is refused or invalid.
+        typer.Exit: With exit code 1 if the write is refused, invalid or lost a race with
+            another writer.
     """
     try:
         return asyncio.run(call)
     except OwnershipError as error:
         raise _fail("; ".join(error.problems)) from None
-    except WriteRefusedError as error:
+    except (WriteRefusedError, OwnershipConflictError) as error:
         raise _fail(str(error)) from None
     except KeyError as error:
         message = f"there is no version {error.args[0]}"

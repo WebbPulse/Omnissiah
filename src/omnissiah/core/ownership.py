@@ -28,7 +28,10 @@ An area resolves to the manifest scopes that work it. A ticket in one of those s
 tracker projects goes to that scope; a ticket in one of the area's teams that sits in no
 project, such as triage or the loose backlog, goes to the area's `default_scope`. A path
 goes to the area repository rule whose matching glob is the most specific, as in the
-manifest, and to that rule's `scope`, or the area's default.
+manifest, and to that rule's `scope`, or the area's default. An area may name a project
+scope a team scope derives, `<team scope>--<project>`, to give that project paths of its
+own: a pull request touching them wakes the project's SME, whatever the project's status,
+and goes to the team hub SME while the project has no SME.
 
 Two areas may not hold globs that can match the same path in the same repository unless
 both rules say `shared: true`. Only people may write the config: an SME never can, for its
@@ -51,6 +54,7 @@ from jsonschema import Draft202012Validator
 
 from omnissiah.core.manifest import (
     RECURSIVE,
+    TrackerScope,
     TrackerScopeKind,
     matches,
     normalize_path,
@@ -63,6 +67,7 @@ from omnissiah.core.rules import (
     RuleSource,
     RuleSourceKind,
 )
+from omnissiah.core.team_scopes import deriving_team
 from omnissiah.core.tool_profiles import (
     CredentialRef,
     CredentialRefKind,
@@ -75,7 +80,7 @@ from omnissiah.core.tool_profiles import (
 from omnissiah.observability.redaction import is_sensitive_name
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from jsonschema.exceptions import ValidationError
 
@@ -229,18 +234,21 @@ class OwnershipConfig:
         Args:
             team_key: The ticket's team key.
             project_id: The tracker project the ticket is in, or None.
-            manifest: The scope manifest, which names each scope's tracker project.
+            manifest: The scope manifest, which names each scope's tracker project, with
+                any scopes a team scope derived.
 
         Returns:
-            The id of the area scope whose tracker project holds the ticket; otherwise
-            the default scope of the area that owns the ticket's team; otherwise None.
+            The id of the area scope, or of a scope derived from one, whose tracker project
+            holds the ticket; otherwise the default scope of the area that owns the
+            ticket's team; otherwise None.
         """
         if project_id is not None:
+            target = TrackerScope(TrackerScopeKind.PROJECT, project_id)
             for area in self.areas:
-                for scope_id in area.scopes:
-                    tracker = _tracker_of(manifest, scope_id)
-                    if tracker == (TrackerScopeKind.PROJECT, project_id):
-                        return scope_id
+                for scope in manifest.scopes:
+                    named = scope.id in area.scopes or scope.owner_id in area.scopes
+                    if named and scope.tracker == target:
+                        return scope.id
         area = self.area_of_team(team_key)
         return None if area is None else area.default_scope
 
@@ -273,21 +281,20 @@ class OwnershipConfig:
                         winners.add(rule.scope)
         return frozenset(winners)
 
+    def path_owners(self, repo: str, paths: Iterable[str]) -> frozenset[str]:
+        """Find the scopes that own any of several paths through an area.
 
-def _tracker_of(manifest: Manifest, scope_id: str) -> tuple[TrackerScopeKind, str] | None:
-    """Look up the tracker scope a manifest scope reports to.
+        Args:
+            repo: The repository as `owner/name`.
+            paths: The repository-relative paths, such as a pull request's changed files.
 
-    Args:
-        manifest: The scope manifest.
-        scope_id: The scope id.
-
-    Returns:
-        The tracker scope's kind and id, or None when the manifest has no such scope.
-    """
-    for scope in manifest.scopes:
-        if scope.id == scope_id:
-            return (scope.tracker.kind, scope.tracker.id)
-    return None
+        Returns:
+            The union of `owners_of` over the paths.
+        """
+        found: set[str] = set()
+        for path in paths:
+            found |= self.owners_of(repo, path)
+        return frozenset(found)
 
 
 def authorize_write(
@@ -668,8 +675,8 @@ def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
         manifest: The scope manifest.
 
     Returns:
-        One line per area scope, and per scope given a tool profile, that names no
-        manifest scope.
+        One line per area scope that names neither a manifest scope nor a project scope a
+        team scope derives, and per scope given a tool profile that names no manifest scope.
     """
     known = {scope.id for scope in manifest.scopes}
     return [
@@ -677,7 +684,7 @@ def manifest_problems(config: OwnershipConfig, manifest: Manifest) -> list[str]:
             f"areas[{index}].scopes: {scope_id!r} is not a scope in the manifest"
             for index, area in enumerate(config.areas)
             for scope_id in area.scopes
-            if scope_id not in known
+            if scope_id not in known and deriving_team(manifest, scope_id) is None
         ),
         *(
             f"tools.scopes.{scope_id}: {scope_id!r} is not a scope in the manifest"

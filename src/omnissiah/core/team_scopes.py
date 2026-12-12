@@ -101,6 +101,24 @@ def derived_scope_id(team: Scope, project_id: str) -> str:
     return f"{team.id}{SCOPE_ID_SEPARATOR}{slug}"
 
 
+def deriving_team(manifest: Manifest, scope_id: str) -> Scope | None:
+    """Find the team scope whose derived scope ids include a given id.
+
+    Args:
+        manifest: The scope manifest.
+        scope_id: A scope id, derived or not, and present in the manifest or not.
+
+    Returns:
+        The team scope the id would be derived from, whether or not that project is
+        covered now, or None when no team scope names ids of that form.
+    """
+    for scope in manifest.scopes:
+        prefix = f"{scope.id}{SCOPE_ID_SEPARATOR}"
+        if scope.tracker.kind is TrackerScopeKind.TEAM and scope_id.startswith(prefix):
+            return scope
+    return None
+
+
 def covers(team: Scope, project: TrackerProject) -> bool:
     """Report whether a team scope gives a project an SME.
 
