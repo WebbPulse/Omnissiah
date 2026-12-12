@@ -352,6 +352,11 @@ def test_the_directory_with_the_registry_lists_only_smes_that_could_take_a_turn(
     assert {target.scope_id for target in everything.targets} >= {"shop", "chat", "legacy"}
 
 
+def _section(prompt: str, start: str) -> str:
+    """Cut a prompt from a section's opening text to the next heading."""
+    return prompt.split(start, 1)[1].split("\n# ", 1)[0]
+
+
 COMPLETED_TEXT: Final = "version: 1\nscopes:\n" + "".join(
     [
         _scope("hub", "workspace", "acme"),
@@ -388,10 +393,12 @@ async def test_a_completed_listed_project_under_a_team_is_offered_as_a_consultan
     assert (found.agent_id, found.state) == (foundations, NodeState.CONSULTANT)
     assert directory.find("old-shop") is None
     prompt = build_sme_prompt(manifest, "hub", delegates=directory)
-    tree = prompt.split("The SMEs below you", 1)[1]
+    tree = _section(prompt, "The SMEs below you")
     assert f"foundations ({foundations}, project: Foundations), consultant" in tree
     assert "old-shop" not in tree
-    assert f"- {TEAM}: team OMNI, configured by scope omni-team" in prompt
+    hubs = _section(prompt, "# Team hubs")
+    assert f"- {TEAM}: team OMNI, configured by scope omni-team" in hubs
+    assert "old-shop" not in hubs
     delegator = _Delegator()
     await delegate(_over(directory, delegator), TEAM, "foundations", "what shipped?")
     assert [send[1] for send in delegator.sends] == [foundations]

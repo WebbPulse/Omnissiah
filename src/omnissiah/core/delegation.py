@@ -55,6 +55,7 @@ DEFAULT_DELEGATION_TIMEOUT: Final = timedelta(minutes=10)
 DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
 MAX_LISTED_TARGETS: Final = 25
+TURNLESS: Final = frozenset({SmeStatus.RETIRED, SmeStatus.PAUSED})
 MAX_EVENT_TEXT: Final = 4_000
 DELEGATION_HEADING: Final = (
     "Another SME delegated a request to you in the events whose source is `omnissiah:ask` "
@@ -237,15 +238,9 @@ def delegation_directory(
         registry's SMEs, a node whose SME is not registered, is retired or is paused is
         left out, since it could not take a turn.
     """
-    running = (
-        None
-        if smes is None
-        else {
-            sme.agent_id
-            for sme in smes
-            if sme.status not in {SmeStatus.RETIRED, SmeStatus.PAUSED}
-        }
-    )
+    running: set[AgentId] | None = None
+    if smes is not None:
+        running = {sme.agent_id for sme in smes if sme.status not in TURNLESS}
     found: list[DelegationTarget] = []
     pending: list[SmeNode] = [tree.root]
     while pending:
