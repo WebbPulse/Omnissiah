@@ -18,7 +18,8 @@ An opted-in manifest scope that reports to a tracker team likewise gets the team
 belong to no project. The team scope also derives a scope for each of the team's projects
 that is not canceled, archived or opted out (`omnissiah.core.team_scopes`), so those
 project SMEs start dormant with no per-project config. A completed project such a scope
-covers stays open here, so its SME is kept rather than retired.
+covers stays open here, so its SME is kept rather than retired, whether its scope is
+derived or written in the manifest.
 
 Every registry also holds one ad-hoc SME, `ADHOC_AGENT_ID`, which a summons wakes when its
 issue sits outside every enabled scope. It stands for no tracker scope, so no manifest
@@ -58,6 +59,8 @@ from omnissiah.core.models import AgentId
 from omnissiah.core.team_scopes import (
     ProjectPhase,
     TrackerScopeState,
+    covered_projects,
+    covered_scopes,
     derive_project_scopes,
     derived_scopes,
 )
@@ -283,12 +286,15 @@ class RegistrySync:
             tracker, sorted. They attach to no SME until it is.
         derived: The project scopes the manifest's team scopes derived from the tracker,
             in manifest order.
+        covered: The derived scopes and the manifest's own scopes marked completed because
+            a team scope covers their completed project, in manifest order.
     """
 
     smes: tuple[Sme, ...]
     changes: tuple[SmeChange, ...]
     orphaned_scopes: tuple[str, ...] = field(default=())
     derived: tuple[Scope, ...] = field(default=())
+    covered: tuple[Scope, ...] = field(default=())
 
     def sme(self, agent_id: AgentId) -> Sme:
         """Look up an SME in the next registry.
@@ -559,8 +565,9 @@ def plan_sync(
     dropped from the manifest is paused by it and a manifest-paused SME the manifest names
     is resumed. A pause or resume an operator set is never changed. Team scopes first
     derive a scope for each project they cover, which keeps a covered completed project's
-    SME open; a covered project that is labelled out is paused by the manifest, and one
-    that is canceled, archived or no longer listed is retired.
+    SME open, also when the manifest lists its scope itself; a covered project that is
+    labelled out is paused by the manifest, and one that is canceled, archived or no
+    longer listed is retired.
 
     Args:
         projects: Every project the tracker holds. Archived ones may be left out.
@@ -574,7 +581,7 @@ def plan_sync(
     """
     projects = tuple(projects)
     manifest = derive_project_scopes(manifest, projects)
-    covered = {scope.tracker for scope in derived_scopes(manifest)}
+    covered = covered_projects(manifest, projects)
     names, children = _open_scopes(projects, initiatives, covered)
     names.update(_workspace_scopes(manifest))
     attached: dict[TrackerScope, list[Scope]] = {}
@@ -608,6 +615,7 @@ def plan_sync(
         changes=tuple(sorted(changes, key=lambda change: change.agent_id)),
         orphaned_scopes=tuple(sorted(orphaned)),
         derived=derived_scopes(manifest),
+        covered=covered_scopes(manifest),
     )
 
 

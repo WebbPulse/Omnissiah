@@ -89,9 +89,11 @@ failed call returns an error result whose text is redacted, and no result ever c
 credential: the tracker, forge and git workspace hold those.
 
 Every tracker tool but the planning tools is confined to the SME's own issues and
-documents, as `ToolContext.issue_scope` and `ToolContext.document_scope` define them. A
-call naming an issue or project outside them is refused before anything is read or
-written. Sign-off and
+documents, as `ToolContext.reaches_issue`, `ToolContext.reaches_project` and
+`ToolContext.reaches_documents` define them from the SME's scope kind: a project or
+initiative SME reaches its routed projects, a team hub its whole team and every project
+the team is on, and the workspace hub the whole workspace. A call naming an issue or
+project outside them is refused before anything is read or written. Sign-off and
 advice requests post on the issue under discussion, which must be in scope, and reach the
 other SME only through its wake. The SME woken that way may read and comment on that
 issue during the turn, as `consulted_issues` gives them, and on no other issue outside
@@ -337,6 +339,12 @@ TARGET_KEYS = (
     "constraint",
 )
 SHADOW_DETAIL_LIMIT = 4000
+SPAWNED_NOTE = (
+    "The subagent is queued, not yet working: it starts in the background in its own "
+    "worktree once a slot frees up, even after this turn ends. You will be woken with its "
+    "result when it finishes; until then it has done nothing you can report as progress. "
+    "Use list_subagents to see its status."
+)
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
 
@@ -1408,8 +1416,9 @@ class SmeToolset:
                 "route_issue",
                 "Move an issue into another project you route to, so that project's SME "
                 "owns it, and post why on the issue: one of your child projects, or for "
-                "the workspace hub, the project of any area scope. That SME is woken when "
-                "the issue enters its scope.",
+                "the workspace hub, the project of any area scope. This is how the "
+                "workspace hub moves a ticket of any team into the owning area's project. "
+                "That SME is woken when the issue enters its scope.",
                 _schema(
                     {
                         "issue": ISSUE,
@@ -1441,19 +1450,26 @@ class SmeToolset:
             ),
             _Tool(
                 "create_issue",
-                "File a standalone issue in a project you own. It lands in the project's "
-                "team unless you name another of its teams. You may keep working it "
-                "afterwards. Another SME's project is refused: file it in your own and move "
-                "it with propose_restructure, or ask the hub SME.",
+                "File a standalone issue in a project in your tracker scope: your own "
+                "project, or for a team hub any project its team is on. It lands in the "
+                "project's team unless you name another of its teams. A team hub may omit "
+                "project_id to file a team-level issue in its team with no project; "
+                "project_id is a project ID, never a team key. You may keep working it "
+                "afterwards. A project outside your scope is refused: file it in your own "
+                "and move it with propose_restructure, or ask the hub SME.",
                 _schema(
                     {
-                        "project_id": _string("The project you own to file it in"),
+                        "project_id": _string(
+                            "The project to file it in; a team hub may omit it to file at "
+                            "team level"
+                        ),
                         "title": _string("The issue's title"),
                         "body": BODY,
                         "priority": _enum("The issue's priority", priorities),
-                        "team": _string("One of the project's team keys; needed if it has more"),
+                        "team": _string(
+                            "One of the project's team keys; needed if it has more than one"
+                        ),
                     },
-                    "project_id",
                     "title",
                 ),
                 propose,
@@ -1463,7 +1479,7 @@ class SmeToolset:
             _Tool(
                 "create_sub_issue",
                 "Split part of an issue into a sub-issue under it, in the issue's team. It "
-                "lands in the issue's project unless you name another project you own. You "
+                "lands in the issue's project unless you name another project in your scope. You "
                 "may keep working the sub-issue afterwards.",
                 _schema(
                     {
@@ -1471,7 +1487,9 @@ class SmeToolset:
                         "title": _string("The sub-issue's title"),
                         "body": BODY,
                         "priority": _enum("The sub-issue's priority", priorities),
-                        "project_id": _string("A project you own to file it in instead"),
+                        "project_id": _string(
+                            "A project in your tracker scope to file it in instead"
+                        ),
                     },
                     "issue",
                     "title",
@@ -1483,14 +1501,16 @@ class SmeToolset:
                 "file_follow_up",
                 "File a follow-up issue for work found while on an issue, in the issue's "
                 "team, and relate it to the issue. It lands in the issue's project unless "
-                "you name another project you own. You may keep working it afterwards.",
+                "you name another project in your scope. You may keep working it afterwards.",
                 _schema(
                     {
                         "issue": _string("The issue the follow-up comes from"),
                         "title": _string("The follow-up's title"),
                         "body": BODY,
                         "priority": _enum("The follow-up's priority", priorities),
-                        "project_id": _string("A project you own to file it in instead"),
+                        "project_id": _string(
+                            "A project in your tracker scope to file it in instead"
+                        ),
                         "relation": _enum(
                             "How the follow-up relates to the issue; relates_to if omitted",
                             relations,
@@ -1818,8 +1838,9 @@ class SmeToolset:
                 "spawn_subagent",
                 "Start a subagent on one task in its own worktree and branch. Every code "
                 "change goes through a subagent, even a one-line fix: you have no Edit or "
-                "Write. It runs in the background, at most a few at once; you are woken when "
-                "it finishes. "
+                "Write. It comes back queued: it starts in the background once one of a few "
+                "slots frees up, keeps going after your turn ends, and you are woken with its "
+                "result when it finishes. Until then, do not tell anyone it has made progress. "
                 "When it reports done, its branch has passed your scope's checks: push it "
                 "with push_branch and open its pull request.",
                 _schema(
@@ -2585,10 +2606,10 @@ class SmeToolset:
             msg = f"issue {key} does not exist in the tracker"
             raise IssueNotFoundError(msg) from None
         touchable = (self._context.summoned, self._created, self._opened)
-        if any(issue.key in keys for keys in touchable):
+        named = {key.casefold(), issue.key.casefold()}
+        if any(not named.isdisjoint(k.casefold() for k in keys) for keys in touchable):
             return issue
-        scope = self._context.issue_scope
-        if scope is None or not scope.contains(issue):
+        if not self._context.reaches_issue(issue):
             msg = f"issue {key} is outside this SME's tracker scope"
             raise ToolDeniedError(msg)
         return issue
@@ -2600,11 +2621,9 @@ class SmeToolset:
             arguments: The call's arguments, with `issue`.
 
         Returns:
-            The issue's key.
+            The issue's key, as the tracker spells it.
         """
-        key = IssueKey(text(arguments, "issue"))
-        await self._issue(key)
-        return key
+        return (await self._issue(IssueKey(text(arguments, "issue")))).key
 
     async def _get_issue(self, arguments: Arguments) -> str:
         """Read an issue.
@@ -2726,37 +2745,48 @@ class SmeToolset:
         return render({"attached": key})
 
     async def _check_create_issue(self, arguments: Arguments) -> None:
-        """Refuse filing an issue outside the SME's own projects or the project's teams.
+        """Refuse filing an issue outside the SME's tracker scope or the project's teams.
 
         Args:
-            arguments: `project_id`, and optionally `team`.
+            arguments: Optionally `project_id` and `team`.
         """
         await self._own_project_team(arguments)
 
-    async def _own_project_team(self, arguments: Arguments) -> tuple[str, str]:
-        """Resolve the own project and team a standalone issue is filed in.
+    async def _own_project_team(self, arguments: Arguments) -> tuple[str | None, str]:
+        """Resolve the project and team a standalone issue is filed in.
 
         Args:
-            arguments: `project_id`, and optionally `team`.
+            arguments: Optionally `project_id` and `team`.
 
         Returns:
-            The project's ID and the team key to file in.
+            The project's ID, or None for a team hub's team-level issue, and the team key
+            to file in.
 
         Raises:
-            ToolDeniedError: If the project is not one of the SME's own, or the team is not
-                one of the project's, or none is named and the project has several.
+            ToolDeniedError: If the project is outside the SME's tracker scope, or the team
+                is not one of the project's, or none is named and the project has several,
+                or no project is named by an SME that is not a team hub.
         """
-        project_id = text(arguments, "project_id")
-        scope = self._context.issue_scope
-        if scope is None or project_id not in scope.project_ids:
-            msg = (
-                f"project {project_id} is not one of this SME's projects; file the issue in "
-                "your own project and move it with propose_restructure, or ask the hub SME"
+        project_id = optional_text(arguments, "project_id")
+        team = optional_text(arguments, "team")
+        if project_id is None:
+            return None, self._team_level(team)
+        if not await self._context.reaches_project(project_id):
+            hint = (
+                "it is a team key, so omit project_id to file a team-level issue"
+                if self._names_own_team(project_id)
+                else (
+                    "file the issue in your own project and move it with "
+                    "propose_restructure, or ask the hub SME"
+                )
             )
+            msg = f"project {project_id} is not one of this SME's projects; {hint}"
             raise ToolDeniedError(msg)
         teams = (await self._project(project_id)).team_keys
-        team = optional_text(arguments, "team")
         if team is None:
+            own = self._context.own_team
+            if own is not None and own in teams:
+                return project_id, own
             if len(teams) != 1:
                 msg = f"project {project_id} has teams {_ids(teams)}; name one with team"
                 raise ToolDeniedError(msg)
@@ -2766,11 +2796,45 @@ class SmeToolset:
             raise ToolDeniedError(msg)
         return project_id, team
 
-    async def _create_issue(self, arguments: Arguments) -> str:
-        """File a standalone issue in one of the SME's own projects.
+    def _names_own_team(self, name: str) -> bool:
+        """Tell whether a name is the team hub SME's own team key.
 
         Args:
-            arguments: `project_id`, `title`, and optionally `body`, `priority` and `team`.
+            name: The name, such as a `project_id` argument.
+
+        Returns:
+            True for a team hub naming its team, in any case.
+        """
+        own = self._context.own_team
+        return own is not None and own.casefold() == name.casefold()
+
+    def _team_level(self, team: str | None) -> str:
+        """Resolve the team a team-level issue with no project is filed in.
+
+        Args:
+            team: The named team, or None for the SME's own.
+
+        Returns:
+            The team hub's own team key.
+
+        Raises:
+            ToolDeniedError: If the SME is not a team hub, or names another team.
+        """
+        own = self._context.own_team
+        if own is None:
+            msg = "name the project to file the issue in with project_id"
+            raise ToolDeniedError(msg)
+        if team is not None and team.casefold() != own.casefold():
+            msg = f"team {team} is not this SME's team {own}"
+            raise ToolDeniedError(msg)
+        return own
+
+    async def _create_issue(self, arguments: Arguments) -> str:
+        """File a standalone issue in a project or, for a team hub, its team.
+
+        Args:
+            arguments: `title`, and optionally `project_id`, `body`, `priority` and
+                `team`.
 
         Returns:
             The created issue.
@@ -3999,16 +4063,14 @@ class SmeToolset:
             The created issue.
 
         Raises:
-            ToolDeniedError: If a named project is not one of the SME's own.
+            ToolDeniedError: If a named project is outside the SME's tracker scope.
         """
         project_id = optional_text(arguments, "project_id")
         if project_id is None:
             project_id = origin.project_id
-        else:
-            scope = self._context.issue_scope
-            if scope is None or project_id not in scope.project_ids:
-                msg = f"project {project_id} is not one of this SME's projects"
-                raise ToolDeniedError(msg)
+        elif not await self._context.reaches_project(project_id):
+            msg = f"project {project_id} is not one of this SME's projects"
+            raise ToolDeniedError(msg)
         priority = (
             choice(arguments, "priority", IssuePriority)
             if "priority" in arguments
@@ -4050,7 +4112,7 @@ class SmeToolset:
             ToolDeniedError: If the project is outside the SME's tracker scope.
         """
         project_id = text(arguments, "project_id")
-        if project_id not in self._context.document_scope:
+        if not await self._context.reaches_documents(project_id):
             msg = f"project {project_id} is outside this SME's tracker scope"
             raise ToolDeniedError(msg)
         return render(await self._context.tracker.list_documents(project_id))
@@ -6182,7 +6244,8 @@ class SmeToolset:
             arguments: `repo`, `name`, `task` and optionally `base`.
 
         Returns:
-            The subagent's report.
+            The subagent's report, with a note that it is queued and the SME is woken when
+            it finishes.
 
         Raises:
             ToolDeniedError: If the name is taken or cannot name a worktree.
@@ -6202,7 +6265,9 @@ class SmeToolset:
             report = pool.spawn(spec)
         except ValueError as error:
             raise ToolDeniedError(str(error)) from error
-        return render(report)
+        fields: dict[str, object] = json.loads(render(report))
+        fields["note"] = SPAWNED_NOTE
+        return json.dumps(fields, ensure_ascii=False)
 
     async def _message_subagent(self, arguments: Arguments) -> str:
         """Send a subagent a message.

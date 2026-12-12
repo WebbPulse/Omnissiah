@@ -17,7 +17,8 @@ from omnissiah.core.directive import UNTRUSTED_AUTHOR, EffectiveDirective, resol
 from omnissiah.core.interfaces import Tracker
 from omnissiah.core.manifest import TrackerScope, TrackerScopeKind
 from omnissiah.core.models import Directive
-from omnissiah.local.app import KeychainCredentials
+from omnissiah.local import app as local_app
+from omnissiah.local.app import CredentialCache, KeychainCredentials
 from omnissiah.local.config import DEFAULT_TRACKER_CREDENTIAL_ENV, LocalConfig, TrackerKind
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.http import create_app, new_token
@@ -331,7 +332,8 @@ def test_a_tracker_failure_never_shows_the_tracker_token(
         raise StanduplessError(msg)
 
     monkeypatch.setenv(DEFAULT_TRACKER_CREDENTIAL_ENV[TrackerKind.STANDUPLESS], SECRET)
-    monkeypatch.setattr(scopes, "SystemKeychain", InMemoryKeychain)
+    monkeypatch.setattr(local_app, "SystemKeychain", InMemoryKeychain)
+    monkeypatch.setattr(local_app, "PROCESS_CREDENTIALS", CredentialCache())
     monkeypatch.setattr(scopes, "open_tracker", failing_opener)
     body = _client(tmp_path).get("/api/scopes/omnissiah/directive").json()
     assert body["error"].startswith("401 for bearer ")

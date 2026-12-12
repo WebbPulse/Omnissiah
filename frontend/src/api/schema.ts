@@ -272,6 +272,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/chat/tree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tree
+         * @description Read the SME tree under the root SME, with whether each SME can take turns.
+         */
+        get: operations["getSmeTree"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/constraints": {
         parameters: {
             query?: never;
@@ -1177,6 +1197,18 @@ export interface components {
             title?: string | null;
         };
         /**
+         * NodeKind
+         * @description What a node of the SME tree stands for.
+         *
+         *     Attributes:
+         *         ROOT: The workspace hub, which the human talks to.
+         *         TEAM: A tracker team's hub.
+         *         INITIATIVE: A tracker initiative.
+         *         PROJECT: A tracker project.
+         * @enum {string}
+         */
+        NodeKind: "root" | "team" | "initiative" | "project";
+        /**
          * PauseChange
          * @description The result of pausing or resuming.
          *
@@ -1389,6 +1421,48 @@ export interface components {
          */
         SmeStatus: "dormant" | "running" | "paused" | "retired";
         /**
+         * SmeTreeNode
+         * @description One SME in the tree, with every SME below it.
+         *
+         *     Attributes:
+         *         id: The scope id, or `root:workspace` for a stand-in root no SME serves.
+         *         name: The tracker's name for the scope when known, otherwise an identifier.
+         *         kind: What the node stands for.
+         *         state: `active` when its SME can take turns, `paused` when it cannot, and
+         *             `killed` while the kill switch is engaged.
+         *         state_reason: Why the SME is not plainly active, or None when it is.
+         *         agent_id: The SME serving the node, or None when none is registered.
+         *         children: The nodes below it, by level, then name, then id.
+         */
+        SmeTreeNode: {
+            /** Agent Id */
+            agent_id: string | null;
+            /** Children */
+            children: components["schemas"]["SmeTreeNode"][];
+            /** Id */
+            id: string;
+            kind: components["schemas"]["NodeKind"];
+            /** Name */
+            name: string;
+            state: components["schemas"]["TreeNodeState"];
+            /** State Reason */
+            state_reason: string | null;
+        };
+        /**
+         * SmeTreeView
+         * @description The SME tree the chat's root SME stands over.
+         *
+         *     Attributes:
+         *         root: The root node.
+         *         error: Why the tracker could not be read, or an empty string. When set, the tree
+         *             holds the manifest's scopes without the tracker's names and hierarchy.
+         */
+        SmeTreeView: {
+            /** Error */
+            error: string;
+            root: components["schemas"]["SmeTreeNode"];
+        };
+        /**
          * SpendSummary
          * @description Today's spend across every SME against the global daily cap.
          *
@@ -1506,6 +1580,8 @@ export interface components {
          * @enum {string}
          */
         TrackerScopeKind: "project" | "initiative" | "workspace" | "team" | "adhoc";
+        /** @enum {string} */
+        TreeNodeState: "active" | "paused" | "killed";
         /**
          * TurnAccepted
          * @description The turn a message started.
@@ -2190,6 +2266,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    getSmeTree: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmeTreeView"];
                 };
             };
         };

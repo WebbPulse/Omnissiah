@@ -38,6 +38,7 @@ ORIGIN: Final = f"http://127.0.0.1:{PORT}"
 COOKIE: Final = f"omnissiah_session_{PORT}"
 ALL_INTERFACES: Final = "0.0.0.0"  # noqa: S104
 CORE: Final = AgentId("project-OMNI")
+HTML_ACCEPT: Final = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 OPENAPI_DOCUMENT: Final = Path(__file__).parent.parent / "frontend/src/api/openapi.json"
 CONFIG: Final = """\
 manifest = "manifest.yaml"
@@ -469,6 +470,104 @@ def test_a_section_path_is_answered_with_the_index_page(tmp_path: Path, section:
     assert client.get("/assets/missing.js").status_code == 404
 
 
+def _bundled_client(tmp_path: Path) -> TestClient:
+    """Open a signed-in client over an install with a one-page bundle.
+
+    Args:
+        tmp_path: The directory to write into.
+
+    Returns:
+        The client.
+    """
+    bundle = tmp_path / "bundle"
+    (bundle / "assets").mkdir(parents=True)
+    (bundle / "index.html").write_text("<!DOCTYPE html><title>Omnissiah UI</title>")
+    (bundle / "assets" / "app.js").write_text("console.log('ui');")
+    return _client(_app(_install(tmp_path), bundle))
+
+
+@pytest.mark.parametrize("page", ["/scopes/omni.core", "/chat/project-OMNI/v1.2", "/a.b"])
+def test_a_dotted_page_path_is_answered_with_the_index_page(tmp_path: Path, page: str) -> None:
+    """A full page load of a path whose last segment has a dot still gets the index page."""
+    response = _bundled_client(tmp_path).get(page, headers={"Accept": HTML_ACCEPT})
+    assert response.status_code == 200
+    assert "Omnissiah UI" in response.text
+
+
+def test_a_missing_file_is_404_when_html_is_not_asked_for(tmp_path: Path) -> None:
+    """A dotted path fetched as a script or stylesheet stays a 404."""
+    client = _bundled_client(tmp_path)
+    assert client.get("/scopes/omni.core", headers={"Accept": "*/*"}).status_code == 404
+    assert client.get("/styles/site.css", headers={"Accept": "text/css"}).status_code == 404
+    assert client.get("/assets/app.js").text == "console.log('ui');"
+
+
+@pytest.mark.parametrize("path", ["/assets/missing.js", "/assets/chunk", "/assets/x/y.css"])
+def test_a_missing_asset_is_404_even_for_a_browser_page_load(tmp_path: Path, path: str) -> None:
+    """Nothing under `/assets` falls back to the index page."""
+    response = _bundled_client(tmp_path).get(path, headers={"Accept": HTML_ACCEPT})
+    assert response.status_code == 404
+    assert "Omnissiah UI" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/api/nope", "/api/nope.json"])
+def test_an_unknown_api_path_is_a_problem_even_with_a_bundle(tmp_path: Path, path: str) -> None:
+    """An unknown API route is never answered with the index page."""
+    response = _bundled_client(tmp_path).get(path, headers={"Accept": HTML_ACCEPT})
+    assert response.status_code == 404
+    assert "Omnissiah UI" not in response.text
+
+
+@pytest.mark.parametrize("target", ["/chat/abc?turn=1", "/scopes/omni.core", "/agents"])
+def test_the_session_link_returns_to_a_same_origin_next_path(tmp_path: Path, target: str) -> None:
+    """A `next` that is a path on this server is where the session exchange redirects."""
+    client = _client(_app(_install(tmp_path)), signed_in=False)
+    params = {"token": TOKEN, "next": target}
+    response = client.get("/session", params=params, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == target
+    assert response.headers["set-cookie"].startswith(f"{COOKIE}={TOKEN};")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "//evil.com",
+        "/\\evil.com",
+        "\\\\evil.com",
+        "https://evil.com",
+        "http:/evil.com",
+        "/%2F%2Fevil",
+        "/%2f%2fevil.com",
+        "/%5Cevil.com",
+        "javascript:alert(1)",
+        "evil.com",
+        "/\tevil.com",
+        "/\nLocation: https://evil.com",
+        "/%0d%0aSet-Cookie:x=1",
+        "/a/..//evil.com",
+        "",
+    ],
+)
+def test_a_hostile_next_redirects_to_the_root(tmp_path: Path, target: str) -> None:
+    """A `next` that could leave this server is ignored, and the session still starts."""
+    client = _client(_app(_install(tmp_path)), signed_in=False)
+    params = {"token": TOKEN, "next": target}
+    response = client.get("/session", params=params, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    assert response.headers["set-cookie"].startswith(f"{COOKIE}={TOKEN};")
+
+
+def test_a_wrong_token_ignores_next(tmp_path: Path) -> None:
+    """Without the token, `next` leads nowhere: the exchange is refused."""
+    client = _client(_app(_install(tmp_path)), signed_in=False)
+    params = {"token": "wrong", "next": "/agents"}
+    response = client.get("/session", params=params, follow_redirects=False)
+    assert response.status_code == 401
+    assert "location" not in response.headers
+
+
 def test_without_a_bundle_the_root_says_so_and_the_api_works(tmp_path: Path) -> None:
     """With no bundle, the root explains the UI was not built and the API still answers."""
     client = _client(_app(_install(tmp_path)))
@@ -506,6 +605,7 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/chat/threads/{thread_id}/events",
         "/api/chat/threads/{thread_id}/messages",
         "/api/chat/threads/{thread_id}/stop",
+        "/api/chat/tree",
     }
     assert json.loads(openapi_json()) == served
     assert OPENAPI_DOCUMENT.read_text(encoding="utf-8") == openapi_json(), (
