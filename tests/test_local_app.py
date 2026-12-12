@@ -68,12 +68,14 @@ from omnissiah.core.registry import (
 )
 from omnissiah.core.rewake import Rewake
 from omnissiah.core.stop import StopBoard
-from omnissiah.core.subagents import SubagentLauncher, SubagentSpec
+from omnissiah.core.subagents import SubagentLauncher, SubagentPool, SubagentSpec
 from omnissiah.core.traffic import TrafficPolicy
+from omnissiah.core.worktrees import WorktreeManager
 from omnissiah.local import control
 from omnissiah.local.app import (
     AwsClients,
     CredentialCache,
+    DeferredReload,
     FollowUpRuntime,
     KeychainCredentials,
     LauncherInputs,
@@ -121,6 +123,7 @@ from tests.fakes import (
     InMemoryKeychain,
     InMemoryLockQueue,
     InMemoryTracker,
+    InMemoryWorktreeBackend,
     ManualClock,
     ScriptedRuntime,
     ScriptedSubagentLauncher,
@@ -387,7 +390,7 @@ async def _hub_tools(
 
 
 async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> None:
-    """The hub woken by a comment on an issue in no project reads it and routes it."""
+    """The hub woken by a comment on an issue in no project routes it, and reads any other."""
     tools, tracker, store = await _hub_tools(tmp_path, MANIFEST)
     tracker.add_issue(_elsewhere(1, None))
     tracker.add_issue(_elsewhere(2, None))
@@ -402,7 +405,7 @@ async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> No
     )
     assert '"project-OMNI"' in routed
     assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
-    assert OUTSIDE in await _invoke(toolset, "get_issue", issue="WEB-2")
+    assert '"WEB-2"' in await _invoke(toolset, "get_issue", issue="WEB-2")
     store.close()
 
 
@@ -1060,6 +1063,53 @@ async def test_a_subagent_spawned_through_the_tools_wakes_its_sme_when_it_finish
     ((_, worktree),) = launcher.launched
     subagents = tmp_path / "repos" / "worktrees" / "WebbPulse" / "Omnissiah" / CORE
     assert worktree.path.is_relative_to((subagents / ".subagents").resolve())
+
+
+async def test_a_reload_waits_for_running_subagents_to_finish() -> None:
+    """A config or scope change rebuilds local mode only once no subagent is left running."""
+    reloads: list[None] = []
+    launcher = ScriptedSubagentLauncher(hold=True)
+    manager = WorktreeManager(
+        InMemoryWorktreeBackend(Path("/work/clone")), root=Path("/work/subagents"), owner=CORE
+    )
+    pool = SubagentPool(manager, launcher, verifier=None, snapshots=None)
+    reload = DeferredReload(lambda: reloads.append(None), pool)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    reload()
+    reload()
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    assert reload.deferred
+    assert reloads == []
+
+    launcher.sessions["omni-1"].proceed()
+    await pool.wait("omni-1")
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    assert reloads == [None]
+    assert not reload.deferred
+    await reload.close()
+
+
+async def test_a_reload_with_no_subagents_running_happens_at_once() -> None:
+    """With nothing running, a reload is requested straight away."""
+    reloads: list[None] = []
+    manager = WorktreeManager(
+        InMemoryWorktreeBackend(Path("/work/clone")), root=Path("/work/subagents"), owner=CORE
+    )
+    pool = SubagentPool(manager, ScriptedSubagentLauncher(), verifier=None, snapshots=None)
+    reload = DeferredReload(lambda: reloads.append(None), pool)
+
+    reload()
+
+    assert reloads == [None]
+    assert not reload.deferred
+    await reload.close()
 
 
 async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(

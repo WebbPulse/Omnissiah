@@ -16,7 +16,9 @@ A project that is canceled loses its derived scope and its SME is retired, as is
 is archived or leaves the tracker's listing. A project that gains the opt-out label loses
 its derived scope, so its SME is paused by the manifest. Derivation is pure and
 idempotent: a project that an opted-in scope already reports to, derived or written in the
-manifest, derives nothing more.
+manifest, derives nothing more. A scope written in the manifest for a completed project
+that a team scope covers is kept the same way as a derived one: it is marked completed, so
+its SME stays registered as a consultant rather than being retired.
 """
 
 from __future__ import annotations
@@ -161,6 +163,67 @@ def _derive(team: Scope, project: TrackerProject) -> Scope:
     )
 
 
+def _opted_in_teams(manifest: Manifest) -> list[Scope]:
+    """List the opted-in team scopes of a manifest.
+
+    Args:
+        manifest: The scope manifest.
+
+    Returns:
+        The opted-in team scopes, in manifest order.
+    """
+    return [
+        scope
+        for scope in manifest.scopes
+        if scope.enabled and scope.tracker.kind is TrackerScopeKind.TEAM
+    ]
+
+
+def covered_projects(
+    manifest: Manifest, projects: Iterable[TrackerProject]
+) -> frozenset[TrackerScope]:
+    """List the projects an opted-in team scope of a manifest covers.
+
+    Args:
+        manifest: The scope manifest. Opted-out team scopes cover nothing.
+        projects: Every project the tracker holds.
+
+    Returns:
+        The covered projects as tracker scopes, whether a scope is derived for them or
+        written in the manifest.
+    """
+    teams = _opted_in_teams(manifest)
+    return frozenset(
+        project.tracker_scope
+        for project in projects
+        if any(covers(team, project) for team in teams)
+    )
+
+
+def _mark_completed(manifest: Manifest, projects: Iterable[TrackerProject]) -> Manifest:
+    """Mark each opted-in manifest scope for a covered completed project as completed.
+
+    Args:
+        manifest: The scope manifest.
+        projects: Every project the tracker holds.
+
+    Returns:
+        The manifest with those scopes marked completed, or the manifest itself when none
+        changes.
+    """
+    completed = {
+        project.tracker_scope for project in projects if project.phase is ProjectPhase.COMPLETED
+    }
+    marked = completed & covered_projects(manifest, projects)
+    if not any(scope.enabled and scope.tracker in marked for scope in manifest.scopes):
+        return manifest
+    scopes = tuple(
+        replace(scope, completed=True) if scope.enabled and scope.tracker in marked else scope
+        for scope in manifest.scopes
+    )
+    return replace(manifest, scopes=scopes)
+
+
 def derive_project_scopes(manifest: Manifest, projects: Iterable[TrackerProject]) -> Manifest:
     """Add a scope for every project an opted-in team scope covers.
 
@@ -170,17 +233,15 @@ def derive_project_scopes(manifest: Manifest, projects: Iterable[TrackerProject]
 
     Returns:
         The manifest with the derived scopes after its own, ordered by team scope and then
-        project id, or the manifest itself when nothing is derived. A project an opted-in
-        scope already reports to, or whose derived id is taken, is skipped.
+        project id, or the manifest itself when nothing changes. A project an opted-in
+        scope already reports to, or whose derived id is taken, is skipped; an opted-in
+        scope the manifest lists for a covered completed project is marked completed.
     """
-    teams = [
-        scope
-        for scope in manifest.scopes
-        if scope.enabled and scope.tracker.kind is TrackerScopeKind.TEAM
-    ]
+    teams = _opted_in_teams(manifest)
     if not teams:
         return manifest
     ordered = sorted(projects, key=lambda project: project.project_id)
+    manifest = _mark_completed(manifest, ordered)
     reported = {scope.tracker for scope in manifest.scopes if scope.enabled}
     taken = {scope.id for scope in manifest.scopes}
     derived: list[Scope] = []
@@ -207,3 +268,18 @@ def derived_scopes(manifest: Manifest) -> tuple[Scope, ...]:
         The derived scopes, in manifest order.
     """
     return tuple(scope for scope in manifest.scopes if scope.derived_from is not None)
+
+
+def covered_scopes(manifest: Manifest) -> tuple[Scope, ...]:
+    """List the scopes a manifest's team scopes shaped: derived or marked completed.
+
+    Args:
+        manifest: The scope manifest, after `derive_project_scopes`.
+
+    Returns:
+        The derived scopes and the scopes the manifest lists that are marked completed, in
+        manifest order, so a change to either shows as a change to this tuple.
+    """
+    return tuple(
+        scope for scope in manifest.scopes if scope.derived_from is not None or scope.completed
+    )

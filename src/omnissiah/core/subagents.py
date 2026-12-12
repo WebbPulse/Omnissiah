@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import VerificationCheck
     from omnissiah.core.verification import VerificationRecord
     from omnissiah.core.worktrees import Worktree, WorktreeManager
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SUBAGENT_LIMIT = 4
 DEFAULT_VERIFY_ATTEMPTS = 2
@@ -343,6 +346,24 @@ class SubagentPool:
         """Every subagent the pool holds, in spawn order."""
         return tuple(subagent.report() for subagent in self._subagents.values())
 
+    @property
+    def busy(self) -> int:
+        """How many subagents have not finished yet, queued ones included."""
+        return sum(1 for subagent in self._subagents.values() if not subagent.finished.is_set())
+
+    async def idle(self) -> None:
+        """Wait until every subagent has finished, including any spawned while waiting."""
+        while True:
+            pending = [
+                subagent.finished
+                for subagent in self._subagents.values()
+                if not subagent.finished.is_set()
+            ]
+            if not pending:
+                return
+            for finished in pending:
+                await finished.wait()
+
     async def start(self) -> Sequence[Path]:
         """Remove the worktrees a previous run of this SME left behind.
 
@@ -540,6 +561,7 @@ class SubagentPool:
             subagent.worktree = worktree
             session = await self._launcher.launch(spec, worktree)
             subagent.session = session
+            logger.info("subagent %s started in %s", spec.name, worktree.path)
             try:
                 status = await self._converge(subagent, session, worktree)
             finally:
