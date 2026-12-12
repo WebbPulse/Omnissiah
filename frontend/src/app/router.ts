@@ -73,27 +73,13 @@ const SECTION_ROUTES: Readonly<Record<SectionId, readonly RouteObject[]>> = {
     { path: 'audit', loader: auditRedirect },
   ],
   scopes: [
-    {
-      Component: LegacyPage,
-      children: [{ path: 'scopes', lazy: page(() => import('../features/scopes/ScopesPage')) }],
-    },
+    { path: 'scopes', lazy: page(() => import('../features/scopes/ScopesPage')) },
+    { path: 'scopes/:scopeId', lazy: page(() => import('../features/scopes/ScopeDetailPage')) },
   ],
-  budgets: [
-    {
-      Component: LegacyPage,
-      children: [{ path: 'budgets', lazy: page(() => import('../features/budgets/BudgetsPage')) }],
-    },
-  ],
+  budgets: [{ path: 'budgets', lazy: page(() => import('../features/budgets/BudgetsPage')) }],
   constraints: [
-    {
-      Component: LegacyPage,
-      children: [
-        {
-          path: 'constraints',
-          lazy: page(() => import('../features/constraints/ConstraintsPage')),
-        },
-      ],
-    },
+    { path: 'constraints', lazy: page(() => import('../features/constraints/ConstraintsPage')) },
+    { path: 'constraints/new', lazy: page(() => import('../features/constraints/ConstraintsPage')) },
   ],
   settings: [{ path: 'settings', lazy: page(() => import('../features/settings/SettingsPage')) }],
 };
