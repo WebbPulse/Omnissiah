@@ -83,6 +83,23 @@ def test_directive_reads_go_to_the_fake_tracker(prepared: serve.Fixture) -> None
     assert (evidence["tracker"], evidence["directive_reads"]) == ("InMemoryTracker", ["OMNI"])
 
 
+def test_the_tree_shows_the_seeded_projects(prepared: serve.Fixture) -> None:
+    """The SME tree names each manifest project from the seeded tracker, with its SME."""
+    body = _client(prepared).get("/api/chat/tree").json()
+    assert body["error"] == ""
+    pending = [body["root"]]
+    projects: dict[str, tuple[str, str | None]] = {}
+    while pending:
+        node = pending.pop()
+        pending.extend(node["children"])
+        if node["kind"] == "project":
+            projects[node["id"]] = (node["name"], node["agent_id"])
+    assert projects == {
+        "omnissiah": ("Omnissiah", serve.RUNNING_AGENT),
+        "site": ("Website", serve.IDLE_AGENT),
+    }
+
+
 def test_the_session_url_file_is_private(tmp_path: Path) -> None:
     """The session URL is written for its owner alone."""
     serve.write_session_url(tmp_path, "http://127.0.0.1:1/session?token=t")
