@@ -10,7 +10,7 @@ from typing import Final
 import pytest
 
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
-from omnissiah.core.models import AgentId, Reservation
+from omnissiah.core.models import AgentId, IssueKey, Reservation
 from omnissiah.core.registry import (
     ADHOC_AGENT_ID,
     ADHOC_NAME,
@@ -21,13 +21,17 @@ from omnissiah.core.registry import (
     SmeChange,
     SmeStatus,
 )
+from omnissiah.core.subagents import SubagentReport, SubagentStatus
 from omnissiah.core.traffic import TrafficState
 from omnissiah.local import control
 from omnissiah.local.budget_store import SqliteBudget
+from omnissiah.local.chat_store import SqliteChatStore
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
-from omnissiah.local.status_service import StatusService, open_read_only
+from omnissiah.local.status_service import ChatLinkView, StatusService, open_read_only
+from omnissiah.local.subagent_launches import SubagentLaunch
+from omnissiah.local.subagent_store import SqliteSubagentStore, SwarmState
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from tests.fakes import ManualClock
 
@@ -313,3 +317,74 @@ async def test_a_retired_sme_is_listed(tmp_path: Path) -> None:
         store.close()
     listed = {agent.agent_id: agent for agent in (await StatusService(service).agents()).agents}
     assert listed[CORE].status is SmeStatus.RETIRED
+
+
+async def test_agents_list_each_smes_subagents_and_count_the_swarm(tmp_path: Path) -> None:
+    """Subagents show under their SME with chat links, and the swarm counts every agent."""
+    service = await _installed(tmp_path)
+    data_dir = tmp_path / "data"
+    SqliteChatStore(data_dir).close()
+    writer = sqlite3.connect(data_dir / "chat.sqlite3", isolation_level=None)
+    try:
+        writer.execute(
+            "INSERT INTO turns (turn_id, thread_id, agent_id, message, asked_at, state)"
+            " VALUES ('ask-1', 't-1', ?, 'fix it', 0, 'done')",
+            (CORE,),
+        )
+        writer.execute(
+            "INSERT INTO messages (message_id, thread_id, turn_id, call_id, body)"
+            " VALUES ('m-1', 't-2', 'turn-2', 'delegation:del-1', '{}')"
+        )
+    finally:
+        writer.close()
+    clock = ManualClock(NOW)
+    store = SqliteSubagentStore(data_dir, clock=clock)
+    try:
+        await store.launched(
+            CORE,
+            "WebbPulse/Omnissiah",
+            "fix-login",
+            SubagentLaunch(issue=IssueKey("OMNI-7"), origins=("ask-1",), parents=("del-1",)),
+        )
+        await store.changed(
+            CORE, "WebbPulse/Omnissiah", SubagentReport("fix-login", SubagentStatus.RUNNING)
+        )
+        await store.linked(CORE, "WebbPulse/Omnissiah", "fix-login", 12, "https://pr.test/12")
+        clock.advance(timedelta(minutes=1))
+        await store.changed(
+            CORE, "WebbPulse/Omnissiah", SubagentReport("docs", SubagentStatus.QUEUED)
+        )
+        clock.advance(timedelta(minutes=1))
+        await store.changed(
+            CORE, "WebbPulse/Omnissiah", SubagentReport("old", SubagentStatus.FAILED, error="x")
+        )
+    finally:
+        store.close()
+
+    listed = await StatusService(service).agents()
+
+    by_id = {agent.agent_id: agent for agent in listed.agents}
+    assert by_id[ADHOC_AGENT_ID].subagents == ()
+    fix, docs, old = by_id[CORE].subagents
+    assert (fix.name, fix.state, fix.issue) == ("fix-login", SwarmState.RUNNING, "OMNI-7")
+    assert (fix.pull_request, fix.pull_request_url) == (12, "https://pr.test/12")
+    assert fix.started_at == NOW
+    assert fix.delegations == ("del-1",)
+    assert fix.chats == (
+        ChatLinkView(thread_id="t-1", turn_id="ask-1"),
+        ChatLinkView(thread_id="t-2", turn_id="turn-2", delegation_id="del-1"),
+    )
+    assert (docs.state, docs.chats) == (SwarmState.QUEUED, ())
+    assert (old.state, old.error) == (SwarmState.FAILED, "x")
+    swarm = listed.swarm
+    assert (swarm.smes, swarm.subagents, swarm.total) == (2, 3, 5)
+    assert (swarm.queued, swarm.running, swarm.finished, swarm.failed) == (1, 1, 0, 1)
+
+
+async def test_no_subagent_store_reads_as_a_swarm_of_smes(tmp_path: Path) -> None:
+    """Before any subagent is spawned, the swarm is the SMEs alone and nothing is created."""
+    service = await _installed(tmp_path)
+    listed = await StatusService(service).agents()
+    assert all(agent.subagents == () for agent in listed.agents)
+    assert (listed.swarm.smes, listed.swarm.subagents, listed.swarm.total) == (2, 0, 2)
+    assert not (tmp_path / "data" / "subagents.sqlite3").exists()

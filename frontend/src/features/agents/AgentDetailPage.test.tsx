@@ -9,26 +9,24 @@ import { clearPolledQueryCache } from '../../vendor/webbpulse-api-client/src/rea
 import { ToastProvider } from '../../vendor/webbpulse-ui/src';
 import { entry } from '../audit/fixtures';
 import AgentDetailPage from './AgentDetailPage';
-import { AS_OF, agent, spend } from './fixtures';
+import { AS_OF, agent, spend, subagent, swarmOf } from './fixtures';
 
 afterEach(() => {
   cleanup();
   clearPolledQueryCache();
 });
 
+const LISTED = [
+  agent({
+    lease_holder: 'host-1',
+    lease_expires_at: '2099-01-01T00:00:00Z',
+    last_capped: '2026-12-09T12:00:00Z',
+    overridden: true,
+  }),
+];
+
 const ROUTES: JsonRoutes = {
-  '/agents': {
-    as_of: AS_OF,
-    kill_switch: null,
-    agents: [
-      agent({
-        lease_holder: 'host-1',
-        lease_expires_at: '2099-01-01T00:00:00Z',
-        last_capped: '2026-12-09T12:00:00Z',
-        overridden: true,
-      }),
-    ],
-  },
+  '/agents': { as_of: AS_OF, kill_switch: null, agents: LISTED, swarm: swarmOf(LISTED) },
   '/spend': spend(),
   '/audit': {
     entries: [entry({ seq: 2, tool: 'comment_on_issue' }), entry({ seq: 1 })],
@@ -81,6 +79,75 @@ describe('AgentDetailPage', () => {
     expect(screen.getByText('Overridden')).toBeTruthy();
     const money = await screen.findByRole('region', { name: 'Spend today' });
     expect(await within(money).findByText('$10.00')).toBeTruthy();
+  });
+
+  it('says when the agent has spawned no subagent', async () => {
+    renderDetail('/agents/project-OMNI');
+
+    const panel = await screen.findByRole('region', { name: 'Subagents' });
+    expect(within(panel).getByText('This agent has spawned no subagent.')).toBeTruthy();
+    expect(screen.getByText('0 subagents')).toBeTruthy();
+  });
+
+  it('lists the subagents it spawned with their state, work, PR and threads', async () => {
+    const spawning = [
+      agent({
+        subagents: [
+          subagent(),
+          subagent({
+            name: 'docs',
+            status: 'done',
+            state: 'finished',
+            issue: null,
+            branch: 'omni-8-docs',
+            pull_request: 12,
+            pull_request_url: 'https://github.com/WebbPulse/Omnissiah/pull/12',
+            delegations: ['d-1'],
+            chats: [{ thread_id: 't-1', turn_id: 'turn-1', delegation_id: 'd-1' }],
+          }),
+          subagent({
+            name: 'asked',
+            status: 'failed',
+            state: 'failed',
+            error: 'tests failed',
+            chats: [{ thread_id: 't-2', turn_id: 'turn-2', delegation_id: null }],
+          }),
+        ],
+      }),
+    ];
+    renderDetail('/agents/project-OMNI', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: spawning, swarm: swarmOf(spawning) },
+    });
+
+    const panel = await screen.findByRole('region', { name: 'Subagents' });
+    expect(screen.getByText('3 subagents')).toBeTruthy();
+    expect(within(panel).getByText('3 (0 queued, 1 running, 1 finished, 1 failed)')).toBeTruthy();
+
+    const running = within(panel).getByRole('listitem', { name: 'fix-login' });
+    expect(within(running).getByText('Running')).toBeTruthy();
+    expect(within(running).getByText('OMNI-7')).toBeTruthy();
+    expect(within(running).getByText('omni-7-fix-login')).toBeTruthy();
+    expect(within(running).getByRole('link', { name: 'Omnissiah' }).getAttribute('href')).toBe(
+      '/agents/project-OMNI',
+    );
+
+    const docs = within(panel).getByRole('listitem', { name: 'docs' });
+    expect(within(docs).getByText('Finished')).toBeTruthy();
+    expect(within(docs).getByText('omni-8-docs')).toBeTruthy();
+    expect(within(docs).getByRole('link', { name: 'PR #12' }).getAttribute('href')).toBe(
+      'https://github.com/WebbPulse/Omnissiah/pull/12',
+    );
+    expect(within(docs).getByRole('link', { name: 'Delegation' }).getAttribute('href')).toBe(
+      '/chat/t-1?turn=turn-1&inspect=1',
+    );
+
+    const asked = within(panel).getByRole('listitem', { name: 'asked' });
+    expect(within(asked).getByText('Failed')).toBeTruthy();
+    expect(within(asked).getByText('tests failed')).toBeTruthy();
+    expect(within(asked).getByRole('link', { name: 'Chat' }).getAttribute('href')).toBe(
+      '/chat/t-2?turn=turn-2',
+    );
   });
 
   it('pauses the agent and confirms it', async () => {

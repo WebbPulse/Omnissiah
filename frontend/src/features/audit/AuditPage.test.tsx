@@ -35,7 +35,12 @@ const ENTRIES = [
   entry({ seq: 3, at: '2026-12-10T12:00:02Z', tool: 'get_issue' }),
 ];
 
-const AGENTS = { as_of: '2026-12-10T12:00:00Z', kill_switch: null, agents: [] };
+const AGENTS = {
+  as_of: '2026-12-10T12:00:00Z',
+  kill_switch: null,
+  agents: [],
+  swarm: { smes: 0, subagents: 0, queued: 0, running: 0, finished: 0, failed: 0, total: 0 },
+};
 
 const ROUTES: JsonRoutes = {
   '/agents': AGENTS,

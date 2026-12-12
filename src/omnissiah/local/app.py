@@ -210,6 +210,7 @@ from omnissiah.local.repair_store import SqliteRepairLedger
 from omnissiah.local.rule_sources import LocalRuleReader
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.subagent_launches import SubagentLaunch, SubagentLaunches
+from omnissiah.local.subagent_store import SqliteSubagentStore, SubagentRecorder
 from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, ShutdownSignals, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
@@ -795,7 +796,8 @@ class LocalSubagents:
     A pool's worktrees live under the SME's own worktree directory, in `.subagents`, which
     no branch name can produce, so the SME can read them. A finished subagent wakes its
     SME, naming the issue its launching turn worked on, and a subagent's worktree is
-    released once its pull request merges.
+    released once its pull request merges. Given a store, every pool records its
+    subagents there, so the local UI and `omnissiah status` can show the swarm.
     """
 
     def __init__(  # noqa: PLR0913
@@ -807,6 +809,7 @@ class LocalSubagents:
         clock: Callable[[], datetime] = system_clock,
         *,
         launches: SubagentLaunches | None = None,
+        store: SqliteSubagentStore | None = None,
     ) -> None:
         """Configure the pools.
 
@@ -818,6 +821,7 @@ class LocalSubagents:
             clock: The current time, for each finished wake's key.
             launches: What each subagent's launching turn was working on, or None to
                 remember nothing.
+            store: Where every pool records its subagents, or None to record nothing.
         """
         self._launchers = launchers
         self._inputs = inputs
@@ -825,12 +829,18 @@ class LocalSubagents:
         self._sink = sink
         self._clock = clock
         self._launches = launches
+        self._store = store
         self._pools: dict[tuple[AgentId, str], tuple[SubagentPool, GitHubForge]] = {}
 
     @property
     def launches(self) -> SubagentLaunches | None:
         """What each subagent's launching turn was working on, or None if not remembered."""
         return self._launches
+
+    @property
+    def store(self) -> SqliteSubagentStore | None:
+        """Where every pool records its subagents, or None if nothing is recorded."""
+        return self._store
 
     async def pool(
         self,
@@ -878,6 +888,9 @@ class LocalSubagents:
             verifier=self._verifier,
             snapshots=clone,
             on_finished=self._waker(agent_id, repo),
+            observer=None
+            if self._store is None
+            else SubagentRecorder(self._store, agent_id, repo.full_name),
         )
         await pool.start()
         self._pools[key] = (pool, forge)
@@ -1461,7 +1474,8 @@ class FollowUpRuntime:
     chat thread, and a delegation reply is recorded in the chat thread that sent it, whose
     caller's next turn reports there what came of it. Given launches, each subagent the
     turn spawned remembers the turn's issue, chat threads and delegations, so the turn its
-    finished wake starts reports to the same places.
+    finished wake starts reports to the same places. Given a swarm store, it is told the
+    same, so the local UI can link each subagent to its issue, chat threads and delegations.
     """
 
     def __init__(  # noqa: PLR0913
@@ -1473,6 +1487,7 @@ class FollowUpRuntime:
         chat: ChatFollowUps | None = None,
         delegator: LocalDelegator | None = None,
         launches: SubagentLaunches | None = None,
+        swarm: SqliteSubagentStore | None = None,
     ) -> None:
         """Wrap a runtime.
 
@@ -1485,6 +1500,7 @@ class FollowUpRuntime:
                 answered, or None for none.
             launches: What each subagent's launching turn was working on, or None to
                 remember nothing.
+            swarm: Where each spawned subagent's launch is also recorded, or None.
         """
         self._inner = inner
         self._tools = tools
@@ -1493,6 +1509,7 @@ class FollowUpRuntime:
         self._chat = chat
         self._delegator = delegator
         self._launches = launches
+        self._swarm = swarm
 
     async def preflight(self) -> RuntimeStatus:
         """Check the inner runtime.
@@ -1628,6 +1645,12 @@ class FollowUpRuntime:
         )
         for repo, name in spawned:
             self._launches.launched(wake.agent_id, repo, name, launch)
+            if self._swarm is None:
+                continue
+            try:
+                await self._swarm.launched(wake.agent_id, repo, name, launch)
+            except sqlite3.Error:
+                logger.exception("cannot record the launch of subagent %s", name)
 
 
 def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> Manifest:
@@ -3002,6 +3025,21 @@ def _closing[T: _Closeable](stack: AsyncExitStack, resource: T) -> T:
     return resource
 
 
+async def _open_swarm(stack: AsyncExitStack, data_dir: Path) -> SqliteSubagentStore:
+    """Open the subagent store and recover what the last run left unfinished.
+
+    Args:
+        stack: Closes the store when local mode exits.
+        data_dir: The local-mode data directory.
+
+    Returns:
+        The store.
+    """
+    swarm = _closing(stack, SqliteSubagentStore(data_dir))
+    await swarm.recover()
+    return swarm
+
+
 def _open_up_queue(
     stack: AsyncExitStack, data_dir: Path
 ) -> tuple[TracedLockQueue, LeaseInbox, SqliteLockQueue, SqliteJournal]:
@@ -3218,6 +3256,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         verifier,
         shaped_sink(shaper),
         launches=SubagentLaunches(),
+        store=await _open_swarm(stack, config.data_dir),
     )
     stack.push_async_callback(subagents.close)
     repos = (
@@ -3341,7 +3380,13 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     budget, notices = budgets(config, manifest)
     chat = ChatFollowUps(_closing(stack, SqliteChatStore(config.data_dir)), system_clock)
     follow_ups = FollowUpRuntime(
-        inner, tools, shaped, chat=chat, delegator=delegator, launches=subagents.launches
+        inner,
+        tools,
+        shaped,
+        chat=chat,
+        delegator=delegator,
+        launches=subagents.launches,
+        swarm=subagents.store,
     )
     supervisor = Supervisor(
         queue=shaped,

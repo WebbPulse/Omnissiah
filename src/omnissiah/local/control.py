@@ -18,6 +18,7 @@ from omnissiah.core.events import event_key
 from omnissiah.core.models import Event, SessionRef, Wake, WakeReason
 from omnissiah.core.registry import PauseOrigin, SmeStatus, effective_autonomy
 from omnissiah.core.sessions import latest_session
+from omnissiah.local.subagent_store import SwarmCounts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
     from omnissiah.local.registry_store import SqliteRegistryStore
     from omnissiah.local.session_store import LocalSessionStore
+    from omnissiah.local.subagent_store import StoredSubagent
     from omnissiah.runtime.agent_sdk import WorkdirResolver
 
 MANUAL_SOURCE = "omnissiah:cli"
@@ -459,6 +461,45 @@ def tail(path: Path, lines: int, sme: str | None = None) -> list[str]:
     with path.open(encoding="utf-8", errors="replace") as handle:
         kept = [line.rstrip("\n") for line in handle if matches(line, sme)]
     return kept[-lines:]
+
+
+def _counts_text(counts: SwarmCounts) -> str:
+    """Describe subagent counts by state.
+
+    Args:
+        counts: The counts.
+
+    Returns:
+        Text such as `1 queued, 2 running, 0 finished, 0 failed`.
+    """
+    return (
+        f"{counts.queued} queued, {counts.running} running, "
+        f"{counts.finished} finished, {counts.failed} failed"
+    )
+
+
+def swarm_lines(rows: Sequence[SmeRow], subagents: Sequence[StoredSubagent]) -> list[str]:
+    """Count the whole swarm: every SME not retired plus every subagent they spawned.
+
+    Args:
+        rows: The SMEs' status rows.
+        subagents: Every subagent kept, finished ones included.
+
+    Returns:
+        The swarm's total line, then one line per SME that spawned any subagent.
+    """
+    smes = sum(1 for row in rows if row.status is not SmeStatus.RETIRED)
+    counts = SwarmCounts.of(subagents)
+    header = (
+        f"Swarm: {smes + counts.total} agents, {smes} SMEs and {counts.total} subagents "
+        f"({_counts_text(counts)})"
+    )
+    lines = [header]
+    spawners = sorted({subagent.agent_id for subagent in subagents})
+    for agent_id in spawners:
+        own = SwarmCounts.of(s for s in subagents if s.agent_id == agent_id)
+        lines.append(f"  {agent_id}: {own.total} subagents ({_counts_text(own)})")
+    return lines
 
 
 def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:

@@ -1,6 +1,6 @@
 /**
  * The agents table view: one sortable row per agent, with its status, autonomy, queue,
- * lease, spend and latest recorded action.
+ * subagents, lease, spend and latest recorded action.
  */
 
 import type { ReactElement } from 'react';
@@ -19,7 +19,7 @@ import {
   RelativeTime,
 } from '../../ui';
 import { Badge, Table, type TableColumn } from '../../vendor/webbpulse-ui/src';
-import { formatCountdown, kindLabel, treeKind } from './format';
+import { countByState, describeCounts, formatCountdown, kindLabel, treeKind } from './format';
 
 /** Props for {@link AgentsTable}. */
 export interface AgentsTableProps {
@@ -122,6 +122,28 @@ function columns(latest: ReadonlyMap<string, AuditEntry>, now: number): TableCol
       sortable: true,
       sortValue: (agent) => agent.pending_events,
       cell: (agent) => <span className="tabular-nums">{agent.pending_events}</span>,
+    },
+    {
+      key: 'subagents',
+      header: 'Subagents',
+      align: 'end',
+      sortable: true,
+      sortValue: (agent) => agent.subagents.length,
+      cell: (agent) => {
+        const counts = countByState(agent.subagents);
+        return (
+          <span className="inline-flex flex-col items-end leading-tight">
+            <span className="tabular-nums" title={describeCounts(counts)}>
+              {agent.subagents.length}
+            </span>
+            {counts.running + counts.queued > 0 && (
+              <span className="text-xs text-text-muted">
+                {counts.running} running, {counts.queued} queued
+              </span>
+            )}
+          </span>
+        );
+      },
     },
     {
       key: 'wake',

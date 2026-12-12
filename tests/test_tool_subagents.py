@@ -26,7 +26,7 @@ from omnissiah.core.models import (
     Status,
     StatusCategory,
 )
-from omnissiah.core.subagents import SubagentPool, SubagentSpec, SubagentStatus
+from omnissiah.core.subagents import SubagentPool, SubagentReport, SubagentSpec, SubagentStatus
 from omnissiah.core.worktrees import WorktreeManager
 from omnissiah.tools import RepoAccess, SmeToolset, ToolContext
 from omnissiah.tools.toolset import worktree_path
@@ -76,6 +76,35 @@ verification:
 
 
 @dataclass(slots=True)
+class LinkObserver:
+    """A `SubagentObserver` that keeps the pull requests it hears of.
+
+    Attributes:
+        links: Each subagent name, pull request number and address heard.
+    """
+
+    links: list[tuple[str, int, str]] = field(default_factory=list)
+
+    async def changed(self, report: SubagentReport) -> None:
+        """Ignore a state change.
+
+        Args:
+            report: The report.
+        """
+        del report
+
+    async def linked(self, name: str, number: int, url: str) -> None:
+        """Keep a pull request link.
+
+        Args:
+            name: The subagent's name.
+            number: The pull request's number.
+            url: Its web address.
+        """
+        self.links.append((name, number, url))
+
+
+@dataclass(slots=True)
 class World:
     """An SME's toolset whose repository has a subagent pool.
 
@@ -88,6 +117,7 @@ class World:
         backend: The git backend the pool's worktrees live in.
         verifier: The verifier the push gate runs.
         audit: The audit sink.
+        observer: Hears of the pool's subagents.
         pool: The SME's subagent pool in `REPO`.
         toolset: The toolset under test.
     """
@@ -100,6 +130,7 @@ class World:
     backend: InMemoryWorktreeBackend = field(init=False)
     verifier: ScriptedVerifier = field(default_factory=ScriptedVerifier)
     audit: InMemoryAuditSink = field(default_factory=InMemoryAuditSink)
+    observer: LinkObserver = field(default_factory=LinkObserver)
     pool: SubagentPool = field(init=False)
     toolset: SmeToolset = field(init=False)
 
@@ -113,7 +144,11 @@ class World:
         self.backend = InMemoryWorktreeBackend(Path("/work/clone"))
         manager = WorktreeManager(self.backend, root=SUBAGENTS, owner=SME)
         self.pool = SubagentPool(
-            manager, self.launcher, verifier=ScriptedVerifier(), snapshots=StaticSnapshots()
+            manager,
+            self.launcher,
+            verifier=ScriptedVerifier(),
+            snapshots=StaticSnapshots(),
+            observer=self.observer,
         )
         with_pool = RepoAccess(
             forge=forge,
@@ -345,6 +380,32 @@ async def _pushed_subagent_pull_request(world: World) -> tuple[str, PullRequest]
     world.forge.files[1] = ("src/a.py",)
     world.forge.checks[sha] = [CheckRun("pytest", CheckStatus.COMPLETED, CheckConclusion.SUCCESS)]
     return branch, pull_request
+
+
+async def test_opening_a_subagents_pull_request_links_it_to_the_subagent() -> None:
+    """The pool's observer hears which pull request the subagent's branch became."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    report = await world.pool.wait("omni-1")
+    assert report.worktree is not None
+    path, branch = report.worktree.path, report.worktree.branch
+    await world.workspace.create_worktree(path, branch)
+    world.workspace.edit(path, "src/a.py")
+    await world.call("push_branch", repo=REPO, branch=branch, message="fix")
+
+    output, error = await world.call(
+        "open_pull_request",
+        repo=REPO,
+        issue=ISSUE,
+        title="OMNI-1: Fix it",
+        body="Fixes OMNI-1",
+        head=branch,
+        base="staging",
+    )
+
+    assert not error, output
+    number = json.loads(output)["pull_request"]["number"]
+    assert world.observer.links == [("omni-1", number, f"https://forge.invalid/pull/{number}")]
 
 
 async def test_merging_a_subagents_pull_request_releases_its_worktree() -> None:
