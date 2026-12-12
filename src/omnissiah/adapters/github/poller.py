@@ -8,9 +8,11 @@ change seen both ways carries one `event_id`.
 Events go to the agents that own the files a pull request changes, as `Router` says, and
 to those an `AreaRouter` finds through the ownership config's areas and the project
 footprints learned from linked pull requests, narrowed by an `OwnerNarrower` to the most
-specific of them. A pull request another App opened, such as one from a second install
-watching the same repository, has no owners. Each pull request seen merged or closed is
-recorded in `FinishedPulls`, with whether this App opened it.
+specific of them. A pull request this App opened from an SME's worktree branch is owned
+first by that SME, as an `OpenerFinder` names it, so its team's hub is narrowed away. A
+pull request another App opened, such as one from a second install watching the same
+repository, has no owners. Each pull request seen merged or closed is recorded in
+`FinishedPulls`, with whether this App opened it.
 
 Given a `discover` callable, the poller also watches every repository the App is installed
 on. On a pull request nobody owns it reads only reviews and conversation comments, and
@@ -25,8 +27,9 @@ last page and leaves the first unchanged.
 
 The cursor is the poller's durable state, encoded as JSON: per pull request the ETags, the
 highest review and comment IDs already reported, the CI outcomes already reported for the
-head commit, the conflict last reported and the head last reported mergeable. The caller
-persists it once the page's events are enqueued, which makes delivery at least once.
+head commit, the conflict last reported, the head last reported mergeable, and who opened
+it from which branch. The caller persists it once the page's events are enqueued, which
+makes delivery at least once.
 
 The poller never sleeps. When GitHub rate limits it, the remaining quota runs low, or
 GitHub fails, it returns what it has so far and answers empty pages until the backoff
@@ -92,7 +95,7 @@ if TYPE_CHECKING:
     from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import AgentId, Event, Issue
     from omnissiah.core.ownership import OwnershipConfig
-    from omnissiah.core.pull_wakes import FinishedPulls, OwnerNarrower
+    from omnissiah.core.pull_wakes import FinishedPulls, OpenerFinder, OwnerNarrower
     from omnissiah.core.watches import Consulter
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
@@ -262,6 +265,7 @@ class _PullState:
         etags: The ETag last returned for each resource.
         opener: Who opened the pull request: `own` for this App, `app` for another App,
             `person` for anyone else, or an empty string before the first fetch.
+        branch: The pull request's head branch, or an empty string before the first fetch.
     """
 
     head_sha: str = ""
@@ -272,6 +276,7 @@ class _PullState:
     mergeable: str | None = None
     etags: dict[str, str] = field(default_factory=dict[str, str])
     opener: _Opener = ""
+    branch: str = ""
 
 
 @dataclass(slots=True)
@@ -325,6 +330,7 @@ class GitHubPoller:
         consults: Consulter | None = None,
         narrow: OwnerNarrower | None = None,
         finished: FinishedPulls | None = None,
+        openers: OpenerFinder | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -351,6 +357,8 @@ class GitHubPoller:
                 its project SME rather than also its team's hub, or None to wake them all.
             finished: Told of every pull request seen merged or closed, and whether this
                 App opened it, or None to tell no one.
+            openers: Names the SME that opened a pull request this App opened, from its
+                head branch, or None to route this App's pull requests like any other.
         """
         self._repos = tuple(repos)
         self._app = app
@@ -375,6 +383,7 @@ class GitHubPoller:
         self._consulted: set[tuple[str, int, str]] = set()
         self._narrow = narrow
         self._finished = finished
+        self._openers = openers
 
     @property
     def resume_at(self) -> datetime | None:
@@ -500,6 +509,7 @@ class GitHubPoller:
                 pull_state.ci = set()
                 pull_state.etags.pop("checks", None)
             pull_state.opener = self._opener(pull)
+            pull_state.branch = get_optional_str(head, "ref") or ""
             owners = await self._pull_owners(repo, number, pull_state)
             closed = closed_change(repo, pull)
             if closed is not None:
@@ -737,19 +747,39 @@ class GitHubPoller:
 
         A pull request another App opened, such as a second Omnissiah install watching
         the same repository, belongs to that install, so only a mention of this App on it
-        wakes anyone, and then the fallback agent.
+        wakes anyone, and then the fallback agent. One this App opened from an SME's
+        worktree branch is owned by that SME too, narrowed with the rest.
 
         Args:
             repo: The repository.
             number: The pull request number.
-            state: The pull request's state, with its head and opener.
+            state: The pull request's state, with its head, opener and branch.
 
         Returns:
             The owning agents.
         """
         if state.opener == "app":
             return frozenset()
-        return await self._owners_of(repo, number, state.head_sha)
+        owners = await self._owners_of(repo, number, state.head_sha)
+        opener = self._opener_sme(state)
+        if opener is None or opener in owners:
+            return owners
+        owners |= {opener}
+        return owners if self._narrow is None else self._narrow(owners)
+
+    def _opener_sme(self, state: _PullState) -> AgentId | None:
+        """Name the SME that opened a pull request this App opened.
+
+        Args:
+            state: The pull request's state, with its opener and branch.
+
+        Returns:
+            The SME its head branch names, or None for a pull request this App did not
+            open or whose branch names no SME.
+        """
+        if self._openers is None or state.opener != "own" or not state.branch:
+            return None
+        return self._openers(state.branch)
 
     async def _owners_of(self, repo: RepoRef, number: int, head_sha: str) -> frozenset[AgentId]:
         """Find the agents that own a pull request at a head commit, once per commit.
@@ -1070,6 +1100,7 @@ def _encode_cursor(state: Mapping[str, _RepoState]) -> str:
                     "mergeable": pull.mergeable,
                     "etags": dict(sorted(pull.etags.items())),
                     "opener": pull.opener,
+                    "branch": pull.branch,
                 }
                 for number, pull in sorted(repo.pulls.items())
             },
@@ -1143,6 +1174,7 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
     conflict = raw.get("conflict")
     mergeable = raw.get("mergeable")
     opener = raw.get("opener")
+    branch = raw.get("branch")
     etags = get_object(raw, "etags")
     ci: set[str] = set()
     stored = raw.get("ci")
@@ -1160,4 +1192,5 @@ def _pull_state(raw: Mapping[str, object]) -> _PullState:
         mergeable=mergeable if isinstance(mergeable, str) else None,
         etags={name: value for name, value in etags.items() if isinstance(value, str)},
         opener=_OPENERS.get(opener, "") if isinstance(opener, str) else "",
+        branch=branch if isinstance(branch, str) else "",
     )

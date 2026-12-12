@@ -132,7 +132,12 @@ from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
 from omnissiah.core.progress import LiveSessions, SessionProgress
 from omnissiah.core.prompt import with_repo_conventions
-from omnissiah.core.pull_wakes import FinishedPullQueue, FinishedPulls, owner_narrower
+from omnissiah.core.pull_wakes import (
+    FinishedPullQueue,
+    FinishedPulls,
+    opener_finder,
+    owner_narrower,
+)
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
     RoutingProvisioner,
@@ -2284,6 +2289,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             consults=pull_consulter(inputs),
             narrow=owner_narrower(inputs.manifest),
             finished=inputs.finished,
+            openers=opener_finder(inputs.manifest),
         )
         queued = sink if inputs.finished is None else finished_sink(inputs.finished, sink)
         github_sink = (

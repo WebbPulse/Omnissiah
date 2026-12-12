@@ -10,7 +10,11 @@ wake by computing the `not_before` they are enqueued with:
 - Rate limit: at most `max_wakes_per_hour` wakes start in any rolling hour. Events beyond
   that wait on the queue until a slot frees; none are dropped. The cap covers every wake,
   re-wakes included, so an agent that keeps asking to be woken in a minute is held to it
-  too. Only a wake an operator asked for by hand skips it.
+  too. Only a wake an operator asked for by hand, or one holding a review a person
+  submitted, skips it.
+- Human reviews: a wake holding a review a person submitted on a pull request is
+  claimable at once, skipping both the debounce and the cap, and anything merged with it
+  rides along. Reviews from bots and Apps are shaped like any other event.
 - Re-wake floor: a re-wake is never claimable sooner than `min_rewake_delay` after it is
   enqueued.
 - Events the agent's own actors caused are dropped before shaping, so an SME's own
@@ -35,7 +39,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Protocol
 
 from omnissiah.core.models import Wake, WakeReason
-from omnissiah.core.scheduling import drop_own_events, is_rewake_only
+from omnissiah.core.scheduling import carries_human_review, drop_own_events, is_rewake_only
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -231,10 +235,10 @@ def deferred_until(
         now: The current time.
 
     Returns:
-        When the cap next has room, or None if the wake may start now. A manual wake
-        never waits.
+        When the cap next has room, or None if the wake may start now. A manual wake and
+        a wake holding a human review never wait.
     """
-    if is_manual(wake):
+    if is_manual(wake) or carries_human_review(wake):
         return None
     until = rate_limited_until(policy, state, now)
     return until if until > now else None
@@ -280,14 +284,15 @@ async def admit(
 
     Returns:
         The agent's updated shaping state. It is unchanged if every event was the
-        agent's own.
+        agent's own. A wake holding a human review is enqueued claimable now.
     """
     events = drop_own_events(wake.events, policy.own_actor_ids)
     if not events:
         return state
     state = note_event(state, now)
     shaped = Wake(agent_id=wake.agent_id, events=tuple(events))
-    await queue.enqueue(shaped, not_before=hold_until(policy, state, now))
+    held = now if carries_human_review(shaped) else hold_until(policy, state, now)
+    await queue.enqueue(shaped, not_before=held)
     return state
 
 
