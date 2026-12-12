@@ -19,6 +19,7 @@ from omnissiah.core.ask import (
     ask_ids,
 )
 from omnissiah.core.delegation import (
+    DelegationEnd,
     DelegationOutcome,
     DelegationTarget,
     completed_event,
@@ -124,11 +125,19 @@ DELEGATED: Final = (
 DELEGATING: Final = (
     started_event(ROOT, TEAM, TEAM_ASK, "When can we ship?"),
     completed_event(
-        ROOT, TEAM, TEAM_ASK, timedelta(seconds=2), DelegationOutcome.ANSWERED, "Friday."
+        ROOT,
+        TEAM,
+        TEAM_ASK,
+        timedelta(seconds=2),
+        DelegationEnd(DelegationOutcome.ANSWERED, "Friday."),
     ),
     started_event(ROOT, PAUSED, "", "Is the site ready?"),
     completed_event(
-        ROOT, PAUSED, "", timedelta(0), DelegationOutcome.REFUSED, "Web project is paused"
+        ROOT,
+        PAUSED,
+        "",
+        timedelta(0),
+        DelegationEnd(DelegationOutcome.REFUSED, "Web project is paused"),
     ),
 )
 STREAMED_TYPES: Final = (

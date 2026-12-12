@@ -339,6 +339,19 @@ def is_operator_asked(wake: Wake) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class DelegationEnd:
+    """How a delegation ended, for its completed event.
+
+    Attributes:
+        outcome: How it ended.
+        answer: The target's answer, or why there is none.
+    """
+
+    outcome: DelegationOutcome
+    answer: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class DelegationAnswer:
     """What came back from a delegated request.
 
@@ -460,8 +473,7 @@ def completed_event(
     target: DelegationTarget,
     ask_id: str,
     duration: timedelta,
-    outcome: DelegationOutcome,
-    answer: str = "",
+    end: DelegationEnd,
 ) -> TurnEvent:
     """Build the event that a delegation completed.
 
@@ -470,8 +482,7 @@ def completed_event(
         target: The SME asked.
         ask_id: The ask's event ID, or an empty string if none was sent.
         duration: How long the delegation took.
-        outcome: How it ended.
-        answer: The target's answer, or why there is none.
+        end: How it ended, with the answer or why there is none.
 
     Returns:
         A `delegation.completed` event.
@@ -479,8 +490,8 @@ def completed_event(
     fields: dict[str, object] = {
         "ask_id": ask_id,
         "duration_ms": int(duration.total_seconds() * 1000),
-        "outcome": outcome.value,
-        "answer": answer[:MAX_EVENT_TEXT],
+        "outcome": end.outcome.value,
+        "answer": end.answer[:MAX_EVENT_TEXT],
     }
     return _event(TurnEventKind.DELEGATION_COMPLETED, caller, target, fields)
 
@@ -517,7 +528,7 @@ async def delegate(
             answer: The answer, or why there is none.
         """
         duration = timedelta(seconds=max(delegation.clock() - started, 0.0))
-        event = completed_event(caller, chosen, ask_id, duration, outcome, answer)
+        event = completed_event(caller, chosen, ask_id, duration, DelegationEnd(outcome, answer))
         await emit_safely(delegation.observer, event)
 
     chain = delegation.chain.extend(caller)

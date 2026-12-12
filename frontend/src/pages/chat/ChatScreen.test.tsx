@@ -163,7 +163,7 @@ describe('ChatScreen', () => {
     expect(within(checkout).getByText('Denied by policy')).toBeTruthy();
   });
 
-  it('streams a running delegation's text and tools before its answer', async () => {
+  it('streams the text and tools of a running delegation before its answer', async () => {
     await openThread('t1');
     await sendAndStart('t1', 'Can we ship refunds?');
     emit('t1', {
