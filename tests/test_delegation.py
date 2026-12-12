@@ -885,7 +885,9 @@ async def test_the_tool_returns_an_answer_that_arrives_within_its_wait() -> None
     delegator = _Delegator(answers={CHAT: DelegationAnswer(ok=True, text="chat is green")})
     toolset = _toolset(_delegation(delegator), TEAM)
     text, error = await _call(toolset, target="chat", request="health?", wait_seconds=5)
-    assert (text, error) == ("chat is green", False)
+    assert not error
+    assert text.startswith("chat is green\n\n")
+    assert "runs at autonomy observe" in text
     assert delegator.waited == [(CHAT, "ask-1", timedelta(seconds=5))]
 
 
