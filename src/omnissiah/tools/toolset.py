@@ -3354,7 +3354,15 @@ class SmeToolset:
             steps=steps,
         )
         note = _plan_note(key, plan, text(arguments, "summary"))
-        comment = await self._context.tracker.comment(key, note)
+        try:
+            comment = await self._context.tracker.comment(key, note)
+        except KeyError:
+            msg = (
+                f"{key} takes no comments, most likely because it is archived, so the plan "
+                "cannot be posted on it; anchor the plan on an open issue instead, filing one "
+                "for the restructure if none fits"
+            )
+            raise ToolDeniedError(msg) from None
         if not owners:
             done = await self._run_plan(key, plan)
             return render({"comment": comment, "consulted": [], "applied": done})

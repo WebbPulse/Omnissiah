@@ -16,6 +16,7 @@ from omnissiah.tools import SmeToolset
 from tests.test_tools import ISSUE, World
 
 if TYPE_CHECKING:
+    from omnissiah.core import Comment
     from omnissiah.core.manifest import Manifest
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
@@ -133,6 +134,30 @@ async def test_the_same_write_goes_through_propose_restructure() -> None:
     assert not error
     assert json.loads(result)["consulted"] == [WEB_SME]
     assert world.tracker.issues[IssueKey("WEB-1")].title == "Web form"
+
+
+async def test_a_plan_on_an_archived_anchor_is_refused_with_a_clear_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An anchor the tracker will not comment on, as Linear does when archived, is refused."""
+    world = _world()
+    world.tracker.archived_issues.add(ISSUE)
+
+    async def archived(key: IssueKey, *_: object, **__: object) -> Comment:
+        raise KeyError(key)
+
+    monkeypatch.setattr(world.tracker, "comment", archived)
+    result, error = await world.call(
+        "propose_restructure",
+        issue=ISSUE,
+        summary="The form edit belongs with the planner.",
+        steps=[{"tool": "edit_issue", "arguments": {"issue": "WEB-1", "title": "New"}}],
+    )
+    assert error
+    assert result.startswith(f"denied: {ISSUE} takes no comments, most likely because it is")
+    assert "anchor the plan on an open issue" in result
+    assert world.toolset.requests == []
+    assert world.outcomes[-1] == ("propose_restructure", AuditOutcome.DENIED)
 
 
 async def test_a_plan_touching_an_initiatives_project_consults_the_initiative_sme() -> None:
