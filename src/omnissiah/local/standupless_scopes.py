@@ -3,9 +3,9 @@
 A Standupless key carries a set of scopes, and the API answers 403 `INSUFFICIENT_SCOPE`
 to a request outside them. `omnissiah config check` sends one cheap `GET` per read scope
 the adapter calls, so a key that would fail at runtime fails the check instead, with each
-missing scope named. Nothing here writes: `issues:write`, `projects:write` and `comments:write` (Standupless
-has no `comments:read`) cannot be probed without a write, so they are listed for the
-operator but not checked.
+missing scope named. Nothing here writes: `issues:write`, `projects:write` and
+`comments:write` (Standupless has no `comments:read`) cannot be probed without a write,
+so they are listed for the operator but not checked.
 """
 
 from __future__ import annotations
