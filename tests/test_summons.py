@@ -226,3 +226,86 @@ def test_reroutes_forget_the_oldest_past_their_limit() -> None:
     assert reroutes.keep([_comment("c-1", WEB_SME), _comment("c-2", WEB_SME)]) == (
         _comment("c-1", WEB_SME),
     )
+
+
+def _in_session(upstream_id: str, agent_id: AgentId, session_id: str = "ses-1") -> Event:
+    """Build a prompt event in an agent session for one SME.
+
+    Args:
+        upstream_id: The prompt's upstream ID.
+        agent_id: The SME it wakes.
+        session_id: The agent session it belongs to.
+
+    Returns:
+        The event.
+    """
+    return Event(
+        event_key(WakeReason.COMMENT, "s", upstream_id),
+        agent_id,
+        WakeReason.COMMENT,
+        WHEN,
+        agent_session_id=session_id,
+    )
+
+
+def _hub_session_mention() -> Event:
+    """Build the hub SME's mention event for a session a cross-area @mention opened.
+
+    Returns:
+        The event.
+    """
+    return Event(
+        event_key(WakeReason.MENTION, "s", "c-1"),
+        HUB_SME,
+        WakeReason.MENTION,
+        WHEN,
+        agent_session_id="ses-1",
+    )
+
+
+def test_a_prompt_in_a_rerouted_session_wakes_only_the_rerouted_sme() -> None:
+    """A prompt keyed apart from the summons still goes to the SME the session was routed to."""
+    reroutes = Reroutes()
+    reroutes.note(_hub_session_mention(), [WEB_SME, PLATFORM_SME])
+
+    kept = reroutes.keep(
+        [
+            _in_session("act-1", WEB_SME),
+            _in_session("act-1", PLATFORM_SME),
+            _in_session("act-2", WEB_SME, session_id="ses-other"),
+        ]
+    )
+
+    assert kept == (
+        _in_session("act-1", HUB_SME),
+        _in_session("act-2", WEB_SME, session_id="ses-other"),
+    )
+
+
+def test_a_session_answered_by_another_summons_belongs_to_its_sme() -> None:
+    """A session opened by a change another summons answered goes to that summons' SME."""
+    reroutes = Reroutes()
+    inbox_mention = Event(
+        event_key(WakeReason.MENTION, "s", "c-1"), HUB_SME, WakeReason.MENTION, WHEN
+    )
+    reroutes.note(inbox_mention, [WEB_SME])
+    reroutes.note_session("ses-1", inbox_mention, [WEB_SME])
+
+    assert reroutes.keep([_in_session("act-1", WEB_SME)]) == (_in_session("act-1", HUB_SME),)
+
+
+def test_a_session_kept_in_scope_leaves_its_prompts_to_the_scope_smes() -> None:
+    """A session its scope SME answered is not redirected."""
+    reroutes = Reroutes()
+    in_scope = Event(
+        event_key(WakeReason.MENTION, "s", "c-1"),
+        WEB_SME,
+        WakeReason.MENTION,
+        WHEN,
+        agent_session_id="ses-1",
+    )
+    reroutes.note(in_scope, [WEB_SME, PLATFORM_SME])
+    reroutes.note_session("ses-1", in_scope, [WEB_SME, PLATFORM_SME])
+    events = [_in_session("act-1", WEB_SME), _in_session("act-1", PLATFORM_SME)]
+
+    assert reroutes.keep(events) == tuple(events)
