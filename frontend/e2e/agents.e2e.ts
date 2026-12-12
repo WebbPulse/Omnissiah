@@ -1,5 +1,6 @@
 /**
- * The Agents screen shows the seeded running SME and the spend the fake runtime reported.
+ * The agents pages show the seeded running SME, its lease and spend from the fake runtime,
+ * and its recorded activity.
  */
 
 import { cli, evidence, expect, screenshot, test } from './harness';
@@ -13,7 +14,7 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   expect(served.model_guard).toBe(true);
   expect(served.turn_cost_micro_usd).toBe(1_250_000);
 
-  await page.goto('/agents');
+  await page.goto('/agents?view=table');
   await expect(page.getByRole('heading', { level: 2, name: 'Agents' })).toBeVisible();
   const row = page.getByRole('row', { name: /project-OMNI/ });
   await expect(row).toContainText('Omnissiah');
@@ -23,15 +24,22 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   await expect(row).toContainText('open_pull_request');
   await expect(page.getByRole('navigation').getByRole('link', { name: 'Activity' })).toBeVisible();
   await expect(page.getByRole('row', { name: /project-WEB/ })).toContainText('Dormant');
+  await screenshot(page, testInfo, 'agents');
 
-  const spend = page.getByRole('region', { name: /Spend today/ });
-  await expect(spend.getByRole('definition').first()).toHaveText('$1.25');
-  await expect(spend).toContainText('$0.50');
-  await expect(spend).toContainText('$20.00');
+  await page.getByRole('tab', { name: 'Tree' }).click();
+  await expect(page.getByRole('treeitem', { name: 'Omnissiah' })).toBeVisible();
+
+  await page.goto('/agents#agent-project-OMNI');
+  await expect(page).toHaveURL(/\/agents\/project-OMNI$/);
+  await expect(page.getByRole('heading', { level: 2, name: 'Omnissiah' })).toBeVisible();
+  const lease = page.getByRole('region', { name: 'Lease' });
+  await expect(lease).toContainText('fake-runtime');
+  await page.getByRole('tab', { name: 'Activity' }).click();
+  await expect(page).toHaveURL(/tab=activity/);
+  await expect(page.getByRole('table', { name: 'Activity' })).toContainText('open_pull_request');
 
   const status = cli('status');
   expect(status).toMatch(/project-OMNI\s+running\s+propose\s+\d+\s+fake-runtime/);
   expect(cli('budgets')).toContain('global: $1.75 of $20.00');
 
-  await screenshot(page, testInfo, 'agents');
 });

@@ -1,8 +1,10 @@
 /**
- * Formatting for the agents screen: money, relative times and status labels.
+ * Formatting for the agents screens: money, relative times, status labels, lease
+ * countdowns and the agent named by an older link's fragment.
  */
 
-import type { AgentStatus } from '../../api/agents';
+import type { Agent, AgentStatus } from '../../api/agents';
+import type { SmeKind } from '../../api/chat';
 
 const USD = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -26,6 +28,22 @@ const STATUS_LABELS: Readonly<Record<AgentStatus, string>> = {
   paused: 'Paused',
   retired: 'Retired',
 };
+
+const KIND_LABELS: Readonly<Record<Agent['kind'], string>> = {
+  project: 'Project',
+  initiative: 'Initiative',
+  workspace: 'Workspace',
+  adhoc: 'Ad hoc',
+};
+
+const TREE_KINDS: Readonly<Record<Agent['kind'], SmeKind>> = {
+  project: 'project',
+  initiative: 'initiative',
+  workspace: 'root',
+  adhoc: 'area',
+};
+
+const AGENT_FRAGMENT = 'agent-';
 
 /**
  * Formats a dollar amount to the cent.
@@ -70,4 +88,67 @@ export function formatRelative(at: string | null, now: string): string {
  */
 export function statusLabel(status: AgentStatus): string {
   return STATUS_LABELS[status];
+}
+
+/**
+ * Names an agent's kind for display.
+ *
+ * @param kind - The kind of scope the agent serves.
+ * @returns Its label.
+ */
+export function kindLabel(kind: Agent['kind']): string {
+  return KIND_LABELS[kind];
+}
+
+/**
+ * Maps an agent's kind to the tree's kinds, for its icon.
+ *
+ * @param kind - The kind of scope the agent serves.
+ * @returns The matching tree kind.
+ */
+export function treeKind(kind: Agent['kind']): SmeKind {
+  return TREE_KINDS[kind];
+}
+
+/**
+ * Describes how long a lease has left, to the second.
+ *
+ * @param expiresAt - When the lease expires.
+ * @param now - The current time in epoch milliseconds.
+ * @returns Such as `4m 05s left`, or `Expired` once it has passed.
+ */
+export function formatCountdown(expiresAt: string, now: number): string {
+  const end = Date.parse(expiresAt);
+  if (Number.isNaN(end)) {
+    return 'Unknown';
+  }
+  const seconds = Math.floor((end - now) / 1000);
+  if (seconds <= 0) {
+    return 'Expired';
+  }
+  const hours = Math.floor(seconds / 3_600);
+  const minutes = Math.floor((seconds % 3_600) / 60);
+  const rest = String(seconds % 60).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, '0')}m left`;
+  }
+  return minutes > 0 ? `${minutes}m ${rest}s left` : `${seconds}s left`;
+}
+
+/**
+ * Reads the agent an older `/agents#agent-<id>` link pointed at.
+ *
+ * @param hash - The location's fragment, with or without its `#`.
+ * @returns The agent ID, or null when the fragment names none.
+ */
+export function agentFromHash(hash: string): string | null {
+  let fragment: string;
+  try {
+    fragment = decodeURIComponent(hash.replace(/^#/, ''));
+  } catch {
+    return null;
+  }
+  return fragment.startsWith(AGENT_FRAGMENT) && fragment.length > AGENT_FRAGMENT.length
+    ? fragment.slice(AGENT_FRAGMENT.length)
+    : null;
 }

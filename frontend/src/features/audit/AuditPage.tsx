@@ -1,36 +1,36 @@
 /**
- * The activity page: every agent's recorded actions, grouped by turn and
- * filterable, with the filters kept in the query string.
+ * The activity page: every agent's recorded actions, newest first, with the filters
+ * and the open entry kept in the query string.
  */
 
-import { useCallback, useState, type ReactElement } from 'react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import type { ReactElement } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 
-import { useApis } from '../../data/apis';
-import { AuditScreen } from './AuditScreen';
-import { filtersFromSearch } from './links';
-import './audit.css';
+import { paths, type ActivityQuery } from '../../app/paths';
+import { useBreadcrumbs } from '../../shell/shellSlots';
+import { PageHeader } from '../../ui';
+import { AuditLog } from './AuditLog';
+import { parseActivityQuery } from './format';
+
+const CRUMBS = [{ label: 'Activity' }];
 
 /**
- * Renders the audit screen with the filters the URL carries.
+ * Renders the activity log with the filters the URL carries.
  *
  * @returns The page.
  */
 export default function AuditPage(): ReactElement {
-  const { audit } = useApis();
-  const location = useLocation();
-  const [, setSearchParams] = useSearchParams();
-  const [initialFilters] = useState(() => filtersFromSearch(location.search));
-  const onFiltersChange = useCallback(
-    (path: string) => {
-      const start = path.indexOf('?');
-      setSearchParams(new URLSearchParams(start < 0 ? '' : path.slice(start + 1)), {
-        replace: true,
-      });
-    },
-    [setSearchParams],
-  );
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  useBreadcrumbs(CRUMBS);
+  const query = parseActivityQuery(params);
+  const onQueryChange = (next: ActivityQuery): void => {
+    void navigate(paths.activity(next));
+  };
   return (
-    <AuditScreen api={audit} initialFilters={initialFilters} onFiltersChange={onFiltersChange} />
+    <div className="flex h-full min-h-0 flex-col">
+      <PageHeader title="Activity" description="Every action your agents recorded, newest first." />
+      <AuditLog query={query} onQueryChange={onQueryChange} />
+    </div>
   );
 }
