@@ -21,6 +21,7 @@ from omnissiah.tools.toolset import (
     SIGNOFF_SOURCE,
     SmeToolset,
     ToolDeniedError,
+    consulted_issues,
     tool_name,
     worktree_path,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "SmeToolset",
     "ToolContext",
     "ToolDeniedError",
+    "consulted_issues",
     "no_builtins",
     "parse_duration",
     "sme_policy",
