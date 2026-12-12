@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from omnissiah.core.events import prefer
-from omnissiah.core.models import AgentId, Event, Wake, WakeReason
+from omnissiah.core.models import ActorKind, AgentId, Event, Wake, WakeReason
 from omnissiah.core.rewake import DEFAULT_REWAKE_SOURCE
 
 if TYPE_CHECKING:
@@ -101,13 +101,43 @@ def is_default_rewake_only(wake: Wake) -> bool:
     return is_rewake_only(wake) and wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
 
 
+def is_human_review(event: Event) -> bool:
+    """Report whether an event is a review a person submitted on a pull request.
+
+    Args:
+        event: The event.
+
+    Returns:
+        True for a `pr_review` whose actor is a human, not a bot or App.
+    """
+    return (
+        event.reason is WakeReason.PR_REVIEW
+        and event.actor is not None
+        and event.actor.kind is ActorKind.HUMAN
+    )
+
+
+def carries_human_review(wake: Wake) -> bool:
+    """Report whether a wake holds a review a person submitted.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if any of its events is a human review.
+    """
+    return any(is_human_review(event) for event in wake.events)
+
+
 def merged_not_before(
     pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
 ) -> datetime:
     """Choose when a merged wake becomes claimable.
 
-    A re-wake only guarantees the agent wakes by its due time, so it never holds back
-    upstream events: merged with them, it rides along early. Between wakes that carry
+    A human review is answered promptly, so when either wake holds one the earlier time
+    wins and everything else rides along with it. A re-wake only guarantees the agent
+    wakes by its due time, so it never holds back upstream events: merged with them, it
+    rides along early. Between wakes that carry
     upstream events the later time wins, which lets traffic shaping push a burst back.
     Between a default re-wake and one the agent asked for, the agent's request wins, so a
     default never pulls it earlier. Between two re-wakes otherwise the earlier wins, so
@@ -122,6 +152,8 @@ def merged_not_before(
     Returns:
         The merged wake's claimable time.
     """
+    if carries_human_review(pending) or carries_human_review(incoming):
+        return min(pending_at, incoming_at)
     pending_rewake = is_rewake_only(pending)
     incoming_rewake = is_rewake_only(incoming)
     if pending_rewake and incoming_rewake:
