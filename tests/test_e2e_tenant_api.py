@@ -105,8 +105,8 @@ async def test_the_workspace_client_still_sends_the_agent_key() -> None:
     assert route.calls.last.request.headers["Authorization"] == "Bearer agent-key"
 
 
-async def test_the_relations_reader_keeps_blocking_and_related_links_sorted() -> None:
-    """Links read back by kind and target key, leaving out duplicate links."""
+async def test_the_relations_reader_keeps_every_link_sorted() -> None:
+    """Links read back sorted by kind and target key, duplicate links included."""
     links = [
         {"type": "relates_to", "target_key": "OMNI-3"},
         {"type": "duplicated_by", "target_key": "OMNI-4"},
@@ -122,5 +122,6 @@ async def test_the_relations_reader_keeps_blocking_and_related_links_sorted() ->
 
     assert relations == [
         (RelationKind.BLOCKED_BY, IssueKey("OMNI-2")),
+        (RelationKind.DUPLICATED_BY, IssueKey("OMNI-4")),
         (RelationKind.RELATES_TO, IssueKey("OMNI-3")),
     ]
