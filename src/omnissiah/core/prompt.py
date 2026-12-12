@@ -278,9 +278,7 @@ def _completed_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]
     return (_render(version, "project_completed", tracker_id=scope.tracker.id),)
 
 
-def _team_hub_sections(
-    manifest: Manifest, scope: Scope, version: PromptVersion
-) -> tuple[str, ...]:
+def _team_hub_sections(manifest: Manifest, scope: Scope, version: PromptVersion) -> tuple[str, ...]:
     """Render the team hubs section for the workspace hub SME.
 
     Args:
