@@ -1,118 +1,85 @@
 /**
  * The budgets page: the global daily ceiling and each scope's daily budget,
- * with today's spend against each and when they reset, editable through the
- * same local config service the CLI uses.
+ * with today's spend against each and per agent, editable through the same
+ * local config service the CLI uses.
  */
 
-import type { ReactElement } from 'react';
+import { useCallback, useState, type ReactElement } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 
-import { useApis } from '../../data/apis';
-import { Spinner } from '../../vendor/webbpulse-ui/src';
-import type { BudgetsApi } from '../../api/budgets';
+import { paths } from '../../app/paths';
+import { PageHeader } from '../../ui';
+import { QueryBoundary } from '../scopes/QueryBoundary';
+import { AgentSpendPanel } from './AgentSpendPanel';
+import { BudgetEditorDialog, RemoveBudgetDialog } from './BudgetDialogs';
 import { CeilingPanel } from './CeilingPanel';
-import { formatUtc } from './format';
 import { ScopeBudgetsTable } from './ScopeBudgetsTable';
-import { CEILING_KEY, useBudgets, type WriteKey } from './useBudgets';
-import './budgets.css';
-
-/** Props for {@link BudgetsPage}. */
-export interface BudgetsPageProps {
-  /** The client to call. Defaults to the provider's. */
-  api?: BudgetsApi;
-}
+import { useBudgetCommands } from './useBudgetCommands';
+import { GLOBAL_TARGET, useBudgets } from './useBudgets';
 
 /**
- * Keeps the entries kept under scope IDs, dropping the ceiling's.
+ * Renders the budgets page. `?edit=<scope_id|global>` opens the editor.
  *
- * @param entries - Entries keyed by scope ID or the ceiling key.
- * @returns The scope entries.
- */
-function scopeEntries<T>(entries: ReadonlyMap<WriteKey, T>): ReadonlyMap<string, T> {
-  const scoped = new Map<string, T>();
-  for (const [key, value] of entries) {
-    if (typeof key === 'string') {
-      scoped.set(key, value);
-    }
-  }
-  return scoped;
-}
-
-/**
- * Keeps the scope IDs in a set, dropping the ceiling key.
- *
- * @param keys - Scope IDs and perhaps the ceiling key.
- * @returns The scope IDs.
- */
-function scopeKeys(keys: ReadonlySet<WriteKey>): ReadonlySet<string> {
-  return new Set([...keys].filter((key): key is string => typeof key === 'string'));
-}
-
-/**
- * Renders the budgets page.
- *
- * @param props - The page's props.
  * @returns The page.
  */
-export default function BudgetsPage({ api }: BudgetsPageProps): ReactElement {
-  const apis = useApis();
-  const client = api ?? apis.budgets;
-  const state = useBudgets(client);
-  const { budgets } = state;
+export default function BudgetsPage(): ReactElement {
+  const state = useBudgets();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const target = params.get('edit');
+  const [removing, setRemoving] = useState<string | null>(null);
+
+  const edit = useCallback(
+    (next: string) => {
+      void navigate(paths.budgets(next));
+    },
+    [navigate],
+  );
+
+  const closeEditor = useCallback(() => {
+    void navigate(paths.budgets(), { replace: true });
+  }, [navigate]);
+
+  useBudgetCommands(state.query.data, edit, setRemoving);
+
   return (
-    <section aria-labelledby="budgets-heading">
-      <h2 id="budgets-heading">Budgets</h2>
-      <p>
-        Set the global daily ceiling and each scope&apos;s daily budget. Changes write the same
-        config <code>omnissiah budgets</code> reads; the next <code>omnissiah up</code> enforces
-        them.
-      </p>
-      {state.loadError === null ? null : (
-        <p role="alert" className="budgets-error">
-          Could not load the budgets: {state.loadError}
-        </p>
-      )}
-      {budgets === null ? (
-        state.loadError === null ? (
-          <Spinner label="Loading budgets…" showLabel />
-        ) : null
-      ) : (
-        <>
-          <p>
-            Budget day <time dateTime={budgets.day}>{budgets.day}</time> (UTC). Every budget resets
-            at{' '}
-            <time dateTime={budgets.resets_at} title={new Date(budgets.resets_at).toLocaleString()}>
-              {formatUtc(budgets.resets_at)}
-            </time>
-            .
-          </p>
-          {budgets.warnings.length === 0 ? null : (
-            <div className="budgets-warnings" role="status" aria-label="Budget warnings">
-              <strong>
-                {budgets.strict_scope_budgets
-                  ? 'Strict scope budgets: omnissiah up refuses to start until this is fixed.'
-                  : 'Warning'}
-              </strong>
-              <ul>
-                {budgets.warnings.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-          <CeilingPanel
-            budgets={budgets}
-            busy={state.pending.has(CEILING_KEY)}
-            error={state.errors.get(CEILING_KEY)}
-            onChange={state.setGlobalCap}
-          />
-          <ScopeBudgetsTable
-            scopes={budgets.scopes}
-            errors={scopeEntries(state.errors)}
-            pending={scopeKeys(state.pending)}
-            onChange={state.setScopeBudget}
-          />
-        </>
-      )}
-    </section>
+    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
+      <PageHeader
+        title="Budgets"
+        description="Set the global daily ceiling and each scope's daily budget. Changes write the same config omnissiah budgets reads; the next omnissiah up enforces them."
+      />
+      <QueryBoundary query={state.query} noun="budgets">
+        {(budgets) => (
+          <>
+            <CeilingPanel
+              budgets={budgets}
+              busy={state.pending.has(GLOBAL_TARGET)}
+              onRemove={() => {
+                setRemoving(GLOBAL_TARGET);
+              }}
+            />
+            <ScopeBudgetsTable
+              scopes={budgets.scopes}
+              pending={state.pending}
+              onRemove={setRemoving}
+            />
+            <BudgetEditorDialog
+              budgets={budgets}
+              target={target}
+              state={state}
+              onClose={closeEditor}
+            />
+          </>
+        )}
+      </QueryBoundary>
+      <AgentSpendPanel query={state.spend} />
+      <RemoveBudgetDialog
+        target={removing}
+        state={state}
+        onClose={() => {
+          setRemoving(null);
+        }}
+      />
+    </div>
   );
 }

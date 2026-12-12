@@ -1,107 +1,105 @@
 /**
- * The Scopes screen's state: the listing, and optimistic edits that roll back
- * to the stored row when the server refuses them.
+ * The scopes state the list and detail pages share: the polled listing, with
+ * optimistic edits that roll back to the stored row when the server refuses
+ * them.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
 import type { AutonomyLevel } from '../../api/contract';
-import type { ScopeListing, ScopeRow, ScopesApi } from '../../api/scopes';
+import type { ScopeListing, ScopeRow } from '../../api/scopes';
+import { describeError, type ApiQueryResult } from '../../data/apiQuery';
+import { useApis } from '../../data/apis';
+import { useScopesQuery } from '../../data/queries';
+import { queryKeys } from '../../data/queryKeys';
+import { useToast } from '../../vendor/webbpulse-ui/src';
+import { useMutationWithRefetch } from '../../vendor/webbpulse-api-client/src/react';
 
-/** The Scopes screen's state and the edits it offers. */
+/** An optimistic change to the rows, applied until the write settles. */
+type RowChange = (row: ScopeRow, target: ScopeRow) => ScopeRow;
+
+/** The scopes state and the edits it offers. */
 export interface ScopesState {
-  /** The listing, or null until it first loads. */
+  /** The polled listing, as stored on the server. */
+  query: ApiQueryResult<ScopeListing>;
+  /** The listing with every in-flight edit applied, or null until it first loads. */
   listing: ScopeListing | null;
-  /** Why the listing failed to load, or null. */
-  loadError: string | null;
-  /** The last refused write per scope, keyed by scope ID. */
-  rowErrors: ReadonlyMap<string, string>;
   /** The scopes with a write in flight. */
   pending: ReadonlySet<string>;
-  /** Opts a scope in or out. */
-  setEnabled: (scopeId: string, enabled: boolean) => Promise<void>;
+  /** Opts a scope in or out; resolves true once the server accepts it. */
+  setEnabled: (scopeId: string, enabled: boolean) => Promise<boolean>;
   /** Sets an autonomy override, or clears it when given null. */
-  setAutonomy: (scopeId: string, autonomy: AutonomyLevel | null) => Promise<void>;
+  setAutonomy: (scopeId: string, autonomy: AutonomyLevel | null) => Promise<boolean>;
   /** Pauses or resumes the SME a scope attaches to. */
-  setPaused: (scopeId: string, paused: boolean) => Promise<void>;
+  setPaused: (scopeId: string, paused: boolean) => Promise<boolean>;
 }
 
 /**
- * Describes an error for the operator.
+ * Runs a write the mutation wraps.
  *
- * @param error - What was thrown.
- * @returns One line on what went wrong.
+ * @param send - The write.
+ * @returns The write's promise.
  */
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function run(send: () => Promise<void>): Promise<void> {
+  return send();
 }
 
 /**
- * Loads the scopes and applies edits optimistically. A write changes the rows
- * at once, then reloads the listing from the server; a refused write puts the
- * rows back as they were stored and records the server's explanation.
+ * Reads the scopes and applies edits optimistically. An edit changes the rows
+ * at once and refetches the scopes, the agents and the budgets once the server
+ * accepts it; a refused edit puts the stored rows back and raises a toast with
+ * the server's explanation.
  *
- * @param api - The client to call.
  * @returns The state and the edits.
  */
-export function useScopes(api: ScopesApi): ScopesState {
-  const [listing, setListing] = useState<ScopeListing | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [rowErrors, setRowErrors] = useState<ReadonlyMap<string, string>>(new Map());
-  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
-  const stored = useRef<ScopeListing | null>(null);
+export function useScopes(): ScopesState {
+  const { scopes: api } = useApis();
+  const toast = useToast();
+  const query = useScopesQuery();
+  const { mutate } = useMutationWithRefetch(run, [
+    queryKeys.scopes,
+    queryKeys.agents,
+    queryKeys.budgets,
+  ]);
+  const [changes, setChanges] = useState<ReadonlyMap<string, RowChange>>(new Map());
+  const stored = query.data;
+  const refetch = query.refetch;
 
-  const reload = useCallback(async (): Promise<void> => {
-    try {
-      const fresh = await api.listScopes();
-      stored.current = fresh;
-      setListing(fresh);
-      setLoadError(null);
-    } catch (error: unknown) {
-      setLoadError(describe(error));
+  const listing = useMemo((): ScopeListing | null => {
+    if (stored === null || changes.size === 0) {
+      return stored;
     }
-  }, [api]);
+    let rows = stored.scopes;
+    for (const [scopeId, change] of changes) {
+      const target = stored.scopes.find((row) => row.scope_id === scopeId);
+      if (target !== undefined) {
+        rows = rows.map((row) => change(row, target));
+      }
+    }
+    return { ...stored, scopes: rows };
+  }, [stored, changes]);
 
-  useEffect(() => {
-    void reload();
-  }, [reload]);
+  const pending = useMemo((): ReadonlySet<string> => new Set(changes.keys()), [changes]);
 
   const edit = useCallback(
-    async (
-      scopeId: string,
-      change: (row: ScopeRow, target: ScopeRow) => ScopeRow,
-      write: () => Promise<void>,
-    ): Promise<void> => {
-      const before = stored.current;
-      if (before === null) {
-        return;
-      }
-      const target = before.scopes.find((row) => row.scope_id === scopeId);
-      if (target === undefined) {
-        return;
-      }
-      setListing({ ...before, scopes: before.scopes.map((row) => change(row, target)) });
-      setPending((current) => new Set(current).add(scopeId));
-      setRowErrors((current) => {
-        const next = new Map(current);
-        next.delete(scopeId);
-        return next;
-      });
+    async (scopeId: string, change: RowChange, send: () => Promise<void>): Promise<boolean> => {
+      setChanges((current) => new Map(current).set(scopeId, change));
       try {
-        await write();
-        await reload();
+        await mutate(send);
+        await refetch();
+        return true;
       } catch (error: unknown) {
-        setListing(stored.current);
-        setRowErrors((current) => new Map(current).set(scopeId, describe(error)));
+        toast.error(`Could not change ${scopeId}`, { description: describeError(error) });
+        return false;
       } finally {
-        setPending((current) => {
-          const next = new Set(current);
+        setChanges((current) => {
+          const next = new Map(current);
           next.delete(scopeId);
           return next;
         });
       }
     },
-    [reload],
+    [mutate, refetch, toast],
   );
 
   const setEnabled = useCallback(
@@ -142,5 +140,21 @@ export function useScopes(api: ScopesApi): ScopesState {
     [api, edit],
   );
 
-  return { listing, loadError, rowErrors, pending, setEnabled, setAutonomy, setPaused };
+  return { query, listing, pending, setEnabled, setAutonomy, setPaused };
+}
+
+/**
+ * Explains why a scope cannot be paused or resumed, if it cannot.
+ *
+ * @param scope - The scope.
+ * @returns The reason, or null when the control is usable.
+ */
+export function pauseBlocker(scope: ScopeRow): string | null {
+  if (scope.agent_id === null) {
+    return 'No SME yet; omnissiah up creates it.';
+  }
+  if (scope.sme_status === 'retired') {
+    return 'Its SME is retired.';
+  }
+  return null;
 }

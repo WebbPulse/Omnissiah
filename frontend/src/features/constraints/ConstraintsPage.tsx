@@ -4,46 +4,34 @@
  * and designated writers to add and lift them.
  */
 
-import { useState, type ReactElement } from 'react';
+import { useCallback, useState, type ReactElement } from 'react';
+import { FiLock } from 'react-icons/fi';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
-import { useApis } from '../../data/apis';
-import { Badge, Button, Spinner } from '../../vendor/webbpulse-ui/src';
-import { formatUtc } from '../budgets/format';
-import type { ConstraintView, ConstraintsApi } from '../../api/constraints';
-import { ConstraintForm } from './ConstraintForm';
+import type { ConstraintsView } from '../../api/constraints';
+import { paths, type ConstraintsState as ConstraintsTab } from '../../app/paths';
+import { useBreadcrumbs, type Crumb } from '../../shell/shellSlots';
+import { useShortcut } from '../../shell/shortcuts/context';
+import { PageHeader, Panel } from '../../ui';
+import { Button, EmptyState, Tabs } from '../../vendor/webbpulse-ui/src';
+import { QueryBoundary } from '../scopes/QueryBoundary';
+import { LiftConstraintDialog, NewConstraintDialog } from './ConstraintDialogs';
+import { ConstraintsTable } from './ConstraintsTable';
+import { CONSTRAINT_TABS, onTab, tabOf } from './rules';
+import { useConstraintCommands } from './useConstraintCommands';
 import { useConstraints } from './useConstraints';
-import './constraints.css';
 
 const INTRO =
   'The workspace hub records constraints, such as a freeze on a branch, and the merge gate refuses any merge an active one forbids. The CLI manages the same records with omnissiah constraints.';
 
-/** Props for {@link ConstraintsPage}. */
-export interface ConstraintsPageProps {
-  /** The client to call. Defaults to the provider's. */
-  api?: ConstraintsApi;
-}
+const EMPTY_MESSAGES: Record<ConstraintsTab, string> = {
+  active: 'No constraints are active. The merge gate allows every merge.',
+  lifted: 'Nothing has been lifted or has expired yet.',
+  all: 'No constraints have been recorded.',
+};
 
-/**
- * Says what a constraint constrains.
- *
- * @param constraint - The constraint.
- * @returns One line on its rule.
- */
-function describeRule(constraint: ConstraintView): string {
-  if (constraint.kind === 'release_freeze') {
-    const repo = constraint.repo ?? '';
-    const branch = constraint.branch ?? null;
-    const target = branch === null ? `every branch of ${repo}` : `${repo} ${branch}`;
-    const until = constraint.until ?? null;
-    return until === null
-      ? `Freeze on ${target} until lifted`
-      : `Freeze on ${target} until ${formatUtc(until)}`;
-  }
-  if (constraint.kind === 'same_release') {
-    return `Ship together: ${constraint.members.join(', ')}`;
-  }
-  return `Unreadable: ${constraint.detail ?? 'the stored rule no longer parses'}`;
-}
+const NEW_CRUMBS: readonly Crumb[] = [{ label: 'New constraint' }];
+const NO_CRUMBS: readonly Crumb[] = [];
 
 /**
  * Says why the person asking may not change constraints.
@@ -56,108 +44,175 @@ function readOnlyNote(principal: string): string {
 }
 
 /**
- * Renders the constraints page.
+ * Picks the one action an empty tab offers: the full list from a filtered tab,
+ * or a new constraint from the full list when the person may write.
  *
- * @param props - The page's props.
+ * @param tab - The empty tab.
+ * @param mayWrite - Whether the person asking may add constraints.
+ * @param chooseTab - Switches tabs.
+ * @param create - Opens the new constraint dialog.
+ * @returns The action, or undefined when there is none to offer.
+ */
+function emptyAction(
+  tab: ConstraintsTab,
+  mayWrite: boolean,
+  chooseTab: (tab: ConstraintsTab) => void,
+  create: () => void,
+): ReactElement | undefined {
+  if (tab !== 'all') {
+    return (
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => {
+          chooseTab('all');
+        }}
+      >
+        Show all constraints
+      </Button>
+    );
+  }
+  return mayWrite ? (
+    <Button variant="outline" size="sm" onClick={create}>
+      New constraint
+    </Button>
+  ) : undefined;
+}
+
+/** Props for {@link ConstraintsList}. */
+interface ConstraintsListProps {
+  /** The loaded constraints. */
+  view: ConstraintsView;
+  /** The tab on show. */
+  tab: ConstraintsTab;
+  /** Whether a write is in flight. */
+  busy: boolean;
+  /** Switches tabs. */
+  onChooseTab: (tab: ConstraintsTab) => void;
+  /** Opens the new constraint dialog. */
+  onCreate: () => void;
+  /** Asks to lift a constraint. */
+  onLift: (constraintId: string) => void;
+}
+
+/**
+ * Renders the tabs and the table for the loaded constraints.
+ *
+ * @param props - The constraints, the tab and the handlers.
+ * @returns The list.
+ */
+function ConstraintsList({
+  view,
+  tab,
+  busy,
+  onChooseTab,
+  onCreate,
+  onLift,
+}: ConstraintsListProps): ReactElement {
+  const tabs = CONSTRAINT_TABS.map((item) => ({
+    ...item,
+    count: view.constraints.filter((constraint) => onTab(constraint, item.value)).length,
+  }));
+  const shown = view.constraints.filter((constraint) => onTab(constraint, tab));
+  return (
+    <>
+      {view.may_write ? null : (
+        <p className="text-sm text-text-muted">{readOnlyNote(view.principal)}</p>
+      )}
+      <Panel title="Recorded constraints">
+        <div className="px-4 pt-2">
+          <Tabs
+            listOnly
+            label="Constraint state"
+            tabs={tabs}
+            value={tab}
+            onValueChange={onChooseTab}
+          />
+        </div>
+        <ConstraintsTable
+          constraints={shown}
+          mayWrite={view.may_write}
+          busy={busy}
+          onLift={onLift}
+          emptyState={
+            <EmptyState
+              icon={<FiLock aria-hidden className="size-5" />}
+              title="No constraints"
+              message={EMPTY_MESSAGES[tab]}
+              action={emptyAction(tab, view.may_write, onChooseTab, onCreate)}
+            />
+          }
+        />
+      </Panel>
+    </>
+  );
+}
+
+/**
+ * Renders the constraints page. `?state=` picks the tab and
+ * `/constraints/new` opens the new constraint dialog.
+ *
  * @returns The page.
  */
-export default function ConstraintsPage({ api }: ConstraintsPageProps): ReactElement {
-  const apis = useApis();
-  const client = api ?? apis.constraints;
-  const state = useConstraints(client);
-  const [showInactive, setShowInactive] = useState(false);
-  const view = state.constraints;
-  const shown = (view?.constraints ?? []).filter((item) => showInactive || item.active);
+export default function ConstraintsPage(): ReactElement {
+  const state = useConstraints();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [params] = useSearchParams();
+  const tab = tabOf(params.get('state'));
+  const [lifting, setLifting] = useState<string | null>(null);
+  const view = state.query.data;
+  const mayWrite = view?.may_write ?? false;
+  const creating = location.pathname === paths.newConstraint();
+  useBreadcrumbs(creating ? NEW_CRUMBS : NO_CRUMBS);
+
+  const create = useCallback(() => {
+    void navigate(paths.newConstraint());
+  }, [navigate]);
+
+  const closeNew = useCallback(() => {
+    void navigate(paths.constraints(), { replace: true });
+  }, [navigate]);
+
+  const chooseTab = useCallback(
+    (next: ConstraintsTab) => {
+      void navigate(paths.constraints(next));
+    },
+    [navigate],
+  );
+
+  useConstraintCommands(view, create, setLifting);
+  useShortcut('n', create, { label: 'New constraint', scope: 'Constraints', enabled: mayWrite });
+
+  const actions = mayWrite ? (
+    <Button asChild>
+      <Link to={paths.newConstraint()}>New constraint</Link>
+    </Button>
+  ) : null;
+
   return (
-    <section aria-labelledby="constraints-heading">
-      <h2 id="constraints-heading">Constraints</h2>
-      <p>{INTRO}</p>
-      {state.loadError === null ? null : (
-        <p role="alert" className="constraints-error">
-          Could not load the constraints: {state.loadError}
-        </p>
-      )}
-      {view === null ? (
-        state.loadError === null ? (
-          <Spinner label="Loading constraints…" showLabel />
-        ) : null
-      ) : (
-        <>
-          <label>
-            <input
-              type="checkbox"
-              checked={showInactive}
-              onChange={(event) => {
-                setShowInactive(event.target.checked);
-              }}
-            />{' '}
-            Show lifted and expired constraints
-          </label>
-          {shown.length === 0 ? (
-            <p className="constraints-muted">No constraints hold now.</p>
-          ) : (
-            <table className="constraints-table">
-              <caption>Recorded constraints</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Constraint</th>
-                  <th scope="col">Reason</th>
-                  <th scope="col">Recorded by</th>
-                  <th scope="col">State</th>
-                  {view.may_write ? <th scope="col">Actions</th> : null}
-                </tr>
-              </thead>
-              <tbody>
-                {shown.map((item) => (
-                  <tr key={item.id}>
-                    <td>
-                      <code>{item.id}</code> {describeRule(item)}
-                    </td>
-                    <td>{item.reason}</td>
-                    <td>
-                      {item.created_by} at {formatUtc(item.created_at)}
-                    </td>
-                    <td>
-                      <Badge variant={item.active ? 'warning' : 'neutral'}>
-                        {item.active ? 'Active' : 'Inactive'}
-                      </Badge>
-                    </td>
-                    {view.may_write ? (
-                      <td>
-                        {item.active ? (
-                          <Button
-                            variant="outline"
-                            disabled={state.busy}
-                            aria-label={`Lift ${item.id}`}
-                            onClick={() => {
-                              void state.lift(item.id);
-                            }}
-                          >
-                            Lift
-                          </Button>
-                        ) : null}
-                      </td>
-                    ) : null}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-          {state.writeError === null ? null : (
-            <p role="alert" className="constraints-error">
-              {state.writeError}
-            </p>
-          )}
-          {view.may_write ? (
-            <>
-              <h3>Add a constraint</h3>
-              <ConstraintForm busy={state.busy} onAdd={state.add} />
-            </>
-          ) : (
-            <p className="constraints-muted">{readOnlyNote(view.principal)}</p>
-          )}
-        </>
-      )}
-    </section>
+    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
+      <PageHeader title="Constraints" description={INTRO} actions={actions} />
+      <QueryBoundary query={state.query} noun="constraints">
+        {(loaded) => (
+          <ConstraintsList
+            view={loaded}
+            tab={tab}
+            busy={state.busy}
+            onChooseTab={chooseTab}
+            onCreate={create}
+            onLift={setLifting}
+          />
+        )}
+      </QueryBoundary>
+      <NewConstraintDialog open={creating && mayWrite} state={state} onClose={closeNew} />
+      <LiftConstraintDialog
+        target={lifting}
+        state={state}
+        onClose={() => {
+          setLifting(null);
+        }}
+      />
+    </div>
   );
 }

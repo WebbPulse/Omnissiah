@@ -1,25 +1,27 @@
 /**
- * An inline form that edits one budget amount in US dollars, checking it
- * before anything is sent.
+ * A form that edits one budget amount in US dollars, checking it before
+ * anything is sent and showing the server's refusal when there is one.
  */
 
-import { useId, useState, type FormEvent, type ReactElement } from 'react';
+import { useState, type FormEvent, type ReactElement } from 'react';
 
-import { Button } from '../../vendor/webbpulse-ui/src';
+import { Button, Field, Input } from '../../vendor/webbpulse-ui/src';
 import { parseUsdInput } from './format';
 
 /** Props for {@link AmountEditor}. */
 export interface AmountEditorProps {
-  /** The accessible name of the amount field. */
+  /** The amount field's label. */
   label: string;
+  /** A sentence under the field. */
+  hint?: string;
   /** The amount to start from, or null for an empty field. */
   initial: number | null;
   /** Whether a write is in flight. */
   busy: boolean;
-  /** Called with a valid amount; resolves true once it is saved. */
-  onSave: (usd: number) => Promise<boolean>;
-  /** Called to close the editor without saving. */
-  onCancel: () => void;
+  /** Called with a valid amount; resolves to the server's refusal, or null once it is saved. */
+  onSave: (usd: number) => Promise<string | null>;
+  /** Called to close the editor, after a save or without one. */
+  onClose: () => void;
 }
 
 /**
@@ -30,14 +32,14 @@ export interface AmountEditorProps {
  */
 export function AmountEditor({
   label,
+  hint,
   initial,
   busy,
   onSave,
-  onCancel,
+  onClose,
 }: AmountEditorProps): ReactElement {
   const [text, setText] = useState(initial === null ? '' : String(initial));
   const [problem, setProblem] = useState<string | null>(null);
-  const problemId = useId();
 
   /**
    * Checks the amount and saves it, closing the editor once it lands.
@@ -52,41 +54,47 @@ export function AmountEditor({
       return;
     }
     setProblem(null);
-    void onSave(parsed.usd).then((saved) => {
-      if (saved) {
-        onCancel();
+    void onSave(parsed.usd).then((refusal) => {
+      if (refusal === null) {
+        onClose();
+        return;
       }
+      setProblem(refusal);
     });
   }
 
   return (
-    <form className="budgets-editor" onSubmit={submit} noValidate>
-      <span aria-hidden="true">$</span>
-      <input
-        type="number"
-        inputMode="decimal"
-        min="0.01"
-        step="0.01"
-        aria-label={label}
-        aria-invalid={problem !== null}
-        aria-describedby={problem === null ? undefined : problemId}
-        value={text}
-        disabled={busy}
-        onChange={(event) => {
-          setText(event.target.value);
-        }}
-      />
-      <Button type="submit" size="sm" loading={busy}>
-        Save
-      </Button>
-      <Button variant="outline" size="sm" disabled={busy} onClick={onCancel}>
-        Cancel
-      </Button>
-      {problem === null ? null : (
-        <p id={problemId} role="alert" className="budgets-error">
-          {problem}
-        </p>
-      )}
+    <form className="flex flex-col gap-4" onSubmit={submit} noValidate>
+      <Field label={label} hint={hint} error={problem}>
+        {(control) => (
+          <div className="flex items-center gap-2">
+            <span aria-hidden="true" className="text-text-muted">
+              $
+            </span>
+            <Input
+              {...control}
+              type="number"
+              inputMode="decimal"
+              min="0.01"
+              step="0.01"
+              autoFocus
+              value={text}
+              disabled={busy}
+              onChange={(event) => {
+                setText(event.target.value);
+              }}
+            />
+          </div>
+        )}
+      </Field>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" loading={busy}>
+          Save
+        </Button>
+      </div>
     </form>
   );
 }

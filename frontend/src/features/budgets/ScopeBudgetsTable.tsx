@@ -1,25 +1,25 @@
 /**
- * The per-scope budgets table: each scope's daily budget with an on/off
- * switch and an inline editor, and today's spend against it.
+ * The per-scope budgets table: each scope's daily budget, today's spend
+ * against it, and the controls to edit or remove it.
  */
 
-import { useState, type ReactElement } from 'react';
+import type { ReactElement } from 'react';
+import { FiDollarSign } from 'react-icons/fi';
+import { Link } from 'react-router-dom';
 
-import { Button } from '../../vendor/webbpulse-ui/src';
-import { AmountEditor } from './AmountEditor';
 import type { ScopeBudget } from '../../api/budgets';
-import { formatUsd } from './format';
+import { paths } from '../../app/paths';
+import { Money, Panel, ProgressBar } from '../../ui';
+import { Badge, Button, EmptyState, Table, type TableColumn } from '../../vendor/webbpulse-ui/src';
 
 /** Props for {@link ScopeBudgetsTable}. */
 export interface ScopeBudgetsTableProps {
   /** Every manifest scope's budget, in manifest order. */
   scopes: readonly ScopeBudget[];
-  /** The last refused write per scope. */
-  errors: ReadonlyMap<string, string>;
   /** The scopes with a write in flight. */
   pending: ReadonlySet<string>;
-  /** Sets a scope's budget, or turns it off with null; resolves true once it lands. */
-  onChange: (scopeId: string, usd: number | null) => Promise<boolean>;
+  /** Asks to remove a scope's budget. */
+  onRemove: (scopeId: string) => void;
 }
 
 /**
@@ -41,149 +41,149 @@ function stateOf(scope: ScopeBudget): string {
   return 'Under budget.';
 }
 
-/** Props for {@link ScopeBudgetRow}. */
-interface ScopeBudgetRowProps {
-  /** The scope's budget. */
-  scope: ScopeBudget;
-  /** The last refused write for the scope, if any. */
-  error: string | undefined;
-  /** Whether a write is in flight for the scope. */
-  busy: boolean;
-  /** Sets the budget, or turns it off with null. */
-  onChange: (usd: number | null) => Promise<boolean>;
-}
-
 /**
- * Renders one scope's row.
+ * Builds the table's columns.
  *
- * @param props - The row's props.
- * @returns The row.
+ * @param props - The pending scopes and the remove handler.
+ * @returns The columns.
  */
-function ScopeBudgetRow({ scope, error, busy, onChange }: ScopeBudgetRowProps): ReactElement {
-  const [editing, setEditing] = useState(false);
-  const budget = scope.daily_budget_usd;
-  const on = budget !== null || editing;
-
-  /** Turns the budget off when it has one, and otherwise opens or closes the editor. */
-  function toggle(): void {
-    if (budget !== null) {
-      setEditing(false);
-      void onChange(null);
-      return;
-    }
-    setEditing(!editing);
-  }
-
-  return (
-    <tr aria-busy={busy} className={scope.at_cap && scope.enabled ? 'budgets-row-at-cap' : ''}>
-      <th scope="row">
-        <code>{scope.scope_id}</code>
-        {scope.enabled ? null : <p className="budgets-muted">Opted out</p>}
-        {error === undefined ? null : (
-          <p role="alert" className="budgets-error">
-            {error}
-          </p>
-        )}
-      </th>
-      <td>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={on}
-          aria-label={`Daily budget for ${scope.scope_id}`}
-          className="budgets-switch"
-          disabled={busy}
-          onClick={toggle}
-        >
-          {on ? 'On' : 'Off'}
-        </button>
-      </td>
-      <td>
-        {editing ? (
-          <AmountEditor
-            label={`Daily budget for ${scope.scope_id} in US dollars`}
-            initial={budget}
-            busy={busy}
-            onSave={onChange}
-            onCancel={() => {
-              setEditing(false);
-            }}
-          />
-        ) : budget === null ? (
-          <span className="budgets-muted">Off</span>
+function budgetColumns({
+  pending,
+  onRemove,
+}: Omit<ScopeBudgetsTableProps, 'scopes'>): readonly TableColumn<ScopeBudget>[] {
+  return [
+    {
+      key: 'scope',
+      header: 'Scope',
+      sortable: true,
+      sortValue: (scope) => scope.scope_id,
+      cell: (scope) => (
+        <div className="flex items-center gap-2">
+          <Link
+            to={paths.scope(scope.scope_id)}
+            className="font-mono text-sm text-text hover:underline"
+          >
+            {scope.scope_id}
+          </Link>
+          {scope.enabled ? null : <Badge variant="neutral">Opted out</Badge>}
+        </div>
+      ),
+    },
+    {
+      key: 'budget',
+      header: 'Daily budget',
+      align: 'end',
+      sortable: true,
+      sortValue: (scope) => scope.daily_budget_usd ?? -1,
+      cell: (scope) =>
+        scope.daily_budget_usd === null ? (
+          <span className="text-text-faint">No budget</span>
         ) : (
-          <div className="budgets-amount">
-            {formatUsd(budget)}
+          <Money amount={scope.daily_budget_usd} />
+        ),
+    },
+    {
+      key: 'spent',
+      header: 'Spent',
+      align: 'end',
+      sortable: true,
+      sortValue: (scope) => scope.spent_usd,
+      cell: (scope) => <Money amount={scope.spent_usd} />,
+    },
+    {
+      key: 'committed',
+      header: 'Committed',
+      align: 'end',
+      sortable: true,
+      sortValue: (scope) => scope.committed_usd,
+      cell: (scope) => <Money amount={scope.committed_usd} />,
+    },
+    {
+      key: 'remaining',
+      header: 'Remaining',
+      width: '12rem',
+      cell: (scope) =>
+        scope.daily_budget_usd === null || scope.remaining_usd === null ? (
+          <span className="text-text-faint">None</span>
+        ) : (
+          <div className="flex flex-col gap-1">
+            <Money amount={scope.remaining_usd} />
+            <ProgressBar
+              value={Math.min(scope.committed_usd, scope.daily_budget_usd)}
+              max={scope.daily_budget_usd}
+              label={`Committed against ${scope.scope_id}'s budget`}
+            />
+          </div>
+        ),
+    },
+    {
+      key: 'state',
+      header: 'State',
+      cell: (scope) => (
+        <span className={scope.at_cap && scope.enabled ? 'text-danger' : 'text-text-muted'}>
+          {stateOf(scope)}
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      header: <span className="sr-only">Actions</span>,
+      align: 'end',
+      cell: (scope) => (
+        <div className="flex justify-end gap-1">
+          <Button asChild variant="ghost" size="sm">
+            <Link
+              to={paths.budgets(scope.scope_id)}
+              aria-label={`Edit budget for ${scope.scope_id}`}
+            >
+              Edit
+            </Link>
+          </Button>
+          {scope.daily_budget_usd === null ? null : (
             <Button
-              variant="outline"
+              variant="ghost"
               size="sm"
-              disabled={busy}
+              disabled={pending.has(scope.scope_id)}
+              aria-label={`Remove budget for ${scope.scope_id}`}
               onClick={() => {
-                setEditing(true);
+                onRemove(scope.scope_id);
               }}
             >
-              Edit <span className="budgets-visually-hidden">{scope.scope_id} budget</span>
+              Remove
             </Button>
-          </div>
-        )}
-      </td>
-      <td>{formatUsd(scope.spent_usd)}</td>
-      <td>{formatUsd(scope.committed_usd)}</td>
-      <td>
-        {scope.remaining_usd === null ? '—' : formatUsd(scope.remaining_usd)}
-        {budget === null ? null : (
-          <meter
-            className="budgets-meter"
-            aria-label={`Committed against ${scope.scope_id}'s budget`}
-            min={0}
-            max={budget}
-            high={budget * 0.8}
-            value={Math.min(scope.committed_usd, budget)}
-          />
-        )}
-      </td>
-      <td>{stateOf(scope)}</td>
-    </tr>
-  );
+          )}
+        </div>
+      ),
+    },
+  ];
 }
 
 /**
  * Renders the per-scope budgets table.
  *
  * @param props - The table's props.
- * @returns The table.
+ * @returns The table in its panel.
  */
 export function ScopeBudgetsTable({
   scopes,
-  errors,
   pending,
-  onChange,
+  onRemove,
 }: ScopeBudgetsTableProps): ReactElement {
   return (
-    <table className="budgets-table">
-      <caption>Scope daily budgets</caption>
-      <thead>
-        <tr>
-          <th scope="col">Scope</th>
-          <th scope="col">Budget</th>
-          <th scope="col">Daily budget</th>
-          <th scope="col">Spent</th>
-          <th scope="col">Committed</th>
-          <th scope="col">Remaining</th>
-          <th scope="col">State</th>
-        </tr>
-      </thead>
-      <tbody>
-        {scopes.map((scope) => (
-          <ScopeBudgetRow
-            key={scope.scope_id}
-            scope={scope}
-            error={errors.get(scope.scope_id)}
-            busy={pending.has(scope.scope_id)}
-            onChange={(usd) => onChange(scope.scope_id, usd)}
+    <Panel title="Scope budgets">
+      <Table
+        label="Scope daily budgets"
+        columns={budgetColumns({ pending, onRemove })}
+        rows={scopes}
+        rowKey={(scope) => scope.scope_id}
+        emptyState={
+          <EmptyState
+            icon={<FiDollarSign aria-hidden className="size-5" />}
+            title="No scopes"
+            message="Add a scope to the manifest file and its budget shows here."
           />
-        ))}
-      </tbody>
-    </table>
+        }
+      />
+    </Panel>
   );
 }
