@@ -10,6 +10,7 @@ import type { OmnissiahConfig } from './config';
 import { ErrorFallback } from './ErrorFallback';
 import { navigationFor, sectionAt } from './navigation';
 import { SECTION_PAGES } from './pages';
+import { ThemeToggle } from './ThemeToggle';
 
 /** Props for {@link App}. */
 export interface AppProps {
@@ -30,7 +31,7 @@ export function App({ config, pathname }: AppProps): ReactElement {
   const current = sectionAt(items, pathname);
   const Page = SECTION_PAGES[current.id];
   return (
-    <div className="shell">
+    <div className={current.fill === true ? 'shell shell--fill' : 'shell'}>
       <header className="shell-header">
         <span className="shell-brand">
           <img src="/favicon.svg" alt="" width={24} height={24} />
@@ -47,6 +48,7 @@ export function App({ config, pathname }: AppProps): ReactElement {
             ))}
           </ul>
         </nav>
+        <ThemeToggle />
       </header>
       <main className="shell-main">
         <ErrorBoundary fallback={(props) => <ErrorFallback {...props} />}>
