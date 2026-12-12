@@ -110,19 +110,25 @@ async def _registry(*smes: Sme) -> InMemoryRegistryStore:
     return store
 
 
-def _summons(key: str, project_id: str | None, kind: SummonsKind = SummonsKind.MENTION) -> Summons:
+def _summons(
+    key: str,
+    project_id: str | None,
+    kind: SummonsKind = SummonsKind.MENTION,
+    actor: Actor = PERSON,
+) -> Summons:
     """Build a summons on an issue.
 
     Args:
         key: The issue key.
         project_id: The issue's project.
         kind: How the agent was summoned.
+        actor: Who summoned it.
 
     Returns:
         The summons.
     """
     issue = Issue(IssueKey(key), "help", TODO, project_id=project_id)
-    return Summons(kind, issue, f"up-{key}", NOW, "standupless", actor=PERSON)
+    return Summons(kind, issue, f"up-{key}", NOW, "standupless", actor=actor)
 
 
 def test_summons_owners_prefer_projects_and_skip_unlisted_and_adhoc_smes() -> None:
@@ -274,11 +280,11 @@ async def test_router_sends_an_unowned_ticket_to_the_hub() -> None:
 
 
 async def test_router_keeps_single_area_tickets_with_their_area() -> None:
-    """A ticket one area owns still wakes that area's SME when a hub exists."""
+    """An app's summons on a ticket one area owns still wakes that area's SME."""
     store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
     route = _two_area_router(store, InMemorySummonsLedger())
-    assert (await route(_summons("PLAT-3", "OMNI"))).agent_id == OMNI
-    assert (await route(_summons("PLAT-4", None))).agent_id == OMNI
+    assert (await route(_summons("PLAT-3", "OMNI", actor=BOT))).agent_id == OMNI
+    assert (await route(_summons("PLAT-4", None, actor=BOT))).agent_id == OMNI
 
 
 async def test_router_without_an_area_config_sends_unowned_work_to_the_hub() -> None:
@@ -286,9 +292,9 @@ async def test_router_without_an_area_config_sends_unowned_work_to_the_hub() -> 
     store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
     ledger = InMemorySummonsLedger()
     route = summons_router(store, ledger)
-    assert (await route(_summons("CAR-4", None))).agent_id == HUB
-    assert (await route(_summons("CAR-5", "NOBODY"))).agent_id == HUB
-    assert (await route(_summons("SHOP-5", "OMNI"))).agent_id == OMNI
+    assert (await route(_summons("CAR-4", None, actor=BOT))).agent_id == HUB
+    assert (await route(_summons("CAR-5", "NOBODY", actor=BOT))).agent_id == HUB
+    assert (await route(_summons("SHOP-5", "OMNI", actor=BOT))).agent_id == OMNI
     assert await ledger.summoned(HUB) == frozenset({IssueKey("CAR-4"), IssueKey("CAR-5")})
 
 
@@ -296,7 +302,32 @@ async def test_router_without_a_hub_leaves_unowned_work_to_the_adhoc_sme() -> No
     """With no workspace hub, an issue no scope owns still goes to the ad-hoc SME."""
     store = await _registry(_sme(OMNI))
     route = summons_router(store, InMemorySummonsLedger())
-    assert (await route(_summons("CAR-4", None))).agent_id == ADHOC_AGENT_ID
+    assert (await route(_summons("CAR-4", None, actor=BOT))).agent_id == ADHOC_AGENT_ID
+    assert (await route(_summons("SHOP-5", "OMNI", actor=BOT))).agent_id == OMNI
+
+
+@pytest.mark.parametrize("kind", list(SummonsKind))
+async def test_router_sends_a_person_summons_to_the_root_and_records_both(
+    kind: SummonsKind,
+) -> None:
+    """A person's summons wakes the root SME, and the owner routing picked is recorded too."""
+    store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
+    ledger = InMemorySummonsLedger()
+    event = await summons_router(store, ledger)(_summons("OMNI-9", "OMNI", kind))
+    assert event.agent_id == HUB
+    assert event.actor == PERSON
+    assert await ledger.summoned(HUB) == {"OMNI-9"}
+    assert await ledger.summoned(OMNI) == {"OMNI-9"}
+
+
+async def test_router_keeps_a_person_summons_with_the_owner_without_a_root() -> None:
+    """With no workspace SME, a person's summons still wakes the SME routing picked."""
+    paused = _sme(HUB, TrackerScopeKind.WORKSPACE, paused_by=PauseOrigin.MANIFEST)
+    store = await _registry(_sme(OMNI), paused)
+    ledger = InMemorySummonsLedger()
+    event = await summons_router(store, ledger)(_summons("OMNI-9", "OMNI"))
+    assert event.agent_id == OMNI
+    assert await ledger.summoned(HUB) == frozenset()
 
 
 async def test_router_skips_a_hub_the_manifest_paused() -> None:
