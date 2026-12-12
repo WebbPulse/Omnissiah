@@ -123,6 +123,7 @@ def test_wake_reasons_are_the_normalized_event_types() -> None:
         "advice_given",
         "timed_rewake",
         "subagent_finished",
+        "delegation_replied",
         "manual",
         "stop",
     }

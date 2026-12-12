@@ -131,6 +131,7 @@ def clip(text: str, length: int) -> str:
 type SmeKind = Literal["root", "team", "initiative", "project", "area"]
 type Decision = Literal["allowed", "denied"]
 type ChatRole = Literal["user", "assistant", "tool", "system", "delegation"]
+type DelegationStatus = Literal["open", "answered"]
 
 
 class TurnState(StrEnum):
@@ -253,6 +254,8 @@ class DelegationRecord(View):
         task: What was asked of it.
         result_summary: What it answered, shortened, or None while it runs.
         is_error: Whether it ended in an error.
+        status: `open` while its reply is still to come, `answered` once it arrived, or
+            None for a delegation that was refused before it was sent.
     """
 
     delegation_id: str
@@ -261,6 +264,7 @@ class DelegationRecord(View):
     task: str
     result_summary: str | None = None
     is_error: bool = False
+    status: DelegationStatus | None = None
 
 
 class ChatMessage(View):
@@ -858,6 +862,72 @@ class SqliteChatStore:
         await asyncio.to_thread(
             self._transact, lambda connection: self._upsert_delegation(connection, key, change)
         )
+
+    async def answer_delegation(
+        self, delegation_id: str, summary: str, *, is_error: bool
+    ) -> tuple[str, ...]:
+        """Record the reply that came back to an open delegation after its turn ended.
+
+        Each thread's delegation message is marked answered and a `delegation.completed`
+        event is logged to the thread.
+
+        Args:
+            delegation_id: The delegation.
+            summary: Its reply, shortened.
+            is_error: Whether its turn ended without a reply.
+
+        Returns:
+            The threads the delegation was recorded in, each once.
+        """
+
+        def operation(connection: sqlite3.Connection) -> tuple[str, ...]:
+            """Mark the delegation answered in every thread that recorded it.
+
+            Args:
+                connection: The connection, inside a transaction.
+
+            Returns:
+                The threads' IDs.
+            """
+            rows = connection.execute(
+                "SELECT message_id, thread_id, turn_id, body FROM messages WHERE call_id = ?",
+                (f"delegation:{delegation_id}",),
+            ).fetchall()
+            threads: list[str] = []
+            for row in rows:
+                before = ChatMessage.model_validate_json(row["body"])
+                record = before.delegation
+                if record is None or record.status == "answered":
+                    continue
+                answered = record.model_copy(
+                    update={"result_summary": summary, "is_error": is_error, "status": "answered"}
+                )
+                after = before.model_copy(update={"delegation": answered})
+                connection.execute(
+                    "UPDATE messages SET body = ? WHERE message_id = ?",
+                    (after.model_dump_json(), row["message_id"]),
+                )
+                event = DelegationCompleted(
+                    turn_id=row["turn_id"],
+                    delegation_id=delegation_id,
+                    result_summary=summary,
+                    is_error=is_error,
+                )
+                connection.execute(
+                    "INSERT INTO events (thread_id, turn_id, name, data, at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        row["thread_id"],
+                        row["turn_id"],
+                        event.type,
+                        event.model_dump_json(),
+                        _micros(self._clock()),
+                    ),
+                )
+                threads.append(row["thread_id"])
+            return tuple(dict.fromkeys(threads))
+
+        return await asyncio.to_thread(self._transact, operation)
 
     async def link_follow_ups(self, event_ids: Iterable[str], origins: Iterable[str]) -> None:
         """Tie re-wake events to the chat asks they follow up on.
