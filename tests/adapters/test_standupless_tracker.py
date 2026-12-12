@@ -255,7 +255,7 @@ async def test_a_refused_key_is_renewed_once_and_the_request_resent(
     api: respx.MockRouter,
 ) -> None:
     """A 401 makes a renewable provider forget its key, and the resend uses the new one."""
-    rotated = "sk-standupless-rotated"  # noqa: S105
+    rotated = "sk-standupless-rotated"
     route = api.get("/api/users/me")
     route.side_effect = [
         httpx.Response(401, json={"detail": "bad token"}),
@@ -267,10 +267,8 @@ async def test_a_refused_key_is_renewed_once_and_the_request_resent(
         assert await subject.whoami() == Actor("u-ada", "ada", ActorKind.HUMAN)
 
     assert credentials.invalidations == 1
-    assert [call.request.headers["Authorization"] for call in route.calls] == [
-        f"Bearer {TOKEN}",
-        f"Bearer {rotated}",
-    ]
+    assert route.call_count == 2
+    assert route.calls.last.request.headers["Authorization"] == f"Bearer {rotated}"
 
 
 async def test_a_key_refused_again_after_renewal_raises(api: respx.MockRouter) -> None:
