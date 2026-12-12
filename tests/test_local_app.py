@@ -55,6 +55,7 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.prompt import ConventionsFile, with_repo_conventions
 from omnissiah.core.qa_accounts import ProvisioningError, provisioned_accounts
 from omnissiah.core.registry import (
     ADHOC_AGENT_ID,
@@ -93,10 +94,13 @@ from omnissiah.local.app import (
     aws_clients,
     build_pollers,
     check_sandbox,
+    clone_conventions,
+    clone_path,
     github_app,
     log_path,
     open_tracker,
     overridden_manifest,
+    overridden_profiles,
     qa_provisioner,
     registry_scopes,
     run_up,
@@ -2478,3 +2482,37 @@ def test_aws_clients_build_without_calling_aws() -> None:
     clients = aws_clients("us-east-1")
     assert callable(clients.kms.sign)
     assert callable(clients.secrets.get_secret_value)
+
+
+async def test_sme_profiles_carry_the_primary_repositorys_conventions(tmp_path: Path) -> None:
+    """An SME's prompt ends with its primary repository clone's CLAUDE.md once there is one."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    manifest = parse_manifest(MANIFEST)
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    workspace = tmp_path / "workspace"
+    plain = await overridden_profiles(store, manifest, overrides)(CORE)
+    resolve = overridden_profiles(
+        store, manifest, overrides, conventions=clone_conventions(manifest, workspace)
+    )
+
+    without_clone = await resolve(CORE)
+    clone = clone_path(workspace, RepoRef.parse(REPO))
+    clone.mkdir(parents=True)
+    without_file = await resolve(CORE)
+    (clone / "CLAUDE.md").write_text("Use uv for everything.\n")
+    carried = await resolve(CORE)
+
+    assert without_clone == plain
+    assert without_file == plain
+    assert carried.system_prompt == with_repo_conventions(
+        plain.system_prompt, [ConventionsFile("CLAUDE.md", "Use uv for everything.\n", 23)]
+    )
+    assert carried.system_prompt.startswith(plain.system_prompt.rstrip())
+
+
+async def test_an_sme_without_a_repository_reads_no_conventions(tmp_path: Path) -> None:
+    """An SME whose scopes name no repository gets no conventions."""
+    read = clone_conventions(parse_manifest(MANIFEST), tmp_path)
+
+    assert await read(AgentId("workspace-WebbPulse")) == ()

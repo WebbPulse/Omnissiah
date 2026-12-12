@@ -131,7 +131,13 @@ from omnissiah.core.models import (
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
 from omnissiah.core.progress import LiveSessions, SessionProgress, wake_session
-from omnissiah.core.pull_wakes import FinishedPullQueue, FinishedPulls, owner_narrower
+from omnissiah.core.prompt import with_repo_conventions
+from omnissiah.core.pull_wakes import (
+    FinishedPullQueue,
+    FinishedPulls,
+    opener_finder,
+    owner_narrower,
+)
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
     RoutingProvisioner,
@@ -221,6 +227,7 @@ from omnissiah.observability import (
     reset_tracing,
 )
 from omnissiah.runtime.agent_sdk import AgentSdkRuntime
+from omnissiah.runtime.conventions import read_repo_conventions
 from omnissiah.runtime.subagents import AgentSdkSubagentLauncher
 from omnissiah.tools import RepoAccess, SmeToolset, ToolContext, consulted_issues
 from omnissiah.tools.ownership import caller_scopes
@@ -266,6 +273,7 @@ if TYPE_CHECKING:
         Wake,
     )
     from omnissiah.core.ownership import OwnershipConfig
+    from omnissiah.core.prompt import ConventionsFile
     from omnissiah.core.qa_accounts import SecretRegistrar
     from omnissiah.core.registry import Sme, TrackerProject
     from omnissiah.core.rewake import OpenWork, Rewake
@@ -681,6 +689,56 @@ class SyncingWorkspace(GitWorkspace):
 
 type WorkspaceFactory = Callable[[RepoRef, Path, GitHubAppAuth, GitIdentity], SyncingWorkspace]
 type RepoResolver = Callable[[AgentId], Awaitable[Mapping[str, RepoAccess]]]
+type ConventionsResolver = Callable[[AgentId], Awaitable[Sequence[ConventionsFile]]]
+
+
+def clone_path(workspace_dir: Path, repo: RepoRef) -> Path:
+    """Find where a repository's shared clone lives.
+
+    Args:
+        workspace_dir: Where repository clones and SME worktrees live.
+        repo: The repository.
+
+    Returns:
+        The clone's directory, which may not exist before its first sync.
+    """
+    return workspace_dir / "clones" / repo.owner / repo.name
+
+
+def clone_conventions(manifest: Manifest, workspace_dir: Path) -> ConventionsResolver:
+    """Read the CLAUDE.md files of each SME's primary repository from its shared clone.
+
+    An SME's primary repository is the first one its scopes name. The clone's checkout is
+    whatever it was cloned at, since syncs only fetch, so the text is background context,
+    not the base branch's latest.
+
+    Args:
+        manifest: The scope manifest, naming each SME's repositories.
+        workspace_dir: Where repository clones live.
+
+    Returns:
+        The resolver, which finds no files for an SME without a repository or a clone.
+    """
+
+    async def read(agent_id: AgentId) -> Sequence[ConventionsFile]:
+        """Read one SME's repository conventions.
+
+        Args:
+            agent_id: The SME.
+
+        Returns:
+            The CLAUDE.md files of its primary repository's clone, or none.
+        """
+        primary = next(
+            (rule.repo for scope in caller_scopes(manifest, agent_id) for rule in scope.repos),
+            None,
+        )
+        if primary is None:
+            return ()
+        root = clone_path(workspace_dir, RepoRef.parse(primary))
+        return await asyncio.to_thread(read_repo_conventions, root)
+
+    return read
 
 
 @dataclass(frozen=True, slots=True)
@@ -1127,9 +1185,7 @@ class LocalRepos:
         clone = self._clones.get(repo.full_name)
         if clone is None:
             author = GitIdentity.for_app(self._github.app_slug, int(identity.actor_id))
-            clone = self._workspaces(
-                repo, root / "clones" / repo.owner / repo.name, self._app, author
-            )
+            clone = self._workspaces(repo, clone_path(root, repo), self._app, author)
             self._clones[repo.full_name] = clone
         forge = self._forges.get(repo.full_name)
         if forge is None:
@@ -1581,10 +1637,12 @@ def overridden_profiles(  # noqa: PLR0913, PLR0917
     directives: DirectiveResolver | None = None,
     rules: RulesResolver | None = None,
     tree: DirectoryReader | None = None,
+    conventions: ConventionsResolver | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile with the autonomy overrides in force at its turn.
 
-    The system prompt then describes the same autonomy the tools enforce.
+    The system prompt then describes the same autonomy the tools enforce, followed by its
+    primary repository's CLAUDE.md conventions when a reader finds any.
 
     Args:
         registry: The SME registry.
@@ -1594,6 +1652,8 @@ def overridden_profiles(  # noqa: PLR0913, PLR0917
             to use the manifest descriptions.
         rules: Reads each SME's operating rules for every turn, or None for none.
         tree: Reads the SME tree listed in the workspace hub's prompt, or None.
+        conventions: Reads each SME's repository conventions for every turn, or None to
+            leave them out.
 
     Returns:
         The profile resolver.
@@ -1609,9 +1669,13 @@ def overridden_profiles(  # noqa: PLR0913, PLR0917
             Its model and system prompt.
         """
         current = overridden_manifest(manifest, await overrides.levels())
-        return await registry_profiles(
+        profile = await registry_profiles(
             registry, current, directives=directives, rules=rules, tree=tree
         )(agent_id)
+        if conventions is None:
+            return profile
+        files = await conventions(agent_id)
+        return replace(profile, system_prompt=with_repo_conventions(profile.system_prompt, files))
 
     return resolve
 
@@ -2339,6 +2403,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             consults=pull_consulter(inputs),
             narrow=owner_narrower(inputs.manifest),
             finished=inputs.finished,
+            openers=opener_finder(inputs.manifest),
         )
         queued = sink if inputs.finished is None else finished_sink(inputs.finished, sink)
         github_sink = (
@@ -3192,6 +3257,11 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                     audit=audit,
                 ),
                 tree,
+                conventions=(
+                    None
+                    if config.github is None
+                    else clone_conventions(manifest, config.github.workspace_dir)
+                ),
             ),
             workdir=workdir,
             tools=tools,
