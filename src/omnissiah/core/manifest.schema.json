@@ -320,11 +320,10 @@
           "default": 300
         },
         "max_wakes_per_hour": {
-          "description": "The most wakes that may start in any rolling hour. Events beyond it wait on the queue; none are dropped.",
+          "description": "The most wakes that may start in any rolling hour. Events beyond it wait on the queue; none are dropped. Unset means no cap.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 3600,
-          "default": 12
+          "maximum": 3600
         },
         "min_rewake_seconds": {
           "description": "The soonest after it is scheduled that a re-wake may run. A shorter request waits until then.",

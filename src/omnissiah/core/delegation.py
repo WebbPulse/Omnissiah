@@ -6,13 +6,12 @@ the same turn. A delegated request travels the ask path (`omnissiah.core.ask`): 
 ask from the calling SME, queued as a wake for the target, whose final message is the
 answer. A `Delegator` sends it and waits, for a bounded time, for that answer.
 
-Delegation down the tree goes one level at a time: an SME below the caller is reached
-through the caller's child that stands over it, so the root hands a team's work to the team
-hub, the team hub to the initiative or project SME under it, and so on down. Naming an SME
-further below is refused with the child to go through, unless no SME between them takes
-work. SMEs outside the caller's subtree stay open to it for consults. Read with the
-registry, the directory lists only the SMEs that are registered and could take a turn, so
-a hub never offers or names a target that has no SME running.
+A delegation goes straight to the SME that owns the work, however deep in the tree it
+sits, so the root files a ticket in a named project with one delegation instead of relaying
+it through the team hub. A target is named by its agent ID or scope id, or, case
+insensitively, by its tracker key, name or slug; a unique prefix or substring of a name
+also resolves, and a name matching several SMEs resolves to none and lists them. Read with
+the registry, the directory lists only the SMEs that are registered and could take a turn.
 
 Every delegation carries its chain: the SMEs upstream whose turns wait on it. Delegating
 to the caller itself, to an SME already in the chain, or past `MAX_DELEGATION_DEPTH` is
@@ -29,9 +28,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
+from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -55,6 +56,7 @@ DEFAULT_DELEGATION_TIMEOUT: Final = timedelta(minutes=10)
 DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
 MAX_LISTED_TARGETS: Final = 25
+MAX_CLOSEST_TARGETS: Final = 5
 TURNLESS: Final = frozenset({SmeStatus.RETIRED, SmeStatus.PAUSED})
 MAX_EVENT_TEXT: Final = 4_000
 DELEGATION_HEADING: Final = (
@@ -116,6 +118,18 @@ class DelegationChain:
         return DelegationChain((*self.waiting, caller))
 
 
+def slug(text: str) -> str:
+    """Reduce a name to its slug: lower case, every run of other characters one hyphen.
+
+    Args:
+        text: The name.
+
+    Returns:
+        The slug, such as `foundations-and-repo-setup`.
+    """
+    return re.sub(r"[^0-9a-z]+", "-", text.casefold()).strip("-")
+
+
 @dataclass(frozen=True, slots=True)
 class DelegationTarget:
     """An SME of the tree that a delegation may name.
@@ -127,6 +141,8 @@ class DelegationTarget:
         kind: What the node stands for.
         state: Whether the SME takes work.
         parent_id: The parent node's id, or None for the root.
+        key: The tracker's identifier for the node: the team key, or the project's or
+            initiative's id or key. Empty when unknown.
     """
 
     agent_id: AgentId
@@ -135,6 +151,7 @@ class DelegationTarget:
     kind: NodeKind
     state: NodeState
     parent_id: str | None
+    key: str = ""
 
     def line(self) -> str:
         """Render the target for a list of valid targets.
@@ -143,6 +160,39 @@ class DelegationTarget:
             The scope id, then the agent ID, kind and name.
         """
         return f"{self.scope_id} ({self.agent_id}, {self.kind}: {self.name})"
+
+    def exact_names(self) -> frozenset[str]:
+        """List what names this target exactly, case folded.
+
+        Returns:
+            The agent ID, scope id, tracker key, name and the name's slug.
+        """
+        names = {self.agent_id, self.scope_id, self.key, self.name, slug(self.name)}
+        return frozenset(name.casefold() for name in names if name)
+
+    def loose_names(self) -> tuple[str, ...]:
+        """List what a prefix or substring of a name may match, case folded.
+
+        Returns:
+            The name and its slug.
+        """
+        names = (self.name.casefold(), slug(self.name))
+        return tuple(dict.fromkeys(name for name in names if name))
+
+
+def _unique(targets: Iterable[DelegationTarget]) -> tuple[DelegationTarget, ...]:
+    """Keep the first target of each SME.
+
+    Args:
+        targets: The targets, in order.
+
+    Returns:
+        One target per agent ID, in first-seen order.
+    """
+    found: dict[AgentId, DelegationTarget] = {}
+    for target in targets:
+        found.setdefault(target.agent_id, target)
+    return tuple(found.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,29 +220,41 @@ class DelegationDirectory:
                 return target
         return None
 
-    def via(self, caller: AgentId, target: DelegationTarget) -> DelegationTarget | None:
-        """Find the SME a target below the caller must be reached through.
+    def resolve(self, name: str) -> tuple[DelegationTarget, ...]:
+        """Find the SMEs a name could mean, most specific match first.
+
+        An exact agent ID or scope id wins; then a case-insensitive agent ID, scope id,
+        tracker key, name or slug; then a prefix of a name or slug; then a substring of
+        one. Only SMEs that take work are matched by prefix or substring.
 
         Args:
-            caller: The delegating SME.
-            target: The SME it names.
+            name: What the caller named.
 
         Returns:
-            The SME nearest the caller that takes work and stands between the caller's node
-            and the target, or None when the target is not below the caller or no SME
-            between them takes work.
+            One target when the name resolves, several when it is ambiguous, none when
+            nothing matches.
         """
-        own = {item.scope_id for item in self.targets if item.agent_id == caller}
-        by_scope = {item.scope_id: item for item in self.targets}
-        between: list[DelegationTarget] = []
-        node_id = target.parent_id
-        while node_id is not None and node_id in by_scope and len(between) < len(by_scope):
-            if node_id in own:
-                return next((item for item in reversed(between) if item.state in DELEGATABLE), None)
-            node = by_scope[node_id]
-            between.append(node)
-            node_id = node.parent_id
-        return None
+        wanted = name.strip()
+        folded = wanted.casefold()
+        if not folded:
+            return ()
+        exact = self.find(wanted)
+        if exact is not None:
+            return (exact,)
+        named = _unique(target for target in self.targets if folded in target.exact_names())
+        if named:
+            return named
+        working = [target for target in self.targets if target.state in DELEGATABLE]
+        prefixed = _unique(
+            target
+            for target in working
+            if any(loose.startswith(folded) for loose in target.loose_names())
+        )
+        if prefixed:
+            return prefixed
+        return _unique(
+            target for target in working if any(folded in loose for loose in target.loose_names())
+        )
 
     def valid_for(self, caller: AgentId) -> tuple[DelegationTarget, ...]:
         """List what an SME may delegate to, its own children first.
@@ -201,23 +263,17 @@ class DelegationDirectory:
             caller: The delegating SME.
 
         Returns:
-            Every SME that takes work other than the caller and is not reached through
-            another SME below the caller, once each: those directly below the caller's
-            nodes first, then the rest in tree order.
+            Every SME that takes work other than the caller, once each: those directly
+            below the caller's nodes first, then the rest in tree order.
         """
         own = {target.scope_id for target in self.targets if target.agent_id == caller}
         open_ = [
             target
             for target in self.targets
-            if target.state in DELEGATABLE
-            and target.agent_id != caller
-            and self.via(caller, target) is None
+            if target.state in DELEGATABLE and target.agent_id != caller
         ]
         children = [target for target in open_ if target.parent_id in own]
-        ordered: dict[AgentId, DelegationTarget] = {}
-        for target in (*children, *open_):
-            ordered.setdefault(target.agent_id, target)
-        return tuple(ordered.values())
+        return _unique((*children, *open_))
 
 
 type DirectoryReader = Callable[[], Awaitable[DelegationDirectory]]
@@ -263,6 +319,7 @@ def delegation_directory(
                 kind=node.kind,
                 state=node.state,
                 parent_id=node.parent_id,
+                key=scope.tracker.id,
             )
         )
     return DelegationDirectory(tuple(found))
@@ -286,6 +343,68 @@ def _listing(targets: Sequence[DelegationTarget]) -> str:
     return "Valid targets, your children first:\n" + "\n".join(lines)
 
 
+def _closest(name: str, among: Sequence[DelegationTarget]) -> tuple[DelegationTarget, ...]:
+    """Rank targets by how closely any of their names resembles a name.
+
+    Args:
+        name: What the caller named.
+        among: The targets to rank.
+
+    Returns:
+        Up to `MAX_CLOSEST_TARGETS` targets, the closest first.
+    """
+    folded = name.strip().casefold()
+
+    def score(target: DelegationTarget) -> float:
+        """Score a target by its best-matching name.
+
+        Args:
+            target: The target.
+
+        Returns:
+            The highest similarity ratio of any of its names to the wanted one.
+        """
+        return max(
+            (SequenceMatcher(None, folded, known).ratio() for known in target.exact_names()),
+            default=0.0,
+        )
+
+    return tuple(sorted(among, key=score, reverse=True)[:MAX_CLOSEST_TARGETS])
+
+
+def _unknown(target: str, valid: Sequence[DelegationTarget]) -> str:
+    """Explain that a name matches no SME, with the closest it might have meant.
+
+    Args:
+        target: What the caller named.
+        valid: The targets the caller may delegate to.
+
+    Returns:
+        The refusal, listing the closest valid targets.
+    """
+    if not valid:
+        return f"unknown target {target!r}. There are no SMEs you can delegate to."
+    lines = "\n".join(f"- {found.line()}" for found in _closest(target, valid))
+    return (
+        f"unknown target {target!r}. Name an SME by its id, or a team or project by its key "
+        f"or name. Closest candidates:\n{lines}"
+    )
+
+
+def _ambiguous(target: str, matches: Sequence[DelegationTarget]) -> str:
+    """Explain that a name matches several SMEs, so none was chosen.
+
+    Args:
+        target: What the caller named.
+        matches: The SMEs it matches.
+
+    Returns:
+        The refusal, listing every match with its id and name.
+    """
+    lines = "\n".join(f"- {found.line()}" for found in matches[:MAX_LISTED_TARGETS])
+    return f"target {target!r} is ambiguous; name one of these by its id:\n{lines}"
+
+
 def choose_target(
     directory: DelegationDirectory, chain: DelegationChain, caller: AgentId, target: str
 ) -> DelegationTarget:
@@ -295,34 +414,27 @@ def choose_target(
         directory: The SMEs of the tree.
         chain: The chain the caller's turn runs under.
         caller: The delegating SME.
-        target: The scope id or agent ID the caller named.
+        target: The agent ID, scope id, tracker key, name or slug the caller named.
 
     Returns:
         The target to ask.
 
     Raises:
-        DelegationRefusedError: If the target is unknown, opted out or the caller itself,
-            sits below an SME under the caller that must be asked instead, already waits
-            upstream in the chain, or the chain is already at `MAX_DELEGATION_DEPTH`.
+        DelegationRefusedError: If the target is unknown, ambiguous, opted out or the
+            caller itself, already waits upstream in the chain, or the chain is already at
+            `MAX_DELEGATION_DEPTH`.
     """
     valid = directory.valid_for(caller)
-    found = directory.find(target)
-    if found is None:
-        msg = f"{target!r} is not an SME of the tree. {_listing(valid)}"
-        raise DelegationRefusedError(msg)
+    matches = directory.resolve(target)
+    if len(matches) != 1:
+        reason = _ambiguous(target, matches) if matches else _unknown(target, valid)
+        raise DelegationRefusedError(reason)
+    (found,) = matches
     if found.agent_id == caller:
         msg = f"{target!r} is this SME; answer it yourself. {_listing(valid)}"
         raise DelegationRefusedError(msg)
     if found.state not in DELEGATABLE:
         msg = f"{target!r} is {found.state.value} and takes no requests. {_listing(valid)}"
-        raise DelegationRefusedError(msg)
-    through = directory.via(caller, found)
-    if through is not None:
-        msg = (
-            f"{target!r} sits below {through.scope_id} ({through.kind}: {through.name}), "
-            f"so delegate to {through.scope_id} and ask it to pass the request down. "
-            f"{_listing(valid)}"
-        )
         raise DelegationRefusedError(msg)
     if found.agent_id in chain.waiting:
         path = " -> ".join((*chain.waiting, caller))
