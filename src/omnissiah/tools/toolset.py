@@ -248,6 +248,10 @@ class ToolDeniedError(Exception):
     """A gate other than autonomy, such as required checks, refused an action."""
 
 
+class IssueNotFoundError(Exception):
+    """A tool call named an issue key the tracker does not hold."""
+
+
 @dataclass(frozen=True, slots=True)
 class _Change:
     """A change in a worktree that an action would publish or merge.
@@ -771,22 +775,40 @@ class SmeToolset:
         created = len(self._created)
         try:
             output = await spec.run(arguments)
-        except MissingRepoAccessError as missing:
-            await self._record(spec, AuditOutcome.DENIED, arguments, str(missing))
-            return _error(f"missing access: {await self._report_missing(missing.repo, arguments)}")
-        except ToolDeniedError as denial:
-            detail = redact_text(str(denial), known)
-            await self._record(spec, AuditOutcome.DENIED, arguments, detail)
-            return _error(f"denied: {detail}")
         except Exception as error:  # noqa: BLE001
-            detail = redact_text(f"{type(error).__name__}: {error}", known)
-            await self._record(spec, AuditOutcome.FAILED, arguments, detail)
-            return _error(f"failed: {detail}")
+            return await self._failure(spec, arguments, error)
         notes = [f"created {key}" for key in self._created[created:]]
         if redactions:
             notes.append(f"redacted {redactions} secret(s) from the arguments")
         await self._record(spec, AuditOutcome.DONE, arguments, "; ".join(notes))
         return _result(output)
+
+    async def _failure(self, spec: _Tool, arguments: Arguments, error: Exception) -> ToolResult:
+        """Audit a tool call that raised and turn the error into a result.
+
+        Args:
+            spec: The tool.
+            arguments: The call's arguments, already scrubbed for a write.
+            error: What the tool raised.
+
+        Returns:
+            The error result: missing access, a denial, an unknown issue, or a failure.
+        """
+        known = self._context.redactor
+        if isinstance(error, MissingRepoAccessError):
+            await self._record(spec, AuditOutcome.DENIED, arguments, str(error))
+            return _error(f"missing access: {await self._report_missing(error.repo, arguments)}")
+        if isinstance(error, ToolDeniedError):
+            detail = redact_text(str(error), known)
+            await self._record(spec, AuditOutcome.DENIED, arguments, detail)
+            return _error(f"denied: {detail}")
+        if isinstance(error, IssueNotFoundError):
+            detail = redact_text(str(error), known)
+            await self._record(spec, AuditOutcome.FAILED, arguments, detail)
+            return _error(f"not found: {detail}")
+        detail = redact_text(f"{type(error).__name__}: {error}", known)
+        await self._record(spec, AuditOutcome.FAILED, arguments, detail)
+        return _error(f"failed: {detail}")
 
     def _offers(self, name: str) -> bool:
         """Tell whether this SME gets a tool at all.
@@ -1442,10 +1464,15 @@ class SmeToolset:
             The issue.
 
         Raises:
+            IssueNotFoundError: If the tracker has no issue with that key.
             ToolDeniedError: If the issue is outside the SME's tracker scope and the SME
                 was not summoned to it, nor created it this turn.
         """
-        issue = await self._context.tracker.get_issue(key)
+        try:
+            issue = await self._context.tracker.get_issue(key)
+        except KeyError:
+            msg = f"issue {key} does not exist in the tracker"
+            raise IssueNotFoundError(msg) from None
         if issue.key in self._context.summoned or issue.key in self._created:
             return issue
         scope = self._context.issue_scope

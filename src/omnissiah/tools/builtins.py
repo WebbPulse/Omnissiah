@@ -9,7 +9,13 @@ so every agent gets an explicit list of them and a permission check over each ca
   change files with Edit and Write, but only inside its repositories' worktrees.
 - A subagent may read and change files with Read, Glob, Grep, Edit and Write, only inside
   its own worktree. Its SME commits and verifies the work.
-- No agent gets Bash, the web tools, notebook edits or the CLI's own subagents.
+- No agent gets the web tools, notebook edits or the CLI's own subagents. No agent gets
+  Bash unless its scopes' tool profile grants it programs, and then each Bash call must be
+  one plain command whose program is one of them: no shell operators, substitutions,
+  redirections or paths to a program, so a granted `gh` cannot chain into anything else.
+  A granted `git` or `gh` is further held to an argument allowlist, so neither can run
+  another program through its own options, configuration, aliases or extensions.
+- An SME may call the tools of an MCP server its tool profile grants, and no other.
 - No file tool may reach a `.git` directory or file, or name one in a pattern, so an
   agent can neither read a repository's credentials and config nor rewrite its hooks.
   Every Grep also carries an exclusion of `.git`, so a recursive search that names no
@@ -24,27 +30,47 @@ Every refused call is audited as denied.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import shlex
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
+from itertools import pairwise
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.models import AuditEvent, AuditOutcome
+from omnissiah.core.tool_profiles import runs_programs
 from omnissiah.observability.redaction import redact_text
+from omnissiah.tools.program_arguments import argument_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from omnissiah.core.interfaces import AuditSink
     from omnissiah.core.models import AgentId
+    from omnissiah.core.tool_profiles import ToolGrant
+    from omnissiah.observability.redaction import Redactor
     from omnissiah.tools.context import ToolContext
 
 READ_TOOLS = ("Read", "Glob", "Grep")
 EDIT_TOOLS = ("Edit", "Write")
 DENIED_TOOLS = ("Agent", "Bash", "NotebookEdit", "Task", "WebFetch", "WebSearch")
 PATH_ARGUMENTS = ("file_path", "path")
+SHELL_TOOL = "Bash"
+SHELL_CONTROL = frozenset(";&|<>`$(){}\\\n\r!")
+MCP_TOOL_PREFIX = "mcp__"
+TOKEN_PRINTING_WORDS = frozenset(
+    {
+        "--show-token",
+        "export-credentials",
+        "get-authorization-token",
+        "get-session-token",
+        "print-access-token",
+        "print-identity-token",
+    }
+)
+TOKEN_PRINTING_PAIR = ("auth", "token")
 EDIT_AUTONOMY = Autonomy.PROPOSE
 GLOB_CHARACTERS = frozenset("*?[{")
 GIT_DIRECTORY = ".git"
@@ -70,18 +96,27 @@ class BuiltinPolicy:
         write_roots: The directories Edit and Write may reach.
         mcp_prefix: The prefix of the MCP tools the agent's own server serves, which gate
             themselves, or an empty string for none.
+        commands: The programs a Bash call may run, when the agent is given Bash.
+        granted_prefixes: The prefixes of the tools of the extra MCP servers the agent's
+            tool profile grants.
+        widenable: Whether a tool profile may widen the policy: only for an SME at or
+            above the edit autonomy floor and not in shadow.
     """
 
     tools: tuple[str, ...]
     read_roots: tuple[Path, ...]
     write_roots: tuple[Path, ...] = ()
     mcp_prefix: str = ""
+    commands: frozenset[str] = frozenset()
+    granted_prefixes: tuple[str, ...] = ()
+    widenable: bool = False
 
     @property
     def disallowed(self) -> tuple[str, ...]:
         """The built-in tools removed from the agent's context entirely."""
+        denied = tuple(name for name in DENIED_TOOLS if name not in self.tools)
         withheld = tuple(name for name in EDIT_TOOLS if name not in self.tools)
-        return DENIED_TOOLS + withheld
+        return denied + withheld
 
     def refusal(self, tool: str, arguments: Mapping[str, object]) -> str | None:
         """Decide whether the agent may make one tool call.
@@ -93,12 +128,18 @@ class BuiltinPolicy:
         Returns:
             Why the call is refused, or None if it may run.
         """
-        if self.mcp_prefix and tool.startswith(self.mcp_prefix):
+        if (self.mcp_prefix and tool.startswith(self.mcp_prefix)) or tool.startswith(
+            self.granted_prefixes
+        ):
             return None
         if tool not in self.tools:
             return f"{tool} is not available to this agent"
-        reason = _spelling_refusal(tool, arguments)
-        if reason is not None:
+        reason = (
+            command_refusal(arguments.get("command"), self.commands)
+            if tool == SHELL_TOOL
+            else _spelling_refusal(tool, arguments)
+        )
+        if tool == SHELL_TOOL or reason is not None:
             return reason
         roots = self.write_roots if tool in EDIT_TOOLS else self.read_roots
         for target in self.targets(tool, arguments):
@@ -153,6 +194,79 @@ class BuiltinPolicy:
         if tool == "Glob" and isinstance(pattern, str):
             found.append((found[0] / _fixed_prefix(_trimmed(pattern))).resolve())
         return tuple(found)
+
+
+def command_refusal(command: object, allowed: frozenset[str]) -> str | None:
+    """Decide whether a Bash command runs only a granted program.
+
+    Args:
+        command: The call's `command` argument.
+        allowed: The programs the agent's tool profile grants, by bare name.
+
+    Returns:
+        Why the command is refused, or None if it is one plain call of a granted program
+        that neither runs another program, directly or through its own arguments, nor
+        prints a credential.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return "Bash needs a command"
+    if SHELL_CONTROL.intersection(command):
+        return (
+            "Bash may run only one plain command: shell operators, substitutions and "
+            "redirections are refused"
+        )
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return "Bash could not parse the command"
+    program = words[0] if words else ""
+    if program not in allowed or runs_programs(program):
+        granted = ", ".join(sorted(name for name in allowed if not runs_programs(name)))
+        granted = granted or "none"
+        return f"Bash may not run {program!r}: this agent's tool profile grants {granted}"
+    if _prints_token(words):
+        return f"Bash may not run {program!r} to print a credential"
+    return argument_refusal(words)
+
+
+def _prints_token(words: list[str]) -> bool:
+    """Tell whether a command asks its program to print a credential.
+
+    Args:
+        words: The command's words.
+
+    Returns:
+        True for `auth token`, `--show-token` and the cloud CLIs' token-printing
+        subcommands.
+    """
+    pairs = pairwise(words)
+    return (
+        any(word.split("=", 1)[0] in TOKEN_PRINTING_WORDS for word in words)
+        or TOKEN_PRINTING_PAIR in pairs
+    )
+
+
+def grant_policy(policy: BuiltinPolicy, grant: ToolGrant) -> BuiltinPolicy:
+    """Widen a policy by what an SME's tool profile grants.
+
+    Args:
+        policy: The policy from the SME's autonomy and repositories.
+        grant: Its scopes' merged tool profile.
+
+    Returns:
+        The policy with Bash confined to the granted programs, if any, and the granted MCP
+        servers' tools allowed. A minimal grant, or a policy below the autonomy floor,
+        returns the policy unchanged, so Bash and the granted servers stay refused.
+    """
+    if grant.minimal or not policy.widenable:
+        return policy
+    shell = (SHELL_TOOL,) if grant.binaries else ()
+    return replace(
+        policy,
+        tools=policy.tools + shell,
+        commands=grant.binaries,
+        granted_prefixes=tuple(f"{MCP_TOOL_PREFIX}{server.name}__" for server in grant.mcp_servers),
+    )
 
 
 def _trimmed(value: str) -> str:
@@ -309,7 +423,8 @@ def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinP
 
     Returns:
         Read tools over its working directory and worktrees, plus Edit and Write inside
-        its worktrees when it writes code, may push branches and is not in shadow.
+        its worktrees when it writes code, may push branches and is not in shadow. Only
+        a policy at or above that autonomy, outside shadow, may be widened by a profile.
     """
     worktrees = tuple(access.worktrees for access in context.repos.values())
     edits = context.writes_code and context.allows(EDIT_AUTONOMY) and not context.shadowed
@@ -318,6 +433,7 @@ def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinP
         read_roots=(workdir, *worktrees),
         write_roots=worktrees if edits else (),
         mcp_prefix=mcp_prefix,
+        widenable=context.allows(EDIT_AUTONOMY) and not context.shadowed,
     )
 
 
@@ -365,6 +481,7 @@ class BuiltinGuard:
         agent_id: AgentId,
         audit: AuditSink | None,
         clock: Callable[[], datetime] = _utc_now,
+        known: Redactor | None = None,
     ) -> None:
         """Create the guard.
 
@@ -373,11 +490,26 @@ class BuiltinGuard:
             agent_id: The agent, for the audit trail.
             audit: Where refusals are recorded, or None to record nothing.
             clock: The current time, for audit events.
+            known: Secret values to mask in what refusals record, or None.
         """
         self.policy = policy
         self._agent_id = agent_id
         self._audit = audit
         self._clock = clock
+        self._known = known
+
+    def granted(self, grant: ToolGrant, known: Redactor) -> BuiltinGuard:
+        """Build the same guard over a policy widened by a tool profile.
+
+        Args:
+            grant: The SME's merged tool profile.
+            known: The turn's credential values, masked in every refusal it records.
+
+        Returns:
+            A new guard.
+        """
+        policy = grant_policy(self.policy, grant)
+        return BuiltinGuard(policy, self._agent_id, self._audit, self._clock, known)
 
     async def check(self, tool: str, arguments: Mapping[str, object]) -> str | None:
         """Decide one call, auditing it if refused.
@@ -397,7 +529,7 @@ class BuiltinGuard:
                     tool=tool,
                     outcome=AuditOutcome.DENIED,
                     at=self._clock(),
-                    detail=redact_text(reason),
+                    detail=redact_text(reason, self._known),
                 )
             )
         return reason

@@ -19,6 +19,17 @@ reports as a `CanUseToolShadowedWarning` on every turn. That is intended: the ca
 gates the CLI's built-in tools, and each toolset tool checks autonomy and audits its own
 calls in its handler. The runtime silences the warning only when every tool it names is
 one of Omnissiah's own, so a built-in pre-approved by mistake still warns.
+
+When the runtime is given a grant resolver, each turn of an SME at or above the edit
+autonomy floor, outside shadow, also gets what its scopes' tool profile grants: Bash
+confined to the granted programs, the granted MCP servers, and the granted variables and
+credentials laid over the minimal environment, plus, when Bash is granted, a git
+environment that loads no program from any configuration. Without one, below the floor,
+or for a scope with no profile, the turn runs in the minimal environment. Granted servers are never
+pre-approved, so the guard decides each call, and Omnissiah's own server always wins its
+name. A PostToolUse hook masks the turn's credential values and known token shapes in
+every Bash and granted server result before the model sees it, and every transcript entry
+is mirrored with the same masking.
 """
 
 from __future__ import annotations
@@ -28,7 +39,7 @@ import os
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -36,6 +47,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ClaudeSDKError,
+    HookMatcher,
     PermissionResultAllow,
     PermissionResultDeny,
     RateLimitEvent,
@@ -53,8 +65,12 @@ from omnissiah.core.models import (
     TurnResult,
 )
 from omnissiah.core.sessions import agent_workdir
+from omnissiah.core.tool_profiles import ResolvedGrant, ToolProfileError
 from omnissiah.core.turn import render_wake
+from omnissiah.observability.redaction import Redactor, redact_tokens_deep
 from omnissiah.tools import SERVER_NAME, BuiltinGuard, no_builtins
+from omnissiah.tools.builtins import SHELL_TOOL
+from omnissiah.tools.program_arguments import confined_git_environment
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -63,6 +79,10 @@ if TYPE_CHECKING:
     from claude_agent_sdk import (
         CanUseTool,
         ContextUsageResponse,
+        HookContext,
+        HookInput,
+        HookJSONOutput,
+        McpServerConfig,
         Message,
         PermissionResult,
         SessionKey,
@@ -71,9 +91,11 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         ToolPermissionContext,
     )
+    from claude_agent_sdk.types import HookEvent
 
     from omnissiah.core.interfaces import CredentialProvider, SessionStore
     from omnissiah.core.models import AgentId, RuntimeConfig, SdkEnv, Wake
+    from omnissiah.core.tool_profiles import GrantResolver, ToolGrant
     from omnissiah.core.turn import ProfileResolver
     from omnissiah.tools import SmeToolset
 
@@ -118,6 +140,7 @@ BEDROCK_ENV = frozenset(
         "AWS_WEB_IDENTITY_TOKEN_FILE",
     }
 )
+TRANSCRIPT_OPAQUE_KEYS = frozenset({"data", "signature"})
 SDK_MANAGED_ENV = frozenset(
     {
         "CLAUDECODE",
@@ -330,22 +353,31 @@ class _MirroredSessionStore(SdkSessionStore):
     `list_session_summaries`, as the defaults the SDK treats as unimplemented.
     """
 
-    def __init__(self, store: SessionStore) -> None:
+    def __init__(self, store: SessionStore, known: Redactor | None = None) -> None:
         """Wrap a core store.
 
         Args:
             store: The store to delegate to.
+            known: Secret values to mask in every entry, or None.
         """
         self._store = store
+        self._known = known
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
-        """Append transcript entries.
+        """Append transcript entries, with secrets masked.
 
         Args:
             key: The transcript.
-            entries: The entries, in order.
+            entries: The entries, in order. Token shapes and the known secret values in
+                any string are replaced; opaque signatures are kept as they are.
         """
-        await self._store.append(key, entries)
+        cleaned = [
+            cast(
+                "SessionStoreEntry", redact_tokens_deep(entry, self._known, TRANSCRIPT_OPAQUE_KEYS)
+            )
+            for entry in entries
+        ]
+        await self._store.append(key, cleaned)
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
         """Load a transcript.
@@ -389,16 +421,98 @@ class _MirroredSessionStore(SdkSessionStore):
         return await self._store.list_subkeys(key)
 
 
-def mirrored_store(store: SessionStore) -> SdkSessionStore:
+def granted_servers(grant: ToolGrant) -> dict[str, McpServerConfig]:
+    """Build the SDK's configuration for the MCP servers a tool profile grants.
+
+    Args:
+        grant: The SME's merged tool profile.
+
+    Returns:
+        Each granted server by name, started over stdio.
+    """
+    return {
+        server.name: {
+            "type": "stdio",
+            "command": server.command[0],
+            "args": list(server.command[1:]),
+        }
+        for server in grant.mcp_servers
+    }
+
+
+def shell_environment(guard: BuiltinGuard) -> dict[str, str]:
+    """Build the variables a turn's Bash runs under.
+
+    Args:
+        guard: The turn's guard.
+
+    Returns:
+        The confined git environment when the guard grants Bash, so a granted git never
+        loads a hook, pager, editor or helper from any configuration, or nothing.
+    """
+    return confined_git_environment() if SHELL_TOOL in guard.policy.tools else {}
+
+
+def masking_hooks(guard: BuiltinGuard, known: Redactor) -> dict[HookEvent, list[HookMatcher]]:
+    """Build the PostToolUse hook that masks credentials in granted tools' results.
+
+    Args:
+        guard: The turn's guard, whose policy names Bash and the granted servers.
+        known: The turn's credential values.
+
+    Returns:
+        A PostToolUse hook over every tool, acting only on Bash and the granted servers'
+        tools, or no hooks when the policy grants neither.
+    """
+    policy = guard.policy
+    if SHELL_TOOL not in policy.tools and not policy.granted_prefixes:
+        return {}
+
+    async def mask(
+        hook_input: HookInput, _tool_use_id: str | None, _context: HookContext
+    ) -> HookJSONOutput:
+        """Replace a granted tool's result with its credentials masked.
+
+        Args:
+            hook_input: The hook's input.
+            _tool_use_id: The call's id, unused.
+            _context: The hook context, unused.
+
+        Returns:
+            The masked result, or nothing when the result holds nothing to mask.
+        """
+        if hook_input["hook_event_name"] != "PostToolUse":
+            return {}
+        tool = hook_input["tool_name"]
+        if tool != SHELL_TOOL and not tool.startswith(policy.granted_prefixes):
+            return {}
+        response = hook_input["tool_response"]
+        masked = redact_tokens_deep(response, known)
+        if masked == response:
+            return {}
+        if tool == SHELL_TOOL:
+            return {
+                "hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": masked}
+            }
+        return {
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedMCPToolOutput": masked}
+        }
+
+    return {"PostToolUse": [HookMatcher(hooks=[mask])]}
+
+
+def mirrored_store(store: SessionStore, known: Redactor | None = None) -> SdkSessionStore:
     """Present a core session store to the SDK.
 
     Args:
         store: The core store.
+        known: Secret values to mask in every entry mirrored, on top of the known token
+            shapes, or None for the shapes only.
 
     Returns:
         A store the SDK mirrors transcripts into and resumes from, backed by `store`.
     """
-    return _MirroredSessionStore(store)  # pyright: ignore[reportAbstractUsage]
+    return _MirroredSessionStore(store, known)  # pyright: ignore[reportAbstractUsage]
 
 
 @dataclass(slots=True)
@@ -529,6 +643,7 @@ class AgentSdkRuntime:
         tools: ToolsetFactory | None = None,
         max_turns: int | None = DEFAULT_MAX_TURNS,
         inbox: TurnInbox | None = None,
+        grants: GrantResolver | None = None,
     ) -> None:
         """Create the runtime.
 
@@ -546,6 +661,8 @@ class AgentSdkRuntime:
             inbox: Where events that arrive during a turn come from. After each result
                 the runtime takes them and sends them to the same session, so the SME
                 answers them in this turn. None ends the turn at its first result.
+            grants: Resolves what each SME's tool profile grants at the start of its
+                turn, or None to run every turn in the minimal environment.
         """
         self._config = config
         self._credentials = credentials
@@ -558,6 +675,7 @@ class AgentSdkRuntime:
         self._max_turns = max_turns
         silence_own_tools_shadowing()
         self._inbox = inbox
+        self._grants = grants
 
     def project_key(self, agent_id: AgentId) -> str:
         """Name the store scope an agent's sessions live under.
@@ -623,28 +741,41 @@ class AgentSdkRuntime:
         agent_id = wake.agent_id
         profile = await self._profiles(agent_id)
         workdir = str(self._workdir(agent_id))
+        state = _TurnState()
         toolset = None if self._tools is None else await self._tools(agent_id)
-        guard = (
+        base = (
             BuiltinGuard(no_builtins(Path(workdir)), agent_id, None)
             if toolset is None
             else toolset.builtin_guard(Path(workdir))
         )
+        try:
+            granted = (
+                await self._grants(agent_id)
+                if self._grants is not None and base.policy.widenable
+                else ResolvedGrant()
+            )
+        except ToolProfileError as error:
+            state.notes.append(f"tool profile: {error}")
+            return state.turn_result(agent_id, project_key_for_directory(workdir))
+        known = Redactor(granted.secret_values())
+        guard = base.granted(granted.grant, known)
+        own = {} if toolset is None else {SERVER_NAME: toolset.server()}
         options = ClaudeAgentOptions(
             model=profile.model,
             system_prompt=profile.system_prompt,
             cwd=workdir,
             resume=None if session is None else session.session_id,
-            env=await self._env(),
-            session_store=mirrored_store(self._sessions),
+            env=await self._env() | granted.environment() | shell_environment(guard),
+            session_store=mirrored_store(self._sessions, known),
             session_store_flush="eager",
             setting_sources=[],
-            mcp_servers={} if toolset is None else {SERVER_NAME: toolset.server()},
-            allowed_tools=[] if toolset is None else toolset.allowed_tools,
+            mcp_servers=granted_servers(granted.grant) | own,
+            allowed_tools=[] if toolset is None else list(toolset.allowed_tools),
+            hooks=masking_hooks(guard, known),
             **guarded_options(guard, self._max_turns),
             max_budget_usd=profile.limits.max_budget_usd,
             stderr=log_cli_stderr,
         )
-        state = _TurnState()
         client = self._client_factory(options)
         try:
             await client.connect()

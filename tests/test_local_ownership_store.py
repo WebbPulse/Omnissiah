@@ -26,8 +26,8 @@ areas:
     default_scope: modules
 """
 SECOND = FIRST.replace("teams: [PLAT]", "teams: [PLAT, INFRA]")
-ALICE = Principal("alice")
-BOB = Principal("bob")
+ALICE = Principal("alice", PrincipalKind.PERSON)
+BOB = Principal("bob", PrincipalKind.PERSON)
 
 
 def _store(tmp_path: Path, audit: InMemoryAuditSink | None = None) -> SqliteOwnershipStore:

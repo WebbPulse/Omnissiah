@@ -31,6 +31,7 @@ from omnissiah.core.models import (
 from omnissiah.core.prompt import LATEST_PROMPT_VERSION, PromptVersion, build_prompt, sme_role
 from omnissiah.core.registry import SmeStatus
 from omnissiah.core.repair import plan_repairs, render_repairs
+from omnissiah.core.rules import NO_RULES_VERSION
 from omnissiah.core.sessions import latest_session
 from omnissiah.core.stop import STOPPED_NOTE, after_last_stop
 
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import AgentId, AgentSessionRef, Event, Wake
     from omnissiah.core.progress import SessionProgress
     from omnissiah.core.registry import Sme
+    from omnissiah.core.rules import OperatingRules, RulesResolver
 
 UNAVAILABLE_STATUSES = frozenset({SmeStatus.PAUSED, SmeStatus.RETIRED})
 WAKE_PREAMBLE = (
@@ -65,12 +67,15 @@ class TurnProfile:
         limits: The hard ceilings the runtime stops the turn at.
         directive_version: The version of the directive the system prompt carries, or
             `manifest` or `none`.
+        rules_version: The version of the operating rules the system prompt carries, or
+            `none`.
     """
 
     model: str
     system_prompt: str
     limits: TurnLimits = field(default_factory=TurnLimits)
     directive_version: str = DirectiveSource.NONE.value
+    rules_version: str = NO_RULES_VERSION
 
 
 type ProfileResolver = Callable[[AgentId], Awaitable[TurnProfile]]
@@ -188,6 +193,7 @@ def sme_system_prompt(
     version: PromptVersion = LATEST_PROMPT_VERSION,
     *,
     directive: EffectiveDirective | None = None,
+    rules: OperatingRules | None = None,
 ) -> str:
     """Build an SME's system prompt from its manifest scopes.
 
@@ -198,6 +204,8 @@ def sme_system_prompt(
         directive: The directive this turn runs under. One from the tracker is rendered
             as the prompt's `Directive` section; otherwise, or with None, the manifest
             description is used as before.
+        rules: The operator's operating rules for this turn, rendered ahead of the
+            directive, or None for none.
 
     Returns:
         The system prompt.
@@ -214,7 +222,7 @@ def sme_system_prompt(
         if directive is not None and directive.source is DirectiveSource.TRACKER
         else None
     )
-    return build_prompt(manifest, scope.id, sme_role(scope), version, directive=text)
+    return build_prompt(manifest, scope.id, sme_role(scope), version, directive=text, rules=rules)
 
 
 def sme_profile(
@@ -223,6 +231,7 @@ def sme_profile(
     *,
     model_prefix: str = "",
     directive: EffectiveDirective | None = None,
+    rules: OperatingRules | None = None,
 ) -> TurnProfile:
     """Build the profile an SME's turns run with.
 
@@ -232,6 +241,7 @@ def sme_profile(
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
         directive: The directive this turn runs under, or None to use the manifest
             description without reading the tracker.
+        rules: The operator's operating rules for this turn, or None for none.
 
     Returns:
         The SME's model, system prompt, and the strictest turn limits of its scopes; for
@@ -247,9 +257,10 @@ def sme_profile(
     )
     return TurnProfile(
         model=f"{model_prefix}{sme.model.value}",
-        system_prompt=sme_system_prompt(sme, manifest, directive=directive),
+        system_prompt=sme_system_prompt(sme, manifest, directive=directive, rules=rules),
         limits=limits,
         directive_version=_directive_version(sme, manifest, directive),
+        rules_version=NO_RULES_VERSION if rules is None else rules.version,
     )
 
 
@@ -278,6 +289,7 @@ def registry_profiles(
     *,
     model_prefix: str = "",
     directives: DirectiveResolver | None = None,
+    rules: RulesResolver | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile from the registry at the start of its turn.
 
@@ -287,6 +299,8 @@ def registry_profiles(
         model_prefix: Prepended to the model name, such as "us.anthropic." on Bedrock.
         directives: Reads each SME's directive from the tracker for every turn, so an
             edit applies to the next turn, or None to use the manifest descriptions.
+        rules: Reads each SME's operating rules for every turn, so an edit applies at
+            the next wake, or None for none.
 
     Returns:
         A resolver from agent ID to profile.
@@ -307,7 +321,10 @@ def registry_profiles(
             if directives is None
             else await directives(sme.agent_id, sme.tracker, sme_scope(sme, manifest).description)
         )
-        return sme_profile(sme, manifest, model_prefix=model_prefix, directive=directive)
+        operating = None if rules is None else await rules(sme.scope_ids)
+        return sme_profile(
+            sme, manifest, model_prefix=model_prefix, directive=directive, rules=operating
+        )
 
     return resolve
 

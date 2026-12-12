@@ -12,7 +12,7 @@ env:
   UV_SHA256: 173d95a0c32d18c896c46ba6fafbf3cf9c14ab74b033f81b76c883ef492a976b
 
 concurrency:
-  group: e2e-${{ github.event.workflow_run.head_branch || github.ref_name }}-${{ github.event.workflow_run.head_sha || github.sha }}
+  group: e2e-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -75,6 +75,22 @@ jobs:
           STANDUPLESS_E2E_TEAM_ID: ${{ vars.STANDUPLESS_E2E_TEAM_ID }}
           STANDUPLESS_E2E_API_KEY: ${{ secrets.STANDUPLESS_E2E_API_KEY }}
           STANDUPLESS_E2E_DELEGATOR_API_KEY: ${{ secrets.STANDUPLESS_E2E_DELEGATOR_API_KEY }}
+          STANDUPLESS_E2E_SWEEP_API_KEY: ${{ secrets.STANDUPLESS_E2E_SWEEP_API_KEY }}
+          OMNISSIAH_E2E_SANDBOX_REPO: ${{ vars.OMNISSIAH_E2E_SANDBOX_REPO }}
+          OMNISSIAH_E2E_GITHUB_APP_ID: ${{ vars.OMNISSIAH_E2E_GITHUB_APP_ID }}
+          OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY: ${{ secrets.OMNISSIAH_E2E_GITHUB_APP_PRIVATE_KEY }}
+      - name: Sweep this run's objects after a cancel
+        if: cancelled()
+        timeout-minutes: 10
+        run: uv run --no-sync python -m tests.e2e.sweep --run "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        env:
+          LINEAR_E2E_CLIENT_ID: ${{ secrets.LINEAR_E2E_CLIENT_ID }}
+          LINEAR_E2E_CLIENT_SECRET: ${{ secrets.LINEAR_E2E_CLIENT_SECRET }}
+          LINEAR_E2E_TEAM_ID: ${{ vars.LINEAR_E2E_TEAM_ID }}
+          STANDUPLESS_E2E_API_URL: ${{ vars.STANDUPLESS_E2E_API_URL }}
+          STANDUPLESS_E2E_WORKSPACE_ID: ${{ vars.STANDUPLESS_E2E_WORKSPACE_ID }}
+          STANDUPLESS_E2E_TEAM_ID: ${{ vars.STANDUPLESS_E2E_TEAM_ID }}
+          STANDUPLESS_E2E_API_KEY: ${{ secrets.STANDUPLESS_E2E_API_KEY }}
           STANDUPLESS_E2E_SWEEP_API_KEY: ${{ secrets.STANDUPLESS_E2E_SWEEP_API_KEY }}
           OMNISSIAH_E2E_SANDBOX_REPO: ${{ vars.OMNISSIAH_E2E_SANDBOX_REPO }}
           OMNISSIAH_E2E_GITHUB_APP_ID: ${{ vars.OMNISSIAH_E2E_GITHUB_APP_ID }}

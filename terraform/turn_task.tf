@@ -245,12 +245,6 @@ data "aws_iam_policy_document" "turn_org" {
   }
 
   statement {
-    sid       = "AgentSecrets"
-    actions   = ["ssm:GetParameter"]
-    resources = concat([aws_ssm_parameter.github_app_private_key.arn], [for parameter in aws_ssm_parameter.tracker_credentials : parameter.arn])
-  }
-
-  statement {
     sid       = "OrgManifest"
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.config.arn}/orgs/$${aws:PrincipalTag/${local.turn_org_tag}}/manifest.yaml"]

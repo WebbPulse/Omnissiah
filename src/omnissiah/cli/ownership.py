@@ -21,6 +21,7 @@ from omnissiah.core.manifest import ManifestError, load_manifest
 from omnissiah.core.ownership import (
     OwnershipError,
     Principal,
+    PrincipalKind,
     WriteRefusedError,
     schema_text,
 )
@@ -120,7 +121,7 @@ def _principal(name: str | None) -> Principal:
     Returns:
         The principal.
     """
-    return Principal(name or getpass.getuser())
+    return Principal(name or getpass.getuser(), PrincipalKind.PERSON)
 
 
 def _describe(version: OwnershipVersion) -> str:

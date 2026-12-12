@@ -5,13 +5,15 @@ masked /proc, the confinement Fargate imposes, where `bwrap` cannot create names
 The turn task must then pick the user-switch sandbox, and a check run through the real
 verifier must run as the check user, see no AWS credential variables, fail to read the
 session files under the operator's HOME and the operator's process environment, write
-only outside the worktree's git state, and leave nothing running once it times out.
+only outside the worktree's git state, open no TCP connection to a host listening for one,
+and leave nothing running once it times out. The operator keeps its own network.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import sys
 from pathlib import Path
 from typing import Final
@@ -30,8 +32,14 @@ FAKE_CREDENTIALS: Final = {
     "ECS_CONTAINER_METADATA_URI_V4": "http://169.254.170.2/v4/fake",
 }
 CONFINED_PROGRAM: Final = """
-import os, pathlib, sys
+import os, pathlib, socket, sys
 problems = []
+try:
+    socket.create_connection(("127.0.0.1", {port}), timeout=5).close()
+except PermissionError:
+    pass
+else:
+    problems.append("connects to a listening host")
 if os.getuid() != {uid}:
     problems.append(f"runs as uid {{os.getuid()}}")
 leaked = sorted(name for name in os.environ if name.startswith(("AWS_", "ECS_")))
@@ -111,16 +119,22 @@ async def prove() -> list[str]:
     if sandbox.name != EXPECTED_MODE:
         return [f"picked {sandbox.name}: {await sandbox.unavailable()}"]
     verifier = SubprocessVerifier(sandbox=sandbox, extra_env=FAKE_CREDENTIALS)
-    record = await verifier.verify(
-        (
-            check("confined", CONFINED_PROGRAM.format(uid=CHECK_UID, session=str(session)), 30),
-            check("lingering", LINGERING_PROGRAM, 3),
-        ),
-        worktree,
-        SHA,
-    )
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        confined_source = CONFINED_PROGRAM.format(uid=CHECK_UID, session=str(session), port=port)
+        record = await verifier.verify(
+            (check("confined", confined_source, 30), check("lingering", LINGERING_PROGRAM, 3)),
+            worktree,
+            SHA,
+        )
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        except OSError as error:
+            operator_network: str | None = f"operator cannot connect after the checks: {error!r}"
+        else:
+            operator_network = None
     confined, lingering = record.evidence
-    problems: list[str] = []
+    problems: list[str] = [operator_network] if operator_network else []
     if confined.status is not CheckStatus.PASSED:
         problems.append(f"confined check {confined.status}: {confined.output.strip()}")
     if lingering.status is not CheckStatus.TIMED_OUT:

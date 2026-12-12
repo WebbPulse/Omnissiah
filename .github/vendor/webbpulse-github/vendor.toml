@@ -1,6 +1,6 @@
 repository = "WebbPulse/.github"
-tag = "v3.51.0"
-commit = "f1abd15f83d8ebc0137a58f0c103283cd3ceb67c"
+tag = "v3.86.0"
+commit = "12bd55548657219facf7933a5ea3cb8712edf1ce"
 paths = [
   "actions/checks-common/checks_common.py",
   "actions/standards/action.yml",

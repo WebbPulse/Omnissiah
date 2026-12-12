@@ -38,6 +38,7 @@ from omnissiah.core import (
     merged_not_before,
     unseen_entries,
 )
+from omnissiah.core.constraints import Constraint, authorize_lift
 from omnissiah.core.directive import directive_from_description
 from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
 from omnissiah.core.models import RebaseOutcome
@@ -79,9 +80,11 @@ if TYPE_CHECKING:
         SessionStoreListEntry,
         Wake,
     )
+    from omnissiah.core.constraints import Rule
     from omnissiah.core.escalation import DecisionAnswer, Escalation
     from omnissiah.core.manifest import Autonomy, TrackerScope, VerificationCheck
     from omnissiah.core.models import CheckReport, ReviewThread
+    from omnissiah.core.ownership import Principal
     from omnissiah.core.registry import (
         Sme,
         SmeChange,
@@ -2170,3 +2173,69 @@ class InMemoryRepairLedger:
             if agent == agent_id:
                 result[repo, number] = max(result.get((repo, number), 0), count)
         return result
+
+
+class InMemoryConstraintStore:
+    """Cross-area constraints in a list, numbered from 1.
+
+    Attributes:
+        clock: Stamps each add and lift.
+    """
+
+    def __init__(self, clock: ManualClock | None = None) -> None:
+        """Start empty.
+
+        Args:
+            clock: Stamps each add and lift; a fresh `ManualClock` when None.
+        """
+        self.clock = clock or ManualClock()
+        self._constraints: list[Constraint] = []
+
+    async def add(self, rule: Rule, reason: str, principal: Principal) -> Constraint:
+        """Record a new constraint.
+
+        Args:
+            rule: What it constrains.
+            reason: Why it holds.
+            principal: Who records it.
+
+        Returns:
+            The recorded constraint.
+        """
+        constraint = Constraint(
+            str(len(self._constraints) + 1), rule, reason, principal, self.clock()
+        )
+        self._constraints.append(constraint)
+        return constraint
+
+    async def lift(self, constraint_id: str, principal: Principal) -> Constraint:
+        """Lift a standing constraint.
+
+        Args:
+            constraint_id: The constraint.
+            principal: Who lifts it.
+
+        Returns:
+            The lifted constraint, or it as it was if it was already lifted.
+
+        Raises:
+            KeyError: If there is no such constraint.
+        """
+        for index, constraint in enumerate(self._constraints):
+            if constraint.id != constraint_id:
+                continue
+            if constraint.lifted_at is not None:
+                return constraint
+            authorize_lift(constraint, principal)
+            lifted = replace(constraint, lifted_by=principal, lifted_at=self.clock())
+            self._constraints[index] = lifted
+            return lifted
+        raise KeyError(constraint_id)
+
+    async def constraints(self) -> list[Constraint]:
+        """Read every recorded constraint.
+
+        Returns:
+            The constraints, oldest first.
+        """
+        return list(self._constraints)

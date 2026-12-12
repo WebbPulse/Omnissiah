@@ -990,12 +990,14 @@ export interface components {
          * TrackerScopeKind
          * @description The kinds of tracker scope an SME stands for.
          *
-         *     A manifest scope reports to a project or an initiative. `ADHOC` names the one ad-hoc
-         *     SME that summonses outside every enabled scope wake; the manifest schema does not
-         *     accept it on a scope.
+         *     A manifest scope reports to a project, an initiative or the workspace. A `WORKSPACE`
+         *     scope configures the hub SME, which stands above every initiative: it routes work that
+         *     spans areas or that no area owns, and keeps the cross-area constraints. A manifest
+         *     holds at most one. `ADHOC` names the one ad-hoc SME that summonses outside every
+         *     enabled scope wake; the manifest schema does not accept it on a scope.
          * @enum {string}
          */
-        TrackerScopeKind: "project" | "initiative" | "adhoc";
+        TrackerScopeKind: "project" | "initiative" | "workspace" | "adhoc";
         /**
          * WakeQueued
          * @description The manual wake that was queued.

@@ -123,6 +123,7 @@ class FakeLinear:
     lagging: bool = False
     ticks: int = 0
     relations: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
+    unread_relations: set[tuple[str, str, str]] = field(default_factory=set[tuple[str, str, str]])
 
     def stamp(self) -> str:
         """Return the next `updatedAt`, one second after the last, as Linear formats it."""
@@ -303,19 +304,22 @@ class FakeLinear:
         return {"data": {"issue": {"id": issue["id"], "attachments": {"nodes": nodes}}}}
 
     def _op_IssueRelations(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issue { relations inverseRelations }`."""
+        """Answer `issue { relations inverseRelations }`, leaving out lagging relations."""
         issue = self._issue_for(variables)
         if issue is None:
             return {"data": {"issue": None}}
         own = issue["id"]
+        readable = [
+            relation for relation in self.relations if relation not in self.unread_relations
+        ]
         outgoing = [
             {"type": kind, "relatedIssue": {"id": related}}
-            for source, related, kind in self.relations
+            for source, related, kind in readable
             if source == own
         ]
         incoming = [
             {"type": kind, "issue": {"id": source}}
-            for source, related, kind in self.relations
+            for source, related, kind in readable
             if related == own
         ]
         return {
@@ -329,15 +333,19 @@ class FakeLinear:
         }
 
     def _op_IssueRelationCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
-        """Answer `issueRelationCreate`, storing the relation once per call."""
+        """Answer `issueRelationCreate`, storing the relation once per call.
+
+        While Linear lags, the new relation is stored but left out of relation reads.
+        """
         relation = field_object(variables, "input")
-        self.relations.append(
-            (
-                field_str(relation, "issueId"),
-                field_str(relation, "relatedIssueId"),
-                field_str(relation, "type"),
-            )
+        created = (
+            field_str(relation, "issueId"),
+            field_str(relation, "relatedIssueId"),
+            field_str(relation, "type"),
         )
+        self.relations.append(created)
+        if self.lagging:
+            self.unread_relations.add(created)
         return {"data": {"issueRelationCreate": {"success": True}}}
 
     def _op_AttachmentLinkUrl(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
@@ -1230,6 +1238,34 @@ async def test_relate_issues_stores_the_relation_linear_holds(
     await tracker.relate_issues(IssueKey("ENG-2"), IssueKey("ENG-1"), kind.inverse)
 
     assert linear.relations == [stored]
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored"),
+    [
+        (RelationKind.BLOCKS, ("uuid-ENG-1", "uuid-ENG-2", "blocks")),
+        (RelationKind.BLOCKED_BY, ("uuid-ENG-2", "uuid-ENG-1", "blocks")),
+        (RelationKind.RELATES_TO, ("uuid-ENG-1", "uuid-ENG-2", "related")),
+    ],
+)
+async def test_relate_issues_skips_its_own_relation_when_linear_lags(
+    linear: FakeLinear,
+    tracker: LinearTracker,
+    kind: RelationKind,
+    stored: tuple[str, str, str],
+) -> None:
+    """A relation the tracker created is not created again while Linear's read omits it."""
+    linear.add_issue("ENG-1")
+    linear.add_issue("ENG-2")
+    linear.lagging = True
+
+    await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-2"), kind)
+    await tracker.relate_issues(IssueKey("ENG-1"), IssueKey("ENG-2"), kind)
+    await tracker.relate_issues(IssueKey("ENG-2"), IssueKey("ENG-1"), kind.inverse)
+
+    assert linear.relations == [stored]
+    assert linear.unread_relations == {stored}
+    assert linear.operations.count("IssueRelationCreate") == 1
 
 
 async def test_relate_issues_raises_key_error_for_an_unknown_issue(

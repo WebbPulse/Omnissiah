@@ -708,6 +708,23 @@ async def test_check_report_without_log_access_still_reports(
     assert report.title == "1 failed"
 
 
+async def test_check_report_survives_a_log_storage_that_drops_the_connection(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A storage URL that fails mid-request leaves the log out instead of failing the report."""
+    router.get(f"{CHECK_RUNS}/77").respond(200, json=_check_payload("github-actions"))
+    router.get(f"{CHECK_RUNS}/77/annotations").respond(200, json=[])
+    router.get("/repos/WebbPulse/omnissiah/actions/jobs/77/logs").respond(
+        302, headers={"Location": STORAGE}
+    )
+    router.get(STORAGE).mock(side_effect=httpx.ReadTimeout("storage timed out"))
+
+    report = await forge.check_report("77")
+
+    assert report.log is None
+    assert report.title == "1 failed"
+
+
 async def test_check_report_reads_no_log_for_other_apps(
     forge: GitHubForge, router: respx.MockRouter
 ) -> None:

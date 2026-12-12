@@ -49,7 +49,12 @@ const STATUSES = [
   'paused',
   'retired',
 ] as const satisfies readonly AgentStatus[];
-const KINDS = ['project', 'initiative', 'adhoc'] as const satisfies readonly Agent['kind'][];
+const KINDS = [
+  'project',
+  'initiative',
+  'workspace',
+  'adhoc',
+] as const satisfies readonly Agent['kind'][];
 const PAUSE_ORIGINS = ['manifest', 'operator'] as const satisfies readonly NonNullable<
   Agent['paused_by']
 >[];

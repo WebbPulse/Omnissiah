@@ -5,9 +5,14 @@
   "description": "Who owns which tracker teams, repositories and paths, kept in Omnissiah's own config store rather than in any product repository.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "owner"],
+  "required": [
+    "version",
+    "owner"
+  ],
   "properties": {
-    "version": { "const": 1 },
+    "version": {
+      "const": 1
+    },
     "owner": {
       "description": "The principal that owns this config. Only the owner may change who may write it.",
       "$ref": "#/$defs/principal"
@@ -15,13 +20,25 @@
     "writers": {
       "description": "Principals the owner designates to write this config besides the owner.",
       "type": "array",
-      "items": { "$ref": "#/$defs/principal" },
+      "items": {
+        "$ref": "#/$defs/principal"
+      },
       "uniqueItems": true
     },
     "areas": {
       "description": "The areas: each is one or more tracker teams and the repositories they own, resolved to SME scopes. Area ids must be unique.",
       "type": "array",
-      "items": { "$ref": "#/$defs/area" }
+      "items": {
+        "$ref": "#/$defs/area"
+      }
+    },
+    "rules": {
+      "description": "Workspace operating rules every SME reads at each wake, layered ahead of its scope directive, and the limits on reading them.",
+      "$ref": "#/$defs/workspaceRules"
+    },
+    "tools": {
+      "description": "Named tool and credential profiles, and the profile each scope's SME runs with. A scope not listed gets the minimal environment.",
+      "$ref": "#/$defs/tools"
     }
   },
   "$defs": {
@@ -38,23 +55,38 @@
     "area": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "teams", "scopes", "default_scope"],
+      "required": [
+        "id",
+        "teams",
+        "scopes",
+        "default_scope"
+      ],
       "properties": {
-        "id": { "$ref": "#/$defs/id" },
-        "description": { "type": "string" },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "description": {
+          "type": "string"
+        },
         "teams": {
           "description": "The tracker team keys the area owns, such as OMNI.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "scopes": {
           "description": "The manifest scope ids whose SMEs work the area, one per project or initiative inside it.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "default_scope": {
           "description": "The scope whose SME takes the area's tickets that sit in no project, such as triage and the loose backlog. Must be one of scopes.",
@@ -63,14 +95,26 @@
         },
         "repos": {
           "type": "array",
-          "items": { "$ref": "#/$defs/repo" }
+          "items": {
+            "$ref": "#/$defs/repo"
+          }
+        },
+        "rules": {
+          "description": "Operating rules for this area's SMEs, layered after the workspace rules and ahead of the scope directive.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ruleSource"
+          }
         }
       }
     },
     "repo": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["repo", "paths"],
+      "required": [
+        "repo",
+        "paths"
+      ],
       "properties": {
         "repo": {
           "title": "repository (owner/name)",
@@ -81,7 +125,10 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "scope": {
           "description": "The area scope that owns these paths. The area's default_scope when left out.",
@@ -93,6 +140,230 @@
           "type": "boolean"
         }
       }
+    },
+    "workspaceRules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "description": "Sources every SME reads.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ruleSource"
+          }
+        },
+        "gotchas": {
+          "description": "Operational gotchas every SME reads after the workspace and area rules.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ruleSource"
+          }
+        },
+        "max_bytes": {
+          "description": "The largest a source may be, in UTF-8 bytes. A larger source is refused, never truncated.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "cache_seconds": {
+          "description": "How long a read stays fresh. 0 reads every source at every wake.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400
+        }
+      }
+    },
+    "ruleSource": {
+      "title": "rule source",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file"
+          ],
+          "properties": {
+            "file": {
+              "description": "An absolute or home-relative (~/) path on the machine Omnissiah runs on. A path that resolves inside Omnissiah's data directory or workspace directory (clones and worktrees) is refused, since an agent or a pull request can write there.",
+              "type": "string",
+              "pattern": "^(/|~/)"
+            },
+            "title": {
+              "description": "A heading for the source's text in the prompt.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url"
+          ],
+          "properties": {
+            "url": {
+              "description": "An HTTPS URL the operator controls.",
+              "type": "string",
+              "pattern": "^https://[^\\s]+$"
+            },
+            "title": {
+              "description": "A heading for the source's text in the prompt.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "document",
+            "project"
+          ],
+          "properties": {
+            "document": {
+              "description": "The tracker document id. Its editors are trusted like the operator: anyone who can edit the document changes the rules of every SME that reads it, and each changed version is recorded in the audit trail.",
+              "type": "string",
+              "minLength": 1
+            },
+            "project": {
+              "description": "The tracker project or initiative the document is attached to.",
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "description": "A heading for the source's text in the prompt.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "tools": {
+      "title": "tools",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profiles": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/toolProfile"
+          }
+        },
+        "scopes": {
+          "type": "object",
+          "description": "Scope id to profile name.",
+          "additionalProperties": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      }
+    },
+    "envName": {
+      "title": "envName",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "toolProfile": {
+      "title": "toolProfile",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "binaries": {
+          "description": "Programs the SME may run with the shell tool, by bare name.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
+          }
+        },
+        "mcp_servers": {
+          "description": "Extra MCP servers, such as a browser, by name. The name omnissiah is Omnissiah's own server and cannot be granted.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "not": {
+              "const": "omnissiah"
+            }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "$ref": "#/$defs/argv"
+              }
+            }
+          }
+        },
+        "env": {
+          "description": "Variables set to literal, non-secret values.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "secrets": {
+          "description": "Variables filled from a credential reference, never a value.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/envName"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/credentialRef"
+          }
+        }
+      }
+    },
+    "argv": {
+      "title": "argv",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "credentialRef": {
+      "title": "credentialRef",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "env"
+          ],
+          "properties": {
+            "env": {
+              "$ref": "#/$defs/envName"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "command"
+          ],
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/argv"
+            }
+          }
+        }
+      ]
     }
   }
 }

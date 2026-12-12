@@ -5,9 +5,12 @@ A person summons the agent on Standupless in three ways, each seen in its own st
 - A delegation or an assignment shows in the issue list's delta read, as the row's
   `delegate_id` or `assignee_id` newly naming the agent's own user. `Holding` records
   what the agent holds of an issue, so a reread of the same row summons nobody.
-- Who made that change, and its upstream identifier, come from the issue's activity:
-  the newest `field_changed` row that set the field to the agent, or failing that the
-  `created` row. `handover_from_activity` reads them.
+- Who made that change, and when, come from the issue's activity: the newest
+  `field_changed` row that set the field to the agent, or failing that the `created`
+  row. `handover_from_activity` reads them.
+- The summons is keyed by the issue and its `updated_at` at the change, never by the
+  activity row, because the cloud webhook sees the issue but not its activity.
+  `handover_upstream_id` builds the identifier both paths key it by.
 - An @mention anywhere in the workspace shows as a `mentioned` notification in the
   agent's inbox. `mention_notice` reads one.
 """
@@ -15,6 +18,7 @@ A person summons the agent on Standupless in three ways, each seen in its own st
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC
 from typing import TYPE_CHECKING
 
 from omnissiah.adapters.standupless._wire import (
@@ -97,19 +101,42 @@ class Holding:
         return None
 
 
+def handover_upstream_id(kind: SummonsKind, key: str, updated_at: datetime) -> str:
+    """Build the upstream identifier a delegation or assignment summons is keyed by.
+
+    The poller and the cloud webhook both see the issue's key and its `updated_at` at
+    the change, so both key one handover alike.
+
+    Args:
+        kind: Whether the issue was delegated or assigned.
+        key: The issue's key, such as `OMNI-48`.
+        updated_at: The issue's `updated_at` at the change. Must be timezone-aware.
+
+    Returns:
+        `<key>@<updated_at>` for a delegation, or the bare `updated_at` for an
+        assignment, whose key parts already carry the issue's key; `updated_at` is
+        written in UTC, in ISO 8601.
+
+    Raises:
+        ValueError: If `updated_at` is naive.
+    """
+    if updated_at.tzinfo is None:
+        msg = "a handover needs a timezone-aware updated_at"
+        raise ValueError(msg)
+    stamp = updated_at.astimezone(UTC).isoformat()
+    return f"{key}@{stamp}" if kind is SummonsKind.DELEGATION else stamp
+
+
 @dataclass(frozen=True, slots=True)
 class Handover:
     """The change that delegated or assigned an issue to the agent.
 
     Attributes:
-        upstream_id: The activity row's ID, or a stand-in built from the issue when no
-            activity row names the change.
         occurred_at: When the change happened upstream.
         actor_id: Who made the change, if known.
         actor_kind: Whether that actor is a person or an app.
     """
 
-    upstream_id: str
     occurred_at: datetime
     actor_id: str | None = None
     actor_kind: ActorKind = ActorKind.HUMAN
@@ -136,7 +163,6 @@ def handover_from_activity(
         set_to_me = change == "field_changed" and row.get("field") == field and row.get("to") == me
         if set_to_me or change == "created":
             return Handover(
-                upstream_id=identifier(row, "activity_id"),
                 occurred_at=timestamp(row, "created_at"),
                 actor_id=optional_identifier(row, "actor_id"),
                 actor_kind=(

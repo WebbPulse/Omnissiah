@@ -10,6 +10,7 @@ from omnissiah.observability import (
     redact_text,
     redact_tokens,
 )
+from omnissiah.observability.redaction import redact_tokens_deep
 
 SECRETS = [
     "ghp_" + "a" * 36,
@@ -194,3 +195,18 @@ def test_published_text_loses_known_values_of_any_shape() -> None:
     assert redact_tokens("value plain-secret-1", Redactor(["plain-secret-1"])) == (
         f"value {REDACTED}"
     )
+
+
+def test_redact_tokens_deep_keeps_shape_and_opaque_keys() -> None:
+    """Nested strings lose secrets and token shapes; kept keys and prose survive."""
+    known = Redactor(["fake-tool-token-value"])
+    value = {
+        "content": [{"text": "out: fake-tool-token-value ghp_" + "b" * 36}, 3],
+        "note": "the password rule stays",
+        "signature": "fake-tool-token-value",
+    }
+    assert redact_tokens_deep(value, known, frozenset({"signature"})) == {
+        "content": [{"text": "out: [REDACTED] [REDACTED]"}, 3],
+        "note": "the password rule stays",
+        "signature": "fake-tool-token-value",
+    }

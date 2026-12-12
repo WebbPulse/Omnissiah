@@ -207,6 +207,64 @@ async def test_router_keeps_the_adhoc_sme_when_the_area_default_sme_is_not_enabl
     assert event.agent_id == ADHOC_AGENT_ID
 
 
+HUB = AgentId("workspace-acme")
+TWO_AREAS = parse_ownership(
+    "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
+    "    scopes: [scope]\n    default_scope: scope\n  - id: shop\n    teams: [SHOP]\n"
+    "    scopes: [shop]\n    default_scope: shop\n"
+)
+
+
+async def _two_areas() -> OwnershipConfig:
+    """Read an area config with two areas."""
+    return TWO_AREAS
+
+
+async def test_router_sends_a_cross_area_ticket_to_the_hub() -> None:
+    """A shop ticket filed in the platform area's project wakes the hub, not the project SME."""
+    store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
+    ledger = InMemorySummonsLedger()
+    event = await summons_router(store, ledger, _two_areas)(_summons("SHOP-5", "OMNI"))
+    assert event.agent_id == HUB
+    assert await ledger.summoned(HUB) == {"SHOP-5"}
+    assert await ledger.summoned(OMNI) == frozenset()
+
+
+async def test_router_sends_an_unowned_ticket_to_the_hub() -> None:
+    """A ticket no area owns wakes the hub instead of the ad-hoc SME."""
+    store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
+    event = await summons_router(store, InMemorySummonsLedger(), _two_areas)(
+        _summons("CAR-4", None)
+    )
+    assert event.agent_id == HUB
+
+
+async def test_router_keeps_single_area_tickets_with_their_area() -> None:
+    """A ticket one area owns still wakes that area's SME when a hub exists."""
+    store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
+    route = summons_router(store, InMemorySummonsLedger(), _two_areas)
+    assert (await route(_summons("PLAT-3", "OMNI"))).agent_id == OMNI
+    assert (await route(_summons("PLAT-4", None))).agent_id == OMNI
+
+
+async def test_router_without_an_area_config_never_wakes_the_hub() -> None:
+    """With no ownership config, routing is as before the hub existed."""
+    store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
+    route = summons_router(store, InMemorySummonsLedger())
+    assert (await route(_summons("CAR-4", None))).agent_id == ADHOC_AGENT_ID
+    assert (await route(_summons("SHOP-5", "OMNI"))).agent_id == OMNI
+
+
+async def test_router_skips_a_hub_the_manifest_paused() -> None:
+    """A hub opted out in the manifest leaves unowned work to the ad-hoc SME."""
+    hub = _sme(HUB, TrackerScopeKind.WORKSPACE, paused_by=PauseOrigin.MANIFEST)
+    store = await _registry(_sme(OMNI), hub)
+    event = await summons_router(store, InMemorySummonsLedger(), _two_areas)(
+        _summons("CAR-4", None)
+    )
+    assert event.agent_id == ADHOC_AGENT_ID
+
+
 def _event(reason: WakeReason, upstream_id: str, agent_id: AgentId = OMNI) -> Event:
     """Build a polled event.
 

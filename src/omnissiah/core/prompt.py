@@ -13,6 +13,10 @@ change, SMEs fan work out to subagents, and a wake that needs nothing ends witho
 From v3, an SME prompt can carry its scope's standing directive, read from the tracker each
 turn (see `omnissiah.core.directive`), as its own `Directive` section. It replaces the
 manifest description in the scope section; without one, v3 renders exactly what v2 does.
+
+From v3, an SME prompt can also carry the operator's operating rules (see
+`omnissiah.core.rules`): workspace rules, then area rules, then operational gotchas, each
+as its own section ahead of the directive. Without them, v3 renders as before.
 """
 
 from __future__ import annotations
@@ -24,9 +28,11 @@ from string import Template
 from typing import TYPE_CHECKING
 
 from omnissiah.core.manifest import Autonomy, TrackerScopeKind
+from omnissiah.core.rules import RuleLayer
 
 if TYPE_CHECKING:
     from omnissiah.core.manifest import Manifest, Scope
+    from omnissiah.core.rules import OperatingRules
 
 TEMPLATE_DIRECTORY = "prompts"
 
@@ -41,6 +47,12 @@ class PromptVersion(StrEnum):
 
 LATEST_PROMPT_VERSION = PromptVersion.V3
 DIRECTIVE_VERSIONS = frozenset({PromptVersion.V3})
+RULES_VERSIONS = frozenset({PromptVersion.V3})
+RULE_LAYER_TEXT: dict[RuleLayer, tuple[str, str, str]] = {
+    RuleLayer.WORKSPACE: ("Workspace operating rules", "workspace", "every SME"),
+    RuleLayer.AREA: ("Area operating rules", "area", "the SMEs of your area"),
+    RuleLayer.GOTCHAS: ("Operational gotchas", "operational", "every SME"),
+}
 
 
 class PromptRole(StrEnum):
@@ -49,12 +61,14 @@ class PromptRole(StrEnum):
     Attributes:
         PROJECT_SME: The orchestrator of a scope that reports to a tracker project.
         INITIATIVE_SME: The orchestrator of a scope that reports to a tracker initiative.
+        WORKSPACE_SME: The hub SME of a scope that reports to the workspace.
         ADHOC_SME: The ad-hoc SME, summoned to issues outside every enabled scope.
         SUBAGENT: A worker an SME dispatched for one piece of work in its scope.
     """
 
     PROJECT_SME = "project_sme"
     INITIATIVE_SME = "initiative_sme"
+    WORKSPACE_SME = "workspace_sme"
     ADHOC_SME = "adhoc_sme"
     SUBAGENT = "subagent"
 
@@ -62,6 +76,7 @@ class PromptRole(StrEnum):
 SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
+    TrackerScopeKind.WORKSPACE: PromptRole.WORKSPACE_SME,
     TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
@@ -116,7 +131,7 @@ def sme_role(scope: Scope) -> PromptRole:
         scope: The scope.
 
     Returns:
-        The project or initiative SME role.
+        The project, initiative or workspace SME role.
     """
     return SME_ROLES[scope.tracker.kind]
 
@@ -191,12 +206,44 @@ def _directive_section(scope: Scope, directive: str, version: PromptVersion) -> 
     )
 
 
+def _rule_sections(rules: OperatingRules, version: PromptVersion) -> tuple[str, ...]:
+    """Render the operating rules as one section per layer, in layer order.
+
+    Args:
+        rules: The operating rules read for this turn.
+        version: The prompt version.
+
+    Returns:
+        A section for each layer that has text; none when there are no rules.
+
+    Raises:
+        ValueError: If rules are given for a version without rule sections.
+    """
+    if not rules.sections:
+        return ()
+    if version not in RULES_VERSIONS:
+        msg = f"prompt version {version.value} has no operating rules sections"
+        raise ValueError(msg)
+    sections: list[str] = []
+    for layer in RuleLayer:
+        texts = rules.layer(layer)
+        if not texts:
+            continue
+        heading, name, audience = RULE_LAYER_TEXT[layer]
+        body = "\n\n".join(f"## {text.source.label}\n\n{text.text.strip()}" for text in texts)
+        sections.append(
+            _render(version, "rules", heading=heading, layer=name, audience=audience, body=body)
+        )
+    return tuple(sections)
+
+
 def build_sme_prompt(
     manifest: Manifest,
     scope_id: str,
     version: PromptVersion = LATEST_PROMPT_VERSION,
     *,
     directive: str | None = None,
+    rules: OperatingRules | None = None,
 ) -> str:
     """Build the system prompt for the SME that owns one scope.
 
@@ -210,13 +257,15 @@ def build_sme_prompt(
         directive: The scope owner's directive from the tracker, rendered as its own
             section in place of the manifest description, or None to use the manifest
             description.
+        rules: The operator's operating rules, rendered ahead of the directive, or None.
 
     Returns:
         The system prompt text.
 
     Raises:
         KeyError: If no scope in the manifest has that id.
-        ValueError: If a directive is given for a version without a directive section.
+        ValueError: If a directive or rules are given for a version without their
+            sections.
     """
     scope = manifest.scope(scope_id)
     description = f"{scope.description}\n\n" if scope.description and directive is None else ""
@@ -234,6 +283,7 @@ def build_sme_prompt(
             autonomy=_render(version, AUTONOMY_TEMPLATES[scope.autonomy]),
             others=_others(manifest, scope),
         ),
+        *(() if rules is None else _rule_sections(rules, version)),
         *directive_sections,
         _render(version, "sme_ethos"),
     )
@@ -271,13 +321,14 @@ def build_subagent_prompt(
     return text + "\n"
 
 
-def build_prompt(
+def build_prompt(  # noqa: PLR0913
     manifest: Manifest,
     scope_id: str,
     role: PromptRole,
     version: PromptVersion = LATEST_PROMPT_VERSION,
     *,
     directive: str | None = None,
+    rules: OperatingRules | None = None,
 ) -> str:
     """Build the system prompt for any role in one scope.
 
@@ -289,6 +340,8 @@ def build_prompt(
         version: The prompt version to render.
         directive: The scope owner's directive from the tracker for an SME role, or None
             to use the manifest description. Subagent prompts never carry it.
+        rules: The operator's operating rules for an SME role, or None. Subagent prompts
+            never carry them.
 
     Returns:
         The system prompt text.
@@ -296,7 +349,7 @@ def build_prompt(
     Raises:
         KeyError: If no scope in the manifest has that id.
         ValueError: If an SME role does not match the scope's tracker kind, or a directive
-            is given for a version without a directive section.
+            or rules are given for a version without their sections.
     """
     if role is PromptRole.SUBAGENT:
         return build_subagent_prompt(manifest, scope_id, version)
@@ -304,4 +357,4 @@ def build_prompt(
     if role is not expected:
         msg = f"scope {scope_id!r} reports to a {expected.value} tracker scope, not {role.value}"
         raise ValueError(msg)
-    return build_sme_prompt(manifest, scope_id, version, directive=directive)
+    return build_sme_prompt(manifest, scope_id, version, directive=directive, rules=rules)
