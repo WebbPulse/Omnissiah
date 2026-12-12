@@ -3595,7 +3595,15 @@ class SmeToolset:
             steps=steps,
         )
         note = _plan_note(key, plan, text(arguments, "summary"))
-        comment = await self._context.tracker.comment(key, note)
+        try:
+            comment = await self._context.tracker.comment(key, note)
+        except KeyError:
+            msg = (
+                f"{key} takes no comments, most likely because it is archived, so the plan "
+                "cannot be posted on it; anchor the plan on an open issue instead, filing one "
+                "for the restructure if none fits"
+            )
+            raise ToolDeniedError(msg) from None
         if not owners:
             done = await self._run_plan(key, plan)
             return render({"comment": comment, "consulted": [], "applied": done})
@@ -4466,6 +4474,7 @@ class SmeToolset:
                 "evidence": evidence,
                 "signoffs_needed": sorted(split.others),
                 "signoffs_requested": requested,
+                "merge": self._merge_outlook(split.others),
             }
         )
 
@@ -4546,6 +4555,7 @@ class SmeToolset:
                 "back_link_error": linked.back_link_error,
                 "signoffs_needed": sorted(split.others),
                 "signoffs_requested": requested,
+                "merge": self._merge_outlook(split.others),
             }
         )
 
@@ -5459,6 +5469,11 @@ class SmeToolset:
                     waiting_for.append(number)
         if threads:
             blockers.append(f"{threads} review threads are unresolved")
+        pending = await self._pending_signoffs(repo, access, pull_request)
+        if pending:
+            blockers.append(
+                f"sign-off is pending from scopes {_ids(pending)} at {pull_request.head_sha}"
+            )
         conventions = access.merge
         return render(
             {
@@ -5489,6 +5504,8 @@ class SmeToolset:
                 },
                 "blockers": blockers,
                 "waiting_for": list(dict.fromkeys(waiting_for)),
+                "signoffs_pending": sorted(pending),
+                "merge": self._merge_outlook(pending),
             }
         )
 
@@ -5703,9 +5720,57 @@ class SmeToolset:
         if missing:
             msg = (
                 f"scopes {_ids(missing)} own paths pull request #{pull_request.number} "
-                f"changes and have not signed off {pull_request.head_sha}"
+                f"changes and have not signed off {pull_request.head_sha}; sign-off is "
+                "pending, not an autonomy limit, so merge once they sign off"
             )
             raise ToolDeniedError(msg)
+
+    async def _pending_signoffs(
+        self, repo: str, access: RepoAccess, pull_request: PullRequest
+    ) -> frozenset[str]:
+        """Find the other owning scopes that have not signed a pull request off at its head.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access.
+            pull_request: The pull request.
+
+        Returns:
+            The scope ids whose sign-off is still pending.
+        """
+        files = await access.forge.list_files(pull_request.number)
+        split = ownership(self._context.manifest, repo, files, self._scopes)
+        if not split.others:
+            return frozenset()
+        reviews = await access.forge.list_reviews(pull_request.number)
+        return frozenset(
+            split.others
+            - approvals(reviews, access.identity, pull_request.head_sha, self._context.manifest)
+        )
+
+    def _merge_outlook(self, pending: Iterable[str]) -> str:
+        """Say who may merge and what the merge waits on, keeping sign-off apart from autonomy.
+
+        Args:
+            pending: The scopes whose sign-off the merge still needs.
+
+        Returns:
+            One sentence for the model.
+        """
+        waiting = sorted(pending)
+        autonomy = self._context.autonomy.value
+        if not self._context.allows(Autonomy.ACT):
+            tail = f", after scopes {_ids(waiting)} sign off" if waiting else ""
+            return (
+                f"this SME's autonomy is {autonomy}, so it does not merge; a human or another "
+                f"process merges once the checks pass{tail}"
+            )
+        if waiting:
+            return (
+                f"this SME's autonomy ({autonomy}) lets it merge; the merge waits on sign-off "
+                f"from scopes {_ids(waiting)} at the head, then on the checks"
+            )
+        return f"this SME's autonomy ({autonomy}) lets it merge once the checks pass"
 
     async def _verify(self, action: str, change: _Change, paths: Sequence[str]) -> _Verified:
         """Run the checks a change requires and pass it through the verification gate.

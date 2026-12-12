@@ -2078,7 +2078,25 @@ async def test_a_cross_scope_push_names_the_scopes_that_must_sign_off() -> None:
     )
     assert not error
     assert json.loads(text)["signoffs_needed"] == ["docs"]
+    assert json.loads(text)["merge"] == (
+        "this SME's autonomy is propose, so it does not merge; a human or another process "
+        "merges once the checks pass, after scopes `docs` sign off"
+    )
     assert world.forge.heads["tw/x"] == HEAD
+
+
+async def test_a_cross_scope_push_at_act_says_the_merge_waits_on_signoff_not_autonomy() -> None:
+    """An SME that may merge is told the pending sign-off is what holds the merge."""
+    world = World(Autonomy.ACT, manifest=SPLIT)
+    world.check_out("tw/x", HEAD, "src/a.py", "docs/guide.md")
+    text, error = await world.call(
+        "push_branch", repo=REPO, branch="tw/x", message="m", cross_scope=True
+    )
+    assert not error, text
+    assert json.loads(text)["merge"] == (
+        "this SME's autonomy (act) lets it merge; the merge waits on sign-off from scopes "
+        "`docs` at the head, then on the checks"
+    )
 
 
 async def test_a_path_no_scope_owns_is_refused_even_cross_scope() -> None:
@@ -2173,8 +2191,16 @@ async def test_a_two_scope_merge_needs_the_other_scopes_signoff_at_head() -> Non
     assert f"scopes `docs` own paths pull request #1 changes and have not signed off {HEAD}" in (
         text
     )
+    assert "sign-off is pending, not an autonomy limit" in text
     assert world.forge.merges == []
+    context, _ = await world.call("merge_context", repo=REPO, number=1)
+    found = json.loads(context)
+    assert found["signoffs_pending"] == ["docs"]
+    assert f"sign-off is pending from scopes `docs` at {HEAD}" in found["blockers"]
+    assert found["merge"].startswith("this SME's autonomy (act) lets it merge")
     await _call_as(world, DOCS, "sign_off", repo=REPO, number=1, approve=True, body="ok")
+    context, _ = await world.call("merge_context", repo=REPO, number=1)
+    assert json.loads(context)["signoffs_pending"] == []
     _, error = await world.call("merge_pull_request", repo=REPO, number=1, issue=ISSUE)
     assert not error
     assert world.forge.merges == [(1, MergeMethod.SQUASH)]

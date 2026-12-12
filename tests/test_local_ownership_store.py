@@ -320,6 +320,25 @@ async def test_a_person_may_write_over_an_unmigrated_legacy_version(tmp_path: Pa
     assert stored.before == LEGACY
 
 
+async def test_reverting_to_a_legacy_version_restores_it_migrated(tmp_path: Path) -> None:
+    """A version stored before keys were removed is restored without them."""
+    await _store_legacy(tmp_path)
+    store = _store(tmp_path)
+    try:
+        await store.write(SECOND, ALICE)
+        restored = await store.revert(1, ALICE)
+        current = await store.current()
+    finally:
+        store.close()
+
+    assert restored.version == 3
+    assert restored.restores == 1
+    assert "scopes: [modules]" not in restored.text
+    assert "default_scope" not in restored.text
+    assert current is not None
+    assert current.areas[0].teams == ("PLAT",)
+
+
 class _TextReader:
     """A rule reader that returns each source's location as its text."""
 
