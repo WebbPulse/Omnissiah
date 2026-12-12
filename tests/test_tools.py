@@ -38,6 +38,8 @@ from omnissiah.core import (
     WakeReason,
     event_key,
 )
+from omnissiah.core.ask import OPERATOR, ask_event
+from omnissiah.core.delegation import delegator_actor
 from omnissiah.core.manifest import Autonomy, Manifest, parse_manifest
 from omnissiah.core.merging import (
     RULE_SUITE_DELAYS_SECONDS,
@@ -62,6 +64,7 @@ from omnissiah.tools import (
     SmeToolset,
     ToolContext,
     consulted_issues,
+    delegated_issues,
     parse_duration,
     tool_name,
     worktree_path,
@@ -113,6 +116,7 @@ HUMAN = Actor("u-1", "tyler")
 SME = AgentId("project-OMNI")
 INITIATIVE = AgentId("initiative-PLAT")
 HUB = AgentId("workspace-acme")
+DELEGATOR = delegator_actor(AgentId("team-WEB"))
 REPO = "WebbPulse/omnissiah"
 ISSUE = IssueKey("OMNI-1")
 ROOT = Path("/work/omni/worktrees")
@@ -208,6 +212,7 @@ class World:
         tracker_scope: The SME's explicit tracker scope, or None to derive it.
         code_tools: Whether the SME gets the code tools, or None for its kind's default.
         summoned: The issues the SME was summoned to.
+        readable: The issues the SME may only read and comment on, as a delegation grants.
         area_projects: The projects a workspace hub SME may route into, or None to derive them.
         redactor: The secret values the process holds.
         clock: The clock shared by the tracker and the toolset.
@@ -234,6 +239,7 @@ class World:
     tracker_scope: Scope | None = None
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    readable: frozenset[IssueKey] = frozenset()
     area_projects: frozenset[str] | None = None
     redactor: Redactor = field(default_factory=Redactor)
     clock: ManualClock = field(default_factory=ManualClock)
@@ -285,6 +291,7 @@ class World:
             redactor=self.redactor,
             code_tools=self.code_tools,
             summoned=self.summoned,
+            readable=self.readable,
             area_projects=self.area_projects,
             ledger=self.ledger,
             exhausted_repairs=self.exhausted_repairs,
@@ -666,6 +673,95 @@ async def test_an_advised_sme_reads_and_comments_on_the_consulted_issue_only() -
     result, error = await world.call("get_issue", issue=other)
     assert error
     assert "outside this SME's tracker scope" in result
+
+
+def _delegated(issue: str | None, actor: Actor = DELEGATOR) -> Wake:
+    """Build a wake carrying one ask.
+
+    Args:
+        issue: The issue the ask names, if any.
+        actor: Who asked.
+
+    Returns:
+        The wake.
+    """
+    key = None if issue is None else IssueKey(issue)
+    return Wake(SME, (ask_event(SME, EPOCH, "Fix it.", actor, key),))
+
+
+@pytest.mark.parametrize(
+    ("wake", "expected"),
+    [
+        (_delegated("WEB-1"), {"WEB-1"}),
+        (_delegated(None), set[str]()),
+        (_delegated("WEB-1", OPERATOR), set[str]()),
+        (_consulting(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "WEB-1"), set[str]()),
+        (None, set[str]()),
+    ],
+)
+def test_delegated_issues_come_only_from_another_smes_ask(
+    wake: Wake | None, expected: set[str]
+) -> None:
+    """Only an ask another SME delegated names an issue its target may read."""
+    assert delegated_issues(wake) == {IssueKey(key) for key in expected}
+
+
+async def test_a_delegated_sme_reads_and_comments_on_the_delegated_issue_only() -> None:
+    """An SME answering a delegation reads and comments on its issue and changes nothing."""
+    world = World(Autonomy.PROPOSE, readable=delegated_issues(_delegated("WEB-1")))
+    delegated = _elsewhere(world)
+    other = IssueKey("WEB-2")
+    world.tracker.add_issue(
+        Issue(other, "Other", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    for name, arguments in (
+        ("get_issue", {}),
+        ("list_comments", {}),
+        ("comment_on_issue", {"body": "On it."}),
+    ):
+        _, error = await world.call(name, issue=delegated, **arguments)
+        assert not error, name
+    assert [comment.body for comment in world.tracker.comments[delegated]] == ["On it."]
+    result, error = await world.call("set_issue_status", issue=delegated, category="started")
+    assert error
+    assert "read it and comment on it only" in result
+    _, error = await world.call("attach_link", issue=delegated, url="https://x.invalid", title="x")
+    assert error
+    assert world.tracker.issues[delegated].status.category is StatusCategory.UNSTARTED
+    assert delegated not in world.tracker.links
+    result, error = await world.call("get_issue", issue=other)
+    assert error
+    assert "outside this SME's tracker scope" in result
+    assert "read it and comment" not in result
+
+
+async def test_an_answered_delegation_no_longer_opens_its_issue() -> None:
+    """Once the ask is answered, the next turn's wake no longer carries it, so the issue shuts."""
+    world = World(Autonomy.PROPOSE, readable=delegated_issues(_delegated(None)))
+    delegated = _elsewhere(world)
+    for name, arguments in (
+        ("get_issue", {}),
+        ("list_comments", {}),
+        ("comment_on_issue", {"body": "Late."}),
+    ):
+        result, error = await world.call(name, issue=delegated, **arguments)
+        assert error, name
+        assert "outside this SME's tracker scope" in result
+    assert world.tracker.comments[delegated] == []
+
+
+async def test_a_delegation_reaching_a_running_turn_opens_its_issue_to_read() -> None:
+    """A delegation absorbed mid-turn lets the SME read its issue but not change it."""
+    world = World(Autonomy.PROPOSE)
+    delegated = _elsewhere(world)
+    _, error = await world.call("get_issue", issue=delegated)
+    assert error
+    world.toolset.open_issues(delegated_issues(_delegated("WEB-1")), read_only=True)
+    _, error = await world.call("get_issue", issue=delegated)
+    assert not error
+    result, error = await world.call("set_issue_status", issue=delegated, category="started")
+    assert error
+    assert "read it and comment on it only" in result
 
 
 def _elsewhere(world: World) -> IssueKey:

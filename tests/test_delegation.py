@@ -81,7 +81,7 @@ from omnissiah.local.delegation_store import DelegationStatus, SqliteDelegationS
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.turn_stream import SqliteTurnStream
-from omnissiah.tools import SmeToolset, ToolContext
+from omnissiah.tools import SmeToolset, ToolContext, delegated_issues
 from tests.fakes import (
     InMemoryAuditSink,
     InMemoryAutonomyOverrides,
@@ -104,6 +104,7 @@ SHOP: Final = AgentId("project-P2")
 CHAT: Final = AgentId("project-P12")
 NOW: Final = datetime(2026, 12, 11, 12, tzinfo=UTC)
 FAST: Final = timedelta(milliseconds=10)
+TODO: Final = Status("Todo", StatusCategory.UNSTARTED)
 
 
 def _scope(scope_id: str, kind: str, tracker_id: str, extra: str = "") -> str:
@@ -148,6 +149,7 @@ class _Delegator:
         refusal: Why every send is refused, or None to accept them.
         sends: Each request sent, as caller, target, request and chain.
         kinds: The kind of each request sent.
+        issues: The issue each request sent names, if any.
         waited: Each answer waited for, as target, ask ID and wait.
     """
 
@@ -159,17 +161,20 @@ class _Delegator:
         default_factory=list[tuple[AgentId, AgentId, str, DelegationChain]]
     )
     kinds: list[DelegationKind] = field(default_factory=list[DelegationKind])
+    issues: list[IssueKey | None] = field(default_factory=list[IssueKey | None])
     waited: list[tuple[AgentId, str, timedelta]] = field(
         default_factory=list[tuple[AgentId, str, timedelta]]
     )
 
-    async def send(
+    async def send(  # noqa: PLR0913
         self,
         caller: AgentId,
         target: AgentId,
         request: str,
         chain: DelegationChain,
         kind: DelegationKind,
+        *,
+        issue: IssueKey | None = None,
     ) -> str:
         """Record a request.
 
@@ -179,6 +184,7 @@ class _Delegator:
             request: What it is asked.
             chain: The chain the target's turn runs under.
             kind: What it asks of the target.
+            issue: The issue the request names, if any.
 
         Returns:
             The ask's ID.
@@ -190,6 +196,7 @@ class _Delegator:
             raise DelegationRefusedError(self.refusal)
         self.sends.append((caller, target, request, chain))
         self.kinds.append(kind)
+        self.issues.append(issue)
         return f"ask-{len(self.sends)}"
 
     async def answer(
@@ -839,12 +846,16 @@ async def test_a_failed_turn_fails_the_delegation() -> None:
     assert observer.bodies[-1][1]["outcome"] == DelegationOutcome.FAILED
 
 
-def _toolset(delegation: Delegation | None, agent_id: AgentId = ROOT) -> SmeToolset:
+def _toolset(
+    delegation: Delegation | None,
+    agent_id: AgentId = ROOT,
+    tracker: InMemoryTracker | None = None,
+) -> SmeToolset:
     """Build an observe-only toolset for an SME of the test tree."""
     context = ToolContext(
         agent_id=agent_id,
         autonomy=Autonomy.OBSERVE,
-        tracker=InMemoryTracker(BOT),
+        tracker=InMemoryTracker(BOT) if tracker is None else tracker,
         manifest=MANIFEST,
         delegation=delegation,
     )
@@ -889,6 +900,31 @@ async def test_the_tool_returns_an_answer_that_arrives_within_its_wait() -> None
     assert text.startswith("chat is green\n\n")
     assert "runs at autonomy observe" in text
     assert delegator.waited == [(CHAT, "ask-1", timedelta(seconds=5))]
+
+
+async def test_the_delegate_tool_names_an_issue_the_caller_can_read() -> None:
+    """The delegate tool sends the issue it names, as the tracker spells it."""
+    tracker = InMemoryTracker(BOT)
+    tracker.add_issue(Issue(IssueKey("OMNI-7"), "Chat", TODO, project_id="P12"))
+    delegator = _Delegator()
+    toolset = _toolset(_delegation(delegator), TEAM, tracker)
+    _, error = await _call(toolset, target="chat", request="fix it", issue="omni-7")
+    assert not error
+    _, error = await _call(toolset, target="chat", request="look")
+    assert not error
+    assert delegator.issues == [IssueKey("OMNI-7"), None]
+
+
+async def test_the_delegate_tool_refuses_an_issue_the_caller_cannot_read() -> None:
+    """A delegation naming an issue outside the caller's scope is never sent."""
+    tracker = InMemoryTracker(BOT)
+    tracker.add_issue(Issue(IssueKey("SHOP-1"), "Cart", TODO, project_id="P2"))
+    delegator = _Delegator()
+    toolset = _toolset(_delegation(delegator), TEAM, tracker)
+    text, error = await _call(toolset, target="chat", request="fix it", issue="SHOP-1")
+    assert error
+    assert "outside this SME's tracker scope" in text
+    assert delegator.sends == []
 
 
 async def test_the_ask_tool_sends_a_question() -> None:
@@ -1048,6 +1084,46 @@ async def test_local_delegation_hands_a_waiting_caller_the_reply(tmp_path: Path)
         entry = await delegations.get(ask_id)
         assert entry is not None
         assert entry.status is DelegationStatus.ANSWERED
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        audit.close()
+        delegations.close()
+
+
+async def test_local_delegation_opens_its_issue_until_answered(tmp_path: Path) -> None:
+    """The ask carries the issue it names to its target, and only until it is answered."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    audit = SqliteAuditSink(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    issue = IssueKey("OMNI-7")
+    try:
+        await _register(registry)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=audit,
+            store=delegations,
+            waiting=WaitingTurns(),
+        )
+        chain = DelegationChain((ROOT,))
+        ask_id = await delegator.send(
+            ROOT, MODULES, "fix it", chain, DelegationKind.DELEGATE, issue=issue
+        )
+        wake = (await _claim_all(queue))[MODULES]
+        (event,) = wake.events
+        assert event.issue == issue
+        assert delegated_issues(wake) == {issue}
+        await delegator.settle(wake, await _ended(wake, "fixed"))
+        entry = await delegations.get(ask_id)
+        assert entry is not None
+        assert entry.status is DelegationStatus.ANSWERED
+        later = await _claim_all(queue)
+        assert all(delegated_issues(queued) == frozenset() for queued in later.values())
     finally:
         registry.close()
         queue.close()
