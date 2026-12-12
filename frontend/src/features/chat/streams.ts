@@ -198,6 +198,7 @@ export class ChatStreams {
     this.publish();
   }
 
+  /** Opens a stream for a thread and tracks its state. */
   private open(threadId: string): Entry {
     let active = true;
     const entry: Entry = {
@@ -286,11 +287,13 @@ export class ChatStreams {
     return entry;
   }
 
+  /** Merges a change into a thread's state and publishes it. */
   private setState(entry: Entry, change: Partial<ThreadState>): void {
     entry.state = { ...entry.state, ...change };
     this.publish();
   }
 
+  /** Closes streams no view or running turn still needs. */
   private sweep(): void {
     let closed = false;
     for (const [threadId, entry] of this.entries) {
@@ -305,6 +308,7 @@ export class ChatStreams {
     }
   }
 
+  /** Notifies subscribers of the current running set. */
   private publish(): void {
     const running = new Set<string>();
     for (const [threadId, entry] of this.entries) {

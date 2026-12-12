@@ -4,7 +4,7 @@ import json
 import stat
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -115,8 +115,7 @@ def test_the_tree_nests_the_team_and_initiative_under_the_workspace_hub(
         Returns:
             The node's shape.
         """
-        children = node["children"]
-        assert isinstance(children, list)
+        children = cast("list[dict[str, object]]", node["children"])
         return (node["id"], node["kind"], node["state"], tuple(shape(child) for child in children))
 
     assert shape(root) == (
