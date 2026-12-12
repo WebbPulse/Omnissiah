@@ -25,6 +25,7 @@ from omnissiah.adapters.github.open_work import GitHubOpenPullRequests
 from omnissiah.adapters.github.poller import (
     AreaRouter,
     GitHubPoller,
+    IssueLookup,
     PollPolicy,
     Router,
     area_router,
@@ -47,6 +48,7 @@ __all__ = [
     "GitIdentity",
     "GitWorkspace",
     "InstallationToken",
+    "IssueLookup",
     "NothingToCommitError",
     "PermissionLevel",
     "PollPolicy",

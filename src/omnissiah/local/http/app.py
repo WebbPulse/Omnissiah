@@ -19,6 +19,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from omnissiah.core.manifest import ManifestError
+from omnissiah.local.chat import ChatError, ChatService
 from omnissiah.local.config import ConfigError
 from omnissiah.local.config_service import ConfigWriteError, LocalConfigService
 from omnissiah.local.control import UnknownScopeError, UnknownSmeError
@@ -48,6 +49,7 @@ INVALID_LINK_PAGE: Final = (
     "This link has no valid session token. Open the URL `omnissiah ui` printed, "
     "or restart it for a new one."
 )
+PROBLEM_JSON: Final = "application/problem+json"
 type CallNext = Callable[[Request], Awaitable[Response]]
 
 
@@ -107,6 +109,17 @@ def _install_error_handlers(app: FastAPI) -> None:
             return _problem(status.HTTP_500_INTERNAL_SERVER_ERROR, "internal error")
         return _problem(error.status_code, str(error.detail))
 
+    async def chat_refused(_: Request, error: Exception) -> Response:
+        """Answer a refused chat request with its RFC 9457 problem."""
+        if not isinstance(error, ChatError):
+            return _problem(status.HTTP_500_INTERNAL_SERVER_ERROR, "internal error")
+        return JSONResponse(
+            error.problem.model_dump(mode="json"),
+            status_code=error.problem.status,
+            media_type=PROBLEM_JSON,
+        )
+
+    app.add_exception_handler(ChatError, chat_refused)
     app.add_exception_handler(ConfigWriteError, write_refused)
     app.add_exception_handler(ConfigError, config_invalid)
     app.add_exception_handler(ManifestError, config_invalid)
@@ -211,6 +224,7 @@ def create_app(
     token: str,
     port: int,
     bundle: Path = BUNDLE_DIRECTORY,
+    chat: ChatService | None = None,
 ) -> FastAPI:
     """Build the application `omnissiah ui` serves.
 
@@ -219,6 +233,7 @@ def create_app(
         token: The per-process session token.
         port: The port the server listens on, which the Host and Origin checks expect.
         bundle: The directory holding the built frontend.
+        chat: The chat the chat routes serve; one over `service` if omitted.
 
     Returns:
         The application.
@@ -234,7 +249,7 @@ def create_app(
     _install_error_handlers(app)
     _install_guard(app, guard)
     _install_session(app, guard)
-    app.include_router(build_router(service), prefix=API_PREFIX)
+    app.include_router(build_router(service, chat), prefix=API_PREFIX)
     _install_bundle(app, bundle)
     return app
 
