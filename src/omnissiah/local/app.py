@@ -142,8 +142,8 @@ from omnissiah.core.registry import (
 )
 from omnissiah.core.repair import RepairLedger, RepairLimits, RepairPolicy, repair_limits
 from omnissiah.core.rewake import any_open_work, schedule_rewake
-from omnissiah.core.rules import operating_rules
 from omnissiah.core.root_input import is_human, to_root
+from omnissiah.core.rules import operating_rules
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentFinishedError, SubagentPool
 from omnissiah.core.summons import route_summons, summons_event, without_scope_entries

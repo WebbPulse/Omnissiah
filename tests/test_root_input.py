@@ -278,7 +278,8 @@ async def test_registry_profiles_read_the_tree_for_the_root_only() -> None:
         """Read the tree, or fail when told to."""
         reads.append("read")
         if failing:
-            raise RuntimeError("tracker down")
+            msg = "tracker down"
+            raise RuntimeError(msg)
         return _tree()
 
     registry = _registry(
