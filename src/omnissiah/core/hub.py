@@ -135,7 +135,7 @@ def area_projects(
     """
     if config is None:
         return frozenset(projects)
-    project_teams = {} if teams is None else teams
+    project_teams: Mapping[str, Iterable[str]] = {} if teams is None else teams
     return frozenset(
         project
         for project, scopes in projects.items()
