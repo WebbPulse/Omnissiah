@@ -103,7 +103,11 @@ MICRO_USD_PER_USD = 1_000_000
 AUTH_ERRORS = frozenset({"authentication_failed", "billing_error"})
 AUTH_STATUSES = frozenset({401, 403})
 RATE_LIMIT_STATUS = 429
-AGENT_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+AGENT_ENV = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
 DEFAULT_MAX_TURNS = 100
 ENV_ALLOWLIST = frozenset(
     {
@@ -287,7 +291,8 @@ async def query_environment(
 
     Returns:
         The plaintext environment, with the CLI's auto-memory off so durable facts go to
-        the tracker rather than memory files. Never log it.
+        the tracker rather than memory files, and git cut off from the operator's global
+        and system config. Never log it.
     """
     credential = await credentials.resolve()
     return sdk_environment(config.sdk_env(credential), inherited) | AGENT_ENV
