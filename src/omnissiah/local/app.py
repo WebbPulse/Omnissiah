@@ -2404,6 +2404,38 @@ async def _open_up_tracker(
     return tracker, linear, await tracker.list_projects()
 
 
+def _local_delegator(
+    data_dir: Path,
+    store: SqliteRegistryStore,
+    queue: LockQueue,
+    stream: SqliteTurnStream,
+    audit: AuditSink,
+) -> tuple[LocalDelegator, WaitingTurns]:
+    """Wire the delegator SMEs hand requests down the tree through, and its waiting turns.
+
+    Args:
+        data_dir: The data directory, whose audit trail holds the replies.
+        store: The SME registry, which is also the global kill switch.
+        queue: The queue requests are enqueued on.
+        stream: The turn stream, which keeps each request's thread and caller.
+        audit: Where requests are recorded.
+
+    Returns:
+        The delegator, and the count of turns blocked on its answers.
+    """
+    waiting = WaitingTurns()
+    delegator = LocalDelegator(
+        registry=store,
+        queue=queue,
+        stream=stream,
+        audit=audit,
+        replies=audit_replies(data_dir),
+        kill_switch=store,
+        waiting=waiting,
+    )
+    return delegator, waiting
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2462,16 +2494,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     stop = StopBoard()
     turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     observers = StreamObservers(turn_stream)
-    waiting = WaitingTurns()
-    delegator = LocalDelegator(
-        registry=store,
-        queue=queue,
-        stream=turn_stream,
-        audit=audit,
-        replies=audit_replies(config.data_dir),
-        kill_switch=store,
-        waiting=waiting,
-    )
+    delegator, waiting = _local_delegator(config.data_dir, store, queue, turn_stream, audit)
     tree = TreeDirectory(manifest, tracker)
     tools = SmeTools(
         store,
