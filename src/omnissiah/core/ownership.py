@@ -51,6 +51,7 @@ from jsonschema import Draft202012Validator
 
 from omnissiah.core.manifest import (
     RECURSIVE,
+    TrackerScope,
     TrackerScopeKind,
     matches,
     normalize_path,
@@ -75,7 +76,7 @@ from omnissiah.core.tool_profiles import (
 from omnissiah.observability.redaction import is_sensitive_name
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from jsonschema.exceptions import ValidationError
 
@@ -229,18 +230,20 @@ class OwnershipConfig:
         Args:
             team_key: The ticket's team key.
             project_id: The tracker project the ticket is in, or None.
-            manifest: The scope manifest, which names each scope's tracker project.
+            manifest: The scope manifest, which names each scope's tracker project, with
+                any scopes a team scope derived.
 
         Returns:
-            The id of the area scope whose tracker project holds the ticket; otherwise
-            the default scope of the area that owns the ticket's team; otherwise None.
+            The id of the area scope, or of a scope derived from one, whose tracker project
+            holds the ticket; otherwise the default scope of the area that owns the
+            ticket's team; otherwise None.
         """
         if project_id is not None:
+            target = TrackerScope(TrackerScopeKind.PROJECT, project_id)
             for area in self.areas:
-                for scope_id in area.scopes:
-                    tracker = _tracker_of(manifest, scope_id)
-                    if tracker == (TrackerScopeKind.PROJECT, project_id):
-                        return scope_id
+                for scope in manifest.scopes:
+                    if scope.owner_id in area.scopes and scope.tracker == target:
+                        return scope.id
         area = self.area_of_team(team_key)
         return None if area is None else area.default_scope
 
@@ -273,21 +276,20 @@ class OwnershipConfig:
                         winners.add(rule.scope)
         return frozenset(winners)
 
+    def path_owners(self, repo: str, paths: Iterable[str]) -> frozenset[str]:
+        """Find the scopes that own any of several paths through an area.
 
-def _tracker_of(manifest: Manifest, scope_id: str) -> tuple[TrackerScopeKind, str] | None:
-    """Look up the tracker scope a manifest scope reports to.
+        Args:
+            repo: The repository as `owner/name`.
+            paths: The repository-relative paths, such as a pull request's changed files.
 
-    Args:
-        manifest: The scope manifest.
-        scope_id: The scope id.
-
-    Returns:
-        The tracker scope's kind and id, or None when the manifest has no such scope.
-    """
-    for scope in manifest.scopes:
-        if scope.id == scope_id:
-            return (scope.tracker.kind, scope.tracker.id)
-    return None
+        Returns:
+            The union of `owners_of` over the paths.
+        """
+        found: set[str] = set()
+        for path in paths:
+            found |= self.owners_of(repo, path)
+        return frozenset(found)
 
 
 def authorize_write(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -22,6 +22,7 @@ from omnissiah.adapters.github import (
     GitHubPoller,
     PollPolicy,
     RepoRef,
+    area_router,
     change_events,
     manifest_router,
 )
@@ -35,12 +36,20 @@ from omnissiah.adapters.github.normalize import (
     review_comment_change,
 )
 from omnissiah.core.events import event_key
-from omnissiah.core.manifest import parse_manifest
+from omnissiah.core.manifest import TrackerScope, TrackerScopeKind, parse_manifest
 from omnissiah.core.models import ActorKind, AgentId, AuthMode, Secret, WakeReason
+from omnissiah.core.ownership import OwnershipConfig, parse_ownership
 from tests.fakes import EPOCH, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterator,
+        Sequence,
+    )
 
     from omnissiah.adapters.github.poller import Discover
     from omnissiah.core.interfaces import EventSource
@@ -86,6 +95,39 @@ SHARED_MANIFEST = (
 """
 )
 CO_OWNER = AgentId("project-WEB")
+AREAS = """
+version: 1
+owner: alice
+areas:
+  - id: web
+    teams: [WEB]
+    scopes: [web, ghost]
+    default_scope: web
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["docs/**"]
+      - repo: WebbPulse/omnissiah
+        paths: ["ghost/**"]
+        scope: ghost
+"""
+
+
+def _areas(text: str | None) -> Callable[[], Awaitable[OwnershipConfig | None]]:
+    """Serve a fixed ownership config to an area router.
+
+    Args:
+        text: The config's YAML text, or None for no config.
+
+    Returns:
+        A reader that returns the parsed config.
+    """
+    config = None if text is None else parse_ownership(text)
+
+    async def read() -> OwnershipConfig | None:
+        """Return the fixed config."""
+        return config
+
+    return read
 
 
 @pytest.fixture(scope="module")
@@ -751,6 +793,66 @@ async def test_passes_merges_and_closes_reach_every_owning_sme(
         (CO_OWNER, reason),
     ]
     assert len({event.event_id for event in page.events}) == 1
+
+
+async def test_area_path_rules_route_to_the_owning_scopes_sme() -> None:
+    """A path an area scope owns routes to that scope's SME, and unwired scopes to no one."""
+    route = area_router(parse_manifest(SHARED_MANIFEST), _areas(AREAS))
+
+    assert await route(REPO, ["docs/guide.md"]) == {CO_OWNER}
+    assert await route(REPO, ["ghost/x.py", "README.md"]) == frozenset()
+    assert await route(REPO, []) == frozenset()
+
+
+async def test_area_routing_without_a_config_routes_to_no_one() -> None:
+    """With no ownership config in force, the area router adds no owners."""
+    route = area_router(parse_manifest(SHARED_MANIFEST), _areas(None))
+
+    assert await route(REPO, ["docs/guide.md"]) == frozenset()
+
+
+async def test_a_derived_scope_owning_a_path_routes_to_its_team_sme() -> None:
+    """A derived project scope stands for its team scope's hub SME."""
+    manifest = parse_manifest(SHARED_MANIFEST)
+    web = next(scope for scope in manifest.scopes if scope.id == "web")
+    team = replace(web, tracker=TrackerScope(TrackerScopeKind.TEAM, "WEB"))
+    derived = replace(
+        web,
+        id="web--proj-site",
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "proj-site"),
+        derived_from="web",
+    )
+    text = AREAS.replace("scopes: [web, ghost]", "scopes: [web, web--proj-site]").replace(
+        "scope: ghost", "scope: web--proj-site"
+    )
+    route = area_router(replace(manifest, scopes=(team, derived)), _areas(text))
+
+    assert await route(REPO, ["ghost/x.py"]) == {AgentId("team-WEB")}
+
+
+async def test_a_pull_request_on_an_area_owned_path_wakes_that_scopes_sme(
+    private_pem: str, github: respx.MockRouter
+) -> None:
+    """A pull request touching only an area-owned path wakes that area scope's SME."""
+    _serve(github, Served(files=["docs/guide.md"], reviews=[_review(11, HUMAN_USER)]))
+    manifest = parse_manifest(SHARED_MANIFEST)
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(AREAS)),
+        )
+        page = await routed.poll(None)
+
+    assert [event.agent_id for event in page.events] == [CO_OWNER]
 
 
 def test_the_apps_own_passing_checks_wake_no_one() -> None:

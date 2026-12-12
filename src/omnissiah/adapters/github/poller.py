@@ -4,7 +4,8 @@ Each poll walks the open pull requests of the watched repositories and turns wha
 since the last poll into `Event`s, including check runs that passed or failed and a pull
 request being merged or closed, with `omnissiah.adapters.github.normalize`, the same
 normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
-Events go to the agents that own the files a pull request changes, as `Router` says.
+Events go to the agents that own the files a pull request changes, as `Router` says, and
+to those an `AreaRouter` finds through the ownership config's area path rules.
 
 Given a `discover` callable, the poller also watches every repository the App is installed
 on. On a pull request nobody owns it reads only reviews and conversation comments, and
@@ -70,8 +71,10 @@ if TYPE_CHECKING:
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import AgentId, Event
+    from omnissiah.core.ownership import OwnershipConfig
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
+type AreaRouter = Callable[[RepoRef, Sequence[str]], Awaitable[frozenset[AgentId]]]
 type Discover = Callable[[], Awaitable[Sequence[RepoRef]]]
 type Clock = Callable[[], datetime]
 type _Resource = Literal["pull", "reviews", "comments", "checks"]
@@ -121,6 +124,49 @@ def manifest_router(manifest: Manifest) -> Router:
             sme_id(trackers.get(scope.owner_id, scope.tracker))
             for scope in manifest.owners(repo.full_name, paths)
         )
+
+    return route
+
+
+def area_router(
+    manifest: Manifest, areas: Callable[[], Awaitable[OwnershipConfig | None]]
+) -> AreaRouter:
+    """Route pull requests to the SMEs of the area scopes whose path rules own their files.
+
+    The ownership config is read afresh for every pull request head, so a change to it
+    applies to the next commit. A scope the manifest does not wire owns nothing here, and a
+    scope derived from a team scope stands for the team hub SME, as in `manifest_router`.
+
+    Args:
+        manifest: The scope manifest, with any derived scopes.
+        areas: Reads the ownership config in force, or None when there is none.
+
+    Returns:
+        A router that maps a repository and changed paths to the owning SMEs' agent IDs.
+    """
+    scopes = {scope.id: scope for scope in manifest.scopes}
+
+    async def route(repo: RepoRef, paths: Sequence[str]) -> frozenset[AgentId]:
+        """Find the SMEs whose area scopes own any of the paths.
+
+        Args:
+            repo: The repository.
+            paths: The paths the pull request changes.
+
+        Returns:
+            The owning SMEs' agent IDs, or none when no ownership config is in force.
+        """
+        config = await areas()
+        if config is None:
+            return frozenset()
+        owners: set[AgentId] = set()
+        for scope_id in config.path_owners(repo.full_name, paths):
+            scope = scopes.get(scope_id)
+            if scope is None:
+                continue
+            owner = scopes.get(scope.owner_id, scope)
+            owners.add(sme_id(owner.tracker))
+        return frozenset(owners)
 
     return route
 
@@ -212,6 +258,7 @@ class GitHubPoller:
         discover: Discover | None = None,
         mention_fallback: AgentId | None = None,
         aliases: AliasProvider | None = None,
+        areas: AreaRouter | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -230,6 +277,8 @@ class GitHubPoller:
                 nobody owns, or None to read only pull requests that have owners.
             aliases: Returns the installation's mention aliases, read on every poll,
                 which mention the App as its slug does; or None for none.
+            areas: Adds the agents whose area path rules own a pull request's files, or
+                None to route by `router` alone.
         """
         self._repos = tuple(repos)
         self._app = app
@@ -240,6 +289,7 @@ class GitHubPoller:
         self._aliases = frozenset[str]()
         self._app_slug = app_slug
         self._router = router
+        self._areas = areas
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._clock = clock
@@ -550,7 +600,8 @@ class GitHubPoller:
             head_sha: The head commit.
 
         Returns:
-            The owning agents, from the router over the files the pull request changes.
+            The owning agents, from the router and the area router over the files the
+            pull request changes.
         """
         cache_key = (repo.full_name, number, head_sha)
         cached = self._owners.get(cache_key)
@@ -560,6 +611,8 @@ class GitHubPoller:
         body = [] if fetched is None else as_list(fetched.body, "files")
         paths = [get_str(as_object(item, "file"), "filename") for item in body]
         owners = self._router(repo, paths)
+        if self._areas is not None:
+            owners |= await self._areas(repo, paths)
         self._owners[cache_key] = owners
         return owners
 

@@ -67,6 +67,7 @@ from omnissiah.adapters.github import (
     GitWorkspace,
     RepoRef,
     TokenSource,
+    area_router,
     manifest_router,
 )
 from omnissiah.adapters.github._payload import as_object
@@ -171,7 +172,7 @@ from omnissiah.local.config import (
 from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
-from omnissiah.local.ownership_store import SqliteOwnershipStore
+from omnissiah.local.ownership_store import SqliteOwnershipStore, stored_config_problems
 from omnissiah.local.recovery import recover_after_restart
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.reload import (
@@ -1368,29 +1369,36 @@ def summons_owners(smes: Sequence[Sme]) -> list[tuple[AgentId, Scope]]:
 
 
 def area_default_owner(
-    config: OwnershipConfig | None, issue: Issue, smes: Sequence[Sme]
+    config: OwnershipConfig | None,
+    issue: Issue,
+    smes: Sequence[Sme],
+    manifest: Manifest | None = None,
 ) -> AgentId | None:
-    """Find the SME of the default scope of the area that owns an issue's team.
+    """Find the SME of the area scope that works an issue, by its project and then its team.
 
     Args:
         config: The ownership config in force, or None if there is none.
         issue: The issue, which sits in no enabled scope.
         smes: The registry's SMEs.
+        manifest: The scope manifest, so `OwnershipConfig.route_issue` can match the
+            issue's project to an area scope, or None to use the team's default scope.
 
     Returns:
-        The enabled SME serving the area's default scope, first by agent ID, or None when
-        no area owns the team or that scope has no enabled SME.
+        The enabled SME serving the scope `OwnershipConfig.route_issue` picks, first by
+        agent ID, or None when no area owns the issue or that scope has no enabled SME.
     """
     if config is None:
         return None
-    area = config.area_of_team(issue.team_key)
-    if area is None:
+    if manifest is None:
+        area = config.area_of_team(issue.team_key)
+        scope_id = None if area is None else area.default_scope
+    else:
+        scope_id = config.route_issue(issue.team_key, issue.project_id, manifest)
+    if scope_id is None:
         return None
     enabled = {agent_id for agent_id, _ in summons_owners(smes)}
     serving = sorted(
-        sme.agent_id
-        for sme in smes
-        if sme.agent_id in enabled and area.default_scope in sme.scope_ids
+        sme.agent_id for sme in smes if sme.agent_id in enabled and scope_id in sme.scope_ids
     )
     return serving[0] if serving else None
 
@@ -1451,22 +1459,26 @@ def summons_router(
     registry: RegistryStore,
     ledger: SummonsLedger,
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+    manifest: Manifest | None = None,
 ) -> SummonsRouter:
     """Route each summons to its scope SME, or to the ad-hoc SME, and remember it.
 
     The registry is read afresh for every summons, so a scope opted in or out applies to
     the next one. The issue is recorded against the SME it wakes, so that SME's tools may
     act on it and its follow-ups keep reaching it after the issue leaves every scope. An
-    issue in no enabled scope whose team an area owns, such as a triage ticket, wakes the
-    SME of that area's default scope instead of the ad-hoc SME. An issue in no project of
-    a team that a team scope opts in wakes that team's hub SME (`team_owner`). When the
-    manifest configures a workspace hub SME and an ownership config is in force, an issue
-    that spans areas, or that no area owns, wakes the hub instead (`hub_owner`).
+    issue in no enabled scope that an area owns wakes the SME of the area scope
+    `OwnershipConfig.route_issue` picks, by the issue's project and then its team's default
+    scope, instead of the ad-hoc SME. An issue in no project of a team that a team scope
+    opts in wakes that team's hub SME (`team_owner`). When the manifest configures a
+    workspace hub SME and an ownership config is in force, an issue that spans areas, or
+    that no area owns, wakes the hub instead (`hub_owner`).
 
     Args:
         registry: The SME registry.
         ledger: Where each summoned issue is recorded.
         areas: Reads the ownership config in force afresh, or None to route without areas.
+        manifest: The scope manifest area scopes are matched to projects through, or None
+            to route by the area's default scope alone.
 
     Returns:
         The router a tracker poller hands each summons to.
@@ -1491,7 +1503,7 @@ def summons_router(
         if hub is not None:
             event = summons_event(summons, hub)
         elif event.agent_id == ADHOC_AGENT_ID:
-            owner = area_default_owner(config, summons.issue, smes)
+            owner = area_default_owner(config, summons.issue, smes, manifest)
             if owner is not None:
                 event = summons_event(summons, owner)
         await ledger.record(event.agent_id, summons.issue.key, summons.occurred_at)
@@ -1664,8 +1676,9 @@ class PollerInputs:
         ledger: Where the tracker poller's summons router records each summoned issue,
             and where it reads the out-of-scope issues it keeps watching, or None.
         areas: Reads the ownership config in force, so a summons on an area team's issue
-            in no scope wakes the area's default SME and its mention aliases summon as
-            Omnissiah's own handle does, or None to route without areas or aliases.
+            in no scope wakes the area's default SME, its mention aliases summon as
+            Omnissiah's own handle does, and a pull request wakes the SMEs whose area
+            path rules own its files, or None to route without areas or aliases.
     """
 
     config: LocalConfig
@@ -1712,6 +1725,7 @@ def linear_source(
     registry: RegistryStore,
     ledger: SummonsLedger | None,
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+    manifest: Manifest | None = None,
 ) -> LinearEventSource:
     """Build the Linear poller, routing its summonses through the ledger when there is one.
 
@@ -1721,6 +1735,7 @@ def linear_source(
         ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
             None to route summonses by scope alone.
         areas: Reads the ownership config in force, or None to route without areas.
+        manifest: The scope manifest area scopes are matched to projects through, or None.
 
     Returns:
         The Linear event source.
@@ -1732,7 +1747,7 @@ def linear_source(
     return LinearEventSource(
         client,
         scopes,
-        summons=summons_router(registry, ledger, areas),
+        summons=summons_router(registry, ledger, areas, manifest),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
         aliases=aliases,
     )
@@ -1744,6 +1759,7 @@ def standupless_source(
     registry: RegistryStore,
     ledger: SummonsLedger | None,
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+    manifest: Manifest | None = None,
 ) -> StanduplessPoller:
     """Build the Standupless poller, routing its summonses through the ledger when there is one.
 
@@ -1754,6 +1770,7 @@ def standupless_source(
         ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
             None to route summonses by scope alone.
         areas: Reads the ownership config in force, or None to route without areas.
+        manifest: The scope manifest area scopes are matched to projects through, or None.
 
     Returns:
         The Standupless poller.
@@ -1766,7 +1783,7 @@ def standupless_source(
         standupless_config(config),
         credentials,
         scopes,
-        router=summons_router(registry, ledger, areas),
+        router=summons_router(registry, ledger, areas, manifest),
         summoned=partial(ledger.summoned, ADHOC_AGENT_ID),
         aliases=aliases,
     )
@@ -1776,8 +1793,9 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     """Wire the tracker poller, and the GitHub poller when configured, to the queue.
 
     The GitHub poller watches the manifest's repositories and every repository the App is
-    installed on, and wakes the ad-hoc SME on a mention of the App on a pull request no
-    scope owns.
+    installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
+    with an ownership config in force, those whose area path rules own them. A mention of
+    the App on a pull request no scope owns wakes the ad-hoc SME.
 
     Args:
         inputs: The configuration and collaborators.
@@ -1795,12 +1813,19 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         sink = noticing_sink(sink, inputs.stop)
     pollers: list[Poller] = []
     if inputs.linear is not None:
-        source = linear_source(inputs.linear, inputs.registry, inputs.ledger, inputs.areas)
+        source = linear_source(
+            inputs.linear, inputs.registry, inputs.ledger, inputs.areas, inputs.manifest
+        )
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
         poller = standupless_source(
-            config, inputs.tracker_credentials, inputs.registry, inputs.ledger, inputs.areas
+            config,
+            inputs.tracker_credentials,
+            inputs.registry,
+            inputs.ledger,
+            inputs.areas,
+            inputs.manifest,
         )
         stack.push_async_callback(poller.aclose)
         cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
@@ -1819,6 +1844,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             discover=app.installed_repos,
             mention_fallback=ADHOC_AGENT_ID,
             aliases=mention_aliases(inputs.areas),
+            areas=None if inputs.areas is None else area_router(inputs.manifest, inputs.areas),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
@@ -2586,6 +2612,40 @@ def credential_problems_for(
     return problems
 
 
+def rebuild_problems_for(
+    environ: Mapping[str, str], keychain: Keychain
+) -> Callable[[Settings], list[str]]:
+    """Build the check a rebuild's settings must pass before local mode is wired again.
+
+    A Claude credential must be found, and the stored ownership config must still hold
+    against the candidate manifest, as a proposed config is checked when written.
+
+    Args:
+        environ: The process environment.
+        keychain: The OS keychain.
+
+    Returns:
+        The check, which returns one line per problem.
+    """
+    credentials = credential_problems_for(environ, keychain)
+
+    def problems(settings: Settings) -> list[str]:
+        """Find what keeps these settings from running.
+
+        Args:
+            settings: The candidate settings.
+
+        Returns:
+            One line per problem, or nothing.
+        """
+        return [
+            *credentials(settings),
+            *stored_config_problems(settings.config.data_dir, settings.manifest),
+        ]
+
+    return problems
+
+
 @dataclass(frozen=True, slots=True)
 class WatcherInputs:
     """How `omnissiah up` watches its config and manifest for edits.
@@ -2686,7 +2746,7 @@ async def run_up(  # noqa: PLR0913
     )
     inputs = build(settings)
     watching = WatcherInputs(
-        environ, credential_problems_for(environ, keychain), interval=reload_interval
+        environ, rebuild_problems_for(environ, keychain), interval=reload_interval
     )
     handlers = start_logging(config.data_dir, redactor, echo)
     configure_tracing(LOCAL_SERVICE_NAME, exporter)
