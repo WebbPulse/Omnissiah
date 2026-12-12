@@ -54,9 +54,10 @@ test('sets the global ceiling, writing the config file', async ({ page }, testIn
 
   await screenshot(page, testInfo, 'budgets');
 
-  await ceiling.getByRole('button', { name: 'Edit ceiling' }).click();
-  await page.getByLabel('Global daily ceiling in US dollars').fill('20');
-  await page.getByRole('button', { name: 'Save' }).click();
+  await ceiling.getByRole('link', { name: 'Edit ceiling' }).click();
+  await editor.getByLabel('Global daily ceiling in US dollars').fill('20');
+  await editor.getByRole('button', { name: 'Save' }).click();
+  await expect(editor).toBeHidden();
   await expect(ceiling.getByRole('definition').first()).toHaveText('$20.00');
   expect(configText()).toMatch(/^daily_budget_usd = 20(\.0)?$/m);
 });
