@@ -115,6 +115,7 @@ from omnissiah.core import (
 from omnissiah.core.budget import next_budget_reset, usd_to_micro
 from omnissiah.core.models import DEFAULT_MAX_BUDGET_USD
 from omnissiah.core.turn import SmeUnavailableError, run_sme_turn
+from omnissiah.local.holds import Hold, HoldKind, record_hold
 from omnissiah.observability import SpanName, extract_context, traced, wake_fields
 
 if TYPE_CHECKING:
@@ -139,6 +140,7 @@ if TYPE_CHECKING:
     from omnissiah.core.progress import SessionProgress
     from omnissiah.core.registry import KillSwitchState
     from omnissiah.core.turn import ProjectKeyResolver
+    from omnissiah.local.holds import HoldRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -377,6 +379,7 @@ class Supervisor:
         turn_scope: TurnScope | None = None,
         turn_leases: TurnLeases | None = None,
         waiting: WaitingTurns | None = None,
+        holds: HoldRecorder | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
     ) -> None:
@@ -414,6 +417,8 @@ class Supervisor:
                 into the turn, or None to leave every event for the next claim.
             waiting: Counts turns blocked on a delegated answer, which hold no slot of
                 the concurrency cap, or None to count every running turn.
+            holds: Records why a released wake is held back, for `omnissiah status`, or
+                None to record nothing.
             clock: Returns the current, timezone-aware time.
             sleep: Waits for a duration. Tests pass a virtual-time sleep.
         """
@@ -438,6 +443,7 @@ class Supervisor:
         self._turn_scope = turn_scope
         self._turn_leases = turn_leases
         self._waiting = waiting
+        self._holds = holds
         self._clock = clock
         self._sleep = sleep
         self._stopping = asyncio.Event()
@@ -708,7 +714,8 @@ class Supervisor:
                 "scope daily budget reached; pausing its SME until it frees or resets",
                 extra={**fields, "scope_id": refusal.scope_id},
             )
-        await self._release(_Held(lease), retry_at)
+        scope = "daily budget" if refusal.scope_id is None else f"{refusal.scope_id} daily budget"
+        await self._release(_Held(lease), retry_at, Hold(HoldKind.BUDGET, detail=scope))
         if not notify or self._on_budget_paused is None:
             return
         try:
@@ -819,7 +826,11 @@ class Supervisor:
                 return None
             except SmeUnavailableError as error:
                 logger.info("SME unavailable", extra={"status": error.sme.status.value})
-                await self._release(held, self._clock() + self._config.unavailable_retry)
+                await self._release(
+                    held,
+                    self._clock() + self._config.unavailable_retry,
+                    Hold(HoldKind.UNAVAILABLE, detail=error.sme.status.value),
+                )
                 return 0
             except Exception:
                 logger.exception("turn raised")
@@ -945,11 +956,11 @@ class Supervisor:
                 await self._schedule_default_rewake(agent_id)
             case TurnOutcome.RATE_LIMITED:
                 resume = self._resume_time(rate_limit, now)
-                await self._release(held, resume)
+                await self._release(held, resume, Hold(HoldKind.RATE_LIMIT))
                 self._pause_claims(resume, "usage limit reached")
             case TurnOutcome.AUTH_FAILED:
                 resume = now + self._config.auth_retry
-                await self._release(held, resume)
+                await self._release(held, resume, Hold(HoldKind.AUTH_RETRY))
                 self._pause_claims(resume, "authentication failed")
             case TurnOutcome.FAILED:
                 logger.warning("turn failed", extra={"notes": list(result.notes)})
@@ -984,10 +995,18 @@ class Supervisor:
             return
         for event_id in event_ids:
             self._failures[event_id] = failures
+        retry_at = self._clock() + delay
         try:
-            await self._queue.defer(held.lease, retry_at=self._clock() + delay)
+            await self._queue.defer(held.lease, retry_at=retry_at)
         except LeaseLostError:
             logger.warning("lease lost before the turn could defer it")
+            return
+        await record_hold(
+            self._holds,
+            held.lease.agent_id,
+            retry_at,
+            Hold(HoldKind.FAILURE_BACKOFF, attempt=failures),
+        )
 
     def _forget_failures(self, wake: Wake) -> None:
         """Drop the failure counts of a wake's events once its turn has ended for good.
@@ -1041,17 +1060,23 @@ class Supervisor:
         except LeaseLostError:
             logger.warning("lease lost before the turn could complete it")
 
-    async def _release(self, held: _Held, retry_at: datetime | None) -> None:
+    async def _release(
+        self, held: _Held, retry_at: datetime | None, hold: Hold | None = None
+    ) -> None:
         """Release a lease's wake back to the queue, logging rather than raising if lost.
 
         Args:
             held: The lease.
             retry_at: The earliest time the wake may run again, or None for now.
+            hold: Why the wake is held until `retry_at`, recorded for `omnissiah status`,
+                or None if no reason is known.
         """
         try:
             await self._queue.release(held.lease, retry_at=retry_at)
         except LeaseLostError:
             logger.warning("lease lost before the turn could release it")
+            return
+        await record_hold(self._holds, held.lease.agent_id, retry_at, hold)
 
 
 class ShutdownSignals:

@@ -27,6 +27,7 @@ from omnissiah.cli.mcp import MCP_HELP, mcp_command
 from omnissiah.cli.ownership import OWNERSHIP_HELP, ownership_app
 from omnissiah.cli.routing import ROUTING_TABLE_HELP, routing_table_command
 from omnissiah.cli.service import SERVICE_HELP, service_app
+from omnissiah.cli.trace import TRACE_HELP, trace_command
 from omnissiah.cli.ui import UI_HELP, ui_command
 from omnissiah.cli.validate import VALIDATE_HELP, validate_command
 from omnissiah.core.ask import EXIT_COMMAND, TurnEventKind
@@ -81,6 +82,7 @@ app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)
 app.command(name="ui", help=UI_HELP)(ui_command)
 app.command(name="routing-table", help=ROUTING_TABLE_HELP)(routing_table_command)
+app.command(name="trace", help=TRACE_HELP)(trace_command)
 
 ConfigOption = Annotated[Path | None, typer.Option("--config", "-c", help=CONFIG_OPTION_HELP)]
 SmeArgument = Annotated[str, typer.Argument(help="The SME's agent ID, as `status` lists it.")]
@@ -103,6 +105,7 @@ PLAN_HELP = (
 )
 STATUS_HELP = "List every SME with its state, autonomy, queue depth, lease and last wake."
 WAKE_HELP = "Queue a manual wake for an SME."
+WAKE_NOW_HELP = "Clear the SME's hold (backoff, rate limit, re-wake) so the wake runs now."
 ASK_HELP = (
     "Ask an SME something and print its reply. The turn runs through the running `omnissiah "
     "up` in the SME's own session, under its tool profile, budget, pause state and the kill "
@@ -384,6 +387,8 @@ def wake(
     sme: SmeArgument,
     note: Annotated[str, typer.Option("--note", "-m", help="Why, as the SME will see it.")] = "",
     config: ConfigOption = None,
+    *,
+    now: Annotated[bool, typer.Option("--now", help=WAKE_NOW_HELP)] = False,
 ) -> None:
     """Queue a manual wake.
 
@@ -391,12 +396,13 @@ def wake(
         sme: The SME to wake.
         note: Why, which the SME sees.
         config: The config file, if not the default.
+        now: Clear the SME's hold so the wake is claimable at once.
     """
     try:
-        _call(_service(config).wake(AgentId(sme), note))
+        _call(_service(config).wake(AgentId(sme), note, now=now))
     except (control.UnknownSmeError, ValueError) as error:
         _fail(str(error))
-    typer.echo(f"Queued a wake for {sme}.")
+    typer.echo(f"Queued a wake for {sme}, claimable now." if now else f"Queued a wake for {sme}.")
 
 
 async def _show_activity(item: StreamedEvent) -> None:

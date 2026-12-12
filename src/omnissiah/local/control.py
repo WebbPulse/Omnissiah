@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import AgentId
     from omnissiah.core.registry import KillSwitchState, Sme
     from omnissiah.core.traffic import TrafficState
+    from omnissiah.local.holds import HeldWake, Hold
     from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
     from omnissiah.local.registry_store import SqliteRegistryStore
     from omnissiah.local.session_store import LocalSessionStore
@@ -75,6 +76,18 @@ class QueueSnapshotter(Protocol):
         ...
 
 
+class HoldReader(Protocol):
+    """Reads why each held wake is held, as `status_rows` reads it."""
+
+    async def held(self) -> list[HeldWake]:
+        """Read every pending wake that may not be claimed yet, and why.
+
+        Returns:
+            One entry per held agent, sorted by agent ID.
+        """
+        ...
+
+
 class TrafficReader(Protocol):
     """Reads an agent's traffic state, as `status_rows` reads it."""
 
@@ -108,6 +121,8 @@ class SmeRow:
         lease_expires_at: When the current lease lapses unless renewed, or None.
         last_capped: When a turn of its last stopped at its per-turn spend or turn
             limit, or None if never.
+        hold: Why its pending wake may not run before `not_before`, or None if it is not
+            held.
     """
 
     agent_id: AgentId
@@ -122,16 +137,19 @@ class SmeRow:
     lease_holder: str | None
     lease_expires_at: datetime | None
     last_capped: datetime | None = None
+    hold: Hold | None = None
 
 
-async def status_rows(
+async def status_rows(  # noqa: PLR0913
     store: SmeLister,
     queue: QueueSnapshotter,
     manifest: Manifest,
     overrides: Mapping[str, Autonomy],
+    *,
     traffic: TrafficReader | None = None,
+    holds: HoldReader | None = None,
 ) -> list[SmeRow]:
-    """Describe every SME with its effective autonomy, queue depth, lease and caps.
+    """Describe every SME with its effective autonomy, queue depth, lease, hold and caps.
 
     Args:
         store: The registry.
@@ -140,11 +158,13 @@ async def status_rows(
         overrides: The runtime autonomy overrides, by scope id.
         traffic: The per-SME traffic state, which records capped turns, or None to
             leave `last_capped` unset.
+        holds: Why each held wake is held, or None to leave `hold` unset.
 
     Returns:
         One row per SME, retired ones included, sorted by agent ID.
     """
     entries = {entry.agent_id: entry for entry in await queue.snapshot()}
+    held = {} if holds is None else {item.agent_id: item.hold for item in await holds.held()}
     rows: list[SmeRow] = []
     for sme in await store.list_smes():
         entry = entries.get(sme.agent_id)
@@ -163,6 +183,7 @@ async def status_rows(
                 lease_holder=None if entry is None else entry.holder,
                 lease_expires_at=None if entry is None else entry.expires_at,
                 last_capped=capped,
+                hold=held.get(sme.agent_id),
             )
         )
     return rows
@@ -209,23 +230,28 @@ def manual_event(agent_id: AgentId, at: datetime, note: str = "") -> Event:
     )
 
 
-async def wake(
+async def wake(  # noqa: PLR0913
     store: SqliteRegistryStore,
     queue: SqliteLockQueue,
     agent_id: AgentId,
     *,
     note: str = "",
+    now: bool = False,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Event:
     """Queue a manual wake for an SME, claimable at once.
 
-    A paused SME's wake waits in the queue until it is resumed.
+    A manual wake merged into a held one keeps the hold, as `merged_not_before` decides,
+    unless `now` clears it. A paused SME's wake waits in the queue until it is resumed,
+    and a running supervisor that paused every claim for a usage limit keeps that pause.
 
     Args:
         store: The registry.
         queue: The lock queue.
         agent_id: The SME to wake.
         note: Why, which the SME sees as the event's subject.
+        now: Clear any hold on the SME's pending wake, such as a failure backoff, so it
+            is claimable at once.
         clock: Returns the current time.
 
     Returns:
@@ -239,9 +265,11 @@ async def wake(
     if sme.status is SmeStatus.RETIRED:
         msg = f"{agent_id} is retired and takes no turns"
         raise ValueError(msg)
-    now = clock()
-    event = manual_event(agent_id, now, note)
-    await queue.enqueue(Wake(agent_id=agent_id, events=(event,)), not_before=now)
+    moment = clock()
+    event = manual_event(agent_id, moment, note)
+    await queue.enqueue(Wake(agent_id=agent_id, events=(event,)), not_before=moment)
+    if now:
+        await queue.clear_hold(agent_id)
     return event
 
 
@@ -443,7 +471,17 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
     Returns:
         The table's lines, header first.
     """
-    header = ("SME", "STATUS", "AUTONOMY", "QUEUED", "LEASE", "LAST WAKE", "LAST CAPPED", "NAME")
+    header = (
+        "SME",
+        "STATUS",
+        "AUTONOMY",
+        "QUEUED",
+        "HOLD",
+        "LEASE",
+        "LAST WAKE",
+        "LAST CAPPED",
+        "NAME",
+    )
     table: list[tuple[str, ...]] = [header]
     for row in rows:
         lease = "-"
@@ -455,6 +493,7 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
                 _status_cell(row),
                 row.autonomy.value + ("*" if row.overridden else ""),
                 str(row.pending_events),
+                _hold_cell(row, now),
                 lease,
                 "-" if row.last_wake is None else _relative(row.last_wake, now),
                 "-" if row.last_capped is None else _relative(row.last_capped, now),
@@ -463,6 +502,21 @@ def format_rows(rows: Sequence[SmeRow], now: datetime) -> list[str]:
         )
     widths = [max(len(line[column]) for line in table) for column in range(len(header) - 1)]
     return [_join(line, widths) for line in table]
+
+
+def _hold_cell(row: SmeRow, now: datetime) -> str:
+    """Render why a row's pending wake is held, and until when.
+
+    Args:
+        row: The row.
+        now: The current time.
+
+    Returns:
+        Such as `failure backoff (attempt 2), in 4m`, or `-` if it is not held.
+    """
+    if row.hold is None or row.not_before is None:
+        return "-"
+    return f"{row.hold.describe()}, {_relative(row.not_before, now)}"
 
 
 def _status_cell(row: SmeRow) -> str:

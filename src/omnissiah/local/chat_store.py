@@ -993,6 +993,37 @@ class SqliteChatStore:
         )
         return tuple(row["thread_id"] for row in rows)
 
+    async def turns_of(self, thread_id: str) -> tuple[ChatTurn, ...]:
+        """Read every ask sent on a thread, running or ended.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The turns, oldest first.
+        """
+        rows = await asyncio.to_thread(
+            self._rows, "SELECT * FROM turns WHERE thread_id = ? ORDER BY asked_at", (thread_id,)
+        )
+        return tuple(_turn(row) for row in rows)
+
+    async def follow_ups_of(self, origins: Iterable[str]) -> tuple[str, ...]:
+        """Find the re-wake events tied to some chat asks, the reverse of `follow_up_origins`.
+
+        Args:
+            origins: The asks' event IDs.
+
+        Returns:
+            The re-wake events' IDs, in the order they were linked.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT event_id FROM follow_ups WHERE EXISTS (SELECT 1 FROM json_each(origins)"
+            " WHERE value IN (SELECT value FROM json_each(?))) ORDER BY rowid",
+            (json.dumps(list(origins)),),
+        )
+        return tuple(row["event_id"] for row in rows)
+
     async def append_event(self, thread_id: str, event: ChatEvent) -> int:
         """Append an event to a thread's log.
 
