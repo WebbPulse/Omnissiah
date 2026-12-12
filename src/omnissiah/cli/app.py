@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 
+from omnissiah.cli.chat import CHAT_HELP, chat_app
 from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
 from omnissiah.cli.constraints import CONSTRAINTS_HELP, constraints_app
 from omnissiah.cli.manifest import manifest_app
@@ -75,6 +76,7 @@ app.add_typer(manifest_app, help="Work with the scope manifest format.")
 app.add_typer(ownership_app, help=OWNERSHIP_HELP)
 app.add_typer(constraints_app, help=CONSTRAINTS_HELP)
 app.add_typer(service_app, help=SERVICE_HELP)
+app.add_typer(chat_app, help=CHAT_HELP)
 app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)
 app.command(name="ui", help=UI_HELP)(ui_command)

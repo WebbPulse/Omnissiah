@@ -7,7 +7,9 @@ streams is also appended to the thread's event log, whose sequence numbers are t
 Server-Sent Events IDs a reconnecting client resumes after. A turn row records each ask
 the chat sent, so a restarted UI server can pick up watching a turn still running. A
 follow-up row ties a re-wake an SME asked for to the chat asks its turn answered, so what
-the re-woken turn finds is posted back into their threads.
+the re-woken turn finds is posted back into their threads. A watch row is the lease one
+process holds while it relays a running turn, so the UI server and `omnissiah chat` never
+relay the same turn twice.
 """
 
 import asyncio
@@ -77,6 +79,11 @@ CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
 CREATE TABLE IF NOT EXISTS follow_ups (
     event_id TEXT PRIMARY KEY,
     origins TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS watches (
+    turn_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
 ) STRICT;
 """
 
@@ -1126,6 +1133,46 @@ class SqliteChatStore:
             lambda connection: connection.execute(
                 "UPDATE turns SET stream_seq = MAX(stream_seq, ?) WHERE turn_id = ?",
                 (stream_seq, turn_id),
+            ),
+        )
+
+    async def claim_watch(
+        self, turn_id: str, owner: str, *, now: datetime, until: datetime
+    ) -> bool:
+        """Take or renew the lease to relay a running turn.
+
+        Args:
+            turn_id: The turn.
+            owner: Who is relaying it.
+            now: The current time; a lease that ended by then is free to take.
+            until: When the lease ends unless renewed.
+
+        Returns:
+            Whether `owner` holds the lease now.
+        """
+
+        def operation(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                "INSERT INTO watches VALUES (?, ?, ?) ON CONFLICT (turn_id) DO UPDATE "
+                "SET owner = excluded.owner, expires_at = excluded.expires_at "
+                "WHERE watches.owner = excluded.owner OR watches.expires_at <= ?",
+                (turn_id, owner, _micros(until), _micros(now)),
+            )
+            return cursor.rowcount > 0
+
+        return await asyncio.to_thread(self._transact, operation)
+
+    async def release_watch(self, turn_id: str, owner: str) -> None:
+        """Give up the lease to relay a turn, if `owner` holds it.
+
+        Args:
+            turn_id: The turn.
+            owner: Who was relaying it.
+        """
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "DELETE FROM watches WHERE turn_id = ? AND owner = ?", (turn_id, owner)
             ),
         )
 
