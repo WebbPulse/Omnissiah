@@ -1,6 +1,7 @@
 """Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
 
 import logging
+import os
 import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
@@ -998,6 +999,55 @@ async def test_a_granted_turn_gets_exactly_the_granted_tools_and_env() -> None:
     assert isinstance(other, PermissionResultDeny)
     browser = await check("mcp__browser__navigate", {}, ToolPermissionContext())
     assert isinstance(browser, PermissionResultAllow)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -c core.pager=touch log",
+        "git -c alias.x=!touch x",
+        "git --paginate log",
+        "git x",
+        "git config core.pager touch",
+        "gh alias set x --shell touch",
+        "gh extension exec evil",
+    ],
+)
+async def test_a_granted_git_cannot_spawn_a_pager_or_alias(command: str) -> None:
+    """A turn granted git and gh refuses every pager or alias form and confines git's config."""
+    git = ResolvedGrant(ToolGrant(profiles=("forge",), binaries=frozenset({"git", "gh"})))
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        grants=_grants(git),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    options = harness.clients[0].options
+    check = options.can_use_tool
+    assert check is not None
+    refused = await check("Bash", {"command": command}, ToolPermissionContext())
+    assert isinstance(refused, PermissionResultDeny)
+    allowed = await check("Bash", {"command": "git log --oneline"}, ToolPermissionContext())
+    assert isinstance(allowed, PermissionResultAllow)
+    assert options.env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert options.env["GIT_CONFIG_GLOBAL"] == os.devnull
+    keys = {
+        options.env[f"GIT_CONFIG_KEY_{index}"]: options.env[f"GIT_CONFIG_VALUE_{index}"]
+        for index in range(int(options.env["GIT_CONFIG_COUNT"]))
+    }
+    assert keys["core.pager"] == "cat"
+    assert keys["core.hooksPath"] == os.devnull
+
+
+async def test_a_turn_without_bash_gets_no_git_confinement() -> None:
+    """Only a turn granted Bash gets the confined git environment."""
+    harness = Harness(
+        [_result()],
+        tools=_observe_toolset(InMemoryAuditSink(), Autonomy.PROPOSE),
+        grants=_grants(ResolvedGrant()),
+    )
+    await harness.runtime.run_turn(WAKE, None)
+    assert "GIT_CONFIG_COUNT" not in harness.clients[0].options.env
 
 
 async def test_a_profile_grants_nothing_to_an_sme_below_the_edit_floor() -> None:
