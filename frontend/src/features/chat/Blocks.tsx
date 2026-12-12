@@ -194,7 +194,9 @@ export function DelegationGroup({ delegations }: DelegationGroupProps): ReactEle
           )}
         />
         <span className="flex shrink-0 items-center gap-1">
-          {kinds.map((kind) => <KindIcon key={kind} kind={kind} />)}
+          {kinds.map((kind) => (
+            <KindIcon key={kind} kind={kind} />
+          ))}
         </span>
         <span className="min-w-0 truncate font-medium text-text">{label}</span>
         <span className="ml-auto flex shrink-0 items-center gap-2">

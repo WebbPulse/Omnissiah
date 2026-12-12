@@ -154,9 +154,7 @@ export function TurnBar({ turn, onStop }: TurnBarProps): ReactElement {
       className="flex items-center gap-3 rounded-md border border-line bg-surface px-3 py-1.5 text-xs shadow-sm"
     >
       <Spinner size="xs" decorative />
-      <span className="font-medium text-text">
-        {turn.stop_requested ? 'Stopping…' : 'Working'}
-      </span>
+      <span className="font-medium text-text">{turn.stop_requested ? 'Stopping…' : 'Working'}</span>
       {parts.length === 0 ? null : (
         <span className="font-mono text-text-muted">{parts.join(' · ')}</span>
       )}
