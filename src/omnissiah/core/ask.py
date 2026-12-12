@@ -124,9 +124,7 @@ async def emit_safely(observer: TurnObserver | None, event: TurnEvent) -> None:
         logger.exception("a turn observer failed to take an event")
 
 
-def ask_event(
-    agent_id: AgentId, at: datetime, message: str, operator: Actor = OPERATOR
-) -> Event:
+def ask_event(agent_id: AgentId, at: datetime, message: str, operator: Actor = OPERATOR) -> Event:
     """Build the event that carries an operator's message to an SME.
 
     Args:

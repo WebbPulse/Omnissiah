@@ -2504,9 +2504,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=OperatorReplyRuntime(
-            FollowUpRuntime(inner, tools, shaped), audit, inputs.redactor
-        ),
+        runtime=OperatorReplyRuntime(FollowUpRuntime(inner, tools, shaped), audit, inputs.redactor),
         project_key=local_project_key(workdir),
         fenced=stored_sessions,
         pollers=pollers,

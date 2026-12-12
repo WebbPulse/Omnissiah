@@ -492,9 +492,7 @@ async def test_the_stream_keeps_each_ask_s_events_in_order(tmp_path: Path) -> No
     stream = SqliteTurnStream(tmp_path)
     try:
         first = TurnEvent(kind=TurnEventKind.TEXT, text="a")
-        second = TurnEvent(
-            kind=TurnEventKind.TOOL_DECISION, tool="Bash", allowed=False, text="no"
-        )
+        second = TurnEvent(kind=TurnEventKind.TOOL_DECISION, tool="Bash", allowed=False, text="no")
         await stream.append(CORE, ("ask-1",), first)
         await stream.append(CORE, ("ask-2",), TurnEvent(kind=TurnEventKind.TEXT, text="b"))
         await stream.append(CORE, ("ask-1", "ask-3"), second)
