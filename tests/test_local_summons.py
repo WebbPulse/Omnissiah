@@ -41,7 +41,7 @@ from omnissiah.core.registry import (
     plan_sync,
     sync_registry,
 )
-from omnissiah.core.summons import Summons, SummonsKind
+from omnissiah.core.summons import Summons, SummonsKind, SummonsRouter
 from omnissiah.local.app import SmeTools, summons_only_sink, summons_owners, summons_router
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from tests.fakes import (
@@ -173,9 +173,28 @@ async def test_router_reads_the_registry_afresh_for_each_summons() -> None:
     assert (await route(_summons("OMNI-2", "OMNI"))).agent_id == OMNI
 
 
-AREAS = parse_ownership(
-    "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
-    "    scopes: [scope]\n    default_scope: scope\n"
+AREAS = parse_ownership("version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n")
+
+
+def _scope(scope_id: str, kind: TrackerScopeKind, tracker_id: str) -> Scope:
+    """Build a manifest scope reporting to one tracker team or project."""
+    return Scope(
+        id=scope_id,
+        tracker=TrackerScope(kind, tracker_id),
+        repos=(RepoRule(repo="example/x", paths=("**",)),),
+        checks=(),
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+    )
+
+
+AREA_MANIFEST = Manifest(
+    version=1,
+    scopes=(
+        _scope("scope", TrackerScopeKind.TEAM, "PLAT"),
+        _scope("shop", TrackerScopeKind.TEAM, "SHOP"),
+        _scope("lib", TrackerScopeKind.PROJECT, "proj-lib"),
+    ),
 )
 
 
@@ -184,11 +203,11 @@ async def _areas() -> OwnershipConfig:
     return AREAS
 
 
-async def test_router_sends_a_loose_area_team_ticket_to_the_area_default_sme() -> None:
-    """A summons on an area team's issue in no scope wakes the area's default-scope SME."""
+async def test_router_sends_a_loose_area_team_ticket_to_the_team_scope_sme() -> None:
+    """A summons on an area team's issue in no scope wakes the SME of the team scope."""
     store = await _registry(_sme(OMNI))
     ledger = InMemorySummonsLedger()
-    event = await summons_router(store, ledger, _areas)(_summons("PLAT-3", None))
+    event = await summons_router(store, ledger, _areas, AREA_MANIFEST)(_summons("PLAT-3", None))
     assert event.agent_id == OMNI
     assert await ledger.summoned(OMNI) == {"PLAT-3"}
 
@@ -196,58 +215,34 @@ async def test_router_sends_a_loose_area_team_ticket_to_the_area_default_sme() -
 async def test_router_keeps_the_adhoc_sme_for_teams_no_area_owns() -> None:
     """A summons on a team outside every area still wakes the ad-hoc SME."""
     store = await _registry(_sme(OMNI))
-    event = await summons_router(store, InMemorySummonsLedger(), _areas)(_summons("CAR-4", None))
-    assert event.agent_id == ADHOC_AGENT_ID
+    route = summons_router(store, InMemorySummonsLedger(), _areas, AREA_MANIFEST)
+    assert (await route(_summons("CAR-4", None))).agent_id == ADHOC_AGENT_ID
 
 
-async def test_router_keeps_the_adhoc_sme_when_the_area_default_sme_is_not_enabled() -> None:
-    """An area whose default scope has no enabled SME leaves the summons to the ad-hoc SME."""
+async def test_router_keeps_the_adhoc_sme_when_the_team_scope_sme_is_not_enabled() -> None:
+    """An area whose team scope has no enabled SME leaves the summons to the ad-hoc SME."""
     store = await _registry(_sme(OMNI, paused_by=PauseOrigin.MANIFEST))
-    event = await summons_router(store, InMemorySummonsLedger(), _areas)(_summons("PLAT-3", None))
-    assert event.agent_id == ADHOC_AGENT_ID
+    route = summons_router(store, InMemorySummonsLedger(), _areas, AREA_MANIFEST)
+    assert (await route(_summons("PLAT-3", None))).agent_id == ADHOC_AGENT_ID
 
 
-PROJECT_AREAS = parse_ownership(
-    "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
-    "    scopes: [scope, lib]\n    default_scope: scope\n"
-)
 LIB = AgentId("project-LIB")
-AREA_MANIFEST = Manifest(
-    version=1,
-    scopes=tuple(
-        Scope(
-            id=scope_id,
-            tracker=TrackerScope(TrackerScopeKind.PROJECT, project),
-            repos=(RepoRule(repo="example/x", paths=("**",)),),
-            checks=(),
-            autonomy=Autonomy.PROPOSE,
-            model=Model.OPUS,
-        )
-        for scope_id, project in (("scope", "OMNI"), ("lib", "proj-lib"))
-    ),
-)
-
-
-async def _project_areas() -> OwnershipConfig:
-    """Read an area config with two scopes, each on its own tracker project."""
-    return PROJECT_AREAS
 
 
 async def test_router_sends_an_area_ticket_to_the_scope_of_its_project() -> None:
-    """An area ticket goes to the scope on its project, and to the default without one."""
+    """An area ticket goes to the scope on its project, and to the team scope without one."""
     store = await _registry(_sme(OMNI), replace(_sme(LIB), scope_ids=("lib",)))
-    route = summons_router(store, InMemorySummonsLedger(), _project_areas, AREA_MANIFEST)
+    route = summons_router(store, InMemorySummonsLedger(), _areas, AREA_MANIFEST)
     assert (await route(_summons("PLAT-5", "proj-lib"))).agent_id == LIB
     assert (await route(_summons("PLAT-6", None))).agent_id == OMNI
-    without_manifest = summons_router(store, InMemorySummonsLedger(), _project_areas)
-    assert (await without_manifest(_summons("PLAT-7", "proj-lib"))).agent_id == OMNI
+    without_manifest = summons_router(store, InMemorySummonsLedger(), _areas)
+    assert (await without_manifest(_summons("PLAT-7", "proj-lib"))).agent_id == ADHOC_AGENT_ID
 
 
 HUB = AgentId("workspace-acme")
 TWO_AREAS = parse_ownership(
     "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
-    "    scopes: [scope]\n    default_scope: scope\n  - id: shop\n    teams: [SHOP]\n"
-    "    scopes: [shop]\n    default_scope: shop\n"
+    "  - id: shop\n    teams: [SHOP]\n"
 )
 
 
@@ -256,11 +251,16 @@ async def _two_areas() -> OwnershipConfig:
     return TWO_AREAS
 
 
+def _two_area_router(store: InMemoryRegistryStore, ledger: InMemorySummonsLedger) -> SummonsRouter:
+    """Build a router over the two-area config and its manifest."""
+    return summons_router(store, ledger, _two_areas, AREA_MANIFEST)
+
+
 async def test_router_sends_a_cross_area_ticket_to_the_hub() -> None:
     """A shop ticket filed in the platform area's project wakes the hub, not the project SME."""
     store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
     ledger = InMemorySummonsLedger()
-    event = await summons_router(store, ledger, _two_areas)(_summons("SHOP-5", "OMNI"))
+    event = await _two_area_router(store, ledger)(_summons("SHOP-5", "OMNI"))
     assert event.agent_id == HUB
     assert await ledger.summoned(HUB) == {"SHOP-5"}
     assert await ledger.summoned(OMNI) == frozenset()
@@ -269,16 +269,14 @@ async def test_router_sends_a_cross_area_ticket_to_the_hub() -> None:
 async def test_router_sends_an_unowned_ticket_to_the_hub() -> None:
     """A ticket no area owns wakes the hub instead of the ad-hoc SME."""
     store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
-    event = await summons_router(store, InMemorySummonsLedger(), _two_areas)(
-        _summons("CAR-4", None)
-    )
+    event = await _two_area_router(store, InMemorySummonsLedger())(_summons("CAR-4", None))
     assert event.agent_id == HUB
 
 
 async def test_router_keeps_single_area_tickets_with_their_area() -> None:
     """A ticket one area owns still wakes that area's SME when a hub exists."""
     store = await _registry(_sme(OMNI), _sme(HUB, TrackerScopeKind.WORKSPACE))
-    route = summons_router(store, InMemorySummonsLedger(), _two_areas)
+    route = _two_area_router(store, InMemorySummonsLedger())
     assert (await route(_summons("PLAT-3", "OMNI"))).agent_id == OMNI
     assert (await route(_summons("PLAT-4", None))).agent_id == OMNI
 
@@ -295,9 +293,7 @@ async def test_router_skips_a_hub_the_manifest_paused() -> None:
     """A hub opted out in the manifest leaves unowned work to the ad-hoc SME."""
     hub = _sme(HUB, TrackerScopeKind.WORKSPACE, paused_by=PauseOrigin.MANIFEST)
     store = await _registry(_sme(OMNI), hub)
-    event = await summons_router(store, InMemorySummonsLedger(), _two_areas)(
-        _summons("CAR-4", None)
-    )
+    event = await _two_area_router(store, InMemorySummonsLedger())(_summons("CAR-4", None))
     assert event.agent_id == ADHOC_AGENT_ID
 
 
