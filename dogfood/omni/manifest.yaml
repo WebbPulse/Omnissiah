@@ -6,6 +6,22 @@ merge:
     release_heads: [staging]
     release_method: merge
 scopes:
+  - id: workspace
+    description: The root SME. Takes chat from Tyler and delegates down through the team hubs to the project SMEs.
+    tracker: {kind: workspace, id: webbpulse}
+    repos: []
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: omni
+    description: The OMNI team hub. Owns Omnissiah work that no project claims and derives an SME for every OMNI project.
+    tracker: {kind: team, id: OMNI}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["**"]
+    checks: [all-checks-passed]
+    autonomy: propose
+    model: claude-opus-5-5
   - id: foundations
     description: Repo setup, packaging, CI and anything no other OMNI project claims.
     tracker: {kind: project, id: 01M9A8YXD780532CDF8GHZ23FH}
