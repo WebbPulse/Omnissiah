@@ -141,7 +141,7 @@ class FakeBudgetsApi implements BudgetsApi {
  */
 async function renderPage(api: FakeBudgetsApi, path = '/budgets'): Promise<RenderGovernanceResult> {
   const result = renderGovernance(path, { apis: { budgets: api }, routes: { '/spend': SPEND } });
-  await screen.findByRole('table', { name: 'Scope daily budgets' });
+  await screen.findByRole('table', { name: 'Scope daily budgets', hidden: true });
   return result;
 }
 

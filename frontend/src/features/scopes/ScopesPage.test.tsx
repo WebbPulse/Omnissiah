@@ -223,7 +223,9 @@ describe('ScopesPage', () => {
     expect(screen.getByRole('link', { name: 'site' })).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'omnissiah' })).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search scopes' }), {
+      target: { value: '' },
+    });
     expect(await screen.findByRole('link', { name: 'omnissiah' })).toBeTruthy();
   });
 
@@ -331,7 +333,8 @@ describe('ScopeDetailPage', () => {
     });
 
     expect(await screen.findByText('The manifest has no scope called missing.')).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'All scopes' }).getAttribute('href')).toBe('/scopes');
+    const links = screen.getAllByRole('link', { name: 'All scopes' });
+    expect(links.map((link) => link.getAttribute('href'))).toEqual(['/scopes', '/scopes']);
   });
 
   it('shows a followed tracker directive with its source and edit link', async () => {
