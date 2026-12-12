@@ -1,5 +1,6 @@
 @layer theme, base, wp, components, utilities;
 @import 'tailwindcss';
+@import './fonts.css';
 @import './tokens.css';
 @import '../vendor/webbpulse-ui/src/styles.css' layer(wp);
 
