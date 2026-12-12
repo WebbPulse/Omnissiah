@@ -65,6 +65,10 @@ turn, and then pollers stop and `run` returns with `reload_requested` set, so th
 can wire a new supervisor from the changed configuration. A stop during that wait falls
 back to the graceful shutdown below.
 
+When the supervisor is given turn leases, such as `LeaseInbox`, each running turn's lease
+is held there for the turn's length, so events enqueued for its SME meanwhile can be
+delivered into the running turn under that lease rather than waiting for the next claim.
+
 `stop`, or SIGINT or SIGTERM under `serve`, shuts down gracefully: pollers stop, nothing
 new is claimed, and in-flight turns get `shutdown_grace` to finish. A turn still running
 after that is cancelled and its wake released, so it runs again on the next start. The
@@ -111,7 +115,7 @@ from omnissiah.observability import SpanName, extract_context, traced, wake_fiel
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from omnissiah.core import (
         Budget,
@@ -141,6 +145,22 @@ type Clock = Callable[[], datetime]
 type CappedHook = Callable[[AgentId], Awaitable[None]]
 type BudgetPausedHook = Callable[[Wake, BudgetRefusal], Awaitable[None]]
 type TurnScope = Callable[[Wake], AbstractAsyncContextManager[None]]
+
+
+class TurnLeases(Protocol):
+    """Where a running turn's lease is held so events can be delivered into the turn."""
+
+    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> AbstractContextManager[None]:
+        """Hold a running turn's lease while the block runs.
+
+        Args:
+            agent_id: The SME whose turn runs.
+            lease: Reads the turn's current lease.
+
+        Returns:
+            A context that releases the hold when it exits.
+        """
+        ...
 
 
 class Poller(Protocol):
@@ -351,6 +371,7 @@ class Supervisor:
         stop: StopSignal | None = None,
         progress: SessionProgress | None = None,
         turn_scope: TurnScope | None = None,
+        turn_leases: TurnLeases | None = None,
         waiting: WaitingTurns | None = None,
         clock: Clock = system_clock,
         sleep: Sleep = system_sleep,
@@ -385,6 +406,8 @@ class Supervisor:
                 report nothing.
             turn_scope: Opens a scope around each turn for its wake, such as
                 `TrackerAuditMirror.turn`, or None for no scope.
+            turn_leases: Holds each running turn's lease so events can be delivered
+                into the turn, or None to leave every event for the next claim.
             waiting: Counts turns blocked on a delegated answer, which hold no slot of
                 the concurrency cap, or None to count every running turn.
             clock: Returns the current, timezone-aware time.
@@ -409,6 +432,7 @@ class Supervisor:
         self._stop = stop
         self._progress = progress
         self._turn_scope = turn_scope
+        self._turn_leases = turn_leases
         self._waiting = waiting
         self._clock = clock
         self._sleep = sleep
@@ -482,14 +506,12 @@ class Supervisor:
         Raises:
             CloudRuntimeError: If the runtime authenticates through Bedrock.
         """
-        loop = asyncio.get_running_loop()
-        for signum in SHUTDOWN_SIGNALS:
-            loop.add_signal_handler(signum, self.stop)
+        signals = ShutdownSignals()
+        signals.install()
         try:
-            await self.run()
+            await signals.serve(self)
         finally:
-            for signum in SHUTDOWN_SIGNALS:
-                loop.remove_signal_handler(signum)
+            signals.remove()
 
     async def run(self) -> None:
         """Run pollers and turns until `stop` is called, then shut down gracefully.
@@ -820,9 +842,14 @@ class Supervisor:
         wake = held.lease.wake
         fence = None if self._fenced is None else TurnFence(self._fenced, lambda: held.lease)
         scope = nullcontext() if self._turn_scope is None else self._turn_scope(wake)
+        leases = (
+            nullcontext()
+            if self._turn_leases is None
+            else self._turn_leases.hold(wake.agent_id, lambda: held.lease)
+        )
         fields = wake_fields(wake)
         fields["turn_id"] = uuid4().hex
-        with traced(SpanName.TURN, **fields):
+        with traced(SpanName.TURN, **fields), leases:
             async with scope:
                 return await run_sme_turn(
                     wake,
@@ -1001,3 +1028,53 @@ class Supervisor:
             await self._queue.release(held.lease, retry_at=retry_at)
         except LeaseLostError:
             logger.warning("lease lost before the turn could release it")
+
+
+class ShutdownSignals:
+    """Routes SIGINT and SIGTERM to the supervisor running now, for as long as installed.
+
+    Installed once for a run that wires several supervisors in turn, a signal that lands
+    between two of them stops the next one instead of killing the process.
+    """
+
+    def __init__(self) -> None:
+        """Create the router, with no signal received and no supervisor running."""
+        self._received = False
+        self._running: Supervisor | None = None
+
+    @property
+    def received(self) -> bool:
+        """Whether SIGINT or SIGTERM arrived since `install`."""
+        return self._received
+
+    def install(self) -> None:
+        """Handle SIGINT and SIGTERM on the running event loop."""
+        loop = asyncio.get_running_loop()
+        for signum in SHUTDOWN_SIGNALS:
+            loop.add_signal_handler(signum, self._receive)
+
+    def remove(self) -> None:
+        """Give SIGINT and SIGTERM back their default handling."""
+        loop = asyncio.get_running_loop()
+        for signum in SHUTDOWN_SIGNALS:
+            loop.remove_signal_handler(signum)
+
+    async def serve(self, supervisor: Supervisor) -> None:
+        """Run a supervisor, stopping it for a signal received before or while it runs.
+
+        Args:
+            supervisor: The supervisor to run.
+        """
+        self._running = supervisor
+        if self._received:
+            supervisor.stop()
+        try:
+            await supervisor.run()
+        finally:
+            self._running = None
+
+    def _receive(self) -> None:
+        """Record the signal and stop the supervisor running now, if any."""
+        self._received = True
+        if self._running is not None:
+            self._running.stop()
