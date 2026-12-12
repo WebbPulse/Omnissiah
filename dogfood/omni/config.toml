@@ -3,6 +3,7 @@ manifest = "manifest.yaml"
 [tracker]
 kind = "standupless"
 workspace_id = "01M3GTY1YSN5K9Y8GBE7R3PNKC"
+require_agent = true
 
 [github]
 app_id = "6113810"

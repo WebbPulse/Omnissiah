@@ -6,6 +6,7 @@ kind = "standupless"
 workspace_id = "01M3GTY1YSN5K9Y8GBE7R3PNKC"
 keychain_account = "standupless-prod-agent-token"
 credential_env = "STANDUPLESS_PROD_API_TOKEN"
+require_agent = true
 
 [auth]
 mode = "oauth_token"
