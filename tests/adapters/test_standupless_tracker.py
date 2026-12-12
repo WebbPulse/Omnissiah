@@ -1512,6 +1512,7 @@ async def test_search_issues_skips_a_short_query(
     assert not route.called
 
 
+@pytest.mark.usefixtures("api")
 async def test_search_issues_raises_key_error_for_an_unknown_team(
     tracker: StanduplessTracker,
 ) -> None:
