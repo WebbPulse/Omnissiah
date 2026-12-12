@@ -116,12 +116,13 @@ async def _call(tools: SmeTools, agent_id: AgentId, name: str, /, **arguments: o
 
 
 async def _world(
-    tmp_path: Path,
+    tmp_path: Path, planning: PlanningPolicy = POLICY
 ) -> tuple[InMemoryTracker, InMemoryRegistryStore, InMemorySummonsLedger, SmeTools]:
     """Sync a registry from the tracker and build the SME tools over it.
 
     Args:
         tmp_path: Where the autonomy overrides live.
+        planning: The workspace's planning policy.
 
     Returns:
         The tracker, the registry, the summons ledger and the toolset factory.
@@ -132,7 +133,7 @@ async def _world(
     ledger = InMemorySummonsLedger()
     overrides = FileAutonomyOverrides(overrides_path(tmp_path))
     tools = SmeTools(
-        store, tracker, MANIFEST, InMemoryAuditSink(), overrides, ledger=ledger, planning=POLICY
+        store, tracker, MANIFEST, InMemoryAuditSink(), overrides, ledger=ledger, planning=planning
     )
     return tracker, store, ledger, tools
 
@@ -167,6 +168,41 @@ async def test_the_hub_plans_an_unscoped_ticket_it_was_summoned_to(tmp_path: Pat
     assert tracker.comments[IssueKey("WEB-1")][0].body == "Plan: file into web."
 
 
+async def test_the_hub_plans_an_unscoped_ticket_in_a_team_with_no_scope(tmp_path: Path) -> None:
+    """The default policy opts in only OMNI, yet the hub files and splits a WEB ticket."""
+    policy = PlanningPolicy.for_manifest(MANIFEST, opted_out_projects=opted_out_projects(PROJECTS))
+    assert policy.opted_in_teams == frozenset({"OMNI"})
+    tracker, store, ledger, tools = await _world(tmp_path, policy)
+    event = await summons_router(store, ledger)(_summons("WEB-1", None))
+    assert event.agent_id == HUB
+    found = await _call(tools, HUB, "search_issues", team="WEB", query="signup flow")
+    assert '"key": "WEB-2"' in found
+    filed = await _call(
+        tools, HUB, "file_into_project", issue="WEB-1", project_id="web", reason="Web work."
+    )
+    assert not filed.startswith("denied")
+    split = await _call(
+        tools, HUB, "decompose", issue="WEB-1", sub_issues=[{"title": "Form"}, {"title": "API"}]
+    )
+    assert not split.startswith("denied")
+    assert tracker.issues[IssueKey("WEB-1")].project_id == "web"
+    for child in (IssueKey("WEB-3"), IssueKey("WEB-4")):
+        assert tracker.issues[child].parent == IssueKey("WEB-1")
+        assert tracker.issues[child].project_id == "web"
+    off = await _call(tools, HUB, "file_into_project", issue="WEB-2", project_id="old")
+    assert off == f"{REFUSED}project old is marked omni:off"
+    assert tracker.issues[IssueKey("WEB-2")].project_id is None
+
+
+async def test_a_team_hub_does_not_reach_a_team_with_no_scope(tmp_path: Path) -> None:
+    """The OMNI team hub keeps its own team when the workspace hub reaches every team."""
+    policy = PlanningPolicy.for_manifest(MANIFEST)
+    _, _, _, tools = await _world(tmp_path, policy)
+    team_hub = sme_id(TrackerScope(TrackerScopeKind.TEAM, "OMNI"))
+    found = await _call(tools, team_hub, "search_issues", team="WEB", query="signup")
+    assert found == f"{REFUSED}team WEB is not opted in to Omnissiah"
+
+
 async def test_a_project_sme_plans_only_into_its_own_project(tmp_path: Path) -> None:
     """A project SME may pull work into its project, but not file it elsewhere or create."""
     tracker, _, _, tools = await _world(tmp_path)
@@ -183,13 +219,17 @@ async def test_a_project_sme_plans_only_into_its_own_project(tmp_path: Path) -> 
 
 
 def test_planning_reach_narrows_the_policy_by_the_smes_tracker_scope() -> None:
-    """The workspace hub keeps the policy, a team hub its team, others their projects."""
+    """The workspace hub reaches every team, a team hub its team, others their projects."""
     workspace = TrackerScope(TrackerScopeKind.WORKSPACE, "acme")
     team = TrackerScope(TrackerScopeKind.TEAM, "omni")
     project = TrackerScope(TrackerScopeKind.PROJECT, "core")
     adhoc = TrackerScope(TrackerScopeKind.ADHOC, "summons")
     owned = Scope(project_ids=frozenset({"core"}))
-    assert planning_reach(POLICY, workspace, None) is POLICY
+    hub = planning_reach(POLICY, workspace, None)
+    assert hub.every_team
+    assert hub.reaches("ENG")
+    assert hub.opted_out_projects == POLICY.opted_out_projects
+    assert not planning_reach(POLICY, team, owned).reaches("WEB")
     assert planning_reach(POLICY, team, owned).opted_in_teams == frozenset({"OMNI"})
     assert planning_reach(POLICY, team, owned).projects is None
     assert planning_reach(POLICY, project, owned).projects == frozenset({"core"})

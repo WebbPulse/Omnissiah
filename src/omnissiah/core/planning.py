@@ -10,10 +10,11 @@ caller supplies the opted-out projects and turns a refusal into its own denial e
 by key, unless the caller names the opted-in teams itself, and `opted_out_projects` reads
 the projects marked `omni:off` from the tracker's listing.
 
-`planning_reach` narrows the policy to one SME. The workspace hub plans anywhere in it, a
-team hub only in its own team, and any other SME only into its own projects: an issue it
-touches must sit in one of them, an issue it moves or pulls must land in one, and it
-creates no project or initiative.
+`planning_reach` fits the policy to one SME. The workspace hub plans in every team the
+tracker has, opted in or not, so it can plan an unscoped ticket wherever it sits, still
+never in a project marked `omni:off`. A team hub plans only in its own team, and any other
+SME only into its own projects: an issue it touches must sit in one of them, an issue it
+moves or pulls must land in one, and it creates no project or initiative.
 """
 
 from __future__ import annotations
@@ -111,11 +112,29 @@ class PlanningPolicy:
         opted_out_projects: The tracker IDs of the projects marked `omni:off`.
         projects: The projects an issue may be touched in or moved into, or None for
             any. With a set, no project or initiative may be created either.
+        every_team: True to reach every team, whether it is opted in or not.
     """
 
     opted_in_teams: frozenset[str]
     opted_out_projects: frozenset[str] = frozenset()
     projects: frozenset[str] | None = None
+    every_team: bool = False
+
+    @property
+    def reaches_any_team(self) -> bool:
+        """Whether the policy reaches at least one team, so planning tools are worth offering."""
+        return self.every_team or bool(self.opted_in_teams)
+
+    def reaches(self, team_id: str) -> bool:
+        """Tell whether the policy reaches a team.
+
+        Args:
+            team_id: The tracker ID of the team.
+
+        Returns:
+            True if every team is reached or the team is opted in.
+        """
+        return self.every_team or team_id in self.opted_in_teams
 
     @classmethod
     def for_manifest(
@@ -194,7 +213,7 @@ class PlanningPolicy:
         Returns:
             The decision, naming the team that blocked a refusal.
         """
-        if team_id not in self.opted_in_teams:
+        if not self.reaches(team_id):
             return _not_opted_in(team_id)
         return ALLOWED
 
@@ -238,7 +257,7 @@ class PlanningPolicy:
                 allowed=False,
                 reason=f"planning writes need {PLANNING_AUTONOMY} autonomy, not {autonomy}",
             )
-        if team_id not in self.opted_in_teams:
+        if not self.reaches(team_id):
             return _not_opted_in(team_id)
         return ALLOWED
 
@@ -254,11 +273,11 @@ def planning_reach(
         scope: The issues the SME owns, or None when it owns none.
 
     Returns:
-        The policy unchanged for the workspace hub, limited to its own team for a team
-        hub, and limited to the projects it owns for every other SME.
+        The policy widened to every team for the workspace hub, limited to its own team
+        for a team hub, and limited to the projects it owns for every other SME.
     """
     if tracker.kind is TrackerScopeKind.WORKSPACE:
-        return policy
+        return replace(policy, every_team=True)
     if tracker.kind is TrackerScopeKind.TEAM:
         key = tracker.id.casefold()
         teams = frozenset(team for team in policy.opted_in_teams if team.casefold() == key)

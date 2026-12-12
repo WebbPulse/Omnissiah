@@ -107,8 +107,8 @@ unless a project they touch is marked `omni:off`. The policy is checked before a
 SME's call is recorded, so a refusal reads the same in shadow. Each write posts what
 changed on the issue it touched. `mark_duplicate` relates the duplicate to its original,
 says so and cancels it; nothing is deleted. Duplicates are marked only that way, so the
-other relation tools refuse `duplicate_of`. An SME gets no planning tool while no team is
-opted in.
+other relation tools refuse `duplicate_of`. An SME gets no planning tool while its policy
+reaches no team.
 
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
 issue's project or another project in the SME's scope. The SME may touch the new issue for
@@ -1080,14 +1080,14 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, for a planning tool when no team is
-            opted in to planning, and for `delegate` when the turn has nothing to delegate
+            when the SME coordinates no projects, for a planning tool when its policy
+            reaches no team, and for `delegate` when the turn has nothing to delegate
             through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
         if name in PLANNING_TOOLS:
-            return bool(self._context.planning_policy.opted_in_teams)
+            return self._context.planning_policy.reaches_any_team
         if name in COORDINATION_TOOLS:
             return self._context.coordinates
         if name == DELEGATE_TOOL:

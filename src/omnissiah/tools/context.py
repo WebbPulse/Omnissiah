@@ -443,7 +443,7 @@ class ToolContext:
             their answers by. With None, the SME gets no `delegate` tool.
         planning: Where the planning tools may search, move, file, create and edit. With
             None, the teams the manifest's opted-in team scopes name, with no project
-            marked `omni:off`. With no team opted in, the SME gets no planning tools.
+            marked `omni:off`. When it reaches no team, the SME gets no planning tools.
     """
 
     agent_id: AgentId
