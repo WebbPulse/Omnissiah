@@ -39,7 +39,8 @@ class Ownership:
 
     Attributes:
         own: The caller's scopes that own at least one changed path, by id.
-        others: The other scopes that own at least one changed path, by id.
+        others: The other scopes that own at least one changed path, by id, with a team
+            scope standing for the project scopes derived from it.
         foreign: Changed paths that none of the caller's scopes owns.
         unowned: Changed paths that no scope owns.
     """
@@ -103,7 +104,10 @@ def ownership(
     """Divide a change's paths between the caller's scopes and the others.
 
     A path belongs to the scopes `Manifest.owners_of` names for it, so a more specific
-    glob of another scope takes a path from the caller's broader one.
+    glob of another scope takes a path from the caller's broader one. A team scope and the
+    project scopes derived from it share one `Scope.owner_id`, so each counts the others
+    as its own, and another scope's change needs one sign-off from that family, the team
+    scope's.
 
     Args:
         manifest: The scope manifest.
@@ -114,20 +118,21 @@ def ownership(
     Returns:
         Which scopes own the paths, and which paths the caller does not own.
     """
-    own_ids = {scope.id for scope in mine}
+    families = {scope.owner_id for scope in mine}
     own: set[str] = set()
     others: set[str] = set()
     foreign: list[str] = []
     unowned: list[str] = []
     for path in paths:
-        owners = {scope.id for scope in manifest.owners_of(repo, path)}
-        if not owners:
+        found = manifest.owners_of(repo, path)
+        mine_here = {scope.id for scope in found if scope.owner_id in families}
+        if not found:
             unowned.append(path)
-        if owners & own_ids:
-            own |= owners & own_ids
+        if mine_here:
+            own |= mine_here
         else:
             foreign.append(path)
-        others |= owners - own_ids
+        others |= {scope.owner_id for scope in found if scope.owner_id not in families}
     return Ownership(
         own=frozenset(own),
         others=frozenset(others),

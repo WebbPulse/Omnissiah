@@ -181,7 +181,11 @@ query InitiativeDocuments($id: String!, $after: String) {{
 PROJECTS: Final = f"""
 query Projects($after: String) {{
   projects(first: {PAGE_SIZE}, after: $after) {{
-    nodes {{ id name archivedAt status {{ type }} }}
+    nodes {{
+      id name archivedAt status {{ type }}
+      teams(first: {PAGE_SIZE}) {{ nodes {{ key }} }}
+      labels(first: {PAGE_SIZE}) {{ nodes {{ name }} }}
+    }}
     {_PAGE_INFO}
   }}
 }}

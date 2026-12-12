@@ -230,7 +230,7 @@ def test_reports_every_problem_at_once() -> None:
         .replace("autonomy: act", "autonomy: yolo")
         .replace("id: docs", "id: web")
         .replace("tokens/*.json", "/abs/**x")
-        .replace("kind: initiative", "kind: team")
+        .replace("kind: initiative", "kind: cohort")
         .replace("WebbPulse/design", "webbpulse/WEB")
     )
     problems = _problems(text)

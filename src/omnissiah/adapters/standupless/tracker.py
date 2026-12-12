@@ -59,6 +59,7 @@ from omnissiah.core.models import (
     check_session_update,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+from omnissiah.core.team_scopes import project_phase
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -726,7 +727,7 @@ class StanduplessTracker:
 
         Returns:
             The projects, archived ones as archived, and completed or cancelled ones as
-            closed.
+            closed, each with its phase, team keys and label names.
 
         Raises:
             StanduplessAPIError: If the API refuses a request.
@@ -736,14 +737,44 @@ class StanduplessTracker:
             "projects",
             {"include_archived": True, "limit": PAGE_LIMIT},
         )
+        team_keys: dict[str, str] = {}
+        if any(strings(row, "team_ids") for row in rows):
+            team_keys = {
+                team_id: key for key, team_id in (await self._team_ids_by_key_map()).items()
+            }
+        label_names: dict[str, str] = {}
+        if any(strings(row, "label_ids") for row in rows):
+            label_names = await self._project_label_names()
         return [
             TrackerProject(
                 project_id=identifier(row, "project_id"),
                 name=string(row, "name"),
                 state=_project_state(row),
+                phase=project_phase(string(row, "status")),
+                team_keys=frozenset(
+                    team_keys[team_id]
+                    for team_id in strings(row, "team_ids")
+                    if team_id in team_keys
+                ),
+                labels=frozenset(
+                    label_names[label_id]
+                    for label_id in strings(row, "label_ids")
+                    if label_id in label_names
+                ),
             )
             for row in rows
         ]
+
+    async def _project_label_names(self) -> dict[str, str]:
+        """Read the workspace's project labels and every team's, by id.
+
+        Returns:
+            Each project label's name by its id.
+        """
+        body = await self._http.request(
+            "GET", f"{self._workspace_path}/project-labels", missing="project-labels"
+        )
+        return {identifier(row, "id"): string(row, "name") for row in objects(body, "labels")}
 
     async def list_initiatives(self) -> Sequence[TrackerInitiative]:
         """List the workspace's initiatives with the projects each holds directly.

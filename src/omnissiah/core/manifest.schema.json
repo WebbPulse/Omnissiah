@@ -176,12 +176,12 @@
     },
     "tracker": {
       "title": "tracker scope",
-      "description": "The tracker project or initiative the scope reports to, or the workspace for the one hub SME. Non-project code such as a shared package names the project or initiative that owns it.",
+      "description": "The tracker project or initiative the scope reports to, the tracker team (by key) whose projects each get an SME unless canceled, archived or labelled omni:off, or the workspace for the one hub SME. Non-project code such as a shared package names the project or initiative that owns it.",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "id"],
       "properties": {
-        "kind": { "enum": ["project", "initiative", "workspace"] },
+        "kind": { "enum": ["project", "initiative", "workspace", "team"] },
         "id": { "type": "string", "minLength": 1 }
       }
     },

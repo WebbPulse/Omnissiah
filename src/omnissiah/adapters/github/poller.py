@@ -96,12 +96,16 @@ def _utc_now() -> datetime:
 def manifest_router(manifest: Manifest) -> Router:
     """Route pull requests to the SMEs whose manifest scopes own the files they change.
 
+    The project scopes a team scope derives co-own the team's repositories, so a pull
+    request on them goes to the team hub SME once rather than to every project SME.
+
     Args:
         manifest: The scope manifest.
 
     Returns:
         A router that maps a repository and changed paths to the owning SMEs' agent IDs.
     """
+    trackers = {scope.id: scope.tracker for scope in manifest.scopes}
 
     def route(repo: RepoRef, paths: Sequence[str]) -> frozenset[AgentId]:
         """Find the SMEs that own any of the paths.
@@ -113,7 +117,10 @@ def manifest_router(manifest: Manifest) -> Router:
         Returns:
             The owning SMEs' agent IDs.
         """
-        return frozenset(sme_id(scope.tracker) for scope in manifest.owners(repo.full_name, paths))
+        return frozenset(
+            sme_id(trackers.get(scope.owner_id, scope.tracker))
+            for scope in manifest.owners(repo.full_name, paths)
+        )
 
     return route
 

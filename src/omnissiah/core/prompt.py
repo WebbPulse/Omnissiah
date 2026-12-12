@@ -18,6 +18,11 @@ From v3, an SME prompt can also carry the operator's operating rules (see
 `omnissiah.core.rules`): workspace rules, then area rules, then operational gotchas, each
 as its own section ahead of the directive. Without them, v3 renders as before.
 
+From v3, the SME of a scope derived for a completed tracker project (see
+`omnissiah.core.team_scopes`) also gets a `Completed project` section after its role,
+telling it to act as a consultant rather than start new build work. Every other scope
+renders as before; earlier versions leave the section out.
+
 A scope's tool profile can grant an SME programs it runs with the shell tool and extra MCP
 servers. `describe_grant` rewrites the prompt's no-shell sentence to name exactly what was
 granted and that every other program is refused; with nothing granted the prompt is
@@ -56,6 +61,7 @@ class PromptVersion(StrEnum):
 LATEST_PROMPT_VERSION = PromptVersion.V3
 DIRECTIVE_VERSIONS = frozenset({PromptVersion.V3})
 RULES_VERSIONS = frozenset({PromptVersion.V3})
+COMPLETED_VERSIONS = frozenset({PromptVersion.V3})
 RULE_LAYER_TEXT: dict[RuleLayer, tuple[str, str, str]] = {
     RuleLayer.WORKSPACE: ("Workspace operating rules", "workspace", "every SME"),
     RuleLayer.AREA: ("Area operating rules", "area", "the SMEs of your area"),
@@ -85,6 +91,7 @@ SME_ROLES: dict[TrackerScopeKind, PromptRole] = {
     TrackerScopeKind.PROJECT: PromptRole.PROJECT_SME,
     TrackerScopeKind.INITIATIVE: PromptRole.INITIATIVE_SME,
     TrackerScopeKind.WORKSPACE: PromptRole.WORKSPACE_SME,
+    TrackerScopeKind.TEAM: PromptRole.PROJECT_SME,
     TrackerScopeKind.ADHOC: PromptRole.ADHOC_SME,
 }
 
@@ -249,6 +256,22 @@ def _rule_sections(rules: OperatingRules, version: PromptVersion) -> tuple[str, 
     return tuple(sections)
 
 
+def _completed_sections(scope: Scope, version: PromptVersion) -> tuple[str, ...]:
+    """Render the completed-project section for a scope whose project is completed.
+
+    Args:
+        scope: The scope.
+        version: The prompt version.
+
+    Returns:
+        The section, or nothing when the project is not completed or the version has no
+        such section.
+    """
+    if not scope.completed or version not in COMPLETED_VERSIONS:
+        return ()
+    return (_render(version, "project_completed", tracker_id=scope.tracker.id),)
+
+
 def build_sme_prompt(
     manifest: Manifest,
     scope_id: str,
@@ -286,6 +309,7 @@ def build_sme_prompt(
     )
     sections = (
         _render(version, sme_role(scope).value, scope_id=scope.id, tracker_id=scope.tracker.id),
+        *_completed_sections(scope, version),
         _render(
             version,
             "scope",

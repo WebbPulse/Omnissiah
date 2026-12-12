@@ -111,13 +111,17 @@ def sme_project_scopes(smes: Iterable[Sme]) -> dict[str, frozenset[str]]:
 
 
 def area_projects(
-    config: OwnershipConfig | None, projects: Mapping[str, frozenset[str]]
+    config: OwnershipConfig | None,
+    projects: Mapping[str, frozenset[str]],
+    owners: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Find the tracker projects the hub may route a ticket into.
 
     Args:
         config: The ownership config in force, or None if there is none.
         projects: The manifest scope ids by tracker project, from `sme_project_scopes`.
+        owners: Each scope's `Scope.owner_id`, so a project scope a team scope derived
+            counts as listed when an area lists that team scope, or None to match ids only.
 
     Returns:
         The projects one of whose scopes an area lists, or every project without a config.
@@ -125,7 +129,12 @@ def area_projects(
     if config is None:
         return frozenset(projects)
     owned = {scope_id for area in config.areas for scope_id in area.scopes}
-    return frozenset(project for project, scopes in projects.items() if scopes & owned)
+    families = owners or {}
+    return frozenset(
+        project
+        for project, scopes in projects.items()
+        if owned & (scopes | {families.get(scope_id, scope_id) for scope_id in scopes})
+    )
 
 
 def _areas_of_scopes(config: OwnershipConfig, scope_ids: Iterable[str]) -> set[str]:
