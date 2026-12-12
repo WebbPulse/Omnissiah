@@ -227,7 +227,9 @@ async def serve(data_dir: Path, events: tuple[TurnEvent, ...], reply: str | None
         runtime = OperatorReplyRuntime(ScriptedRuntime(reply), audit)
         turn = asyncio.create_task(runtime.run_turn(lease.wake, None))
         if reply is None:
-            while ROOT not in await stream.take_interrupts():
+            while True:
+                if ROOT in await stream.take_interrupts():
+                    break
                 await asyncio.sleep(FAST.total_seconds())
             turn.cancel()
         with contextlib.suppress(asyncio.CancelledError):

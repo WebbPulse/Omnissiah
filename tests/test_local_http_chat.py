@@ -3,7 +3,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
@@ -25,7 +25,7 @@ WAIT_SECONDS: Final = 10.0
 
 
 @contextmanager
-def _client(tmp_path: Path, status: SmeStatus = SmeStatus.DORMANT) -> Iterator[TestClient]:
+def _client(tmp_path: Path, status: SmeStatus = SmeStatus.DORMANT) -> Generator[TestClient]:
     """Open a signed-in test client over a fresh install whose chat polls quickly.
 
     Args:

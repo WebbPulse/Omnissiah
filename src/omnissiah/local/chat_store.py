@@ -9,7 +9,6 @@ the chat sent, so a restarted UI server can pick up watching a turn still runnin
 """
 
 import asyncio
-import json
 import sqlite3
 import threading
 import uuid

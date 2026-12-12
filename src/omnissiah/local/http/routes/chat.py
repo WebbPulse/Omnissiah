@@ -6,7 +6,7 @@ turn's text, tool calls, policy decisions and tool results as Server-Sent Events
 a reconnecting client resumes after.
 """
 
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -54,7 +54,7 @@ def build_router(service: LocalConfigService, chat: ChatService | None = None) -
     served = chat or ChatService(service)
 
     @asynccontextmanager
-    async def lifespan(_: object) -> AsyncIterator[None]:
+    async def lifespan(_: object) -> AsyncGenerator[None]:
         """Stop watching turns and close the chat store when the server stops."""
         yield
         await served.aclose()
