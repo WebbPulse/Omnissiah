@@ -22,14 +22,7 @@ import { paths } from './paths';
 
 /** The top-level sections. */
 export type SectionId =
-  | 'chat'
-  | 'overview'
-  | 'agents'
-  | 'activity'
-  | 'scopes'
-  | 'budgets'
-  | 'constraints'
-  | 'settings';
+  'chat' | 'overview' | 'agents' | 'activity' | 'scopes' | 'budgets' | 'constraints' | 'settings';
 
 /** Where a section sits in the sidebar. */
 export type NavGroup = 'main' | 'governance' | 'footer';
