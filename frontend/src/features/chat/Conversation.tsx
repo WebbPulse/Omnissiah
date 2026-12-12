@@ -1,6 +1,7 @@
 /**
- * The scrolling list of turns. It follows new output while the reader is at the
- * bottom, and offers a jump back once they scroll up.
+ * The scrolling transcript, centred at a reading measure. It follows new output
+ * while the reader is at the bottom, offers a jump back once they scroll up,
+ * and scrolls to a linked turn.
  */
 
 import {
@@ -11,8 +12,9 @@ import {
   useState,
   type ReactElement,
 } from 'react';
+import { FiArrowDown } from 'react-icons/fi';
 
-import { Icon } from './icons';
+import { turnElementId } from './anchors';
 import type { TurnView } from './transcript';
 import { TurnItem } from './TurnItem';
 
@@ -26,17 +28,25 @@ export interface ConversationProps {
   assistantName: string;
   /** The open thread, so switching threads scrolls to its end. */
   threadId: string | null;
+  /** A turn to scroll to and highlight, or null. */
+  focusTurnId?: string | null;
 }
 
 /**
  * Renders the conversation.
  *
- * @param props - The turns, the assistant's name and the thread.
+ * @param props - The turns, the assistant's name, the thread and a linked turn.
  * @returns The scrolling log.
  */
-export function Conversation({ turns, assistantName, threadId }: ConversationProps): ReactElement {
+export function Conversation({
+  turns,
+  assistantName,
+  threadId,
+  focusTurnId = null,
+}: ConversationProps): ReactElement {
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
+  const focused = useRef<string | null>(null);
   const [away, setAway] = useState(false);
 
   const toBottom = useCallback((smooth: boolean): void => {
@@ -53,15 +63,28 @@ export function Conversation({ turns, assistantName, threadId }: ConversationPro
     setAway(false);
   }, []);
 
+  const hasFocusTurn = focusTurnId !== null && turns.some((turn) => turn.turn_id === focusTurnId);
+
   useEffect(() => {
-    toBottom(false);
-  }, [threadId, toBottom]);
+    if (focusTurnId === null) {
+      toBottom(false);
+    }
+  }, [threadId, focusTurnId, toBottom]);
 
   useLayoutEffect(() => {
+    if (focusTurnId !== null && hasFocusTurn && focused.current !== focusTurnId) {
+      focused.current = focusTurnId;
+      stuck.current = false;
+      const target = document.getElementById(turnElementId(focusTurnId));
+      if (target !== null && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ block: 'start' });
+      }
+      return;
+    }
     if (stuck.current) {
       toBottom(false);
     }
-  }, [turns, toBottom]);
+  }, [turns, hasFocusTurn, focusTurnId, toBottom]);
 
   const onScroll = (): void => {
     const element = scroller.current;
@@ -74,32 +97,37 @@ export function Conversation({ turns, assistantName, threadId }: ConversationPro
   };
 
   return (
-    <div className="chat-log-frame">
+    <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={scroller}
-        className="chat-log"
         role="log"
         aria-label="Conversation"
         aria-live="polite"
         aria-relevant="additions"
         tabIndex={0}
         onScroll={onScroll}
+        className="min-h-0 flex-1 overflow-y-auto focus-visible:outline-none"
       >
-        <div className="chat-log-inner">
+        <div className="mx-auto w-full max-w-(--layout-measure) px-6 py-4">
           {turns.map((turn) => (
-            <TurnItem key={turn.turn_id} turn={turn} assistantName={assistantName} />
+            <TurnItem
+              key={turn.turn_id}
+              turn={turn}
+              assistantName={assistantName}
+              highlighted={turn.turn_id === focusTurnId}
+            />
           ))}
         </div>
       </div>
       {away ? (
         <button
           type="button"
-          className="chat-jump"
           onClick={() => {
             toBottom(true);
           }}
+          className="absolute bottom-3 left-1/2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1 text-xs text-text shadow-sm hover:bg-hover"
         >
-          <Icon name="arrowDown" size={14} />
+          <FiArrowDown aria-hidden className="size-3.5" />
           Jump to latest
         </button>
       ) : null}
