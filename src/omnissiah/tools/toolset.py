@@ -676,8 +676,8 @@ def _plan_steps(arguments: Arguments) -> tuple[PlanStep, ...]:
         The steps, in order.
 
     Raises:
-        ValueError: If `steps` is not a list of one to `MAX_PLAN_STEPS` objects, each with
-            a tool and an object of arguments.
+        ValueError: If `steps` is not a list of one to `MAX_PLAN_STEPS` items.
+        TypeError: If a step is not an object with a tool and an object of arguments.
     """
     value = arguments.get("steps")
     if not isinstance(value, list) or not 1 <= len(cast("list[object]", value)) <= MAX_PLAN_STEPS:
@@ -687,12 +687,12 @@ def _plan_steps(arguments: Arguments) -> tuple[PlanStep, ...]:
     for item in cast("list[object]", value):
         if not isinstance(item, dict):
             msg = "each step must be an object with tool and arguments"
-            raise ValueError(msg)
+            raise TypeError(msg)
         step = cast("dict[str, object]", item)
         tool, step_arguments = step.get("tool"), step.get("arguments")
         if not isinstance(tool, str) or not isinstance(step_arguments, dict):
             msg = "each step needs a tool name and an object of arguments"
-            raise ValueError(msg)
+            raise TypeError(msg)
         steps.append(PlanStep(tool, dict(cast("dict[str, object]", step_arguments))))
     return tuple(steps)
 
@@ -3373,8 +3373,10 @@ class SmeToolset:
         )
         heading = "Restructure partly applied" if failure else "Restructure applied"
         lines = [
-            f"**{heading}**: revision {plan.revision} by `{plan.agent}`, "
-            f"{len(done)} of {len(plan.steps)} step(s)"
+            (
+                f"**{heading}**: revision {plan.revision} by `{plan.agent}`, "
+                f"{len(done)} of {len(plan.steps)} step(s)"
+            )
         ]
         if failure:
             lines.extend(["", f"Stopped at {failure}. Propose a new plan for the rest."])
