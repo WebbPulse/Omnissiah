@@ -20,9 +20,25 @@
     "verification": { "$ref": "#/$defs/verification" },
     "adhoc": { "$ref": "#/$defs/adhoc" },
     "escalation": { "$ref": "#/$defs/escalation" },
-    "merge": { "$ref": "#/$defs/merge" }
+    "merge": { "$ref": "#/$defs/merge" },
+    "planning": { "$ref": "#/$defs/planning" }
   },
   "$defs": {
+    "planning": {
+      "title": "planning",
+      "description": "How a restructure that touches other SMEs' projects is consulted on before it is applied.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "consult_minutes": {
+          "description": "How many minutes the owning SMEs have to answer a restructure plan before their silence counts as consent. Defaults to 15.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10080,
+          "default": 15
+        }
+      }
+    },
     "escalation": {
       "title": "escalation",
       "description": "How SMEs escalate to the owner through the tracker. Decisions are asked as comments on their issue; human actions are filed as issues in the human-action queue.",
