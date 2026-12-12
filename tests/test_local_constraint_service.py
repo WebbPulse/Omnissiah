@@ -28,8 +28,6 @@ writers: [bob]
 areas:
   - id: platform
     teams: [PLAT]
-    scopes: [modules]
-    default_scope: modules
 """
 ALICE: Final = Principal("alice", PrincipalKind.PERSON)
 BOB: Final = Principal("bob", PrincipalKind.PERSON)

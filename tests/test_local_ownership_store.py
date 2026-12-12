@@ -1,5 +1,7 @@
 """Tests for the local ownership config store: versions, audit, revert and refusals."""
 
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from omnissiah.core.models import AuditOutcome
 from omnissiah.core.ownership import OwnershipError, Principal, PrincipalKind, WriteRefusedError
 from omnissiah.local.ownership_store import (
     AUDIT_TOOL,
+    DATABASE_NAME,
     OwnershipConflictError,
     OwnershipVersion,
     SqliteOwnershipStore,
@@ -37,8 +40,12 @@ writers: [bob]
 areas:
   - id: platform
     teams: [PLAT]
-    scopes: [modules]
-    default_scope: modules
+tools:
+  profiles:
+    forge:
+      binaries: [gh]
+  scopes:
+    modules: forge
 """
 SECOND = FIRST.replace("teams: [PLAT]", "teams: [PLAT, INFRA]")
 ALICE = Principal("alice", PrincipalKind.PERSON)
@@ -224,6 +231,23 @@ async def test_the_stored_config_is_checked_against_the_manifest(tmp_path: Path)
     problems = stored_config_problems(tmp_path, _manifest("other"))
 
     assert problems == [
-        "ownership config: areas[0].scopes: 'modules' is not a scope in the manifest"
+        "ownership config: tools.scopes.modules: 'modules' is not a scope in the manifest"
     ]
     assert stored_config_problems(tmp_path, _manifest("modules")) == []
+
+
+async def test_a_stored_config_with_removed_keys_is_reported_by_name(tmp_path: Path) -> None:
+    """A config stored before area scopes were removed fails the check, naming each key."""
+    legacy = FIRST.replace("    teams: [PLAT]\n", "    teams: [PLAT]\n    default_scope: modules\n")
+    store = _store(tmp_path)
+    try:
+        await store.write(FIRST, ALICE)
+    finally:
+        store.close()
+    with closing(sqlite3.connect(tmp_path / DATABASE_NAME)) as connection, connection:
+        connection.execute("UPDATE ownership_versions SET document = ?", (legacy,))
+
+    problems = stored_config_problems(tmp_path, _manifest("modules"))
+
+    assert len(problems) == 1
+    assert problems[0].startswith("ownership config: areas[0].default_scope: removed")

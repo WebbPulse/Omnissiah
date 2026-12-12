@@ -481,6 +481,185 @@
         ],
         "type": "string"
       },
+      "ChatMessage": {
+        "additionalProperties": false,
+        "description": "One item of a thread's history.\n\nAttributes:\n    id: The message ID.\n    role: Who wrote it.\n    text: What it says; empty for a tool call or delegation.\n    tool: The tool call, for a `tool` message.\n    delegation: The delegation, for a `delegation` message.\n    delegation_id: The delegation it happened inside, or None for the root's own.\n    created_at: When it was added.\n    turn_id: The turn it belongs to.\n    usage: The turn's token counts, on a final assistant message, where known.\n    cost_usd: The turn's cost, on a final assistant message, where known.",
+        "properties": {
+          "cost_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Usd"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "delegation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelegationRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegation Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ChatRole"
+          },
+          "text": {
+            "default": "",
+            "title": "Text",
+            "type": "string"
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToolRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "role",
+          "created_at",
+          "turn_id"
+        ],
+        "title": "ChatMessage",
+        "type": "object"
+      },
+      "ChatProblem": {
+        "additionalProperties": false,
+        "description": "An RFC 9457 problem detail, as chat routes and failed turns report it.\n\nAttributes:\n    type: A URI naming the kind of problem.\n    title: A short summary of the kind of problem.\n    status: The HTTP status it maps to.\n    detail: What went wrong this time, for a person to read.\n    problems: Every specific problem found, one line each; may be empty.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "problems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Problems",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "type": {
+            "default": "about:blank",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "status",
+          "detail"
+        ],
+        "title": "ChatProblem",
+        "type": "object"
+      },
+      "ChatRole": {
+        "enum": [
+          "user",
+          "assistant",
+          "tool",
+          "system",
+          "delegation"
+        ],
+        "type": "string"
+      },
+      "ChatThread": {
+        "additionalProperties": false,
+        "description": "One conversation with the root SME.\n\nAttributes:\n    id: The thread ID, also the ask path's thread ID.\n    title: Its title.\n    created_at: When it was started.\n    updated_at: When its last message was added or it was renamed.\n    last_message_preview: The start of its newest message, or None while empty.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_message_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message Preview"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "created_at",
+          "updated_at",
+          "last_message_preview"
+        ],
+        "title": "ChatThread",
+        "type": "object"
+      },
       "ConstraintView": {
         "additionalProperties": false,
         "description": "One recorded constraint, as people read it.\n\nAttributes:\n    id: The constraint's id.\n    kind: `release_freeze`, `same_release`, or `unreadable` for a row that no longer parses.\n    repo: The frozen repository, for a freeze.\n    branch: The frozen branch, or None for every branch or another kind.\n    until: When a freeze ends on its own, or None.\n    members: The pull requests a same-release constraint ties, as `owner/name#N`.\n    detail: Why an unreadable constraint cannot be read, or None.\n    reason: Why the constraint holds.\n    created_by: Who recorded it.\n    created_at: When it was recorded.\n    lifted_by: Who lifted it, or None while it stands.\n    lifted_at: When it was lifted, or None.\n    active: Whether it blocks merges now.",
@@ -629,6 +808,64 @@
           "may_write"
         ],
         "title": "ConstraintsView",
+        "type": "object"
+      },
+      "Decision": {
+        "enum": [
+          "allowed",
+          "denied"
+        ],
+        "type": "string"
+      },
+      "DelegationRecord": {
+        "additionalProperties": false,
+        "description": "A delegation to another SME as the history records it.\n\nAttributes:\n    delegation_id: The delegation.\n    parent_delegation_id: The delegation it was made from, or None for the root's own.\n    sme: Who it went to.\n    task: What was asked of it.\n    result_summary: What it answered, shortened, or None while it runs.\n    is_error: Whether it ended in an error.",
+        "properties": {
+          "delegation_id": {
+            "title": "Delegation Id",
+            "type": "string"
+          },
+          "is_error": {
+            "default": false,
+            "title": "Is Error",
+            "type": "boolean"
+          },
+          "parent_delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Delegation Id"
+          },
+          "result_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Summary"
+          },
+          "sme": {
+            "$ref": "#/components/schemas/SmeRef"
+          },
+          "task": {
+            "title": "Task",
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegation_id",
+          "sme",
+          "task"
+        ],
+        "title": "DelegationRecord",
         "type": "object"
       },
       "DirectiveSource": {
@@ -855,6 +1092,24 @@
         "title": "KillSwitchView",
         "type": "object"
       },
+      "MessageList": {
+        "additionalProperties": false,
+        "description": "A thread's history, oldest first.\n\nAttributes:\n    messages: The messages.",
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "title": "MessageList",
+        "type": "object"
+      },
       "NewConstraint": {
         "additionalProperties": false,
         "description": "A constraint to record.\n\nAttributes:\n    kind: `release_freeze` or `same_release`.\n    reason: Why it holds, shown to every SME it blocks.\n    repo: For a freeze, the repository as `owner/name`.\n    branch: For a freeze, the frozen branch, or None for every branch.\n    until: For a freeze, when it ends on its own, with its offset; None to hold until lifted.\n    members: For a same-release tie, at least two pull requests as `owner/name#N`.",
@@ -920,6 +1175,40 @@
           "reason"
         ],
         "title": "NewConstraint",
+        "type": "object"
+      },
+      "NewMessage": {
+        "additionalProperties": false,
+        "description": "A message to send to the root SME.\n\nAttributes:\n    text: What to say.",
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "NewMessage",
+        "type": "object"
+      },
+      "NewThread": {
+        "additionalProperties": false,
+        "description": "A thread to start.\n\nAttributes:\n    title: Its title; without one it is named after its first message.",
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "NewThread",
         "type": "object"
       },
       "PauseChange": {
@@ -1239,6 +1528,40 @@
         "title": "ScopeView",
         "type": "object"
       },
+      "SmeKind": {
+        "enum": [
+          "root",
+          "team",
+          "initiative",
+          "project",
+          "area"
+        ],
+        "type": "string"
+      },
+      "SmeRef": {
+        "additionalProperties": false,
+        "description": "The SME a delegation went to.\n\nAttributes:\n    id: Its agent ID.\n    name: Its display name.\n    kind: Where it sits in the SME tree.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SmeKind"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "title": "SmeRef",
+        "type": "object"
+      },
       "SmeStatus": {
         "description": "What an SME is doing.\n\nAttributes:\n    DORMANT: Waiting for a wake.\n    RUNNING: Holding a lease and running a turn.\n    PAUSED: Held by a human. Wakes queue up but do not run.\n    RETIRED: Its project or initiative is closed, archived or gone. A sync revives it\n        if the tracker scope reopens, with its session pointer intact.",
         "enum": [
@@ -1306,6 +1629,118 @@
         "title": "SpendSummary",
         "type": "object"
       },
+      "StopResult": {
+        "additionalProperties": false,
+        "description": "What a stop request reached.\n\nAttributes:\n    turn_id: The turn asked to stop, or None when the thread had none running.",
+        "properties": {
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "turn_id"
+        ],
+        "title": "StopResult",
+        "type": "object"
+      },
+      "ThreadList": {
+        "additionalProperties": false,
+        "description": "Every chat thread, newest first.\n\nAttributes:\n    threads: The threads.",
+        "properties": {
+          "threads": {
+            "items": {
+              "$ref": "#/components/schemas/ChatThread"
+            },
+            "title": "Threads",
+            "type": "array"
+          }
+        },
+        "required": [
+          "threads"
+        ],
+        "title": "ThreadList",
+        "type": "object"
+      },
+      "ThreadRename": {
+        "additionalProperties": false,
+        "description": "A thread's new title.\n\nAttributes:\n    title: The title.",
+        "properties": {
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "ThreadRename",
+        "type": "object"
+      },
+      "ToolRecord": {
+        "additionalProperties": false,
+        "description": "A tool call as the history records it.\n\nAttributes:\n    name: The tool.\n    input_summary: Its input, shortened.\n    decision: The policy's answer, or None while it has not decided.\n    reason: Why it decided, for a denial or a pre-approval.\n    result_summary: The result, shortened, or None before it arrives.\n    is_error: Whether the tool reported an error.",
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "input_summary": {
+            "title": "Input Summary",
+            "type": "string"
+          },
+          "is_error": {
+            "default": false,
+            "title": "Is Error",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "result_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Summary"
+          }
+        },
+        "required": [
+          "name",
+          "input_summary"
+        ],
+        "title": "ToolRecord",
+        "type": "object"
+      },
       "TrackerKind": {
         "description": "The issue trackers local mode can be pointed at: Linear, or Standupless for dogfooding.",
         "enum": [
@@ -1326,6 +1761,73 @@
         ],
         "title": "TrackerScopeKind",
         "type": "string"
+      },
+      "TurnAccepted": {
+        "additionalProperties": false,
+        "description": "The turn a message started.\n\nAttributes:\n    turn_id: The turn, named by every event it streams.",
+        "properties": {
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id"
+        ],
+        "title": "TurnAccepted",
+        "type": "object"
+      },
+      "TurnUsage": {
+        "additionalProperties": false,
+        "description": "Token counts for one turn, where known.\n\nAttributes:\n    input_tokens: Input tokens.\n    output_tokens: Output tokens.\n    cache_read_input_tokens: Input tokens read from the prompt cache.\n    cache_creation_input_tokens: Input tokens written to the prompt cache.",
+        "properties": {
+          "cache_creation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Creation Input Tokens"
+          },
+          "cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Read Input Tokens"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Tokens"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
+          }
+        },
+        "title": "TurnUsage",
+        "type": "object"
       },
       "ValidationError": {
         "properties": {
@@ -1840,6 +2342,438 @@
           }
         },
         "summary": "Set Scope Budget"
+      }
+    },
+    "/api/chat/threads": {
+      "get": {
+        "description": "List every chat thread, most recently updated first.",
+        "operationId": "listChatThreads",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Threads"
+      },
+      "post": {
+        "description": "Start a chat thread with the root SME.",
+        "operationId": "createChatThread",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/NewThread"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatThread"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Create Thread"
+      }
+    },
+    "/api/chat/threads/{thread_id}": {
+      "patch": {
+        "description": "Retitle a chat thread.",
+        "operationId": "renameChatThread",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadRename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatThread"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Rename Thread"
+      }
+    },
+    "/api/chat/threads/{thread_id}/events": {
+      "get": {
+        "description": "Stream a thread's chat events past the resume point, then new ones as they come.",
+        "operationId": "streamChatEvents",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep the stream open for new events once caught up.",
+            "in": "query",
+            "name": "follow",
+            "required": false,
+            "schema": {
+              "default": true,
+              "description": "Keep the stream open for new events once caught up.",
+              "title": "Follow",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The last event ID seen, as `Last-Event-ID` sends it.",
+            "in": "query",
+            "name": "last_event_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The last event ID seen, as `Last-Event-ID` sends it.",
+              "title": "Last Event Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "properties": {
+                    "data": {
+                      "type": "string"
+                    },
+                    "event": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "retry": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Stream Events"
+      }
+    },
+    "/api/chat/threads/{thread_id}/messages": {
+      "get": {
+        "description": "Read a thread's history, oldest first, tool calls and their decisions included.",
+        "operationId": "listChatMessages",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Messages"
+      },
+      "post": {
+        "description": "Send a message to the root SME, starting a turn whose events the stream carries.",
+        "operationId": "postChatMessage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TurnAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "423": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Locked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Post Message"
+      }
+    },
+    "/api/chat/threads/{thread_id}/stop": {
+      "post": {
+        "description": "Ask the thread's running turn to stop; it ends with a `turn.failed` event.",
+        "operationId": "stopChatTurn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StopResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Stop Turn"
       }
     },
     "/api/constraints": {

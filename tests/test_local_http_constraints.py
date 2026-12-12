@@ -50,10 +50,7 @@ FREEZE: Final = {
 
 def _ownership(owner: str) -> str:
     """Build an ownership config with one owner."""
-    return (
-        f"version: 1\nowner: {owner}\nareas:\n  - id: platform\n    teams: [PLAT]\n"
-        "    scopes: [omnissiah]\n    default_scope: omnissiah\n"
-    )
+    return f"version: 1\nowner: {owner}\nareas:\n  - id: platform\n    teams: [PLAT]\n"
 
 
 async def _own(data_dir: Path, owner: str) -> None:
