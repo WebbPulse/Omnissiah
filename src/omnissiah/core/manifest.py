@@ -90,6 +90,10 @@ from, so no workspace's own queue is built in. `answerers` names the tracker act
 whose replies answer a decision; left out, no reply does, so nobody but a named owner can
 settle what an SME escalates.
 
+`planning` configures restructures that touch another SME's projects (see
+`omnissiah.core.restructure`): `consult_minutes` is how long the acting SME waits for the
+owning SMEs to answer its plan before their silence counts as consent, 15 unless set.
+
 `daily_budget_usd` gives a scope its own daily spending budget, in US dollars, beneath the
 global daily ceiling in the local config (Decision, Tyler, 2026-12-09). An SME serving
 several scopes reserves against each one's budget, so the strictest binds. A scope without
@@ -175,6 +179,7 @@ class Autonomy(StrEnum):
 
 DEFAULT_AUTONOMY = Autonomy.OBSERVE
 DEFAULT_ADHOC_AUTONOMY = Autonomy.PROPOSE
+DEFAULT_CONSULT_TIMEOUT = timedelta(minutes=15)
 
 
 class Model(StrEnum):
@@ -331,6 +336,18 @@ class AdhocSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanningSettings:
+    """How a restructure that touches other SMEs' projects is consulted on.
+
+    Attributes:
+        consult_timeout: How long the owning SMEs have to answer a plan before their
+            silence counts as consent.
+    """
+
+    consult_timeout: timedelta = DEFAULT_CONSULT_TIMEOUT
+
+
+@dataclass(frozen=True, slots=True)
 class Manifest:
     """A validated scope manifest.
 
@@ -342,6 +359,8 @@ class Manifest:
         escalation: How SMEs escalate to the owner. The defaults when the manifest
             leaves it out.
         merge: Each repository's merge conventions, by `owner/name` in lower case.
+        planning: How restructures are consulted on. The defaults when the manifest
+            leaves it out.
     """
 
     version: int
@@ -350,6 +369,7 @@ class Manifest:
     adhoc: AdhocSettings = AdhocSettings()
     escalation: EscalationSettings = field(default_factory=EscalationSettings)
     merge: tuple[tuple[str, MergeConventions], ...] = ()
+    planning: PlanningSettings = PlanningSettings()
 
     def merge_conventions(self, repo: str) -> MergeConventions:
         """Read how a repository merges its pull requests.
@@ -1066,6 +1086,21 @@ def _escalation(settings: dict[str, Any]) -> EscalationSettings:
     )
 
 
+def _planning(settings: dict[str, Any]) -> PlanningSettings:
+    """Build the planning settings from their validated `planning` mapping.
+
+    Args:
+        settings: The mapping, empty if the manifest left it out.
+
+    Returns:
+        The settings, with the defaults for every setting left out.
+    """
+    minutes = settings.get("consult_minutes")
+    if minutes is None:
+        return PlanningSettings()
+    return PlanningSettings(consult_timeout=timedelta(minutes=int(minutes)))
+
+
 def _merge(settings: dict[str, Any]) -> tuple[tuple[str, MergeConventions], ...]:
     """Build each repository's merge conventions from the `merge` block.
 
@@ -1103,6 +1138,7 @@ def _build(document: dict[str, Any]) -> Manifest:
         adhoc=_adhoc(document.get("adhoc", {})),
         escalation=_escalation(document.get("escalation", {})),
         merge=_merge(document.get("merge", {})),
+        planning=_planning(document.get("planning", {})),
     )
 
 

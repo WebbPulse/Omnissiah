@@ -110,6 +110,18 @@ says so and cancels it; nothing is deleted. Duplicates are marked only that way,
 other relation tools refuse `duplicate_of`. An SME gets no planning tool while no team is
 opted in.
 
+A restructure batches planning writes into one plan, through `RESTRUCTURE_TOOLS`, offered
+with the planning tools. `propose_restructure` posts the plan on the issue it is for and
+checks each step with its tool's own check. A plan that touches only the SME's own projects
+is applied at once; otherwise each SME owning a touched project is sent an advice request,
+and the proposer a re-wake when the window `Manifest.planning` sets closes.
+`respond_to_restructure` posts an owner's consent or objection and wakes the proposer.
+`apply_restructure` runs the steps once every owner consented or the window closed with no
+objection, since consultation advises and silence is consent; an objection holds the plan
+until a revision consults again or `escalate_restructure` asks the human to apply or drop
+it. The plan and its answers live as records in the issue's comments, as
+`omnissiah.core.restructure` describes, and no write may carry their tag.
+
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
 issue's project or another project in the SME's scope. The SME may touch the new issue for
 the rest of the turn, and `ToolContext.ledger` records it as summoned to the SME so later
@@ -175,6 +187,7 @@ from omnissiah.core.merging import (
 )
 from omnissiah.core.models import (
     MERGEABLE_STATES,
+    AgentId,
     AuditEvent,
     AuditOutcome,
     ChecksState,
@@ -193,7 +206,25 @@ from omnissiah.core.models import (
     combine_checks,
 )
 from omnissiah.core.registry import sme_id
-from omnissiah.core.rewake import wake_me_in
+from omnissiah.core.restructure import (
+    APPLY_OPTION,
+    DROP_OPTION,
+    MAX_ROUNDS,
+    NEW_PROJECT_PREFIX,
+    RESTRUCTURE_SOURCE,
+    RESTRUCTURE_TAG,
+    STEP_TOOLS,
+    ConsultState,
+    PlanStep,
+    Recommendation,
+    RecordKind,
+    RestructureRecord,
+    Verdict,
+    carries_record,
+    consultation,
+    records,
+)
+from omnissiah.core.rewake import Rewake, due_time, wake_me_in
 from omnissiah.core.subagents import (
     SubagentFinishedError,
     SubagentSpec,
@@ -240,19 +271,20 @@ from omnissiah.tools.repo_access import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from claude_agent_sdk import McpSdkServerConfig
 
+    from omnissiah.core.escalation import DecisionAnswer
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.merging import PullRequestReader, RuleSuite
     from omnissiah.core.planning import PlanningDecision, PlanningPolicy
-    from omnissiah.core.models import AgentId, MergeMethod, PullRequest, RebaseOutcome, Wake
+    from omnissiah.core.models import MergeMethod, PullRequest, RebaseOutcome, Wake
     from omnissiah.core.registry import TrackerInitiative, TrackerProject
-    from omnissiah.core.rewake import Rewake
+    from omnissiah.core.restructure import Consultation
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
@@ -303,8 +335,12 @@ PLANNING_TOOLS = frozenset(
         "edit_issue",
     }
 )
+RESTRUCTURE_TOOLS = frozenset(
+    {"propose_restructure", "respond_to_restructure", "apply_restructure", "escalate_restructure"}
+)
 LINK_KINDS = (RelationKind.BLOCKS, RelationKind.BLOCKED_BY, RelationKind.RELATES_TO)
 MAX_SUB_ISSUES = 20
+MAX_PLAN_STEPS = 20
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -606,6 +642,123 @@ def _link_kind(arguments: Arguments, name: str) -> RelationKind:
     return kind
 
 
+def _plan_steps(arguments: Arguments) -> tuple[PlanStep, ...]:
+    """Read a restructure plan's steps.
+
+    Args:
+        arguments: `steps`.
+
+    Returns:
+        The steps, in order.
+
+    Raises:
+        ValueError: If `steps` is not a list of one to `MAX_PLAN_STEPS` objects, each with
+            a tool and an object of arguments.
+    """
+    value = arguments.get("steps")
+    if not isinstance(value, list) or not 1 <= len(cast("list[object]", value)) <= MAX_PLAN_STEPS:
+        msg = f"steps must list 1 to {MAX_PLAN_STEPS} planning writes"
+        raise ValueError(msg)
+    steps: list[PlanStep] = []
+    for item in cast("list[object]", value):
+        if not isinstance(item, dict):
+            msg = "each step must be an object with tool and arguments"
+            raise ValueError(msg)
+        step = cast("dict[str, object]", item)
+        tool, step_arguments = step.get("tool"), step.get("arguments")
+        if not isinstance(tool, str) or not isinstance(step_arguments, dict):
+            msg = "each step needs a tool name and an object of arguments"
+            raise ValueError(msg)
+        steps.append(PlanStep(tool, dict(cast("dict[str, object]", step_arguments))))
+    return tuple(steps)
+
+
+def _step_issues(step: PlanStep) -> tuple[IssueKey, ...]:
+    """List the issues a plan step names.
+
+    Args:
+        step: The step.
+
+    Returns:
+        Its `issue`, `original` and `issues`, in that order.
+    """
+    named: list[object] = [step.arguments.get("issue"), step.arguments.get("original")]
+    issues = step.arguments.get("issues")
+    if isinstance(issues, list):
+        named.extend(cast("list[object]", issues))
+    return tuple(IssueKey(key) for key in named if isinstance(key, str) and key)
+
+
+def _bind(step: PlanStep, created: Mapping[str, str]) -> dict[str, object]:
+    """Fill in a plan step's arguments with the projects earlier steps created.
+
+    Args:
+        step: The step.
+        created: Each created project's ID, by its `new:` name.
+
+    Returns:
+        The step's arguments, with a `new:` project ID replaced by the created project's.
+
+    Raises:
+        ValueError: If the step names a new project no earlier step created.
+    """
+    arguments = dict(step.arguments)
+    target = arguments.get("project_id")
+    if isinstance(target, str) and target.startswith(NEW_PROJECT_PREFIX):
+        if target not in created:
+            msg = f"{target} names no project an earlier step created"
+            raise ValueError(msg)
+        arguments["project_id"] = created[target]
+    return arguments
+
+
+def _created_id(output: str) -> str:
+    """Read the ID of the project a `create_project` step created.
+
+    Args:
+        output: The step's rendered result.
+
+    Returns:
+        The project's ID.
+    """
+    result = cast("dict[str, Any]", json.loads(output))
+    return str(result["project"]["project_id"])
+
+
+def _plan_note(key: IssueKey, plan: RestructureRecord, summary: str) -> str:
+    """Write the comment a restructure plan is posted in.
+
+    Args:
+        key: The origin issue.
+        plan: The plan.
+        summary: What the plan does and why, in the proposer's words.
+
+    Returns:
+        The comment, as Markdown, ending in the plan's record.
+    """
+    lines = [
+        f"**Restructure proposed** by `{plan.agent}` for {key}: revision {plan.revision}",
+        "",
+        summary,
+        "",
+        "Steps:",
+    ]
+    lines.extend(
+        f"{index}. `{step.tool}` {json.dumps(dict(step.arguments), sort_keys=True)}"
+        for index, step in enumerate(plan.steps, start=1)
+    )
+    lines.append("")
+    if plan.owners and plan.due_at is not None:
+        lines.append(
+            f"Consulting {_ids(plan.owners)}, whose projects it touches. Silence until "
+            f"{plan.due_at.isoformat()} counts as consent; an objection holds the plan."
+        )
+    else:
+        lines.append("It touches only the proposer's own projects, so it is applied now.")
+    lines.extend(["", plan.render()])
+    return "\n".join(lines)
+
+
 def _sub_issue_drafts(arguments: Arguments, parent: Issue) -> tuple[IssueDraft, ...]:
     """Read the sub-issues to file under a parent, in its team and project.
 
@@ -776,7 +929,13 @@ class _Route:
 
 SIGNOFF = _Route(WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, "Sign-off requested")
 ADVICE = _Route(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "Advice requested")
-CONSULTING_ROUTES = frozenset({(SIGNOFF.reason, SIGNOFF.source), (ADVICE.reason, ADVICE.source)})
+CONSULTING_ROUTES = frozenset(
+    {
+        (SIGNOFF.reason, SIGNOFF.source),
+        (ADVICE.reason, ADVICE.source),
+        (WakeReason.ADVICE_REQUESTED, RESTRUCTURE_SOURCE),
+    }
+)
 
 
 def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
@@ -1021,6 +1180,12 @@ class SmeToolset:
         redactions = 0
         if spec.writes:
             arguments, redactions = _scrub(arguments, known)
+            if carries_record(dict(arguments)):
+                msg = (
+                    f"no argument may contain {RESTRUCTURE_TAG!r}; only the restructure "
+                    "tools write restructure records"
+                )
+                return await self._failure(spec, arguments, ToolDeniedError(msg))
         if spec.check is not None:
             try:
                 await spec.check(arguments)
@@ -1080,13 +1245,13 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, for a planning tool when no team is
-            opted in to planning, and for `delegate` when the turn has nothing to delegate
+            when the SME coordinates no projects, for a planning or restructure tool when
+            no team is opted in to planning, and for `delegate` when the turn has nothing to delegate
             through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
-        if name in PLANNING_TOOLS:
+        if name in PLANNING_TOOLS or name in RESTRUCTURE_TOOLS:
             return bool(self._context.planning_policy.opted_in_teams)
         if name in COORDINATION_TOOLS:
             return self._context.coordinates
@@ -1251,6 +1416,7 @@ class SmeToolset:
                 self._relate_issues,
             ),
             *self._planning_catalog(),
+            *self._restructure_catalog(),
             _Tool(
                 "escalate_decision",
                 "Ask the owner a decision only they can make, as a comment on an issue. "
@@ -1999,6 +2165,109 @@ class SmeToolset:
             ),
         )
 
+    def _restructure_catalog(self) -> tuple[_Tool, ...]:
+        """List the restructure tools, offered with the planning tools.
+
+        Returns:
+            The restructure tools, in the order a restructure uses them.
+        """
+        observe, propose = Autonomy.OBSERVE, Autonomy.PROPOSE
+        origin = _string("The issue the restructure is for, where its plan is posted")
+        step = _schema(
+            {
+                "tool": _enum("The planning tool that makes this write", list(STEP_TOOLS)),
+                "arguments": {
+                    "type": "object",
+                    "description": "The tool's arguments, as that tool takes them. A "
+                    f"project_id of {NEW_PROJECT_PREFIX}<name> names the project an earlier "
+                    "create_project step of this plan creates",
+                },
+            },
+            "tool",
+            "arguments",
+        )
+        return (
+            _Tool(
+                "propose_restructure",
+                "Propose a restructure: planning writes such as moving issues between "
+                "projects, new projects, sub-issues or duplicates, as one plan posted on the "
+                "issue it is for. If it touches only your own projects it is applied at "
+                "once. Otherwise each SME owning a touched project is asked for advice, and "
+                "you are woken when they answer and when the consultation window closes; "
+                "then call apply_restructure. Silence counts as consent; an objection holds "
+                "the plan until you propose a revision or call escalate_restructure. A new "
+                "proposal on the same issue replaces the pending one.",
+                _schema(
+                    {
+                        "issue": origin,
+                        "summary": _string("What the plan does and why, as Markdown"),
+                        "steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_PLAN_STEPS,
+                            "description": "The planning writes, in the order to make them",
+                            "items": step,
+                        },
+                    },
+                    "issue",
+                    "summary",
+                    "steps",
+                ),
+                propose,
+                self._propose_restructure,
+                check=self._check_propose,
+            ),
+            _Tool(
+                "respond_to_restructure",
+                "Answer a restructure plan that touches your projects, when its proposer "
+                "asks your advice: consent, or object with your reason. An objection holds "
+                "the plan; silence until the window closes counts as consent.",
+                _schema(
+                    {
+                        "issue": origin,
+                        "verdict": _enum("Your answer", [verdict.value for verdict in Verdict]),
+                        "reason": _string("Why, posted with your answer"),
+                    },
+                    "issue",
+                    "verdict",
+                    "reason",
+                ),
+                observe,
+                self._respond_to_restructure,
+            ),
+            _Tool(
+                "apply_restructure",
+                "Apply your pending restructure plan on an issue once every owner consented "
+                "or the consultation window closed with no objection, or once the owner "
+                "chose to apply it. Refused, with who and what it waits on, before then.",
+                _schema({"issue": origin}, "issue"),
+                propose,
+                self._apply_restructure,
+            ),
+            _Tool(
+                "escalate_restructure",
+                "Ask the human owner to settle your restructure plan after an owning SME "
+                "objected and a revision cannot meet the objection. Recommend applying it "
+                "as proposed or dropping it, and say why; apply_restructure follows their "
+                "answer.",
+                _schema(
+                    {
+                        "issue": origin,
+                        "recommend": _enum(
+                            "What you recommend",
+                            [recommendation.value for recommendation in Recommendation],
+                        ),
+                        "reasoning": _string("Why you recommend it"),
+                    },
+                    "issue",
+                    "recommend",
+                    "reasoning",
+                ),
+                observe,
+                self._escalate_restructure,
+            ),
+        )
+
     async def _issue(self, key: IssueKey) -> Issue:
         """Fetch an issue the SME may touch.
 
@@ -2645,6 +2914,502 @@ class SmeToolset:
         note = f"**Edited** by `{self._context.agent_id}`: set {'; '.join(edit.changes)}"
         comment = await tracker.comment(key, note)
         return render({"issue": edited, "comment": comment})
+
+    async def _consultation(self, key: IssueKey) -> Consultation | None:
+        """Read the latest restructure plan on an issue and what became of it.
+
+        Args:
+            key: The origin issue.
+
+        Returns:
+            The consultation, or None if the issue has no plan.
+        """
+        tracker = self._context.tracker
+        found = records(await tracker.list_comments(key), await tracker.whoami())
+        return consultation(found)
+
+    async def _own_plan(self, key: IssueKey) -> Consultation:
+        """Read the latest restructure plan on an issue, which this SME must have proposed.
+
+        Args:
+            key: The origin issue.
+
+        Returns:
+            The consultation on it.
+
+        Raises:
+            ToolDeniedError: If the issue has no plan, or another SME proposed it.
+        """
+        current = await self._consultation(key)
+        if current is None:
+            msg = f"{key} has no restructure plan; propose one with propose_restructure"
+            raise ToolDeniedError(msg)
+        if current.plan.agent != self._context.agent_id:
+            plan = current.plan
+            msg = f"revision {plan.revision} on {key} was proposed by `{plan.agent}`"
+            raise ToolDeniedError(msg)
+        return current
+
+    async def _answer(self, key: IssueKey, current: Consultation) -> DecisionAnswer | None:
+        """Read the human owner's answer to an escalated plan.
+
+        Args:
+            key: The origin issue.
+            current: The consultation on the plan.
+
+        Returns:
+            The answer, or None if the plan was not escalated or nobody answered yet.
+        """
+        escalation = current.escalation
+        if escalation is None or escalation.comment_id is None:
+            return None
+        receipt = EscalationReceipt(
+            EscalationKind.DECISION, TRACKER_CHANNEL, key, escalation.comment_id
+        )
+        return await self._notifier().read_answer(receipt)
+
+    async def _check_propose(self, arguments: Arguments) -> None:
+        """Refuse a plan whose steps the planning policy or their own tools would refuse.
+
+        Args:
+            arguments: `issue`, `summary` and `steps`.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        text(arguments, "summary")
+        named: set[str] = set()
+        for step in _plan_steps(arguments):
+            await self._check_step(step, named)
+
+    async def _check_step(self, step: PlanStep, named: set[str]) -> None:
+        """Check one step of a plan with its tool's own check.
+
+        A step that targets a project an earlier step creates is checked on the issues it
+        moves, since the project does not exist yet; its tool checks it in full on apply.
+
+        Args:
+            step: The step.
+            named: The `new:` names of the projects earlier steps create; a
+                `create_project` step adds its own.
+
+        Raises:
+            ValueError: If the step targets a new project no earlier step creates.
+        """
+        spec = self._step_tool(step.tool)
+        target = step.arguments.get("project_id")
+        if isinstance(target, str) and target.startswith(NEW_PROJECT_PREFIX):
+            if target not in named:
+                msg = f"{target} names no project an earlier create_project step creates"
+                raise ValueError(msg)
+            for key in _step_issues(step):
+                await self._plan_move(key)
+        elif spec.check is not None:
+            await spec.check(step.arguments)
+        if step.tool == "create_project":
+            named.add(f"{NEW_PROJECT_PREFIX}{text(step.arguments, 'name')}")
+
+    def _step_tool(self, name: str) -> _Tool:
+        """Find the planning tool a plan step names.
+
+        Args:
+            name: The tool's name.
+
+        Returns:
+            The tool.
+
+        Raises:
+            ValueError: If no planning tool a plan may use has that name.
+        """
+        if name in STEP_TOOLS:
+            for spec in self._planning_catalog():
+                if spec.name == name:
+                    return spec
+        msg = f"a plan step's tool must be one of: {', '.join(STEP_TOOLS)}"
+        raise ValueError(msg)
+
+    async def _touched(self, step: PlanStep) -> set[str]:
+        """Find the existing projects a plan step changes.
+
+        Args:
+            step: The step.
+
+        Returns:
+            The projects of the issues it moves, splits or cancels, and the project it
+            files into or links; none for a new project.
+        """
+        projects: set[str] = set()
+        anchored = step.tool in {"create_project", "link_initiative"}
+        for key in () if anchored else _step_issues(step):
+            issue = await self._planned_issue(key)
+            if issue.project_id:
+                projects.add(issue.project_id)
+        target = step.arguments.get("project_id")
+        if isinstance(target, str) and target and not target.startswith(NEW_PROJECT_PREFIX):
+            projects.add(target)
+        return projects
+
+    def _owners(self, projects: set[str]) -> tuple[str, ...]:
+        """Find the other SMEs that own any of some projects.
+
+        Args:
+            projects: The projects.
+
+        Returns:
+            The owning SMEs' ids, sorted, without this SME.
+        """
+        owners = {
+            sme_id(scope.tracker)
+            for scope in self._context.manifest.scopes
+            if scope.tracker.kind is TrackerScopeKind.PROJECT and scope.tracker.id in projects
+        }
+        owners.discard(self._context.agent_id)
+        return tuple(sorted(owners))
+
+    async def _next_round(self, key: IssueKey, previous: Consultation | None) -> int:
+        """Count which round of revisions a new plan on an issue is.
+
+        Args:
+            key: The origin issue.
+            previous: The consultation on the issue's latest plan, if any.
+
+        Returns:
+            The previous plan's round plus one after an objection, its round when it is
+            still pending, and 1 otherwise.
+
+        Raises:
+            ToolDeniedError: If the latest plan was objected to `MAX_ROUNDS` times in a row,
+                or waits on the human owner's answer.
+        """
+        if previous is None:
+            return 1
+        plan = previous.plan
+        state = previous.state(self._clock())
+        if state is ConsultState.OBJECTED:
+            if plan.round >= MAX_ROUNDS:
+                msg = (
+                    f"revision {plan.revision} on {key} is objected to after {plan.round} "
+                    "rounds; call escalate_restructure to ask the owner"
+                )
+                raise ToolDeniedError(msg)
+            return plan.round + 1
+        if state is ConsultState.ESCALATED:
+            if await self._answer(key, previous) is None:
+                msg = f"revision {plan.revision} on {key} waits on the owner's answer"
+                raise ToolDeniedError(msg)
+            return 1
+        if state is ConsultState.APPLIED:
+            return 1
+        return plan.round
+
+    async def _propose_restructure(self, arguments: Arguments) -> str:
+        """Post a restructure plan, then apply it or consult the SMEs owning what it touches.
+
+        Args:
+            arguments: `issue`, `summary` and `steps`.
+
+        Returns:
+            The posted plan and either what was applied or who was consulted until when.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        steps = _plan_steps(arguments)
+        previous = await self._consultation(key)
+        round_ = await self._next_round(key, previous)
+        projects: set[str] = set()
+        for step in steps:
+            projects |= await self._touched(step)
+        owners = self._owners(projects)
+        delay = max(self._context.manifest.planning.consult_timeout, self._context.rewake_floor)
+        plan = RestructureRecord(
+            kind=RecordKind.PLAN,
+            revision=1 if previous is None else previous.plan.revision + 1,
+            agent=self._context.agent_id,
+            round=round_,
+            owners=owners,
+            due_at=due_time(self._clock(), delay) if owners else None,
+            steps=steps,
+        )
+        note = _plan_note(key, plan, text(arguments, "summary"))
+        comment = await self._context.tracker.comment(key, note)
+        if not owners:
+            done = await self._run_plan(key, plan)
+            return render({"comment": comment, "consulted": [], "applied": done})
+        self._consult(key, plan, comment.comment_id, comment.created_at)
+        return render({"comment": comment, "consulted": list(owners), "due_at": plan.due_at})
+
+    def _consult(
+        self, key: IssueKey, plan: RestructureRecord, comment_id: str, at: datetime
+    ) -> None:
+        """Queue an advice request to each owner, and this SME's wake when the window closes.
+
+        Args:
+            key: The origin issue.
+            plan: The plan, with its owners and window.
+            comment_id: The comment the plan was posted in.
+            at: When it was posted.
+        """
+        due_at = plan.due_at or at
+        for owner in plan.owners:
+            self._requests.append(
+                Event(
+                    event_id=event_key(ADVICE.reason, ADVICE.source, comment_id, owner),
+                    agent_id=AgentId(owner),
+                    reason=ADVICE.reason,
+                    occurred_at=at,
+                    subject=(
+                        f"Restructure revision {plan.revision} on {key} from "
+                        f"`{plan.agent}` touches your project(s). Read its plan on {key}, "
+                        "then answer with respond_to_restructure: consent, or object with "
+                        f"your reason. Silence until {due_at.isoformat()} counts as consent."
+                    ),
+                    issue=key,
+                    pull_request=None,
+                    source=ADVICE.source,
+                )
+            )
+        self._rewakes.append(
+            Rewake(
+                agent_id=self._context.agent_id,
+                due_at=due_at,
+                note=(
+                    f"The consultation on restructure revision {plan.revision} of {key} "
+                    f"closed. Call apply_restructure on {key}; silence counts as consent."
+                ),
+            )
+        )
+
+    async def _run_plan(self, key: IssueKey, plan: RestructureRecord) -> list[str]:
+        """Make a plan's writes in order with their tools, and mark the plan applied.
+
+        Args:
+            key: The origin issue.
+            plan: The plan.
+
+        Returns:
+            What each step did.
+
+        Raises:
+            Exception: Whatever a step raised, after the plan is marked as applied up to
+                that step so it is not run twice.
+        """
+        created: dict[str, str] = {}
+        done: list[str] = []
+        for index, step in enumerate(plan.steps, start=1):
+            spec = self._step_tool(step.tool)
+            try:
+                arguments = _bind(step, created)
+                if spec.check is not None:
+                    await spec.check(arguments)
+                output = await spec.run(arguments)
+            except Exception as error:
+                reason = redact_text(f"step {index} ({step.tool}): {error}", self._context.redactor)
+                await self._mark_applied(key, plan, done, reason)
+                raise
+            if step.tool == "create_project":
+                created[f"{NEW_PROJECT_PREFIX}{text(arguments, 'name')}"] = _created_id(output)
+            done.append(f"{step.tool}: {output}")
+        await self._mark_applied(key, plan, done, "")
+        return done
+
+    async def _mark_applied(
+        self, key: IssueKey, plan: RestructureRecord, done: Sequence[str], failure: str
+    ) -> None:
+        """Post that a plan was applied, or applied up to a failed step.
+
+        Args:
+            key: The origin issue.
+            plan: The plan.
+            done: What each step that ran did.
+            failure: The step that failed and why, or empty if every step ran.
+        """
+        record = RestructureRecord(
+            RecordKind.APPLIED, plan.revision, self._context.agent_id, reason=failure
+        )
+        heading = "Restructure partly applied" if failure else "Restructure applied"
+        lines = [
+            f"**{heading}**: revision {plan.revision} by `{plan.agent}`, "
+            f"{len(done)} of {len(plan.steps)} step(s)"
+        ]
+        if failure:
+            lines.extend(["", f"Stopped at {failure}. Propose a new plan for the rest."])
+        lines.extend(["", record.render()])
+        await self._context.tracker.comment(key, "\n".join(lines))
+
+    async def _respond_to_restructure(self, arguments: Arguments) -> str:
+        """Post an owner's consent or objection to a plan, and wake its proposer.
+
+        Args:
+            arguments: `issue`, `verdict` and `reason`.
+
+        Returns:
+            The posted answer and the SME it wakes.
+
+        Raises:
+            ToolDeniedError: If the issue's latest plan does not consult this SME, or was
+                already applied or escalated.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        verdict = choice(arguments, "verdict", Verdict)
+        reason = text(arguments, "reason")
+        me = self._context.agent_id
+        current = await self._consultation(key)
+        if current is None or me not in current.plan.owners:
+            msg = f"no restructure plan on {key} asks `{me}` for advice"
+            raise ToolDeniedError(msg)
+        plan = current.plan
+        state = current.state(self._clock())
+        if state in {ConsultState.APPLIED, ConsultState.ESCALATED}:
+            msg = f"revision {plan.revision} on {key} was already {state.value}"
+            raise ToolDeniedError(msg)
+        consent = verdict is Verdict.CONSENT
+        record = RestructureRecord(
+            RecordKind.VERDICT, plan.revision, me, consent=consent, reason=reason
+        )
+        verb = "consents to" if consent else "objects to"
+        note = f"**`{me}` {verb}** restructure revision {plan.revision} from `{plan.agent}`"
+        comment = await self._context.tracker.comment(
+            key, f"{note}\n\n{reason}\n\n{record.render()}"
+        )
+        follow = (
+            "apply_restructure once every owner consents or the window closes"
+            if consent
+            else "revise it with propose_restructure, or call escalate_restructure"
+        )
+        self._requests.append(
+            Event(
+                event_id=event_key(
+                    WakeReason.ADVICE_REQUESTED, RESTRUCTURE_SOURCE, comment.comment_id
+                ),
+                agent_id=AgentId(plan.agent),
+                reason=WakeReason.ADVICE_REQUESTED,
+                occurred_at=comment.created_at,
+                subject=(
+                    f"`{me}` {verb} restructure revision {plan.revision} on {key}: {reason}. "
+                    f"Next: {follow}."
+                ),
+                issue=key,
+                pull_request=None,
+                source=RESTRUCTURE_SOURCE,
+            )
+        )
+        return render({"comment": comment, "wakes": plan.agent})
+
+    async def _ready(self, key: IssueKey, current: Consultation) -> None:
+        """Refuse to apply a plan its consultation has not cleared.
+
+        Args:
+            key: The origin issue.
+            current: The consultation on the plan.
+
+        Raises:
+            ToolDeniedError: If the plan was applied, is objected to, still waits on an
+                owner, or was escalated and the owner has not chosen to apply it.
+        """
+        plan = current.plan
+        state = current.state(self._clock())
+        label = f"revision {plan.revision} on {key}"
+        if state is ConsultState.APPLIED:
+            msg = f"{label} was already applied"
+        elif state is ConsultState.OBJECTED:
+            objections = "; ".join(f"`{v.agent}`: {v.reason}" for v in current.objections)
+            msg = (
+                f"{label} is objected to ({objections}); revise it with "
+                "propose_restructure, or call escalate_restructure"
+            )
+        elif state is ConsultState.WAITING:
+            due_at = "" if plan.due_at is None else plan.due_at.isoformat()
+            msg = f"{label} waits on {_ids(current.awaiting)} until {due_at}"
+        elif state is ConsultState.ESCALATED:
+            msg = await self._escalated(key, current)
+        else:
+            return
+        if msg:
+            raise ToolDeniedError(msg)
+
+    async def _escalated(self, key: IssueKey, current: Consultation) -> str:
+        """Read the human owner's answer to an escalated plan.
+
+        Args:
+            key: The origin issue.
+            current: The consultation on the plan.
+
+        Returns:
+            Why the plan may not be applied, or empty if the owner chose to apply it.
+        """
+        label = f"revision {current.plan.revision} on {key}"
+        answer = await self._answer(key, current)
+        if answer is None:
+            return f"{label} waits on the owner's answer"
+        chosen = None if answer.option is None else answer.option.label
+        if chosen == APPLY_OPTION:
+            return ""
+        if chosen == DROP_OPTION:
+            return f"the owner chose to drop {label}"
+        return (
+            f"the owner answered {label} in their own words: {answer.text}. Follow it, such "
+            "as by proposing a revision."
+        )
+
+    async def _apply_restructure(self, arguments: Arguments) -> str:
+        """Apply this SME's pending plan on an issue once its consultation cleared it.
+
+        Args:
+            arguments: `issue`.
+
+        Returns:
+            The plan's revision and what each step did.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        current = await self._own_plan(key)
+        await self._ready(key, current)
+        done = await self._run_plan(key, current.plan)
+        return render({"revision": current.plan.revision, "applied": done})
+
+    async def _escalate_restructure(self, arguments: Arguments) -> str:
+        """Ask the human owner to apply or drop a plan an owning SME objects to.
+
+        Args:
+            arguments: `issue`, `recommend` and `reasoning`.
+
+        Returns:
+            Where the decision was asked.
+
+        Raises:
+            ToolDeniedError: If the plan is not objected to.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        current = await self._own_plan(key)
+        plan = current.plan
+        state = current.state(self._clock())
+        if state is not ConsultState.OBJECTED:
+            msg = f"only an objected plan is escalated; revision {plan.revision} is {state.value}"
+            raise ToolDeniedError(msg)
+        labels = (APPLY_OPTION, DROP_OPTION)
+        if choice(arguments, "recommend", Recommendation) is Recommendation.DROP:
+            labels = (DROP_OPTION, APPLY_OPTION)
+        objections = "; ".join(f"`{v.agent}`: {v.reason}" for v in current.objections)
+        request = DecisionRequest(
+            issue=key,
+            question=(
+                f"Restructure revision {plan.revision} on {key} touches projects other SMEs "
+                f"own, and they object ({objections}). Apply it as proposed, or drop it?"
+            ),
+            options=(
+                DecisionOption(labels[0], text(arguments, "reasoning"), recommended=True),
+                DecisionOption(labels[1]),
+            ),
+            blocked=f"Restructure revision {plan.revision} on {key}",
+            meanwhile="The plan stays unapplied; other work goes on.",
+        )
+        receipt = await self._notifier().escalate(request)
+        await self._watch(key)
+        record = RestructureRecord(
+            RecordKind.ESCALATED, plan.revision, plan.agent, comment_id=receipt.comment_id
+        )
+        await self._context.tracker.comment(
+            key,
+            f"**Restructure escalated**: revision {plan.revision} waits on the owner's "
+            f"decision\n\n{record.render()}",
+        )
+        return render(receipt)
 
     def _notifier(self) -> Notifier:
         """The notifier the SME escalates through.
