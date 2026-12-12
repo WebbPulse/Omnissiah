@@ -359,6 +359,68 @@ async def test_a_manual_wake_skips_the_cap() -> None:
     assert await shaped.claim_all() == [1]
 
 
+REVIEW_BOT = Actor("app-2", "copilot-pull-request-reviewer", ActorKind.APP)
+
+
+def _review(n: int, actor: Actor = HUMAN) -> Wake:
+    """Build a one-review wake for the agent.
+
+    Args:
+        n: A number that makes the event's ID unique.
+        actor: Who submitted the review.
+
+    Returns:
+        The wake.
+    """
+    event = Event(
+        f"r{n}",
+        AGENT,
+        WakeReason.PR_REVIEW,
+        EPOCH,
+        actor=actor,
+        pull_request=7,
+        source="github:WebbPulse/Omnissiah",
+    )
+    return Wake(AGENT, (event,))
+
+
+async def test_a_human_review_skips_the_debounce_and_the_cap() -> None:
+    """A person's review is claimable at once even with the hourly cap spent."""
+    shaped = Shaped(TrafficPolicy(max_wakes_per_hour=1))
+    await shaped.shaper.admit(_event(0))
+    shaped.clock.advance(TrafficPolicy().debounce)
+    assert await shaped.claim_all() == [1]
+    await shaped.shaper.admit(_review(0))
+    assert shaped.inner.pending[AGENT].not_before == shaped.clock()
+    assert await shaped.claim_all() == [1]
+
+
+async def test_a_human_review_pulls_a_held_burst_forward() -> None:
+    """Events held by the debounce ride along with a person's review, claimable at once."""
+    shaped = Shaped(TrafficPolicy())
+    await shaped.shaper.admit(_event(0))
+    await shaped.shaper.admit(_review(0, actor=REVIEW_BOT))
+    assert await shaped.claim_all() == []
+    await shaped.shaper.admit(_review(1))
+    assert await shaped.claim_all() == [3]
+
+
+async def test_a_bot_review_is_still_held_by_the_debounce_and_the_cap() -> None:
+    """A review from a bot or App waits for the debounce and the hourly cap as before."""
+    shaped = Shaped(TrafficPolicy(max_wakes_per_hour=1))
+    await shaped.shaper.admit(_event(0))
+    shaped.clock.advance(TrafficPolicy().debounce)
+    assert await shaped.claim_all() == [1]
+    claimed_at = shaped.clock()
+    await shaped.shaper.admit(_review(0, actor=REVIEW_BOT))
+    assert await shaped.claim_all() == []
+    shaped.clock.advance(TrafficPolicy().debounce)
+    assert await shaped.claim_all() == []
+    assert shaped.inner.pending[AGENT].not_before == claimed_at + RATE_WINDOW
+    shaped.clock.now = claimed_at + RATE_WINDOW
+    assert await shaped.claim_all() == [1]
+
+
 async def test_a_rewake_below_the_floor_is_clamped_to_it() -> None:
     """A re-wake asked for sooner than the floor is held until the floor has passed."""
     floor = timedelta(minutes=10)

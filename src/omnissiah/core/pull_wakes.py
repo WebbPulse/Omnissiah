@@ -4,6 +4,12 @@ A pull request wakes the single SME that owns it most specifically. When a proje
 derived from a team scope owns it, by a linked issue or a learned footprint, the team's
 hub SME is not woken alongside it: `narrow_owners` drops the hub.
 
+A pull request Omnissiah's App opened belongs first to the SME that opened it. Every SME
+pushes from a subagent worktree branch named `<prefix><agent id>/<name>`
+(`omnissiah.core.worktrees`), so the head branch names the opener: `pull_opener` reads
+it back, and the opener joins the pull request's owners before they are narrowed, which
+drops its team's hub.
+
 Once a pull request merges or closes, nothing else about it wakes anyone. `FinishedPulls`
 records each pull request seen finishing and whether Omnissiah's App opened it.
 `FinishedPulls.live` drops every event about a finished pull request except its merge or
@@ -19,8 +25,9 @@ from collections import OrderedDict
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from omnissiah.core.models import Wake, WakeReason
+from omnissiah.core.models import AgentId, Wake, WakeReason
 from omnissiah.core.registry import sme_id
+from omnissiah.core.worktrees import DEFAULT_BRANCH_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -28,9 +35,10 @@ if TYPE_CHECKING:
 
     from omnissiah.core.interfaces import LockQueue
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import AgentId, Event, Lease
+    from omnissiah.core.models import Event, Lease
 
 type OwnerNarrower = Callable[[frozenset[AgentId]], frozenset[AgentId]]
+type OpenerFinder = Callable[[str], AgentId | None]
 
 GITHUB_SOURCE_PREFIX = "github:"
 FINISHED_REASONS = frozenset({WakeReason.PR_MERGED, WakeReason.PR_CLOSED})
@@ -79,6 +87,65 @@ def owner_narrower(manifest: Manifest) -> OwnerNarrower:
         return narrow_owners(manifest, owners)
 
     return narrow
+
+
+def branch_agent(head_ref: str, prefix: str = DEFAULT_BRANCH_PREFIX) -> AgentId | None:
+    """Read the agent a subagent worktree branch belongs to.
+
+    Args:
+        head_ref: The branch, such as `omnissiah/project-OMNI/fix-login`.
+        prefix: The prefix worktree branches are named with.
+
+    Returns:
+        The agent ID between the prefix and the worktree name, or None for a branch not
+        named `<prefix><agent id>/<name>`.
+    """
+    if not head_ref.startswith(prefix):
+        return None
+    agent, _, name = head_ref.removeprefix(prefix).partition("/")
+    if not agent or not name:
+        return None
+    return AgentId(agent)
+
+
+def pull_opener(manifest: Manifest, head_ref: str) -> AgentId | None:
+    """Find the SME that opened a pull request from its head branch.
+
+    Args:
+        manifest: The scope manifest, with any derived scopes.
+        head_ref: The pull request's head branch.
+
+    Returns:
+        The SME the branch names, or None when the branch names no SME of the manifest.
+    """
+    agent = branch_agent(head_ref)
+    if agent is None or agent not in {sme_id(scope.tracker) for scope in manifest.scopes}:
+        return None
+    return agent
+
+
+def opener_finder(manifest: Manifest) -> OpenerFinder:
+    """Bind `pull_opener` to a manifest.
+
+    Args:
+        manifest: The scope manifest, with any derived scopes.
+
+    Returns:
+        A function naming the SME that opened a pull request from its head branch.
+    """
+
+    def find(head_ref: str) -> AgentId | None:
+        """Find the opener against the bound manifest.
+
+        Args:
+            head_ref: The pull request's head branch.
+
+        Returns:
+            The SME the branch names, or None.
+        """
+        return pull_opener(manifest, head_ref)
+
+    return find
 
 
 def pull_of(event: Event) -> tuple[str, int] | None:

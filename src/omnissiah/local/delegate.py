@@ -151,7 +151,7 @@ class LocalDelegator:
         try:
             sme = await self._registry.get(target)
         except KeyError:
-            msg = f"{target} has no SME running; it may have been opted out or retired"
+            msg = f"unknown target {target!r}: the registry lists no SME with that id"
             raise DelegationRefusedError(msg) from None
         if sme.status is SmeStatus.RETIRED:
             msg = f"{target} is retired and takes no turns"

@@ -20,6 +20,7 @@ from omnissiah.core.ask import (
 from omnissiah.core.delegation import (
     DELEGATE_TOOL,
     DELEGATION_HEADING,
+    MAX_CLOSEST_TARGETS,
     MAX_DELEGATION_DEPTH,
     Delegation,
     DelegationAnswer,
@@ -28,6 +29,7 @@ from omnissiah.core.delegation import (
     DelegationFailedError,
     DelegationOutcome,
     DelegationRefusedError,
+    DelegationTarget,
     WaitingTurns,
     delegate,
     delegating_sme,
@@ -66,7 +68,7 @@ from omnissiah.core.registry import (
     sme_id,
     sync_registry,
 )
-from omnissiah.core.sme_tree import NodeState, build_sme_tree, with_issue_teams
+from omnissiah.core.sme_tree import NodeKind, NodeState, build_sme_tree, with_issue_teams
 from omnissiah.core.team_scopes import ProjectPhase, TrackerScopeState, derive_project_scopes
 from omnissiah.core.turn import render_wake
 from omnissiah.local.audit_store import SqliteAuditSink
@@ -304,16 +306,113 @@ async def test_self_delegation_is_refused_before_anything_is_sent() -> None:
     assert observer.events == []
 
 
-async def test_an_unknown_target_lists_valid_targets_children_first() -> None:
-    """An unknown target is refused with the caller's children listed before the rest."""
-    with pytest.raises(DelegationRefusedError, match="is not an SME of the tree") as refused:
-        await delegate(_delegation(_Delegator()), ROOT, "nowhere", "anything?")
+async def test_an_unknown_target_is_refused_with_the_closest_candidates() -> None:
+    """An unknown target names the closest SMEs the caller may ask and never says one is down."""
+    delegator = _Delegator()
+    with pytest.raises(DelegationRefusedError, match="unknown target 'shopp'") as refused:
+        await delegate(_delegation(delegator), ROOT, "shopp", "anything?")
     message = str(refused.value)
-    positions = [message.index(f"- {scope} (") for scope in ("omni-team", "modules", "shop")]
-    assert positions == sorted(positions)
-    assert "- chat (" not in message
+    candidates = [line for line in message.splitlines() if line.startswith("- ")]
+    assert candidates[0].startswith("- shop (")
+    assert len(candidates) <= MAX_CLOSEST_TARGETS
     assert "- legacy (" not in message
     assert "- hub (" not in message
+    assert "running" not in message
+    assert delegator.sends == []
+
+
+def test_a_target_resolves_by_exact_id() -> None:
+    """An agent ID or scope id resolves to its SME alone."""
+    assert DIRECTORY.resolve(str(MODULES)) == DIRECTORY.resolve("modules")
+    (found,) = DIRECTORY.resolve("modules")
+    assert found.agent_id == MODULES
+
+
+@pytest.mark.parametrize(
+    ("name", "agent_id"),
+    [
+        ("CHAT BACKEND", CHAT),
+        ("chat-backend", CHAT),
+        ("Chat", CHAT),
+        ("backend", CHAT),
+        ("shop", SHOP),
+        ("PROJECT-p12", CHAT),
+        ("OMNI-TEAM", TEAM),
+    ],
+)
+def test_a_target_resolves_by_name_case_insensitively(name: str, agent_id: AgentId) -> None:
+    """A name, slug, prefix or substring resolves whatever its case."""
+    assert [found.agent_id for found in DIRECTORY.resolve(name)] == [agent_id]
+
+
+@pytest.mark.parametrize(("key", "agent_id"), [("omni", TEAM), ("p12", CHAT), ("P2", SHOP)])
+def test_a_target_resolves_by_tracker_key(key: str, agent_id: AgentId) -> None:
+    """A team key or project key resolves to the SME that serves it."""
+    assert [found.agent_id for found in DIRECTORY.resolve(key)] == [agent_id]
+
+
+def test_an_unknown_name_resolves_to_nothing() -> None:
+    """A name no SME carries resolves to no target."""
+    assert DIRECTORY.resolve("nowhere") == ()
+    assert DIRECTORY.resolve("  ") == ()
+
+
+FOUNDATIONS: Final = AgentId("project-01ABC")
+FOUNDATION_DOCS: Final = AgentId("project-01DEF")
+
+
+def _named_directory(*projects: tuple[AgentId, str, str]) -> DelegationDirectory:
+    """Build a directory of a root, a team hub and projects under it by id, scope and name."""
+    return DelegationDirectory(
+        (
+            DelegationTarget(
+                ROOT, "hub", "Workspace", NodeKind.ROOT, NodeState.ACTIVE, None, "acme"
+            ),
+            DelegationTarget(TEAM, "omni", "OMNI", NodeKind.TEAM, NodeState.ACTIVE, "hub", "OMNI"),
+            *(
+                DelegationTarget(
+                    agent_id,
+                    scope_id,
+                    name,
+                    NodeKind.PROJECT,
+                    NodeState.ACTIVE,
+                    "omni",
+                    agent_id.removeprefix("project-"),
+                )
+                for agent_id, scope_id, name in projects
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize("name", ["foundations", "Foundations and repo setup", "01abc"])
+async def test_a_project_is_reached_by_name_in_one_delegation(name: str) -> None:
+    """The root reaches a project under a team hub by its name or key, without the hub."""
+    directory = _named_directory((FOUNDATIONS, "omni--01abc", "Foundations and repo setup"))
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), ROOT, name, "file a ticket")
+    assert [(send[0], send[1]) for send in delegator.sends] == [(ROOT, FOUNDATIONS)]
+
+
+async def test_an_ambiguous_name_resolves_nothing_and_lists_the_candidates() -> None:
+    """A name matching several SMEs is refused with each one's id and name."""
+    directory = _named_directory(
+        (FOUNDATIONS, "omni--01abc", "Foundations and repo setup"),
+        (FOUNDATION_DOCS, "omni--01def", "Foundations docs"),
+    )
+    assert {found.agent_id for found in directory.resolve("foundations")} == {
+        FOUNDATIONS,
+        FOUNDATION_DOCS,
+    }
+    delegator = _Delegator()
+    with pytest.raises(DelegationRefusedError, match="'foundations' is ambiguous") as refused:
+        await delegate(_over(directory, delegator), ROOT, "foundations", "file a ticket")
+    message = str(refused.value)
+    assert f"omni--01abc ({FOUNDATIONS}, project: Foundations and repo setup)" in message
+    assert f"omni--01def ({FOUNDATION_DOCS}, project: Foundations docs)" in message
+    assert delegator.sends == []
+    await delegate(_over(directory, delegator), ROOT, "foundations docs", "file a ticket")
+    assert [send[1] for send in delegator.sends] == [FOUNDATION_DOCS]
 
 
 async def test_an_opted_out_target_is_refused() -> None:
@@ -402,7 +501,7 @@ async def test_a_completed_listed_project_under_a_team_is_offered_as_a_consultan
     delegator = _Delegator()
     await delegate(_over(directory, delegator), TEAM, "foundations", "what shipped?")
     assert [send[1] for send in delegator.sends] == [foundations]
-    with pytest.raises(DelegationRefusedError, match="is not an SME of the tree"):
+    with pytest.raises(DelegationRefusedError, match="unknown target 'old-shop'"):
         await delegate(_over(directory, _Delegator()), ROOT, "old-shop", "status?")
 
 
@@ -417,6 +516,17 @@ async def test_a_paused_team_hub_is_not_listed_in_the_workspace_hub_s_prompt() -
     prompt = build_sme_prompt(listed, "hub", delegates=directory)
     assert "# Team hubs" not in prompt
     assert str(TEAM) not in prompt
+
+
+def test_root_and_team_hub_prompts_send_work_straight_to_its_owner() -> None:
+    """The root and team hubs are told to delegate to the owning SME, not relay via hubs."""
+    root = build_sme_prompt(MANIFEST, "hub", delegates=DIRECTORY)
+    assert "Name the deepest SME that clearly owns the work" in root
+    assert "one level at a time" not in root
+    hub = build_sme_prompt(MANIFEST, "omni-team", delegates=DIRECTORY)
+    assert "# Routing as a team hub" in hub
+    assert "not a required relay" in hub
+    assert "# Routing as a team hub" not in build_sme_prompt(MANIFEST, "modules")
 
 
 LINEAR_TEXT: Final = "version: 1\nscopes:\n" + "".join(
@@ -477,45 +587,46 @@ def _over(
     )
 
 
-def test_root_may_delegate_only_to_the_team_hub_on_a_linear_shaped_tree() -> None:
-    """On a Linear-shaped tree the root's only target is the team hub, never its project."""
-    assert [target.agent_id for target in LINEAR_DIRECTORY.valid_for(WORKSPACE)] == [E2E_HUB]
+def test_root_may_delegate_to_the_hub_or_its_project_on_a_linear_shaped_tree() -> None:
+    """On a Linear-shaped tree the root may name the team hub or the project under it."""
+    assert [target.agent_id for target in LINEAR_DIRECTORY.valid_for(WORKSPACE)] == [
+        E2E_HUB,
+        LINEAR_SANDBOX,
+    ]
     assert [target.agent_id for target in LINEAR_DIRECTORY.valid_for(E2E_HUB)] == [
         LINEAR_SANDBOX,
         WORKSPACE,
     ]
 
 
-async def test_root_naming_a_project_below_a_team_hub_is_sent_to_the_hub() -> None:
-    """Naming the project skips the team hub, so it is refused with the hub to go through."""
+async def test_root_naming_a_project_below_a_team_hub_reaches_it_directly() -> None:
+    """Naming the project skips the team hub: one delegation reaches the owning SME."""
     delegator = _Delegator()
     delegation = _over(LINEAR_DIRECTORY, delegator)
-    with pytest.raises(DelegationRefusedError, match="sits below e2e-team") as refused:
-        await delegate(delegation, WORKSPACE, "sandbox", "add is_even")
-    assert "delegate to e2e-team" in str(refused.value)
-    with pytest.raises(DelegationRefusedError, match="sits below e2e-team"):
-        await delegate(delegation, WORKSPACE, str(LINEAR_SANDBOX), "add is_even")
-    await delegate(delegation, WORKSPACE, "e2e-team", "add is_even")
-    await delegate(delegation, E2E_HUB, "sandbox", "add is_even")
+    await delegate(delegation, WORKSPACE, "sandbox", "add is_even")
+    await delegate(delegation, WORKSPACE, str(LINEAR_SANDBOX), "add is_even")
+    await delegate(delegation, WORKSPACE, "e2e-team", "who owns is_even?")
     assert [(send[0], send[1]) for send in delegator.sends] == [
+        (WORKSPACE, LINEAR_SANDBOX),
+        (WORKSPACE, LINEAR_SANDBOX),
         (WORKSPACE, E2E_HUB),
-        (E2E_HUB, LINEAR_SANDBOX),
     ]
+    assert [send[3] for send in delegator.sends[:2]] == [DelegationChain((WORKSPACE,))] * 2
 
 
-async def test_a_standupless_shaped_tree_goes_hub_then_initiative_then_project() -> None:
-    """Each level reaches only the next: root to hub, hub to initiative, initiative to project."""
+async def test_a_standupless_shaped_tree_reaches_any_level_directly() -> None:
+    """The root and the hub reach the initiative and the project without relays."""
     directory = STANDUPLESS_DIRECTORY
-    assert [target.agent_id for target in directory.valid_for(WORKSPACE)] == [OMNI_HUB]
+    assert directory.valid_for(WORKSPACE)[0].agent_id == OMNI_HUB
+    assert {LIVE, STANDUPLESS_SANDBOX} <= {t.agent_id for t in directory.valid_for(WORKSPACE)}
     assert directory.valid_for(OMNI_HUB)[0].agent_id == LIVE
-    assert STANDUPLESS_SANDBOX not in {t.agent_id for t in directory.valid_for(OMNI_HUB)}
     assert directory.valid_for(LIVE)[0].agent_id == STANDUPLESS_SANDBOX
-    delegation = _over(directory, _Delegator())
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(delegation, WORKSPACE, "live", "status?")
-    with pytest.raises(DelegationRefusedError, match="sits below live"):
-        await delegate(delegation, OMNI_HUB, "sandbox", "status?")
-    await delegate(delegation, LIVE, "sandbox", "status?")
+    delegator = _Delegator()
+    delegation = _over(directory, delegator)
+    await delegate(delegation, WORKSPACE, "live", "status?")
+    await delegate(delegation, WORKSPACE, "Sandbox", "status?")
+    await delegate(delegation, OMNI_HUB, "sandbox", "status?")
+    assert [send[1] for send in delegator.sends] == [LIVE, STANDUPLESS_SANDBOX, STANDUPLESS_SANDBOX]
 
 
 def test_an_sme_below_an_opted_out_one_is_reached_past_it() -> None:
@@ -572,30 +683,28 @@ def _first(directory: DelegationDirectory, caller: AgentId) -> AgentId:
     return directory.valid_for(caller)[0].agent_id
 
 
-async def test_a_sub_initiative_project_is_reached_one_level_at_a_time() -> None:
-    """Root goes hub, initiative, sub-initiative, project, within the depth limit."""
+async def test_a_sub_initiative_project_is_reached_directly() -> None:
+    """Each SME lists its child first, and the root names the deep project straight away."""
     directory = _loose_directory()
-    assert [target.agent_id for target in directory.valid_for(WORKSPACE)] == [OMNI_HUB]
+    assert _first(directory, WORKSPACE) == OMNI_HUB
     assert _first(directory, OMNI_HUB) == PLATFORM
     assert _first(directory, PLATFORM) == AGENTS
     assert _first(directory, AGENTS) == DEEP
-    delegation = _over(directory, _Delegator())
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(delegation, WORKSPACE, "deep", "status?")
-    with pytest.raises(DelegationRefusedError, match="sits below agents"):
-        await delegate(delegation, PLATFORM, "deep", "status?")
     delegator = _Delegator()
+    await delegate(_over(directory, delegator), WORKSPACE, "deep", "status?")
+    assert [(send[1], send[3].depth) for send in delegator.sends] == [(DEEP, 1)]
     deepest = _over(directory, delegator, DelegationChain((WORKSPACE, OMNI_HUB, PLATFORM)))
     await delegate(deepest, AGENTS, "deep", "status?")
-    assert delegator.sends[0][3].depth == MAX_DELEGATION_DEPTH
+    assert delegator.sends[-1][3].depth == MAX_DELEGATION_DEPTH
 
 
-async def test_a_project_without_an_initiative_is_reached_through_its_team_hub() -> None:
-    """A project no initiative holds sits under its team hub, so root goes through the hub."""
+async def test_a_project_without_an_initiative_is_reached_without_its_team_hub() -> None:
+    """A project no initiative holds sits under its team hub, and the root may still name it."""
     directory = _loose_directory()
     assert LOOSE in {target.agent_id for target in directory.valid_for(OMNI_HUB)}
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(_over(directory, _Delegator()), WORKSPACE, "loose", "status?")
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), WORKSPACE, "loose", "status?")
+    assert [send[1] for send in delegator.sends] == [LOOSE]
 
 
 async def test_a_project_whose_team_comes_only_from_its_issues_sits_under_the_hub() -> None:
@@ -609,10 +718,14 @@ async def test_a_project_whose_team_comes_only_from_its_issues_sits_under_the_hu
     tracker.add_issue(Issue(IssueKey("OMNI-7"), "Orphaned", todo, project_id="P3"))
     reader = TreeDirectory(parse_manifest(LOOSE_TEXT), tracker)
     directory = await reader()
-    assert [target.agent_id for target in directory.valid_for(WORKSPACE)] == [OMNI_HUB]
+    orphan = directory.find("orphan")
+    assert orphan is not None
+    assert orphan.parent_id == "omni-team"
+    assert _first(directory, WORKSPACE) == OMNI_HUB
     assert ORPHAN in {target.agent_id for target in directory.valid_for(OMNI_HUB)}
-    with pytest.raises(DelegationRefusedError, match="sits below omni-team"):
-        await delegate(_over(directory, _Delegator()), WORKSPACE, "orphan", "status?")
+    delegator = _Delegator()
+    await delegate(_over(directory, delegator), WORKSPACE, "Orphan", "status?")
+    assert [send[1] for send in delegator.sends] == [ORPHAN]
 
 
 async def test_a_cycle_is_refused() -> None:

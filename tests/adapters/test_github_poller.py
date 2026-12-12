@@ -53,7 +53,7 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.ownership import OwnershipConfig, parse_ownership
-from omnissiah.core.pull_wakes import FinishedPulls, owner_narrower
+from omnissiah.core.pull_wakes import FinishedPulls, opener_finder, owner_narrower
 from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, watch_consulter
 from tests.fakes import (
     EPOCH,
@@ -1347,6 +1347,56 @@ async def test_the_narrower_wakes_the_project_sme_without_its_teams_hub(
         page = await routed.poll(None)
 
     assert {event.agent_id for event in page.events} == owners
+
+
+SITE_BRANCH = "omnissiah/project-proj-site/fix-site"
+
+
+@pytest.mark.parametrize(
+    ("user", "branch", "openers", "owners"),
+    [
+        (APP_USER, SITE_BRANCH, True, {SITE}),
+        (APP_USER, SITE_BRANCH, False, {TEAM_HUB}),
+        (HUMAN_USER, SITE_BRANCH, True, {TEAM_HUB}),
+        (APP_USER, "omnissiah/project-gone/fix-site", True, {TEAM_HUB}),
+        (APP_USER, "tw/fix-site", True, {TEAM_HUB}),
+    ],
+)
+async def test_a_review_on_an_own_pull_request_wakes_the_sme_that_opened_it(  # noqa: PLR0913
+    private_pem: str,
+    github: respx.MockRouter,
+    user: dict[str, object],
+    branch: str,
+    *,
+    openers: bool,
+    owners: set[AgentId],
+) -> None:
+    """A review on the App's pull request from an SME's branch wakes that SME, not its hub."""
+    pull: dict[str, object] = {**_pull(), "user": user, "head": {"ref": branch, "sha": HEAD}}
+    reviews = [_review(11, HUMAN_USER, "APPROVED")]
+    _serve(github, Served(pull=pull, files=["web/x.py"], reviews=reviews))
+    manifest = _team_manifest()
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            narrow=owner_narrower(manifest),
+            openers=opener_finder(manifest) if openers else None,
+        )
+        page = await routed.poll(None)
+
+    reviewed = [event for event in page.events if event.reason is WakeReason.PR_REVIEW]
+    assert {event.agent_id for event in reviewed} == owners
+    assert page.cursor is not None
+    assert json.dumps(branch) in page.cursor
 
 
 RUNS = 30

@@ -1,14 +1,30 @@
 /**
  * The message box: Enter sends, Shift+Enter adds a line, Esc stops a running
- * turn. It locks with an explanation when Omnissiah cannot take turns.
+ * turn. It locks with an explanation when the root agent cannot take turns.
  */
 
 import { useEffect, useRef, type KeyboardEvent, type ReactElement } from 'react';
+import { FiArrowUp, FiPauseCircle } from 'react-icons/fi';
 
-import { Button } from '../../vendor/webbpulse-ui/src';
-import { Icon } from './icons';
+import { Shortcut } from '../../ui';
+import { Button, cn } from '../../vendor/webbpulse-ui/src';
 
 const MAX_HEIGHT_PX = 240;
+
+interface Hint {
+  keys: string;
+  label: string;
+}
+
+const HINTS: readonly Hint[] = [
+  { keys: 'enter', label: 'to send' },
+  { keys: 'shift+enter', label: 'for a new line' },
+];
+
+const RUNNING_HINTS: readonly Hint[] = [...HINTS, { keys: 'escape', label: 'to stop' }];
+
+/** The id of the message field, for focusing it from a shortcut. */
+export const COMPOSER_INPUT_ID = 'chat-input';
 
 /** Props for {@link Composer}. */
 export interface ComposerProps {
@@ -53,7 +69,7 @@ export function Composer({
       return;
     }
     element.style.height = 'auto';
-    element.style.height = `${Math.min(element.scrollHeight, MAX_HEIGHT_PX)}px`;
+    element.style.height = `${String(Math.min(element.scrollHeight, MAX_HEIGHT_PX))}px`;
   }, [value]);
 
   useEffect(() => {
@@ -80,25 +96,34 @@ export function Composer({
 
   return (
     <form
-      className="chat-composer"
       data-locked={locked}
       onSubmit={(event) => {
         event.preventDefault();
         send();
       }}
+      className="flex flex-col gap-1.5"
     >
       {locked ? (
-        <p className="chat-locked" role="status">
-          <Icon name="alert" size={14} />
+        <p
+          role="status"
+          className="m-0 flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-sm text-text"
+        >
+          <FiPauseCircle aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
           <span>{lockedReason}</span>
         </p>
       ) : null}
-      <div className="chat-composer-box">
-        <label htmlFor="chat-input" className="wp-sr-only">
+      <div
+        className={cn(
+          'flex items-end gap-2 rounded-lg border border-line bg-surface p-2 shadow-sm',
+          'focus-within:border-line-strong',
+          locked && 'opacity-60',
+        )}
+      >
+        <label htmlFor={COMPOSER_INPUT_ID} className="sr-only">
           Message
         </label>
         <textarea
-          id="chat-input"
+          id={COMPOSER_INPUT_ID}
           ref={field}
           rows={1}
           value={value}
@@ -108,27 +133,25 @@ export function Composer({
             onChange(event.target.value);
           }}
           onKeyDown={onKeyDown}
+          className="max-h-60 min-h-8 flex-1 resize-none border-0 bg-transparent px-1.5 py-1 text-base text-text outline-none placeholder:text-text-faint disabled:cursor-not-allowed"
         />
-        {running ? (
-          <Button variant="secondary" size="sm" onClick={onStop} aria-keyshortcuts="Escape">
-            <Icon name="stop" size={14} />
-            Stop
-          </Button>
-        ) : (
-          <Button type="submit" size="sm" disabled={!canSend} aria-keyshortcuts="Enter">
-            <Icon name="send" size={14} />
-            Send
-          </Button>
-        )}
+        <Button
+          type="submit"
+          size="sm"
+          disabled={!canSend}
+          aria-keyshortcuts="Enter"
+          aria-label="Send"
+        >
+          <FiArrowUp aria-hidden className="size-4" />
+        </Button>
       </div>
-      <p className="chat-hint" aria-hidden="true">
-        <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line
-        {running ? (
-          <>
-            {' '}
-            · <kbd>Esc</kbd> to stop
-          </>
-        ) : null}
+      <p aria-hidden="true" className="m-0 flex flex-wrap gap-3 px-1 text-2xs text-text-faint">
+        {(running ? RUNNING_HINTS : HINTS).map((hint) => (
+          <span key={hint.keys} className="inline-flex items-center gap-1">
+            <Shortcut keys={hint.keys} />
+            {hint.label}
+          </span>
+        ))}
       </p>
     </form>
   );
