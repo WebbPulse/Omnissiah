@@ -111,12 +111,15 @@ class TrackerInitiative:
         name: The initiative's display name.
         state: Whether the initiative is open, closed or archived.
         project_ids: The projects the initiative contains.
+        lead_team_key: The key of the team that leads the initiative, or None when the
+            tracker does not say.
     """
 
     initiative_id: str
     name: str
     state: TrackerScopeState = TrackerScopeState.OPEN
     project_ids: frozenset[str] = frozenset()
+    lead_team_key: str | None = None
 
     @property
     def tracker_scope(self) -> TrackerScope:
