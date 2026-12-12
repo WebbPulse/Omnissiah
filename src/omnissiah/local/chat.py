@@ -8,7 +8,8 @@ thread's history. A delegation becomes a `delegation.started` and a `delegation.
 event and a history entry, and while it runs the delegated SME's own turn is tailed from
 the turn stream, so its text and tool activity reach the thread under the delegation's ID.
 `follow` replays that log from any point, so a client that reconnects with `Last-Event-ID`
-misses nothing.
+misses nothing. A turn is relayed by one process at a time, the one holding its watch lease
+in the chat store, so the UI server and `omnissiah chat` can serve the same threads.
 """
 
 import asyncio
@@ -107,11 +108,14 @@ class ChatTiming:
         poll: How often an open stream looks for new events.
         ping: How long a quiet stream waits before it sends a `ping` event.
         reply_timeout: How long a turn is watched before it is reported as unanswered.
+        lease: How long a watch lease lasts unless renewed; it is renewed three times as
+            often, and a process that stops watching without releasing it holds it this long.
     """
 
     poll: timedelta = timedelta(milliseconds=250)
     ping: timedelta = timedelta(seconds=15)
     reply_timeout: timedelta = timedelta(hours=2)
+    lease: timedelta = timedelta(seconds=30)
 
 
 class ChatError(Exception):
@@ -680,6 +684,7 @@ class ChatService:
         self._lock = asyncio.Lock()
         self._store: SqliteChatStore | None = None
         self._watchers: dict[str, asyncio.Task[None]] = {}
+        self._owner = uuid.uuid4().hex
 
     def _open(self) -> SqliteChatStore:
         """Open the chat store of the configured data directory, reusing an open one.
@@ -693,12 +698,17 @@ class ChatService:
         return self._store
 
     async def aclose(self) -> None:
-        """Stop watching turns and close the store; running turns are picked up on reopen."""
-        watchers = list(self._watchers.values())
-        for task in watchers:
+        """Stop watching turns, release their leases and close the store.
+
+        Running turns are picked up again by the next chat that watches them.
+        """
+        watched = list(self._watchers.items())
+        for _, task in watched:
             task.cancel()
-        await asyncio.gather(*watchers, return_exceptions=True)
+        await asyncio.gather(*(task for _, task in watched), return_exceptions=True)
         if self._store is not None:
+            for turn_id, _ in watched:
+                await self._store.release_watch(turn_id, self._owner)
             self._store.close()
             self._store = None
 
@@ -726,15 +736,55 @@ class ChatService:
             raise ChatError(HTTPStatus.NOT_FOUND, "Thread not found", f"no chat thread {thread_id}")
         return thread
 
-    def _watch(self, store: SqliteChatStore, turn: ChatTurn) -> None:
-        """Start watching a running turn unless it is already watched.
+    def _watching(self, turn_id: str) -> bool:
+        """Say whether this chat is relaying a turn now.
+
+        Args:
+            turn_id: The turn.
+
+        Returns:
+            True while a watcher of the turn runs here.
+        """
+        task = self._watchers.get(turn_id)
+        return task is not None and not task.done()
+
+    async def _claim(self, store: SqliteChatStore, turn_id: str) -> bool:
+        """Take or renew the lease to relay a turn.
+
+        Args:
+            store: The chat store.
+            turn_id: The turn.
+
+        Returns:
+            Whether this chat holds the lease.
+        """
+        now = self._clock()
+        return await store.claim_watch(
+            turn_id, self._owner, now=now, until=now + self._timing.lease
+        )
+
+    async def _hold(self, store: SqliteChatStore, turn_id: str) -> None:
+        """Renew the lease to relay a turn until cancelled.
+
+        Args:
+            store: The chat store.
+            turn_id: The turn.
+        """
+        while True:
+            await asyncio.sleep(self._timing.lease.total_seconds() / 3)
+            try:
+                await self._claim(store, turn_id)
+            except Exception:
+                LOG.exception("renewing the watch lease of chat turn %s failed", turn_id)
+
+    async def _watch(self, store: SqliteChatStore, turn: ChatTurn) -> None:
+        """Start watching a running turn unless it is watched here or by another process.
 
         Args:
             store: The chat store.
             turn: The turn.
         """
-        task = self._watchers.get(turn.turn_id)
-        if task is not None and not task.done():
+        if self._watching(turn.turn_id) or not await self._claim(store, turn.turn_id):
             return
         task = asyncio.create_task(self._follow_turn(store, turn))
         self._watchers[turn.turn_id] = task
@@ -752,7 +802,7 @@ class ChatService:
         """
         turn = await store.running_turn(thread_id)
         if turn is not None:
-            self._watch(store, turn)
+            await self._watch(store, turn)
         return turn
 
     async def _await_reply(
@@ -790,25 +840,31 @@ class ChatService:
             return ChatProblem(title="Turn lost", status=500, detail=detail)
 
     async def _follow_turn(self, store: SqliteChatStore, turn: ChatTurn) -> None:
-        """Relay a turn's events until it replies, then record how it ended.
+        """Relay a turn's events until it replies, record how it ended, then release it.
 
         Args:
             store: The chat store.
-            turn: The turn.
+            turn: The turn, whose watch lease this chat holds.
         """
-        stream = SqliteTurnStream(store.path.parent, clock=self._clock)
-        followers = _Followers(store, turn, stream)
-        pump = asyncio.create_task(followers.run(self._timing.poll))
+        hold = asyncio.create_task(self._hold(store, turn.turn_id))
         try:
-            ended = await self._await_reply(store, turn, followers)
+            stream = SqliteTurnStream(store.path.parent, clock=self._clock)
+            followers = _Followers(store, turn, stream)
+            pump = asyncio.create_task(followers.run(self._timing.poll))
+            try:
+                ended = await self._await_reply(store, turn, followers)
+            finally:
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
+                stream.close()
+            if isinstance(ended, ChatProblem):
+                await self._fail(store, turn, ended)
+            else:
+                await self._finish(store, turn, ended)
         finally:
-            pump.cancel()
-            await asyncio.gather(pump, return_exceptions=True)
-            stream.close()
-        if isinstance(ended, ChatProblem):
-            await self._fail(store, turn, ended)
-        else:
-            await self._finish(store, turn, ended)
+            hold.cancel()
+            await asyncio.gather(hold, return_exceptions=True)
+            await store.release_watch(turn.turn_id, self._owner)
 
     async def _finish(self, store: SqliteChatStore, turn: ChatTurn, reply: Reply) -> None:
         """Record a turn's reply.
@@ -1001,6 +1057,75 @@ class ChatService:
             raise ChatError(HTTPStatus.NOT_FOUND, "Thread not found", f"no chat thread {thread_id}")
         return renamed
 
+    async def thread(self, thread_id: str) -> ChatThread:
+        """Read one thread.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The thread.
+
+        Raises:
+            ChatError: 404 if there is no such thread.
+        """
+        return await self._thread(self._open(), thread_id)
+
+    async def running(self, thread_id: str) -> str | None:
+        """Name a thread's running turn.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The running turn's ID, or None when the thread has none.
+
+        Raises:
+            ChatError: 404 if there is no such thread.
+        """
+        store = self._open()
+        await self._thread(store, thread_id)
+        turn = await store.running_turn(thread_id)
+        return None if turn is None else turn.turn_id
+
+    async def catch_up(self, thread_id: str) -> None:
+        """Relay what a thread's running turn streamed so far and record its reply if it has one.
+
+        Unlike `messages`, this does not keep watching: it relays once and lets the lease
+        go, so a short-lived caller leaves the turn for the next watcher. A turn another
+        process is relaying is left to it.
+
+        Args:
+            thread_id: The thread.
+
+        Raises:
+            ChatError: 404 if there is no such thread.
+        """
+        store = self._open()
+        await self._thread(store, thread_id)
+        turn = await store.running_turn(thread_id)
+        if turn is None or self._watching(turn.turn_id):
+            return
+        if not await self._claim(store, turn.turn_id):
+            return
+        try:
+            agent_id = AgentId(turn.agent_id)
+            reply = await self._channel.find_reply(agent_id, turn.turn_id)
+            stream = SqliteTurnStream(store.path.parent, clock=self._clock)
+            try:
+                followers = _Followers(store, turn, stream)
+                relay = _Relay(store, turn, followers)
+                while batch := await stream.events_for(agent_id, turn.turn_id, after=relay.after):
+                    for item in batch:
+                        await relay(item)
+                await followers.pump()
+            finally:
+                stream.close()
+            if reply is not None:
+                await self._finish(store, turn, reply)
+        finally:
+            await store.release_watch(turn.turn_id, self._owner)
+
     async def messages(self, thread_id: str) -> MessageList:
         """Read a thread's history, watching its running turn again after a restart.
 
@@ -1068,7 +1193,7 @@ class ChatService:
             )
             await store.add_message(thread_id, message)
             await store.append_event(thread_id, TurnStarted(turn_id=turn.turn_id))
-            self._watch(store, turn)
+            await self._watch(store, turn)
         return TurnAccepted(turn_id=turn.turn_id)
 
     async def stop(self, thread_id: str) -> StopResult:
@@ -1149,12 +1274,16 @@ class ChatService:
             after: The sequence number to start after.
             follow: Whether to keep waiting for new events once the log is read.
 
+        While it waits it takes over relaying the thread's running turn whenever no other
+        process holds the turn's watch lease.
+
         Yields:
             Each event, oldest first, or None after `ping` of quiet.
         """
         store = self._open()
         loop = asyncio.get_running_loop()
         quiet_since = loop.time()
+        checked = loop.time()
         while True:
             batch = await store.events(thread_id, after=after)
             for item in batch:
@@ -1165,6 +1294,9 @@ class ChatService:
                 continue
             if not follow:
                 return
+            if loop.time() - checked >= self._timing.lease.total_seconds() / 3:
+                await self._rewatch(store, thread_id)
+                checked = loop.time()
             if loop.time() - quiet_since >= self._timing.ping.total_seconds():
                 yield None
                 quiet_since = loop.time()
