@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from omnissiah.core import LeaseLostError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
     from omnissiah.core import AgentId, Lease, Wake
 
@@ -73,7 +73,7 @@ class LeaseInbox:
         self._held: dict[AgentId, _Held] = {}
 
     @contextmanager
-    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> Iterator[None]:
+    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> Generator[None]:
         """Let a running turn take its SME's waiting events while the block runs.
 
         Args:

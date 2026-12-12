@@ -1048,9 +1048,7 @@ class AgentSdkRuntime:
             setting_sources=[],
             mcp_servers=granted_servers(granted.grant) | own,
             allowed_tools=[] if toolset is None else list(toolset.allowed_tools),
-            hooks=merged_hooks(
-                masking_hooks(guard, known), self._inbox_hooks(agent_id, state)
-            ),
+            hooks=merged_hooks(masking_hooks(guard, known), self._inbox_hooks(agent_id, state)),
             **guarded,
             max_budget_usd=profile.limits.max_budget_usd,
             include_partial_messages=observer is not None,

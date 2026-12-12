@@ -74,7 +74,7 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Generator, Sequence
     from datetime import datetime
     from pathlib import Path
 
@@ -502,7 +502,7 @@ class RecordingLeases:
     released: list[AgentId] = field(default_factory=list[AgentId])
 
     @contextmanager
-    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> Iterator[None]:
+    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> Generator[None]:
         """Record the hold for as long as the block runs.
 
         Args:

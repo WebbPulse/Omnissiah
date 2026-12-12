@@ -208,9 +208,7 @@ async def test_inbox_reads_the_renewed_lease(queue: SqliteLockQueue, clock: Manu
         assert ids(await inbox.take(ALPHA)) == ["2"]
 
 
-async def test_inbox_stops_after_its_take_limit(
-    queue: SqliteLockQueue, clock: ManualClock
-) -> None:
+async def test_inbox_stops_after_its_take_limit(queue: SqliteLockQueue, clock: ManualClock) -> None:
     """Past the limit, later events wait for the next wake."""
     inbox = LeaseInbox(queue, max_takes=1)
     await queue.enqueue(wake(clock, "a", "1"))
