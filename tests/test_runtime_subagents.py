@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,7 +19,12 @@ from claude_agent_sdk import (
 
 from omnissiah.core.manifest import parse_manifest
 from omnissiah.core.models import AgentId, AuditOutcome, AuthMode, RuntimeConfig, Secret
-from omnissiah.core.prompt import build_subagent_prompt
+from omnissiah.core.prompt import (
+    REPO_CONVENTIONS_HEADING,
+    ConventionsFile,
+    build_subagent_prompt,
+    with_repo_conventions,
+)
 from omnissiah.core.subagents import SubagentLauncher, SubagentReply, SubagentSpec
 from omnissiah.core.worktrees import Worktree
 from omnissiah.runtime.agent_sdk import DEFAULT_MAX_TURNS, log_cli_stderr
@@ -271,6 +277,53 @@ async def test_the_guard_denies_and_audits_calls_outside_the_policy(
     [event] = harness.audit.events
     assert (event.agent_id, event.tool, event.outcome) == (OMNI, tool, AuditOutcome.DENIED)
     assert isinstance(allowed, PermissionResultAllow)
+
+
+async def test_launch_appends_the_worktrees_claude_md_to_the_prompt(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A worktree's CLAUDE.md files follow the subagent rules, and the launch is logged."""
+    harness = Harness()
+    worktree = _worktree(tmp_path)
+    (worktree.path / "CLAUDE.md").write_text("Use uv.\n")
+    (worktree.path / ".claude").mkdir()
+    (worktree.path / ".claude" / "CLAUDE.md").write_text("No comments.\n")
+
+    with caplog.at_level(logging.INFO, logger="omnissiah.runtime.subagents"):
+        session = await harness.launcher.launch(SubagentSpec(name="omni-1", prompt="go"), worktree)
+    await session.stop()
+
+    options = harness.clients[0].options
+    assert options.system_prompt == with_repo_conventions(
+        build_subagent_prompt(MANIFEST, "omnissiah"),
+        [
+            ConventionsFile("CLAUDE.md", "Use uv.\n", 8),
+            ConventionsFile(".claude/CLAUDE.md", "No comments.\n", 13),
+        ],
+    )
+    assert options.setting_sources == []
+    assert f"{worktree.path / 'CLAUDE.md'} (8 bytes)" in caplog.text
+
+
+async def test_the_prompt_is_composed_per_launch(tmp_path: Path) -> None:
+    """Each launch reads its own worktree, so one without CLAUDE.md gets the plain prompt."""
+    harness = Harness()
+    with_file = _worktree(tmp_path)
+    (with_file.path / "CLAUDE.md").write_text("Use uv.\n")
+    plain = (tmp_path / "omni-2").resolve()
+    plain.mkdir()
+    without_file = Worktree(
+        owner=OMNI, name="omni-2", path=plain, branch="omnissiah/omni/omni-2", base=None
+    )
+
+    first = await harness.launcher.launch(SubagentSpec(name="omni-1", prompt="go"), with_file)
+    second = await harness.launcher.launch(SubagentSpec(name="omni-2", prompt="go"), without_file)
+    await first.stop()
+    await second.stop()
+
+    assert isinstance(harness.clients[0].options.system_prompt, str)
+    assert REPO_CONVENTIONS_HEADING in harness.clients[0].options.system_prompt
+    assert harness.clients[1].options.system_prompt == build_subagent_prompt(MANIFEST, "omnissiah")
 
 
 async def test_launch_sends_the_task_and_wait_returns_the_reply(tmp_path: Path) -> None:
