@@ -175,8 +175,10 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
 V3_EDITS_GO_TO_SUBAGENTS = (
     (
         ", and Edit and Write, only inside the worktrees create_branch gives you.",
-        ". You have no Edit or Write: every code change goes to a subagent, and you review "
-        "its diff.",
+        (
+            ". You have no Edit or Write: every code change goes to a subagent, and you review "
+            "its diff."
+        ),
     ),
     (
         "Any other built-in tool call, or an edit outside those worktrees, is",
@@ -185,9 +187,11 @@ V3_EDITS_GO_TO_SUBAGENTS = (
     ("your own first drafts", "your own plans"),
     (
         "subagents do the hands-on work. Give each",
-        "subagents do the hands-on work. You plan and review, and you never edit files "
-        "yourself: every code change, however small, goes to a subagent with spawn_subagent "
-        "or message_subagent. Give each",
+        (
+            "subagents do the hands-on work. You plan and review, and you never edit files "
+            "yourself: every code change, however small, goes to a subagent with spawn_subagent "
+            "or message_subagent. Give each"
+        ),
     ),
     (
         "Do small lookups and single obvious edits yourself.",
