@@ -1,6 +1,7 @@
 """Tests for the Agent SDK runtime, against a stand-in client that never calls a model."""
 
 import logging
+import os
 import warnings
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
@@ -362,6 +363,8 @@ async def test_new_session_turn_runs_the_profile_with_eager_mirroring() -> None:
     assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "218000"
     assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+    assert options.env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert options.env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert client.prompts == [render_wake(WAKE)]
     assert client.connected
     assert client.disconnected
@@ -852,6 +855,8 @@ async def test_child_environment_holds_only_allowlisted_variables() -> None:
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
     }
     assert {"PATH", "HOME", "LANG", "TERM", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"} <= visible
     for name in ("STANDUPLESS_API_TOKEN", "GH_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_PROFILE"):
@@ -859,6 +864,21 @@ async def test_child_environment_holds_only_allowlisted_variables() -> None:
     assert "CLAUDE_CODE_ENTRYPOINT" not in env
     secrets = {"tracker-secret", "gh-secret", "AKIAEXAMPLE", "aws-secret", "operator"}
     assert secrets.isdisjoint(env.values())
+
+
+async def test_child_git_skips_the_operators_global_and_system_config() -> None:
+    """Git run by the CLI child reads no global or system config, whatever the parent set."""
+    parent = PARENT_ENV | {
+        "GIT_CONFIG_GLOBAL": "/home/omni/.gitconfig",
+        "GIT_CONFIG_SYSTEM": "/etc/gitconfig",
+        "GIT_CONFIG_NOSYSTEM": "0",
+    }
+    harness = Harness([_result()], environ=parent)
+    await harness.runtime.run_turn(WAKE, None)
+    env = harness.clients[0].options.env
+    assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CONFIG_SYSTEM"] == ""
 
 
 def test_bedrock_environment_keeps_the_aws_chain() -> None:
