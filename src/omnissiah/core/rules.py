@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from omnissiah.core.interfaces import AuditSink
+    from omnissiah.core.manifest import Manifest
     from omnissiah.core.ownership import OwnershipConfig
 
 logger = logging.getLogger(__name__)
@@ -255,13 +256,14 @@ def check_size(source: RuleSource, text: str, max_bytes: int) -> str:
 
 
 def rule_sources(
-    config: OwnershipConfig | None, scope_ids: Sequence[str]
+    config: OwnershipConfig | None, scope_ids: Sequence[str], manifest: Manifest
 ) -> tuple[tuple[RuleLayer, RuleSource], ...]:
     """List the sources an SME reads, in prompt order.
 
     Args:
         config: The ownership config in force, or None if none was written.
         scope_ids: The SME's manifest scope ids.
+        manifest: The scope manifest, so each scope's area is found through its team.
 
     Returns:
         The workspace sources, then those of every area that one of the scopes works,
@@ -269,11 +271,15 @@ def rule_sources(
     """
     if config is None:
         return ()
-    owned = set(scope_ids)
+    worked = {
+        area.id
+        for area in (config.area_of_scope(scope_id, manifest) for scope_id in scope_ids)
+        if area is not None
+    }
     area_sources = tuple(
         (RuleLayer.AREA, source)
         for area in config.areas
-        if owned.intersection(area.scopes)
+        if area.id in worked
         for source in area.rules
     )
     return (
@@ -360,6 +366,7 @@ def operating_rules(
     reader: RuleReader,
     *,
     clock: Callable[[], datetime],
+    manifest: Manifest,
     audit: AuditSink | None = None,
 ) -> RulesResolver:
     """Resolve each SME's operating rules when its turn starts.
@@ -368,6 +375,7 @@ def operating_rules(
         config: Reads the ownership config in force, afresh on every call.
         reader: Reads one rule source.
         clock: Returns the current, timezone-aware time.
+        manifest: The scope manifest, so each scope's area is found through its team.
         audit: Where each newly loaded version of a source is recorded, or None.
 
     Returns:
@@ -400,7 +408,7 @@ def operating_rules(
             return OperatingRules()
         sections = [
             RuleText(layer, source, await cache.read(source, current.rules))
-            for layer, source in rule_sources(current, scope_ids)
+            for layer, source in rule_sources(current, scope_ids, manifest)
         ]
         return OperatingRules(tuple(sections))
 

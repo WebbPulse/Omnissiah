@@ -29,8 +29,6 @@ owner: alice
 areas:
   - id: platform
     teams: [PLAT]
-    scopes: [modules]
-    default_scope: modules
 """
 ALIASED = "mention_aliases: [omni]\n" + CONFIG
 

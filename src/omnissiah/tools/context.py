@@ -414,8 +414,8 @@ class ToolContext:
             @mention, or asked to sign off or advise on this turn. Its tracker tools may
             touch them as well as its tracker scope.
         area_projects: The tracker projects the workspace hub SME may route an issue
-            into: those of the area scopes that own work. With None, every project a
-            manifest scope reports to. Unused by any other SME.
+            into: those of the project scopes working each area's teams. With None, every
+            project a manifest scope reports to. Unused by any other SME.
         tickets: The issues the turn's wake concerns. A call that names a repository
             the GitHub App cannot reach, and no issue of its own, is reported on the first.
         app_slug: The GitHub App's slug, named in what a missing-access report asks

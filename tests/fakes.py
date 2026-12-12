@@ -44,6 +44,7 @@ from omnissiah.core import (
 from omnissiah.core.constraints import Constraint, authorize_lift
 from omnissiah.core.directive import directive_from_description
 from omnissiah.core.escalation import DecisionRequest, EscalationKind, EscalationReceipt
+from omnissiah.core.manifest import normalize_path
 from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.registry import KillSwitchState, merge_change, with_status, with_wake
@@ -2473,3 +2474,42 @@ class InMemoryConstraintStore:
             The constraints, oldest first.
         """
         return list(self._constraints)
+
+
+class InMemoryFootprintStore:
+    """A footprint store held in memory.
+
+    Attributes:
+        paths: Each footprint path, by scope id and repository in lower case.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty store."""
+        self.paths: dict[tuple[str, str], set[str]] = {}
+
+    async def record(self, scope_id: str, repo: str, paths: Iterable[str]) -> None:
+        """Add paths to a scope's footprint in one repository, keeping what it held.
+
+        Args:
+            scope_id: The project scope the paths were changed for.
+            repo: The repository as `owner/name`, matched case-insensitively.
+            paths: Repository-relative paths, normalized before they are kept.
+        """
+        held = self.paths.setdefault((scope_id, repo.casefold()), set())
+        held.update(normalize_path(path) for path in paths)
+
+    async def footprints(self, repo: str) -> Mapping[str, frozenset[str]]:
+        """Read every scope's footprint in one repository.
+
+        Args:
+            repo: The repository as `owner/name`, matched case-insensitively.
+
+        Returns:
+            Each scope id with a footprint there, mapped to its normalized paths.
+        """
+        target = repo.casefold()
+        return {
+            scope_id: frozenset(paths)
+            for (scope_id, key), paths in self.paths.items()
+            if key == target and paths
+        }

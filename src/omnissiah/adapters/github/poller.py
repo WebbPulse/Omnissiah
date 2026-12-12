@@ -5,7 +5,8 @@ since the last poll into `Event`s, including check runs that passed or failed an
 request being merged or closed, with `omnissiah.adapters.github.normalize`, the same
 normalization webhook ingress uses, so a change seen both ways carries one `event_id`.
 Events go to the agents that own the files a pull request changes, as `Router` says, and
-to those an `AreaRouter` finds through the ownership config's area path rules.
+to those an `AreaRouter` finds through the ownership config's areas and the project
+footprints learned from linked pull requests.
 
 Given a `discover` callable, the poller also watches every repository the App is installed
 on. On a pull request nobody owns it reads only reviews and conversation comments, and
@@ -46,6 +47,7 @@ from omnissiah.adapters.github._payload import (
     as_object,
     get_int,
     get_object,
+    get_optional_str,
     get_str,
 )
 from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION, GitHubAuthError
@@ -61,21 +63,28 @@ from omnissiah.adapters.github.normalize import (
     review_change,
 )
 from omnissiah.adapters.polling import exponential_backoff
-from omnissiah.core.models import EventPage
+from omnissiah.core.footprints import (
+    change_owners,
+    learn_footprint,
+    linked_issue_keys,
+    linked_scopes,
+)
+from omnissiah.core.models import EventPage, IssueKey
 from omnissiah.core.registry import sme_id
-from omnissiah.core.team_scopes import deriving_team
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from omnissiah.adapters.github.auth import GitHubAppAuth, PermissionLevel, RepoRef
+    from omnissiah.core.footprints import FootprintStore
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.mentions import AliasProvider
-    from omnissiah.core.models import AgentId, Event
+    from omnissiah.core.models import AgentId, Event, Issue
     from omnissiah.core.ownership import OwnershipConfig
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
-type AreaRouter = Callable[[RepoRef, Sequence[str]], Awaitable[frozenset[AgentId]]]
+type AreaRouter = Callable[[RepoRef, Sequence[str], Sequence[str]], Awaitable[frozenset[AgentId]]]
+type IssueLookup = Callable[[IssueKey], Awaitable[Issue]]
 type Discover = Callable[[], Awaitable[Sequence[RepoRef]]]
 type Clock = Callable[[], datetime]
 type _Resource = Literal["pull", "reviews", "comments", "checks"]
@@ -131,31 +140,60 @@ def manifest_router(manifest: Manifest) -> Router:
 
 
 def area_router(
-    manifest: Manifest, areas: Callable[[], Awaitable[OwnershipConfig | None]]
+    manifest: Manifest,
+    areas: Callable[[], Awaitable[OwnershipConfig | None]],
+    *,
+    footprints: FootprintStore | None = None,
+    issues: IssueLookup | None = None,
 ) -> AreaRouter:
-    """Route pull requests to the SMEs of the area scopes whose path rules own their files.
+    """Route pull requests to one SME in each area that owns their files.
 
     The ownership config is read afresh for every pull request head, so a change to it
-    applies to the next commit. A project scope a team scope derives wakes its own SME
-    directly, whatever the project's status, completed included; while that project has
-    no SME its paths go to the team hub SME. Any other scope the manifest does not wire
-    owns nothing here.
+    applies to the next commit. Inside each owning area the pull request goes to the scope
+    its linked issues route to, otherwise to the project whose learned footprint overlaps
+    it most, otherwise to the area's team scope (`omnissiah.core.footprints.change_owners`).
+    A linked pull request also grows the footprints of the project scopes it works for.
 
     Args:
         manifest: The scope manifest, with any derived scopes.
         areas: Reads the ownership config in force, or None when there is none.
+        footprints: Where project footprints are learned and read, or None to route
+            without them.
+        issues: Fetches a linked issue by key, raising `KeyError` for an unknown key, or
+            None to ignore linked issues.
 
     Returns:
-        A router that maps a repository and changed paths to the owning SMEs' agent IDs.
+        A router that maps a repository, changed paths and linked issue keys to the
+        owning SMEs' agent IDs.
     """
     scopes = {scope.id: scope for scope in manifest.scopes}
 
-    async def route(repo: RepoRef, paths: Sequence[str]) -> frozenset[AgentId]:
-        """Find the SMEs whose area scopes own any of the paths.
+    async def linked(keys: Sequence[str]) -> list[Issue]:
+        """Fetch the linked issues the tracker knows.
+
+        Args:
+            keys: The issue keys the pull request names.
+
+        Returns:
+            The issues, skipping keys the tracker does not know.
+        """
+        if issues is None:
+            return []
+        found: list[Issue] = []
+        for key in keys:
+            try:
+                found.append(await issues(IssueKey(key)))
+            except KeyError:
+                continue
+        return found
+
+    async def route(repo: RepoRef, paths: Sequence[str], keys: Sequence[str]) -> frozenset[AgentId]:
+        """Find one SME in each area that owns any of the paths.
 
         Args:
             repo: The repository.
             paths: The paths the pull request changes.
+            keys: The issue keys the pull request names.
 
         Returns:
             The owning SMEs' agent IDs, or none when no ownership config is in force.
@@ -163,12 +201,13 @@ def area_router(
         config = await areas()
         if config is None:
             return frozenset()
-        owners: set[AgentId] = set()
-        for scope_id in config.path_owners(repo.full_name, paths):
-            scope = scopes.get(scope_id) or deriving_team(manifest, scope_id)
-            if scope is not None:
-                owners.add(sme_id(scope.tracker))
-        return frozenset(owners)
+        working = linked_scopes(config, manifest, await linked(keys))
+        known: Mapping[str, frozenset[str]] = {}
+        if footprints is not None:
+            await learn_footprint(footprints, manifest, repo.full_name, paths, working)
+            known = await footprints.footprints(repo.full_name)
+        owners = change_owners(config, manifest, repo.full_name, paths, working, known)
+        return frozenset(sme_id(scopes[scope_id].tracker) for scope_id in owners)
 
     return route
 
@@ -279,8 +318,8 @@ class GitHubPoller:
                 nobody owns, or None to read only pull requests that have owners.
             aliases: Returns the installation's mention aliases, read on every poll,
                 which mention the App as its slug does; or None for none.
-            areas: Adds the agents whose area path rules own a pull request's files, or
-                None to route by `router` alone.
+            areas: Adds the agents of the areas that own a pull request's files, given
+                the issue keys it names, or None to route by `router` alone.
         """
         self._repos = tuple(repos)
         self._app = app
@@ -292,6 +331,7 @@ class GitHubPoller:
         self._app_slug = app_slug
         self._router = router
         self._areas = areas
+        self._links: dict[tuple[str, int], tuple[str, ...]] = {}
         self._client = client
         self._api_root = f"{api_url.rstrip('/')}/"
         self._clock = clock
@@ -412,7 +452,13 @@ class GitHubPoller:
         fetched = await self._fetch_object(repo, f"pulls/{number}", pull_state.etags.get("pull"))
         if fetched is not None:
             pull = as_object(fetched.body, "pull request")
-            head_sha = get_str(get_object(pull, "head"), "sha")
+            head = get_object(pull, "head")
+            head_sha = get_str(head, "sha")
+            self._links[repo.full_name, number] = linked_issue_keys(
+                get_optional_str(pull, "title") or "",
+                get_optional_str(pull, "body") or "",
+                get_optional_str(head, "ref") or "",
+            )
             if head_sha != pull_state.head_sha:
                 pull_state.head_sha = head_sha
                 pull_state.checks = set()
@@ -603,7 +649,7 @@ class GitHubPoller:
 
         Returns:
             The owning agents, from the router and the area router over the files the
-            pull request changes.
+            pull request changes and the issue keys it names.
         """
         cache_key = (repo.full_name, number, head_sha)
         cached = self._owners.get(cache_key)
@@ -614,7 +660,8 @@ class GitHubPoller:
         paths = [get_str(as_object(item, "file"), "filename") for item in body]
         owners = self._router(repo, paths)
         if self._areas is not None:
-            owners |= await self._areas(repo, paths)
+            keys = self._links.get((repo.full_name, number), ())
+            owners |= await self._areas(repo, paths, keys)
         self._owners[cache_key] = owners
         return owners
 
@@ -628,6 +675,7 @@ class GitHubPoller:
         stale = [key for key in self._owners if key[:2] == (repo.full_name, number)]
         for key in stale:
             del self._owners[key]
+        self._links.pop((repo.full_name, number), None)
 
     def _emit(self, change: GitHubChange, owners: frozenset[AgentId], events: list[Event]) -> None:
         """Append a change's events for its owners, or a mention's for the fallback agent.

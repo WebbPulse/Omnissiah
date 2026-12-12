@@ -37,9 +37,19 @@ from omnissiah.adapters.github.normalize import (
 )
 from omnissiah.core.events import event_key
 from omnissiah.core.manifest import Manifest, TrackerScope, TrackerScopeKind, parse_manifest
-from omnissiah.core.models import ActorKind, AgentId, AuthMode, Secret, WakeReason
+from omnissiah.core.models import (
+    ActorKind,
+    AgentId,
+    AuthMode,
+    Issue,
+    IssueKey,
+    Secret,
+    Status,
+    StatusCategory,
+    WakeReason,
+)
 from omnissiah.core.ownership import OwnershipConfig, parse_ownership
-from tests.fakes import EPOCH, ManualClock, StaticCredentialProvider
+from tests.fakes import EPOCH, InMemoryFootprintStore, ManualClock, StaticCredentialProvider
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -101,14 +111,9 @@ owner: alice
 areas:
   - id: web
     teams: [WEB]
-    scopes: [web, ghost]
-    default_scope: web
     repos:
       - repo: WebbPulse/omnissiah
-        paths: ["docs/**"]
-      - repo: WebbPulse/omnissiah
-        paths: ["ghost/**"]
-        scope: ghost
+        paths: ["docs/**", "ghost/**"]
 """
 
 
@@ -795,42 +800,55 @@ async def test_passes_merges_and_closes_reach_every_owning_sme(
     assert len({event.event_id for event in page.events}) == 1
 
 
-async def test_area_path_rules_route_to_the_owning_scopes_sme() -> None:
-    """A path an area scope owns routes to that scope's SME, and unwired scopes to no one."""
+async def test_area_paths_route_to_the_owning_teams_sme() -> None:
+    """A path an area owns routes to its team scope's SME, and other paths to no one."""
+    route = area_router(_team_manifest(), _areas(AREAS))
+
+    assert await route(REPO, ["docs/guide.md"], []) == {TEAM_HUB}
+    assert await route(REPO, ["ghost/x.py", "README.md"], []) == {TEAM_HUB}
+    assert await route(REPO, ["README.md"], []) == frozenset()
+    assert await route(REPO, [], []) == frozenset()
+
+
+async def test_an_area_with_no_team_scope_routes_to_no_one() -> None:
+    """An area whose teams have no scope in the manifest adds no owners."""
     route = area_router(parse_manifest(SHARED_MANIFEST), _areas(AREAS))
 
-    assert await route(REPO, ["docs/guide.md"]) == {CO_OWNER}
-    assert await route(REPO, ["ghost/x.py", "README.md"]) == frozenset()
-    assert await route(REPO, []) == frozenset()
+    assert await route(REPO, ["docs/guide.md"], []) == frozenset()
 
 
 async def test_area_routing_without_a_config_routes_to_no_one() -> None:
     """With no ownership config in force, the area router adds no owners."""
-    route = area_router(parse_manifest(SHARED_MANIFEST), _areas(None))
+    route = area_router(_team_manifest(), _areas(None))
 
-    assert await route(REPO, ["docs/guide.md"]) == frozenset()
+    assert await route(REPO, ["docs/guide.md"], []) == frozenset()
 
 
-TEAM_AREAS = """
-version: 1
-owner: alice
-areas:
-  - id: web
-    teams: [WEB]
-    scopes: [web, web--proj-site, web--proj-gone]
-    default_scope: web
-    repos:
-      - repo: WebbPulse/omnissiah
-        paths: ["docs/**"]
-      - repo: WebbPulse/omnissiah
-        paths: ["ghost/**"]
-        scope: web--proj-site
-      - repo: WebbPulse/omnissiah
-        paths: ["gone/**"]
-        scope: web--proj-gone
-"""
 TEAM_HUB = AgentId("team-WEB")
 SITE = AgentId("project-proj-site")
+SITE_ISSUE = Issue(
+    key=IssueKey("WEB-1"),
+    title="Fix the site",
+    status=Status("In Progress", StatusCategory.STARTED),
+    project_id="proj-site",
+)
+
+
+async def _lookup(key: IssueKey) -> Issue:
+    """Fetch the one linked issue the test tracker knows.
+
+    Args:
+        key: The issue key.
+
+    Returns:
+        The site issue.
+
+    Raises:
+        KeyError: For any other key.
+    """
+    if key != SITE_ISSUE.key:
+        raise KeyError(key)
+    return SITE_ISSUE
 
 
 def _team_manifest(*, completed: bool = False) -> Manifest:
@@ -855,54 +873,33 @@ def _team_manifest(*, completed: bool = False) -> Manifest:
     return replace(manifest, scopes=(manifest.scopes[0], team, derived))
 
 
-async def test_a_path_a_derived_project_owns_wakes_that_projects_sme() -> None:
-    """A derived project's own paths wake its SME directly, completed or not."""
+async def test_a_linked_issue_routes_to_its_projects_sme() -> None:
+    """A change linked to a project's issue wakes that project's SME, completed or not."""
     for manifest in (_team_manifest(), _team_manifest(completed=True)):
-        route = area_router(manifest, _areas(TEAM_AREAS))
+        route = area_router(manifest, _areas(AREAS), issues=_lookup)
 
-        assert await route(REPO, ["ghost/x.py"]) == {SITE}
-        assert await route(REPO, ["ghost/x.py", "docs/guide.md"]) == {SITE, TEAM_HUB}
-
-
-async def test_paths_no_project_owns_go_to_the_team_hub() -> None:
-    """Team-owned paths, and paths of a project with no SME, wake the team hub SME."""
-    route = area_router(_team_manifest(), _areas(TEAM_AREAS))
-
-    assert await route(REPO, ["docs/guide.md"]) == {TEAM_HUB}
-    assert await route(REPO, ["gone/x.py"]) == {TEAM_HUB}
+        assert await route(REPO, ["docs/guide.md"], ["WEB-1", "WEB-404"]) == {SITE}
+        assert await route(REPO, ["docs/guide.md"], ["WEB-404"]) == {TEAM_HUB}
 
 
-async def test_a_pull_request_on_a_project_path_wakes_the_project_and_the_hub(
+async def test_linked_changes_grow_a_footprint_that_routes_unlinked_ones() -> None:
+    """A linked change teaches its project's footprint, which then routes unlinked changes."""
+    store = InMemoryFootprintStore()
+    route = area_router(_team_manifest(), _areas(AREAS), footprints=store, issues=_lookup)
+
+    assert await route(REPO, ["docs/a.md"], ["WEB-1"]) == {SITE}
+    assert await route(REPO, ["ghost/b.py"], ["WEB-1"]) == {SITE}
+    assert store.paths == {("web--proj-site", "webbpulse/omnissiah"): {"docs/a.md", "ghost/b.py"}}
+    assert await route(REPO, ["ghost/b.py", "docs/new.md"], []) == {SITE}
+    assert await route(REPO, ["docs/new.md"], []) == {TEAM_HUB}
+
+
+async def test_a_pull_request_on_an_area_owned_path_wakes_the_team_sme(
     private_pem: str, github: respx.MockRouter
 ) -> None:
-    """A pull request wakes the owning project SME alongside the manifest's team hub."""
-    _serve(github, Served(files=["web/index.ts", "ghost/x.py"], reviews=[_review(11, HUMAN_USER)]))
-    manifest = _team_manifest(completed=True)
-    async with httpx.AsyncClient() as client:
-        app = GitHubAppAuth(
-            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
-        )
-        routed = GitHubPoller(
-            [REPO],
-            app,
-            app_slug=SLUG,
-            router=manifest_router(manifest),
-            client=client,
-            clock=ManualClock(),
-            policy=PollPolicy(min_remaining=10),
-            areas=area_router(manifest, _areas(TEAM_AREAS)),
-        )
-        page = await routed.poll(None)
-
-    assert {event.agent_id for event in page.events} == {SITE, TEAM_HUB}
-
-
-async def test_a_pull_request_on_an_area_owned_path_wakes_that_scopes_sme(
-    private_pem: str, github: respx.MockRouter
-) -> None:
-    """A pull request touching only an area-owned path wakes that area scope's SME."""
+    """A pull request with no linked issue on an area-owned path wakes the team scope's SME."""
     _serve(github, Served(files=["docs/guide.md"], reviews=[_review(11, HUMAN_USER)]))
-    manifest = parse_manifest(SHARED_MANIFEST)
+    manifest = _team_manifest()
     async with httpx.AsyncClient() as client:
         app = GitHubAppAuth(
             "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
@@ -915,11 +912,46 @@ async def test_a_pull_request_on_an_area_owned_path_wakes_that_scopes_sme(
             client=client,
             clock=ManualClock(),
             policy=PollPolicy(min_remaining=10),
-            areas=area_router(manifest, _areas(AREAS)),
+            areas=area_router(manifest, _areas(AREAS), issues=_lookup),
         )
         page = await routed.poll(None)
 
-    assert [event.agent_id for event in page.events] == [CO_OWNER]
+    assert [event.agent_id for event in page.events] == [TEAM_HUB]
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "ref"),
+    [
+        ("WEB-1: fix the site", None, "tw/x"),
+        ("Fix the site", "Fixes WEB-1", "tw/x"),
+        ("Fix the site", None, "web-1-fix-site"),
+    ],
+)
+async def test_a_pull_request_naming_an_issue_wakes_its_projects_sme(
+    private_pem: str, github: respx.MockRouter, title: str, body: str | None, ref: str
+) -> None:
+    """An issue key in the title, body or branch routes the pull request to that project."""
+    head = {"ref": ref, "sha": HEAD}
+    pull: dict[str, object] = {**_pull(), "title": title, "body": body, "head": head}
+    _serve(github, Served(pull=pull, files=["docs/guide.md"], reviews=[_review(11, HUMAN_USER)]))
+    manifest = _team_manifest()
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        routed = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(AREAS), issues=_lookup),
+        )
+        page = await routed.poll(None)
+
+    assert [event.agent_id for event in page.events] == [SITE]
 
 
 def test_the_apps_own_passing_checks_wake_no_one() -> None:

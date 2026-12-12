@@ -43,14 +43,10 @@ rules:
 areas:
   - id: platform
     teams: [PLAT]
-    scopes: [modules, python-lib]
-    default_scope: modules
     rules:
       - file: ~/platform-rules.txt
   - id: product
     teams: [PROD]
-    scopes: [product]
-    default_scope: product
     rules:
       - url: https://rules.example.com/product.txt
 """
@@ -59,7 +55,7 @@ MANIFEST = """\
 version: 1
 scopes:
   - id: modules
-    tracker: {kind: project, id: MODS}
+    tracker: {kind: team, id: PLAT}
     repos:
       - repo: example/modules
         paths: ["**"]
@@ -131,7 +127,7 @@ def _resolver(
         """Return the config in force."""
         return current
 
-    return operating_rules(load, reader, clock=clock, audit=audit)
+    return operating_rules(load, reader, clock=clock, manifest=_manifest(), audit=audit)
 
 
 def test_config_names_workspace_area_and_gotcha_sources() -> None:
@@ -162,7 +158,7 @@ def test_config_refuses_ambiguous_or_untrusted_sources(source: str) -> None:
 
 def test_sources_are_ordered_workspace_then_area_then_gotchas() -> None:
     """An SME reads the workspace rules, then its own area's rules, then the gotchas."""
-    layers = rule_sources(_config(), ["python-lib"])
+    layers = rule_sources(_config(), ["modules--python-lib"], _manifest())
     assert [(layer, source.location) for layer, source in layers] == [
         (RuleLayer.WORKSPACE, "/etc/omnissiah/house-rules.txt"),
         (RuleLayer.WORKSPACE, "https://rules.example.com/workspace.txt"),
@@ -173,13 +169,13 @@ def test_sources_are_ordered_workspace_then_area_then_gotchas() -> None:
 
 def test_an_sme_outside_every_area_reads_only_workspace_rules_and_gotchas() -> None:
     """Area rules reach only the SMEs of that area."""
-    layers = rule_sources(_config(), ["elsewhere"])
+    layers = rule_sources(_config(), ["elsewhere"], _manifest())
     assert RuleLayer.AREA not in {layer for layer, _ in layers}
 
 
 def test_no_config_means_no_rules() -> None:
     """Without an ownership config there are no sources."""
-    assert rule_sources(None, ["modules"]) == ()
+    assert rule_sources(None, ["modules"], _manifest()) == ()
 
 
 async def test_resolver_reads_every_source_in_order() -> None:
@@ -255,7 +251,9 @@ async def test_config_changes_apply_on_the_next_wake() -> None:
         """Return the config in force."""
         return configs[-1]
 
-    resolve = operating_rules(load, FakeReader(dict(TEXTS)), clock=ManualClock())
+    resolve = operating_rules(
+        load, FakeReader(dict(TEXTS)), clock=ManualClock(), manifest=_manifest()
+    )
     assert (await resolve(["modules"])).sections == ()
     configs.append(_config())
     assert len((await resolve(["modules"])).sections) == 4
@@ -320,7 +318,7 @@ async def test_each_changed_version_of_a_source_is_audited_once() -> None:
     config = parse_ownership(CONFIG.replace("cache_seconds: 30", "cache_seconds: 0"))
     resolve = _resolver(reader, clock, config, audit)
     await resolve(["modules"])
-    assert len(audit.events) == len(rule_sources(config, ["modules"]))
+    assert len(audit.events) == len(rule_sources(config, ["modules"], _manifest()))
     audit.events.clear()
     await resolve(["modules"])
     assert audit.events == []
