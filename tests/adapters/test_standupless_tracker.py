@@ -1067,6 +1067,40 @@ async def test_list_initiatives_carries_direct_projects(
     ]
 
 
+async def test_list_initiatives_reads_the_lead_team_key(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An initiative's lead team becomes its key, and a workspace level one has none."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={
+            "initiatives": [
+                {"initiative_id": "i1", "name": "Car", "status": "active", "team_id": "team-car"},
+                {"initiative_id": "i2", "name": "All", "status": "active", "team_id": None},
+                {"initiative_id": "i3", "name": "Gone", "status": "active", "team_id": "team-x"},
+            ]
+        }
+    )
+
+    initiatives = await tracker.list_initiatives()
+
+    assert [initiative.lead_team_key for initiative in initiatives] == ["CAR", None, None]
+
+
+async def test_list_initiatives_without_lead_teams_skips_the_teams_read(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """No initiative has a lead team, so the teams are not read and every key is None."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={"initiatives": [{"initiative_id": "i1", "name": "All", "status": "active"}]}
+    )
+    teams = api.get(f"{BASE}/teams").respond(json={"teams": []})
+
+    initiatives = await tracker.list_initiatives()
+
+    assert [initiative.lead_team_key for initiative in initiatives] == [None]
+    assert not teams.called
+
+
 async def test_malformed_fields_are_protocol_errors(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
