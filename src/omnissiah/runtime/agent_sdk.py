@@ -29,7 +29,8 @@ or for a scope with no profile, the turn runs in the minimal environment. Grante
 pre-approved, so the guard decides each call, and Omnissiah's own server always wins its
 name. A PostToolUse hook masks the turn's credential values and known token shapes in
 every Bash and granted server result before the model sees it, and every transcript entry
-is mirrored with the same masking.
+is mirrored with the same masking. The SME's system prompt names the granted programs and
+servers in place of its no-shell sentence, so it uses what it was given.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ from omnissiah.core.models import (
     TurnOutcome,
     TurnResult,
 )
+from omnissiah.core.prompt import describe_grant
 from omnissiah.core.sessions import agent_workdir
 from omnissiah.core.tool_profiles import ResolvedGrant, ToolProfileError
 from omnissiah.core.turn import render_wake
@@ -767,7 +769,11 @@ class AgentSdkRuntime:
         own = {} if toolset is None else {SERVER_NAME: toolset.server()}
         options = ClaudeAgentOptions(
             model=profile.model,
-            system_prompt=profile.system_prompt,
+            system_prompt=describe_grant(
+                profile.system_prompt,
+                guard.policy.commands if SHELL_TOOL in guard.policy.tools else (),
+                (server.name for server in granted.grant.mcp_servers if server.name != SERVER_NAME),
+            ),
             cwd=workdir,
             resume=None if session is None else session.session_id,
             env=await self._env() | granted.environment() | shell_environment(guard),
