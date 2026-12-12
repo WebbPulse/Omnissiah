@@ -1299,7 +1299,7 @@ async def test_list_milestones_marks_a_milestone_with_nothing_left_completed(
 
     api.get(f"{BASE}/projects/p1/milestones").respond(
         json={
-            "items": [
+            "milestones": [
                 {"milestone_id": "ms-1", "name": "Alpha", "counts": counts(0, 0, 3)},
                 {"milestone_id": "ms-2", "name": "Beta", "counts": counts(1, 1, 0)},
                 {"milestone_id": "ms-3", "name": "Gamma", "counts": counts(0, 0, 0)},
@@ -1313,6 +1313,52 @@ async def test_list_milestones_marks_a_milestone_with_nothing_left_completed(
         ProjectMilestone("ms-2", "Beta"),
         ProjectMilestone("ms-3", "Gamma"),
     ]
+
+
+async def test_list_milestones_follows_the_next_cursor(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Milestones on a later page join the first page's, in order."""
+    counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    pages = [
+        httpx.Response(
+            200,
+            json={
+                "milestones": [{"milestone_id": "ms-1", "name": "Alpha", "counts": counts}],
+                "next_cursor": "c2",
+            },
+        ),
+        httpx.Response(
+            200,
+            json={
+                "milestones": [{"milestone_id": "ms-2", "name": "Beta", "counts": counts}],
+                "next_cursor": None,
+            },
+        ),
+    ]
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        """Record the request and answer with the next page.
+
+        Args:
+            request: The request the tracker sent.
+
+        Returns:
+            The next page.
+        """
+        seen.append(request)
+        return pages[len(seen) - 1]
+
+    api.get(f"{BASE}/projects/p1/milestones").mock(side_effect=answer)
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha"),
+        ProjectMilestone("ms-2", "Beta"),
+    ]
+    first, second = (request.url.params for request in seen)
+    assert "cursor" not in first
+    assert second["cursor"] == "c2"
 
 
 async def test_list_milestones_raises_key_error_for_an_unknown_project(
