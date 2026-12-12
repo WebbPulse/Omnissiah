@@ -1753,29 +1753,23 @@ def linear_source(
     )
 
 
-def standupless_source(
-    config: LocalConfig,
-    credentials: CredentialProvider,
-    registry: RegistryStore,
-    ledger: SummonsLedger | None,
-    *,
-    areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
-    manifest: Manifest | None = None,
-) -> StanduplessPoller:
+def standupless_source(inputs: PollerInputs) -> StanduplessPoller:
     """Build the Standupless poller, routing its summonses through the ledger when there is one.
 
     Args:
-        config: The local configuration, naming the workspace.
-        credentials: Resolves the Standupless API key.
-        registry: The SME registry, read for routing scopes and summons owners.
-        ledger: Where each summons is recorded and the ad-hoc SME's issues are read, or
-            None to route summonses by scope alone.
-        areas: Reads the ownership config in force, or None to route without areas.
-        manifest: The scope manifest area scopes are matched to projects through, or None.
+        inputs: The configuration and collaborators: the workspace config, the tracker
+            token's provider, the SME registry, the summons ledger, the ownership areas
+            and the scope manifest area scopes are matched to projects through.
 
     Returns:
         The Standupless poller.
     """
+    config = inputs.config
+    credentials = inputs.tracker_credentials
+    registry = inputs.registry
+    ledger = inputs.ledger
+    areas = inputs.areas
+    manifest = inputs.manifest
     scopes = registry_scopes(registry)
     aliases = mention_aliases(areas)
     if ledger is None:
@@ -1820,14 +1814,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
         pollers.append(linear_poll_loop(source, CursorFile(cursors / "linear.cursor"), sink))
     else:
         workspace = config.tracker.workspace_id or ""
-        poller = standupless_source(
-            config,
-            inputs.tracker_credentials,
-            inputs.registry,
-            inputs.ledger,
-            areas=inputs.areas,
-            manifest=inputs.manifest,
-        )
+        poller = standupless_source(inputs)
         stack.push_async_callback(poller.aclose)
         cursor = CursorFile(cursors / f"standupless-{workspace}.cursor")
         pollers.append(standupless_poll_loop(poller, cursor, sink))
