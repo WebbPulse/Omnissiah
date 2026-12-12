@@ -19,6 +19,11 @@ A release pull request always merges with a merge commit, since squashing it wou
 the branches it joins on diverging histories. Otherwise the defaults assume nothing about
 any organization: a plain merge commit and no branch deletion. A deployment sets its own
 in the manifest.
+
+`MergeConventions` also hold a repository's house rules for pull request text: a title
+that starts with the issue key, a colon and a capitalised sentence, and exact lines every
+body must carry. `house_rule_problems` reads a title and body against them, so a pull
+request is opened, and edited, only once its text follows them. By default there are none.
 """
 
 from __future__ import annotations
@@ -39,7 +44,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
-    from omnissiah.core.models import AgentId, IssueKey, PullRequest
+    from omnissiah.core.models import AgentId, IssueKey, PullRequest, PullRequestDraft
 
 MERGE_WAIT_SOURCE: Final = "omnissiah:merge-wait"
 MERGEABILITY_TIMEOUT_SECONDS: Final = 60.0
@@ -47,6 +52,8 @@ FIRST_DELAY_SECONDS: Final = 0.5
 MAX_DELAY_SECONDS: Final = 8.0
 RULE_SUITE_DELAYS_SECONDS: Final = (2.0, 4.0, 8.0, 16.0)
 DEFAULT_RELEASE_HEADS: Final = frozenset({"staging"})
+TITLE_LIMIT: Final = 100
+_RELEASE_TITLE = re.compile(r"Release \d{4}-\d{2}-\d{2}: \S")
 
 _DEPENDENCY = re.compile(
     r"\b(?:merge\s+after|builds\s+on|depends\s+on|blocked\s+by|requires)\s+"
@@ -69,11 +76,47 @@ class MergeConventions:
         delete_branch: Whether a merged pull request's head branch is deleted. Open
             pull requests stacked on it are retargeted onto its base first, so deleting
             it never closes them.
+        title_issue_key: Whether a pull request title must be `KEY-N: Capitalised
+            sentence`, naming the issue it works, in at most `TITLE_LIMIT` characters.
+            A release may instead be titled `Release YYYY-MM-DD: ...`.
+        body_lines: Lines every pull request body must carry exactly, each on its own.
     """
 
     method: MergeMethod = MergeMethod.MERGE
     release_heads: frozenset[str] = DEFAULT_RELEASE_HEADS
     delete_branch: bool = False
+    title_issue_key: bool = False
+    body_lines: tuple[str, ...] = ()
+
+    def house_rule_problems(self, draft: PullRequestDraft, issue: IssueKey) -> tuple[str, ...]:
+        """Find where a pull request's title and body break the repository's house rules.
+
+        Args:
+            draft: The pull request's title, body and head branch.
+            issue: The issue it works.
+
+        Returns:
+            One sentence per broken rule, in rule order, or nothing when it follows them.
+        """
+        problems: list[str] = []
+        title = draft.title
+        if self.title_issue_key:
+            rest = title.removeprefix(f"{issue}: ")
+            release = draft.head_ref in self.release_heads and bool(_RELEASE_TITLE.match(title))
+            if not release and (rest == title or not rest[:1].isupper()):
+                problems.append(
+                    f"the title {title!r} must be `{issue}: Capitalised sentence`, starting "
+                    "with the issue key, a colon, a space and a capital letter"
+                )
+            if len(title) > TITLE_LIMIT:
+                problems.append(f"the title is {len(title)} characters; the limit is {TITLE_LIMIT}")
+        lines = {line.strip() for line in draft.body.splitlines()}
+        problems.extend(
+            f"the body must carry the exact line {line!r}"
+            for line in self.body_lines
+            if line.strip() not in lines
+        )
+        return tuple(problems)
 
     def method_for(self, pull_request: PullRequest) -> MergeMethod:
         """Choose how to merge a pull request.

@@ -105,7 +105,8 @@ one is bounded by the ceiling only, as is the ad-hoc SME, which has no budget of
 the local config treats as a warning or, if it says so, an error.
 
 `merge` sets each repository's merge conventions, by `owner/name`: the merge method, the
-release branches, and whether a merged head branch is deleted. A release pull request
+release branches, whether a merged head branch is deleted, and the house rules for pull
+request text: `title_issue_key` and `body_lines`. A release pull request
 always merges with a merge commit. A repository left out merges with a merge commit, keeps
 its branches and treats `staging` as its release branch; `Manifest.merge_conventions`
 reads them.
@@ -1122,6 +1123,8 @@ def _merge(settings: dict[str, Any]) -> tuple[tuple[str, MergeConventions], ...]
             method=MergeMethod(conventions.get("method", defaults.method)),
             release_heads=frozenset(conventions.get("release_heads", defaults.release_heads)),
             delete_branch=bool(conventions.get("delete_branch", defaults.delete_branch)),
+            title_issue_key=bool(conventions.get("title_issue_key", defaults.title_issue_key)),
+            body_lines=tuple(conventions.get("body_lines", defaults.body_lines)),
         )
         for repo, conventions in settings.items()
     }

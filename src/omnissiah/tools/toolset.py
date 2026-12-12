@@ -11,8 +11,8 @@ Each call is checked against the SME's autonomy first:
   sign-off and advice; and `wake_me_in`.
 - propose: also move issues, route them to child projects, attach links, file sub-issues
   and follow-ups, relate issues, make the planning writes, create and push branches,
-  spawn, message and stop subagents, open pull requests, mark its own ready for review
-  and request reviews.
+  spawn, message and stop subagents, open pull requests, edit the title and body of its
+  own, mark its own ready for review and request reviews.
 - act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
   describes.
 
@@ -340,6 +340,7 @@ CODE_TOOLS = frozenset(
         "list_subagents",
         "stop_subagent",
         "open_pull_request",
+        "edit_pull_request",
         "request_review",
         "mark_ready_for_review",
         "merge_pull_request",
@@ -636,6 +637,24 @@ def _forge_text(arguments: Arguments, name: str) -> str:
         msg = f"{name} may not contain {SIGNOFF_TAG!r}; only sign_off writes sign-off records"
         raise ToolDeniedError(msg)
     return value
+
+
+def _optional_forge_text(arguments: Arguments, name: str) -> str | None:
+    """Read optional model-written text bound for the forge.
+
+    Args:
+        arguments: The call's arguments.
+        name: The argument's name.
+
+    Returns:
+        The text, or None if it is absent or empty.
+
+    Raises:
+        ToolDeniedError: If the text carries a sign-off record's tag.
+    """
+    if optional_text(arguments, name) is None:
+        return None
+    return _forge_text(arguments, name)
 
 
 def _ids(values: Iterable[str]) -> str:
@@ -1836,6 +1855,26 @@ class SmeToolset:
                 ),
                 propose,
                 self._open_pull_request,
+            ),
+            _Tool(
+                "edit_pull_request",
+                "Change the title or body of your own open pull request, for example to meet "
+                "the repository's house rules. A new body replaces the whole description "
+                "and is linked to the issue again; keep any evidence you want to keep.",
+                _schema(
+                    {
+                        "repo": REPO,
+                        "number": NUMBER,
+                        "issue": ISSUE,
+                        "title": _string("The new title; omit to keep it"),
+                        "body": _string("The new description, as Markdown; omit to keep it"),
+                    },
+                    "repo",
+                    "number",
+                    "issue",
+                ),
+                propose,
+                self._edit_pull_request,
             ),
             _Tool(
                 "request_review",
@@ -4244,8 +4283,9 @@ class SmeToolset:
             The opened pull request, and why the back-link failed if it did.
 
         Raises:
-            ToolDeniedError: If the body with the evidence appended is too long for the
-                forge, or the branch changes paths the SME may not change.
+            ToolDeniedError: If the title or body breaks the repository's house rules,
+                the body with the evidence appended is too long for the forge, or the
+                branch changes paths the SME may not change.
         """
         access = self._repo(arguments)
         repo = text(arguments, "repo")
@@ -4255,6 +4295,7 @@ class SmeToolset:
         base = text(arguments, "base")
         title = _forge_text(arguments, "title")
         body = _forge_text(arguments, "body")
+        self._meet_house_rules(repo, PullRequestDraft(title, body, head, base), issue)
         path = self._worktree(access, head)
         sha = await access.workspace.head(path)
         paths = await access.workspace.changed_paths(path, base)
@@ -4307,6 +4348,74 @@ class SmeToolset:
                 "signoffs_requested": requested,
             }
         )
+
+    def _meet_house_rules(self, repo: str, draft: PullRequestDraft, issue: IssueKey) -> None:
+        """Refuse a pull request title or body that breaks the repository's house rules.
+
+        Args:
+            repo: The repository, as `owner/name`.
+            draft: The title, body and branches to check.
+            issue: The issue the pull request works on.
+
+        Raises:
+            ToolDeniedError: If any house rule is broken, naming each one.
+        """
+        conventions = self._context.manifest.merge_conventions(repo)
+        problems = conventions.house_rule_problems(draft, issue)
+        if problems:
+            msg = f"{repo}'s house rules are not met: " + "; ".join(problems)
+            raise ToolDeniedError(msg)
+
+    async def _edit_pull_request(self, arguments: Arguments) -> str:
+        """Change the title or body of the SME's own open pull request.
+
+        Args:
+            arguments: `repo`, `number`, `issue` and at least one of `title` and `body`.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            ToolDeniedError: If neither a title nor a body is given, the pull request is
+                not the SME's own and open, the result breaks the repository's house
+                rules, or the body is too long for the forge.
+        """
+        title = _optional_forge_text(arguments, "title")
+        body = _optional_forge_text(arguments, "body")
+        if title is None and body is None:
+            msg = "give a title, a body or both"
+            raise ToolDeniedError(msg)
+        access, pull_request = await self._pull_request(arguments)
+        repo = text(arguments, "repo")
+        self._own_open(access, pull_request, "be edited")
+        files = await access.forge.list_files(pull_request.number)
+        if not ownership(self._context.manifest, repo, files, self._scopes).own:
+            msg = (
+                f"pull request #{pull_request.number} changes no path this SME's scopes "
+                "own, so it is another SME's"
+            )
+            raise ToolDeniedError(msg)
+        linked_issue = await self._issue(IssueKey(text(arguments, "issue")))
+        if body is not None:
+            body = link_issue(body, linked_issue)
+            if len(body) > PR_BODY_LIMIT:
+                msg = (
+                    f"the body is {len(body)} characters, "
+                    f"over the forge's limit of {PR_BODY_LIMIT}"
+                )
+                raise ToolDeniedError(msg)
+        self._meet_house_rules(
+            repo,
+            PullRequestDraft(
+                title=pull_request.title if title is None else title,
+                body=pull_request.body if body is None else body,
+                head_ref=pull_request.head_ref,
+                base_ref=pull_request.base_ref,
+            ),
+            linked_issue.key,
+        )
+        edited = await access.forge.update_pull_request(pull_request.number, title=title, body=body)
+        return render({"pull_request": edited})
 
     async def _request_review(self, arguments: Arguments) -> str:
         """Ask people to review a pull request.

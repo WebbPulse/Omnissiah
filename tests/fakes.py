@@ -980,6 +980,32 @@ class InMemoryForge:
         self.bodies[number] = draft.body
         return opened
 
+    async def update_pull_request(
+        self, number: int, *, title: str | None = None, body: str | None = None
+    ) -> PullRequest:
+        """Change a pull request's title or description.
+
+        Args:
+            number: The pull request number.
+            title: The new title, or None to keep it.
+            body: The new description, or None to keep it.
+
+        Returns:
+            The updated pull request.
+        """
+        self._fail_if_broken("update_pull_request")
+        pull_request = self._pull_request(number)
+        updated = replace(
+            pull_request,
+            title=pull_request.title if title is None else title,
+            body=pull_request.body if body is None else body,
+        )
+        self.pull_requests[number] = updated
+        if body is not None:
+            self.bodies[number] = body
+        self.actions.append(f"edit {number}")
+        return updated
+
     async def comment_on_pull_request(self, number: int, body: str) -> None:
         """Record a comment on a pull request.
 
