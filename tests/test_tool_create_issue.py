@@ -9,6 +9,8 @@ from omnissiah.core.manifest import Autonomy
 from omnissiah.core.registry import TrackerProject
 from tests.test_tools import HUB, INITIATIVE, SME, World
 
+pytestmark = [pytest.mark.anyio, pytest.mark.component]
+
 
 def _world(
     autonomy: Autonomy = Autonomy.PROPOSE, *, teams: frozenset[str] = frozenset({"OMNI"})
