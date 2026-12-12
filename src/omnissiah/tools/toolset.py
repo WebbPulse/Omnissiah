@@ -4400,8 +4400,7 @@ class SmeToolset:
             body = link_issue(body, linked_issue)
             if len(body) > PR_BODY_LIMIT:
                 msg = (
-                    f"the body is {len(body)} characters, "
-                    f"over the forge's limit of {PR_BODY_LIMIT}"
+                    f"the body is {len(body)} characters, over the forge's limit of {PR_BODY_LIMIT}"
                 )
                 raise ToolDeniedError(msg)
         self._meet_house_rules(

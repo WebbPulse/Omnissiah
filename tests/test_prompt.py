@@ -172,16 +172,43 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
     assert pinned == build_sme_prompt(manifest, "omnissiah")
 
 
+V3_EDITS_GO_TO_SUBAGENTS = (
+    (
+        ", and Edit and Write, only inside the worktrees create_branch gives you.",
+        ". You have no Edit or Write: every code change goes to a subagent, and you review "
+        "its diff.",
+    ),
+    (
+        "Any other built-in tool call, or an edit outside those worktrees, is",
+        "Any other built-in tool call is",
+    ),
+    ("your own first drafts", "your own plans"),
+    (
+        "subagents do the hands-on work. Give each",
+        "subagents do the hands-on work. You plan and review, and you never edit files "
+        "yourself: every code change, however small, goes to a subagent with spawn_subagent "
+        "or message_subagent. Give each",
+    ),
+    (
+        "Do small lookups and single obvious edits yourself.",
+        "Do small lookups yourself, and send even a one-line fix to a subagent.",
+    ),
+)
+
+
 @pytest.mark.parametrize("scope_id", ["omnissiah", "shared-ui", "watcher"])
 def test_v3_without_a_directive_renders_v2_plus_delegation(
     manifest: Manifest, scope_id: str
 ) -> None:
-    """Without a tracker directive, v3 renders the v2 prompt plus the delegation section."""
+    """Without a directive, v3 is v2 plus delegation, with every code edit sent to a subagent."""
     latest = build_sme_prompt(manifest, scope_id)
     start = latest.index("## Delegate to the SME that owns it\n")
     end = latest.index("## When to do nothing\n", start)
     assert "`delegate` tool" in latest[start:end]
-    assert latest[:start] + latest[end:] == build_sme_prompt(manifest, scope_id, PromptVersion.V2)
+    expected = build_sme_prompt(manifest, scope_id, PromptVersion.V2)
+    for before, after in V3_EDITS_GO_TO_SUBAGENTS:
+        expected = expected.replace(before, after)
+    assert latest[:start] + latest[end:] == expected
 
 
 def test_directive_is_its_own_section_after_the_scope(manifest: Manifest) -> None:
