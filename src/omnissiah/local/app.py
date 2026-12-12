@@ -25,8 +25,10 @@ Everything lives in the data directory:
 - `work/<agent_id>/`: each SME's working directory, which names its session scope.
 - `logs/omnissiah.jsonl`: the structured log, tool audit events included.
 
-Credentials are read from the keychain first and then the environment, before every
-request, so a rotated token needs no restart. Local mode never runs on Bedrock.
+Credentials are read from the keychain first and then the environment. The Claude
+credential is read before every turn, so a rotated token needs no restart. The tracker
+token is read once each time local mode is wired and held after that; a tracker that
+answers 401 makes it be read again. Local mode never runs on Bedrock.
 
 Config and manifest edits apply without a restart (`omnissiah.local.reload`): a
 `ConfigWatcher` checks both files every `RELOAD_INTERVAL` while `up` runs. A change to
@@ -44,6 +46,7 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
@@ -174,6 +177,7 @@ from omnissiah.local.config import (
     OAUTH_VAR,
     AuthMode,
     LinearAuth,
+    SystemKeychain,
     TrackerKind,
     linear_app,
     lookup_secret,
@@ -389,9 +393,57 @@ def local_project_key(workdir: WorkdirResolver) -> ProjectKeyResolver:
     return lambda agent_id: project_key_for_directory(str(workdir(agent_id)))
 
 
+type CredentialKey = tuple[str, str | None, str]
+
+
+class CredentialCache:
+    """Holds each credential found, so a process reads its keychain item once.
+
+    A credential is held under its keychain service, account and variable until it is
+    forgotten. A credential that was not found is not held, so storing it later needs no
+    restart. Reads are serialized, so concurrent first reads ask the keychain once.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty cache."""
+        self._held: dict[CredentialKey, CoreSecret] = {}
+        self._lock = threading.Lock()
+
+    def read(self, key: CredentialKey, load: Callable[[], CoreSecret | None]) -> CoreSecret | None:
+        """Return the held credential, loading and holding it on the first read.
+
+        Args:
+            key: The keychain service, account and variable.
+            load: Reads the credential from the keychain and environment.
+
+        Returns:
+            The credential, or None if it was not found.
+        """
+        with self._lock:
+            held = self._held.get(key)
+            if held is not None:
+                return held
+            found = load()
+            if found is not None:
+                self._held[key] = found
+            return found
+
+    def forget(self, key: CredentialKey) -> None:
+        """Drop a held credential, so the next read loads it afresh.
+
+        Args:
+            key: The keychain service, account and variable.
+        """
+        with self._lock:
+            self._held.pop(key, None)
+
+
 @dataclass(frozen=True, slots=True)
 class KeychainCredentials:
-    """A `CredentialProvider` that reads a keychain entry, then a variable, on every resolve.
+    """A `CredentialProvider` that reads a keychain entry, then a variable.
+
+    Without a cache it reads on every resolve. With one it reads once and holds what it
+    found until `invalidate`, which a tracker calls when it answers 401.
 
     Attributes:
         mode: How the credential authenticates.
@@ -400,6 +452,7 @@ class KeychainCredentials:
         account: The keychain account, or None to read only the variable.
         variable: The environment variable to fall back to.
         environ: The process environment.
+        cache: Where a found credential is held, or None to read on every resolve.
     """
 
     mode: CoreAuthMode
@@ -408,6 +461,7 @@ class KeychainCredentials:
     account: str | None
     variable: str
     environ: Mapping[str, str]
+    cache: CredentialCache | None = None
 
     @property
     def auth_mode(self) -> CoreAuthMode:
@@ -415,7 +469,22 @@ class KeychainCredentials:
         return self.mode
 
     def lookup(self) -> CoreSecret | None:
-        """Read the credential now.
+        """Read the credential, or return the one held in the cache.
+
+        Returns:
+            The credential, or None if neither the keychain nor the variable has it.
+        """
+        if self.cache is None:
+            return self._read()
+        return self.cache.read((self.service, self.account, self.variable), self._read)
+
+    def invalidate(self) -> None:
+        """Forget the held credential, so the next resolve reads the keychain again."""
+        if self.cache is not None:
+            self.cache.forget((self.service, self.account, self.variable))
+
+    def _read(self) -> CoreSecret | None:
+        """Read the credential from the keychain, then the variable.
 
         Returns:
             The credential, or None if neither the keychain nor the variable has it.
@@ -473,7 +542,10 @@ def claude_credentials(
 
 
 def tracker_credentials(
-    config: LocalConfig, environ: Mapping[str, str], keychain: Keychain
+    config: LocalConfig,
+    environ: Mapping[str, str],
+    keychain: Keychain,
+    cache: CredentialCache | None = None,
 ) -> KeychainCredentials:
     """Build the tracker token's provider.
 
@@ -481,6 +553,7 @@ def tracker_credentials(
         config: The local configuration.
         environ: The process environment.
         keychain: The OS keychain.
+        cache: Where the token is held once found, or None to read it on every resolve.
 
     Returns:
         The provider: `tracker.keychain_account` first, then `tracker.credential_env`.
@@ -492,7 +565,26 @@ def tracker_credentials(
         config.tracker.keychain_account,
         config.tracker.credential_env,
         environ,
+        cache,
     )
+
+
+PROCESS_CREDENTIALS = CredentialCache()
+
+
+def held_tracker_credentials(config: LocalConfig) -> KeychainCredentials:
+    """Build the tracker token's provider over the OS keychain, held for the process.
+
+    A long-running reader such as `omnissiah ui` opens a tracker per request; through
+    this provider every one of them shares one keychain read, until a 401 forgets it.
+
+    Args:
+        config: The local configuration.
+
+    Returns:
+        The provider, holding its token in `PROCESS_CREDENTIALS`.
+    """
+    return tracker_credentials(config, os.environ, SystemKeychain(), PROCESS_CREDENTIALS)
 
 
 def agent_identity_problem(config: LocalConfig, me: Actor) -> str | None:
@@ -3104,7 +3196,7 @@ def up_inputs(  # noqa: PLR0913
     """
     config = settings.config
     claude = claude_credentials(config, environ, keychain)
-    tracker_token = tracker_credentials(config, environ, keychain)
+    tracker_token = tracker_credentials(config, environ, keychain, CredentialCache())
     claude_secret = claude.lookup()
     if claude_secret is None:
         raise UpError(NO_CLAUDE_CREDENTIAL)

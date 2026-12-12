@@ -7,7 +7,6 @@ or a missing SME stop it. The tracker is read at most once per `TRACKER_TTL`; wh
 be read, the tree is built from the manifest alone and the response says why.
 """
 
-import os
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -36,8 +35,8 @@ from omnissiah.core.sme_tree import (
     with_issue_teams,
 )
 from omnissiah.core.team_scopes import derive_project_scopes
-from omnissiah.local.app import open_tracker, tracker_credentials
-from omnissiah.local.config import LocalConfig, SystemKeychain
+from omnissiah.local.app import held_tracker_credentials, open_tracker
+from omnissiah.local.config import LocalConfig
 from omnissiah.local.config_service import LocalConfigService, View
 from omnissiah.local.plan import TRACKER_ERRORS
 from omnissiah.local.registry_store import SqliteRegistryStore
@@ -159,7 +158,7 @@ async def read_tracker_state(config: LocalConfig, manifest: Manifest) -> Tracker
     Raises:
         TreeUnavailableError: If the tracker cannot be opened or read.
     """
-    credentials = tracker_credentials(config, os.environ, SystemKeychain())
+    credentials = held_tracker_credentials(config)
     secret = credentials.lookup()
     redactor = Redactor(() if secret is None else (secret.reveal(),))
     try:

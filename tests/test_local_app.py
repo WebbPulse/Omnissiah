@@ -74,6 +74,7 @@ from omnissiah.core.worktrees import WorktreeManager
 from omnissiah.local import control
 from omnissiah.local.app import (
     AwsClients,
+    CredentialCache,
     DeferredReload,
     FollowUpRuntime,
     KeychainCredentials,
@@ -493,6 +494,27 @@ def test_keychain_credentials_prefer_the_keychain() -> None:
         KeychainCredentials(AuthMode.API_KEY, keychain, "omnissiah", None, "MISSING", {}).lookup()
         is None
     )
+
+
+def test_cached_keychain_credentials_hold_the_value_until_invalidated() -> None:
+    """A cached lookup reads the keychain once, re-reads after invalidate, and never holds None."""
+    keychain = InMemoryKeychain()
+    credentials = KeychainCredentials(
+        AuthMode.API_KEY, keychain, "omnissiah", "acct", "MISSING", {}, CredentialCache()
+    )
+    assert credentials.lookup() is None
+    keychain.entries[("omnissiah", "acct")] = "first"
+    held = credentials.lookup()
+    assert held is not None
+    assert held.reveal() == "first"
+    keychain.entries[("omnissiah", "acct")] = "second"
+    still = credentials.lookup()
+    assert still is not None
+    assert still.reveal() == "first"
+    credentials.invalidate()
+    renewed = credentials.lookup()
+    assert renewed is not None
+    assert renewed.reveal() == "second"
 
 
 async def test_audit_sink_writes_masked_json(tmp_path: Path) -> None:

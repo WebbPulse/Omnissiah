@@ -85,6 +85,9 @@ NO_ROOT: Final = (
     "The manifest configures no workspace scope, so there is no root SME to talk to. "
     "Add one and let `omnissiah up` sync it, then try again."
 )
+RECORDED_REFUSALS: Final = frozenset(
+    {HTTPStatus.LOCKED.value, HTTPStatus.SERVICE_UNAVAILABLE.value}
+)
 
 
 def _now() -> datetime:
@@ -844,6 +847,55 @@ class ChatService:
         await store.end_turn(turn.turn_id, TurnState.FAILED)
         await store.append_event(turn.thread_id, TurnFailed(turn_id=turn.turn_id, problem=problem))
 
+    async def _refused(
+        self,
+        store: SqliteChatStore,
+        thread_id: str,
+        root: AgentId | None,
+        text: str,
+        problem: ChatProblem,
+    ) -> None:
+        """Record a message refused before any turn ran, so the thread shows why.
+
+        The message and a system message carrying the refusal join the thread's history
+        under a turn recorded as failed, so reloading the thread shows the question and
+        why it went unanswered.
+
+        Args:
+            store: The chat store.
+            thread_id: The thread.
+            root: The root SME the message was for, or None if there is none.
+            text: The message.
+            problem: Why it was refused.
+        """
+        now = self._clock()
+        turn = ChatTurn(
+            turn_id=uuid.uuid4().hex,
+            thread_id=thread_id,
+            agent_id=root or "",
+            message=text.strip(),
+            asked_at=now,
+            state=TurnState.FAILED,
+            stream_seq=0,
+        )
+        await store.start_turn(turn)
+        asked = ChatMessage(
+            id=uuid.uuid4().hex,
+            role="user",
+            text=turn.message,
+            created_at=now,
+            turn_id=turn.turn_id,
+        )
+        await store.add_message(thread_id, asked)
+        refusal = ChatMessage(
+            id=uuid.uuid4().hex,
+            role="system",
+            text=f"{problem.title}: {problem.detail}",
+            created_at=now,
+            turn_id=turn.turn_id,
+        )
+        await store.add_message(thread_id, refusal)
+
     @staticmethod
     async def _root(data_dir: Path) -> AgentId:
         """Find the root SME every chat message goes to.
@@ -966,7 +1018,8 @@ class ChatService:
         Raises:
             ChatError: 404 for an unknown thread, 409 while a turn runs on it, 422 for an
                 invalid message, 423 when a pause or the kill switch blocks the turn, and
-                503 when there is no root SME or `omnissiah up` is not running.
+                503 when there is no root SME or `omnissiah up` is not running. A 423 or
+                503 refusal is also recorded in the thread as a failed turn.
         """
         store = self._open()
         await self._thread(store, thread_id)
@@ -978,8 +1031,14 @@ class ChatService:
                     "Wait for its reply or stop it first."
                 )
                 raise ChatError(HTTPStatus.CONFLICT, "Turn already running", detail)
-            root = await self._root(store.path.parent)
-            sent = await self._send(root, thread_id, text)
+            root: AgentId | None = None
+            try:
+                root = await self._root(store.path.parent)
+                sent = await self._send(root, thread_id, text)
+            except ChatError as error:
+                if error.problem.status in RECORDED_REFUSALS:
+                    await self._refused(store, thread_id, root, text, error.problem)
+                raise
             turn = ChatTurn(
                 turn_id=sent.event_id,
                 thread_id=thread_id,
