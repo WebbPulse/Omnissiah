@@ -1369,6 +1369,9 @@ class UnscopedStandupless:
             json={"members": [{"user_id": "user-1", "display_name": "Operator"}]}
         )
         api.get(f"{STANDUPLESS_WS}/inbox").respond(json={"notifications": [], "next_cursor": None})
+        api.get(f"{STANDUPLESS_WS}/agent-sessions").respond(
+            json={"items": [], "next_cursor": None}
+        )
         api.get(f"{STANDUPLESS_WS}/issues").mock(side_effect=self.issues)
         api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/activity").mock(side_effect=self.activity)
         api.get(f"{STANDUPLESS_WS}/issues/issue-web-1/comments").mock(side_effect=self.comment_page)
