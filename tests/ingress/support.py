@@ -173,6 +173,7 @@ def github_payload(event: str) -> dict[str, Json]:
                 "status": "completed",
                 "conclusion": "failure",
                 "completed_at": "2026-01-01T00:03:00Z",
+                "head_sha": "a" * 40,
                 "app": {"id": 1, "slug": "github-actions"},
                 "pull_requests": [{"number": 5}, {"number": 6}],
             },
