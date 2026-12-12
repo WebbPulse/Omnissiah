@@ -244,11 +244,19 @@ def test_sme_prompt_documents_its_built_in_tools(manifest: Manifest) -> None:
     propose = build_sme_prompt(manifest, "omnissiah")
     observe = build_sme_prompt(manifest, "watcher")
     assert "Read, Glob and Grep" in propose
-    assert "Edit and Write, only inside the worktrees" in propose
+    assert "Edit and Write, only inside the worktrees" not in propose
+    assert "You have no Edit or Write: every code change goes to a subagent" in propose
     assert "no shell and no web access" in propose
     assert "Read, Glob and Grep" in observe
     assert "no shell, no web access and no file edits" in observe
     assert "Edit and Write" not in observe
+
+
+def test_sme_prompt_sends_every_code_edit_to_a_subagent(manifest: Manifest) -> None:
+    """An SME plans and reviews, and hands even a one-line fix to a subagent."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert "every code change, however small, goes to a subagent" in prompt
+    assert "single obvious edits yourself" not in prompt
 
 
 def test_subagent_prompt_documents_its_tools(manifest: Manifest) -> None:

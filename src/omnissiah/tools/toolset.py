@@ -1761,8 +1761,10 @@ class SmeToolset:
             ),
             _Tool(
                 "spawn_subagent",
-                "Start a subagent on one task in its own worktree and branch. It runs in "
-                "the background, at most a few at once; you are woken when it finishes. "
+                "Start a subagent on one task in its own worktree and branch. Every code "
+                "change goes through a subagent, even a one-line fix: you have no Edit or "
+                "Write. It runs in the background, at most a few at once; you are woken when "
+                "it finishes. "
                 "When it reports done, its branch has passed your scope's checks: push it "
                 "with push_branch and open its pull request.",
                 _schema(
