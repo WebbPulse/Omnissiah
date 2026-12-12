@@ -25,12 +25,16 @@ A turn's outcome decides what happens to its lease:
 - Rate limited: the wake is released to retry once the limit resets, and no new turns
   start until then, because the limit belongs to the whole account.
 - Auth failed: the wake is released, and no new turns start for `auth_retry`.
-- Failed, or the turn loop raised: the wake is released to retry after `failure_retry`,
-  doubling with each failure in a row up to `max_failure_retry`. After
-  `max_failed_attempts` failures in a row the wake is abandoned: its lease is completed
-  and the abandonment logged as an error, so a wake that always fails stops spending
-  the account's usage. The count is per SME, kept in memory, and resets when one of
-  its turns completes.
+- Failed, or the turn loop raised: the wake's events are deferred to retry after
+  `failure_retry`, doubling with each failure in a row up to `max_failure_retry`. The
+  backoff holds back only those events, so a new request for the same SME, such as an
+  operator ask or a delegation, is claimed straight away rather than waiting behind a
+  failing wake. After `max_failed_attempts` failures in a row the wake is abandoned: its
+  lease is completed and the abandonment logged as an error, so a wake that always fails
+  stops spending the account's usage. The count is per event, kept in memory, and
+  dropped when a turn that held the event completes. A turn that fails or raises once the
+  supervisor is stopping was cut short by the shutdown rather than failing, so its wake
+  is released to run again straight away and counts as no failure.
 - The SME is paused or retired: the wake is released to retry after `unavailable_retry`.
 
 The global kill switch, when the supervisor is given one, stops every SME at once. It is
@@ -442,7 +446,7 @@ class Supervisor:
         self._stop_requested = False
         self._turns: set[asyncio.Task[None]] = set()
         self._paused_until: datetime | None = None
-        self._failures: dict[AgentId, int] = {}
+        self._failures: dict[str, int] = {}
 
     @property
     def paused_until(self) -> datetime | None:
@@ -923,7 +927,7 @@ class Supervisor:
         rate_limit = result.rate_limit
         match result.outcome:
             case TurnOutcome.COMPLETED:
-                self._failures.pop(held.lease.agent_id, None)
+                self._forget_failures(held.lease.wake)
                 await self._complete(held)
                 if rate_limit is not None and not rate_limit.accepts_new_work:
                     self._pause_claims(
@@ -935,7 +939,7 @@ class Supervisor:
             case TurnOutcome.CAPPED:
                 agent_id = held.lease.agent_id
                 logger.warning("turn capped", extra={"notes": list(result.notes)})
-                self._failures.pop(agent_id, None)
+                self._forget_failures(held.lease.wake)
                 await self._complete(held)
                 await self._record_capped(agent_id)
                 await self._schedule_default_rewake(agent_id)
@@ -952,27 +956,47 @@ class Supervisor:
                 await self._fail(held)
 
     async def _fail(self, held: _Held) -> None:
-        """Retry a failed turn's wake after the backoff, or abandon it past the cap.
+        """Retry a failed turn's events after the backoff, or abandon them past the cap.
+
+        The wake's failure count is the most any of its events has failed, plus this
+        failure. Only the wake's own events back off, so the SME's other events stay
+        claimable. A turn that failed while the supervisor is stopping was cut short by
+        the shutdown, so its wake is released to run again now and counts as no failure.
 
         Args:
             held: The failed turn's lease.
         """
-        agent_id = held.lease.agent_id
-        failures = self._failures.get(agent_id, 0) + 1
+        wake = held.lease.wake
+        if self._stopping.is_set():
+            logger.warning("turn ended by shutdown; releasing its wake")
+            await self._release(held, None)
+            return
+        event_ids = [event.event_id for event in wake.events]
+        failures = max((self._failures.get(event_id, 0) for event_id in event_ids), default=0) + 1
         delay = self._retry.retry_delay(failures)
         if delay is None:
-            self._failures.pop(agent_id, None)
+            self._forget_failures(wake)
             logger.error(
                 "wake abandoned after repeated failures",
-                extra={
-                    "failures": failures,
-                    "event_ids": [event.event_id for event in held.lease.wake.events],
-                },
+                extra={"failures": failures, "event_ids": event_ids},
             )
             await self._complete(held)
             return
-        self._failures[agent_id] = failures
-        await self._release(held, self._clock() + delay)
+        for event_id in event_ids:
+            self._failures[event_id] = failures
+        try:
+            await self._queue.defer(held.lease, retry_at=self._clock() + delay)
+        except LeaseLostError:
+            logger.warning("lease lost before the turn could defer it")
+
+    def _forget_failures(self, wake: Wake) -> None:
+        """Drop the failure counts of a wake's events once its turn has ended for good.
+
+        Args:
+            wake: The wake whose turn completed or was abandoned.
+        """
+        for event in wake.events:
+            self._failures.pop(event.event_id, None)
 
     async def _record_capped(self, agent_id: AgentId) -> None:
         """Record a capped turn through the hook, logging rather than raising if it fails.

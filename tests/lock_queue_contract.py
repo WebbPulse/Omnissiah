@@ -516,6 +516,40 @@ class LockQueueContract:
         clock.advance(SECOND)
         assert ids(await must_claim(queue, "w2")) == ["1"]
 
+    async def test_defer_parks_the_failed_wake_until_retry_at(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """A deferred wake stays off the queue until `retry_at`, then is claimed again."""
+        await queue.enqueue(wake(clock, "a", "1"))
+        lease = await must_claim(queue)
+        await queue.defer(lease, retry_at=clock() + TTL)
+        clock.advance(TTL - SECOND)
+        assert await queue.claim("w2", TTL) is None
+        clock.advance(SECOND)
+        again = await must_claim(queue, "w2")
+        assert ids(again) == ["1"]
+        assert lease_fence(again) > lease_fence(lease)
+
+    async def test_a_deferred_agent_does_not_block_others(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """Deferring one agent's wake leaves every other agent claimable."""
+        await queue.enqueue(wake(clock, "a", "1"))
+        lease = await must_claim(queue)
+        await queue.enqueue(wake(clock, "b", "2"))
+        await queue.defer(lease, retry_at=clock() + TTL)
+        assert ids(await must_claim(queue, "w2")) == ["2"]
+
+    async def test_a_deferred_lease_cannot_be_ended_again(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """Once deferred, the lease is gone."""
+        await queue.enqueue(wake(clock, "a", "1"))
+        lease = await must_claim(queue)
+        await queue.defer(lease, retry_at=clock() + TTL)
+        with pytest.raises(LeaseLostError):
+            await queue.complete(lease)
+
     async def test_release_merges_with_wakes_enqueued_during_the_lease(
         self, queue: LockQueue, clock: ManualClock
     ) -> None:

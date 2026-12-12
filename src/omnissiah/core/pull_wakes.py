@@ -289,3 +289,12 @@ class FinishedPullQueue:
             retry_at: The earliest time the wake may be claimed again, or None for now.
         """
         await self._inner.release(lease, retry_at=retry_at)
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off only its events.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+        """
+        await self._inner.defer(lease, retry_at=retry_at)

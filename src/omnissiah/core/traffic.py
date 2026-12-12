@@ -551,3 +551,13 @@ class ShapedLockQueue:
         """
         self._shaper.forget(lease)
         await self._inner.release(lease, retry_at=retry_at)
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off its events, which does not count against the cap.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+        """
+        self._shaper.forget(lease)
+        await self._inner.defer(lease, retry_at=retry_at)

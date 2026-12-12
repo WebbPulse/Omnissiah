@@ -731,3 +731,19 @@ class DynamoLockQueue:
             LockContentionError: If the write lost its race on every attempt.
         """
         await asyncio.to_thread(self._end, lease, retry_at, handled=False)
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, returning its wake to the queue to retry at a time.
+
+        Each agent item holds one pending wake, so this parks the whole pending wake,
+        as `release` does, rather than the lease's events alone.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the wake may be claimed again.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+            LockContentionError: If the write lost its race on every attempt.
+        """
+        await asyncio.to_thread(self._end, lease, retry_at, handled=False)

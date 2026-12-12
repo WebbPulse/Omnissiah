@@ -9,10 +9,17 @@ tables:
   lease, and by its idempotency key. The payload is core's versioned event envelope, so
   the schema never tracks the shape of the event model. A duplicate key keeps the stored
   event unless the newcomer's reason is more specific, as `prefer` decides, and the
-  `preference` column holds that rank so SQLite can decide it in one upsert.
+  `preference` column holds that rank so SQLite can decide it in one upsert. A pending
+  event that `defer` backed off after a failed turn carries its own `retry_at`; it is
+  claimable from then on, apart from the agent's `not_before`, and it neither delays nor
+  is delayed by the agent's other pending events.
 - `fences`: an `AUTOINCREMENT` sequence that issues fencing tokens. SQLite never reuses
   an `AUTOINCREMENT` value, so every lease gets a larger token than any before it, even
   across restarts.
+
+A database from before `retry_at` existed gains the column on open, and an agent-wide
+`not_before` a failure backoff left there is moved onto the events it was holding, so a
+stale backoff never keeps a new request waiting.
 
 `absorb` hands a live lease the events enqueued for its agent since the claim, so a running
 turn can answer them: they move under the lease, where `complete` drops them and `release`
@@ -40,6 +47,7 @@ from omnissiah.core import (
     coalesce,
     decode_event,
     encode_event,
+    is_rewake_only,
     merged_not_before,
 )
 from omnissiah.core.events import PREFERENCE
@@ -73,39 +81,65 @@ CREATE TABLE IF NOT EXISTS events (
     occurred_at INTEGER NOT NULL,
     preference INTEGER NOT NULL,
     payload BLOB NOT NULL,
+    retry_at INTEGER,
     PRIMARY KEY (agent_id, leased, dedup_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS agents_expiry ON agents (expires_at) WHERE fence IS NOT NULL;
 CREATE TABLE IF NOT EXISTS fences (fence INTEGER PRIMARY KEY AUTOINCREMENT);
 """
+ADD_RETRY_AT = "ALTER TABLE events ADD COLUMN retry_at INTEGER"
 INSERT_EVENT = """
-INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO events (agent_id, leased, dedup_key, occurred_at, preference, payload, retry_at)
+VALUES (?, ?, ?, ?, ?, ?, NULL)
 ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
     occurred_at = excluded.occurred_at,
     preference = excluded.preference,
     payload = excluded.payload
 WHERE excluded.preference > events.preference
 """
-RETURN_LEASED_EVENTS = """
-INSERT INTO events
-SELECT agent_id, ?, dedup_key, occurred_at, preference, payload FROM events
-WHERE agent_id = ? AND leased = ?
+MOVE_EVENTS = """
+INSERT INTO events (agent_id, leased, dedup_key, occurred_at, preference, payload, retry_at)
+SELECT agent_id, ?, dedup_key, occurred_at, preference, payload, ? FROM events
+WHERE agent_id = ? AND leased = ? AND ((retry_at IS NULL AND ?) OR retry_at <= ?)
 ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
     occurred_at = excluded.occurred_at,
     preference = excluded.preference,
     payload = excluded.payload
 WHERE excluded.preference > events.preference
 """
-
+DELETE_DUE_EVENTS = """
+DELETE FROM events
+WHERE agent_id = ? AND leased = ? AND ((retry_at IS NULL AND ?) OR retry_at <= ?)
+"""
+BACK_OFF_PENDING_DUPLICATES = """
+UPDATE events SET retry_at = max(coalesce(retry_at, 0), ?)
+WHERE agent_id = ? AND leased = ? AND dedup_key IN (
+    SELECT dedup_key FROM events WHERE agent_id = ? AND leased = ?
+)
+"""
+CLAIMABLE_AGENT = """
+SELECT a.agent_id FROM agents AS a JOIN events AS e
+ON e.agent_id = a.agent_id AND e.leased = ?
+WHERE a.fence IS NULL
+    AND ((e.retry_at IS NULL AND a.not_before <= ?) OR e.retry_at <= ?)
+GROUP BY a.agent_id ORDER BY min(e.occurred_at), a.agent_id LIMIT 1
+"""
 NEW_PENDING_EVENTS = """
 SELECT p.payload FROM events AS p
-WHERE p.agent_id = ? AND p.leased = ? AND NOT EXISTS (
+WHERE p.agent_id = ? AND p.leased = ? AND ((p.retry_at IS NULL AND ?) OR p.retry_at <= ?)
+AND NOT EXISTS (
     SELECT 1 FROM events AS l
     WHERE l.agent_id = p.agent_id AND l.leased = ? AND l.dedup_key = p.dedup_key
         AND l.preference >= p.preference
 )
 ORDER BY p.occurred_at, p.dedup_key
 """
+STALE_BACKOFFS = """
+SELECT agent_id, not_before FROM agents WHERE not_before > ? AND EXISTS (
+    SELECT 1 FROM events e WHERE e.agent_id = agents.agent_id AND e.leased = ?
+)
+"""
+EVERYTHING = 1 << 62
 
 
 def _system_clock() -> datetime:
@@ -228,11 +262,54 @@ class SqliteLockQueue:
         self._lock = threading.Lock()
         self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
+        if not self._has_retry_at(self._connection):
+            self._transact(self._add_retry_at)
 
     def close(self) -> None:
         """Close the database connection."""
         with self._lock:
             self._connection.close()
+
+    @staticmethod
+    def _has_retry_at(connection: sqlite3.Connection) -> bool:
+        """Report whether the events table has its `retry_at` column.
+
+        Args:
+            connection: The connection.
+
+        Returns:
+            True if the column exists.
+        """
+        return any(row[1] == "retry_at" for row in connection.execute("PRAGMA table_info(events)"))
+
+    @staticmethod
+    def _add_retry_at(connection: sqlite3.Connection, now: int) -> None:
+        """Add `retry_at` to a database from before it, moving stale backoffs onto events.
+
+        A failure backoff used to park the agent's whole pending wake, so a `not_before`
+        still in the future may hold back any new request. It moves onto the pending
+        events it was holding, which keep their wait while new events no longer share
+        it. A pending wake of re-wakes alone keeps its `not_before`, which is its due time.
+
+        Args:
+            connection: The connection, inside a transaction.
+            now: The current time, in microseconds.
+        """
+        if SqliteLockQueue._has_retry_at(connection):
+            return
+        connection.execute(ADD_RETRY_AT)
+        parked = connection.execute(STALE_BACKOFFS, (now, PENDING)).fetchall()
+        for agent_id, not_before in cast("list[tuple[str, int]]", parked):
+            pending = SqliteLockQueue._stored_wake(connection, agent_id, PENDING)
+            if pending is None or is_rewake_only(pending):
+                continue
+            connection.execute(
+                "UPDATE events SET retry_at = ? WHERE agent_id = ? AND leased = ?",
+                (not_before, agent_id, PENDING),
+            )
+            connection.execute(
+                "UPDATE agents SET not_before = ? WHERE agent_id = ?", (now, agent_id)
+            )
 
     def _transact[T](self, operation: Callable[[sqlite3.Connection, int], T]) -> T:
         """Run an operation in one write transaction, holding this queue's thread lock.
@@ -282,7 +359,7 @@ class SqliteLockQueue:
         returned = SqliteLockQueue._stored_wake(connection, agent_id, LEASED)
         if returned is not None:
             SqliteLockQueue._merge_not_before(connection, returned, not_before)
-        connection.execute(RETURN_LEASED_EVENTS, (PENDING, agent_id, LEASED))
+        connection.execute(MOVE_EVENTS, (PENDING, None, agent_id, LEASED, True, EVERYTHING))
         connection.execute(
             "DELETE FROM events WHERE agent_id = ? AND leased = ?", (agent_id, LEASED)
         )
@@ -291,6 +368,8 @@ class SqliteLockQueue:
     @staticmethod
     def _stored_wake(connection: sqlite3.Connection, agent_id: str, leased: int) -> Wake | None:
         """Read an agent's pending or leased events back as one wake.
+
+        Events `defer` backed off are left out: they keep their own time.
 
         Args:
             connection: The connection, inside a transaction.
@@ -301,7 +380,8 @@ class SqliteLockQueue:
             The wake, or None if the agent has no such events.
         """
         payloads = connection.execute(
-            "SELECT payload FROM events WHERE agent_id = ? AND leased = ?", (agent_id, leased)
+            "SELECT payload FROM events WHERE agent_id = ? AND leased = ? AND retry_at IS NULL",
+            (agent_id, leased),
         ).fetchall()
         wakes = coalesce(decode_event(cast("bytes", payload)) for (payload,) in payloads)
         return wakes[0] if wakes else None
@@ -335,6 +415,23 @@ class SqliteLockQueue:
             "ON CONFLICT (agent_id) DO UPDATE SET not_before = excluded.not_before",
             (agent_id, merged),
         )
+
+    @staticmethod
+    def _is_due(connection: sqlite3.Connection, agent_id: str, now: int) -> bool:
+        """Report whether an agent's `not_before` has passed.
+
+        Args:
+            connection: The connection, inside a transaction.
+            agent_id: The agent.
+            now: The current time, in microseconds.
+
+        Returns:
+            True if the agent's pending events not backed off may be claimed now.
+        """
+        row = connection.execute(
+            "SELECT not_before FROM agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        return row is not None and cast("int", row[0]) <= now
 
     @staticmethod
     def _clear_lease(connection: sqlite3.Connection, agent_id: str) -> None:
@@ -425,7 +522,10 @@ class SqliteLockQueue:
         """Lease the oldest claimable wake of an unleased agent.
 
         Wakes are ordered by their earliest event, then by agent ID. Expired leases are
-        returned to the queue first, so their wakes can be claimed straight away.
+        returned to the queue first, so their wakes can be claimed straight away. An
+        agent's pending events are claimable once its `not_before` passes, and events
+        `defer` backed off once their own `retry_at` passes; the lease takes only those
+        claimable now, so backed-off events stay behind until their time.
 
         Args:
             holder: Who is claiming.
@@ -448,23 +548,16 @@ class SqliteLockQueue:
                 What was claimed, or None.
             """
             self._reap_expired(connection, now)
-            row = connection.execute(
-                "SELECT a.agent_id FROM agents AS a JOIN events AS e "
-                "ON e.agent_id = a.agent_id AND e.leased = ? "
-                "WHERE a.fence IS NULL AND a.not_before <= ? "
-                "GROUP BY a.agent_id ORDER BY min(e.occurred_at), a.agent_id LIMIT 1",
-                (PENDING, now),
-            ).fetchone()
+            row = connection.execute(CLAIMABLE_AGENT, (PENDING, now, now)).fetchone()
             if row is None:
                 return None
             agent_id = cast("str", row[0])
+            due = self._is_due(connection, agent_id, now)
             fence = cast("int", connection.execute("INSERT INTO fences DEFAULT VALUES").lastrowid)
             connection.execute("DELETE FROM fences WHERE fence < ?", (fence,))
             expires_at = now + lifetime
-            connection.execute(
-                "UPDATE events SET leased = ? WHERE agent_id = ? AND leased = ?",
-                (LEASED, agent_id, PENDING),
-            )
+            connection.execute(MOVE_EVENTS, (LEASED, None, agent_id, PENDING, due, now))
+            connection.execute(DELETE_DUE_EVENTS, (agent_id, PENDING, due, now))
             connection.execute(
                 "UPDATE agents SET fence = ?, holder = ?, expires_at = ? WHERE agent_id = ?",
                 (fence, holder, expires_at, agent_id),
@@ -558,7 +651,8 @@ class SqliteLockQueue:
         """Move the agent's claimable pending events under its live lease.
 
         Only a pending wake whose `not_before` has passed is taken, so a deferred re-wake
-        or a shaped wake keeps its time. An event whose key the lease already holds with
+        or a shaped wake keeps its time, and only backed-off events whose `retry_at` has
+        passed. An event whose key the lease already holds with
         the same or a more specific reason is merged without being handed out again.
 
         Args:
@@ -583,18 +677,12 @@ class SqliteLockQueue:
             """
             self._check_live(connection, now, lease)
             agent_id = lease.agent_id
-            row = connection.execute(
-                "SELECT not_before FROM agents WHERE agent_id = ?", (agent_id,)
-            ).fetchone()
-            if row is None or cast("int", row[0]) > now:
-                return []
+            due = self._is_due(connection, agent_id, now)
             payloads = connection.execute(
-                NEW_PENDING_EVENTS, (agent_id, PENDING, LEASED)
+                NEW_PENDING_EVENTS, (agent_id, PENDING, due, now, LEASED)
             ).fetchall()
-            connection.execute(RETURN_LEASED_EVENTS, (LEASED, agent_id, PENDING))
-            connection.execute(
-                "DELETE FROM events WHERE agent_id = ? AND leased = ?", (agent_id, PENDING)
-            )
+            connection.execute(MOVE_EVENTS, (LEASED, None, agent_id, PENDING, due, now))
+            connection.execute(DELETE_DUE_EVENTS, (agent_id, PENDING, due, now))
             return [cast("bytes", payload) for (payload,) in payloads]
 
         payloads = await self._run(operation)
@@ -622,6 +710,42 @@ class SqliteLockQueue:
             """
             self._check_live(connection, now, lease)
             self._requeue(connection, lease.agent_id, now if retry is None else retry)
+
+        await self._run(operation)
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off only its own events.
+
+        The lease's events return to the queue each carrying `retry_at`, and an event
+        already pending under the same key takes it too. The agent's `not_before` is left
+        alone, so events enqueued before or after stay claimable on their own time.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        retry = _micros(retry_at)
+
+        def operation(connection: sqlite3.Connection, now: int) -> None:
+            """Return the lease's events to the queue, each backed off.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+            """
+            self._check_live(connection, now, lease)
+            agent_id = lease.agent_id
+            connection.execute(
+                BACK_OFF_PENDING_DUPLICATES, (retry, agent_id, PENDING, agent_id, LEASED)
+            )
+            connection.execute(MOVE_EVENTS, (PENDING, retry, agent_id, LEASED, True, EVERYTHING))
+            connection.execute(
+                "DELETE FROM events WHERE agent_id = ? AND leased = ?", (agent_id, LEASED)
+            )
+            self._clear_lease(connection, agent_id)
 
         await self._run(operation)
 
