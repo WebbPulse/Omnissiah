@@ -9,7 +9,7 @@ import { createBrowserRouter, redirect, type RouteObject } from 'react-router-do
 
 import type { UiMode } from '../config';
 import { AppShell } from '../shell/AppShell';
-import { LegacyFillPage, LegacyPage } from '../shell/LegacyPage';
+import { LegacyFillPage } from '../shell/LegacyPage';
 import { NotFound } from '../shell/NotFound';
 import { RouteErrorElement } from '../vendor/webbpulse-app-shell/src/react-router';
 import { paths } from './paths';
