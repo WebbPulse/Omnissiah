@@ -248,6 +248,7 @@ GITHUB_CASES: Final[
             "status": "completed",
             "conclusion": "failure",
             "completed_at": "2026-01-01T00:03:00Z",
+            "head_sha": "a" * 40,
             "app": {"id": 1, "slug": "github-actions"},
         },
         lambda payload: check_run_change(REPO, 5, payload),

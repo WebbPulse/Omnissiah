@@ -773,8 +773,9 @@ class LinearTracker:
     async def list_initiatives(self) -> Sequence[TrackerInitiative]:
         """List the workspace's unarchived initiatives, open and closed, with their projects.
 
-        Linear gives an initiative no team, so its lead team is the one that owns most of
-        its projects, or None when no single team does.
+        An initiative's lead team is the one Linear names, or, for a workspace
+        initiative, the team that owns most of its projects, or None when no single team
+        does.
 
         Returns:
             The initiatives, in Linear's order.
@@ -783,35 +784,39 @@ class LinearTracker:
         initiatives: list[TrackerInitiative] = []
         project_teams: dict[str, frozenset[str]] | None = None
         for node in nodes:
-            initiative_id = field_id(node, "id")
-            projects = connection_nodes(node, "projects")
-            after = connection_next_cursor(node, "projects")
-            if after is not None:
-                projects += await self._paginate(
-                    "InitiativeProjects",
-                    queries.INITIATIVE_PROJECTS,
-                    {"id": initiative_id},
-                    _child("initiative", initiative_id),
-                    "projects",
-                    after=after,
-                )
-            project_ids = frozenset(field_id(project, "id") for project in projects)
-            if project_ids and project_teams is None:
+            project_ids = await self._initiative_project_ids(node)
+            lead = _lead_team_key(node)
+            if lead is None and project_ids and project_teams is None:
                 project_teams = {
                     project.project_id: project.team_keys for project in await self.list_projects()
                 }
-            initiatives.append(
-                TrackerInitiative(
-                    initiative_id=initiative_id,
-                    name=field_str(node, "name"),
-                    state=_scope_state(
-                        node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES
-                    ),
-                    project_ids=project_ids,
-                    lead_team_key=_majority_team_key(project_ids, project_teams or {}),
-                )
-            )
+            if lead is None:
+                lead = _majority_team_key(project_ids, project_teams or {})
+            initiatives.append(_initiative_from_node(node, project_ids, lead))
         return initiatives
+
+    async def _initiative_project_ids(self, node: Mapping[str, object]) -> frozenset[str]:
+        """Read every project of an initiative node, paging past the first page.
+
+        Args:
+            node: The initiative, with its first page of projects.
+
+        Returns:
+            The initiative's project ids.
+        """
+        initiative_id = field_id(node, "id")
+        projects = connection_nodes(node, "projects")
+        after = connection_next_cursor(node, "projects")
+        if after is not None:
+            projects += await self._paginate(
+                "InitiativeProjects",
+                queries.INITIATIVE_PROJECTS,
+                {"id": initiative_id},
+                _child("initiative", initiative_id),
+                "projects",
+                after=after,
+            )
+        return frozenset(field_id(project, "id") for project in projects)
 
     async def create_project(self, draft: ProjectDraft) -> TrackerProject:
         """Create a project in the status the draft names, then add it to its initiative.
@@ -927,35 +932,61 @@ class LinearTracker:
         """
         await self._set_archived("project", project_id, archive=False)
 
-    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+    async def create_initiative(
+        self, name: str, *, description: str = "", lead_team_key: str | None = None
+    ) -> TrackerInitiative:
         """Create an initiative in Linear's default status, with no projects.
 
         Args:
             name: The initiative's name.
             description: The initiative's content, as Markdown.
+            lead_team_key: The team that leads it, or None for a workspace initiative.
 
         Returns:
             The created initiative.
 
         Raises:
             ValueError: If the name is blank.
+            KeyError: If Linear has no such team.
         """
         if not name.strip():
             msg = "an initiative needs a name"
             raise ValueError(msg)
+        fields: dict[str, object] = {"name": name, "content": description}
+        if lead_team_key is not None:
+            fields["leadTeamId"] = (await self._team_ids([lead_team_key]))[lead_team_key]
         data = await self._client.execute(
-            "InitiativeCreate",
-            queries.INITIATIVE_CREATE,
-            {"input": {"name": name, "content": description}},
+            "InitiativeCreate", queries.INITIATIVE_CREATE, {"input": fields}
         )
         node = field_object(_succeeded("initiativeCreate", data), "initiative")
-        return TrackerInitiative(
-            initiative_id=field_id(node, "id"),
-            name=field_str(node, "name"),
-            state=_scope_state(
-                node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES
-            ),
+        return _initiative_from_node(node, frozenset(), _lead_team_key(node))
+
+    async def set_initiative_lead_team(
+        self, initiative_id: str, lead_team_key: str | None
+    ) -> TrackerInitiative:
+        """Set the team that leads an initiative, or make it a workspace initiative.
+
+        Args:
+            initiative_id: The initiative, top level or nested under another.
+            lead_team_key: The lead team's key, or None for a workspace initiative.
+
+        Returns:
+            The initiative after the change.
+
+        Raises:
+            KeyError: If Linear has no such initiative or team.
+        """
+        team_id: str | None = None
+        if lead_team_key is not None:
+            team_id = (await self._team_ids([lead_team_key]))[lead_team_key]
+        data = await self._client.execute(
+            "InitiativeLeadTeamUpdate",
+            queries.INITIATIVE_LEAD_TEAM_UPDATE,
+            {"id": initiative_id, "input": {"leadTeamId": team_id}},
         )
+        node = field_object(_succeeded("initiativeUpdate", data), "initiative")
+        project_ids = await self._initiative_project_ids(node)
+        return _initiative_from_node(node, project_ids, _lead_team_key(node))
 
     async def _team_ids(self, keys: Sequence[str]) -> dict[str, str]:
         """Resolve team keys to team UUIDs.
@@ -1465,6 +1496,41 @@ def _connection_strings(node: Mapping[str, object], key: str, field: str) -> fro
     if node.get(key) is None:
         return frozenset()
     return frozenset(field_str(child, field) for child in connection_nodes(node, key))
+
+
+def _lead_team_key(node: Mapping[str, object]) -> str | None:
+    """Read the key of an initiative's lead team.
+
+    Args:
+        node: The initiative.
+
+    Returns:
+        The lead team's key, or None for a workspace initiative.
+    """
+    team = field_optional_object(node, "leadTeam")
+    return None if team is None else field_str(team, "key")
+
+
+def _initiative_from_node(
+    node: Mapping[str, object], project_ids: frozenset[str], lead_team_key: str | None
+) -> TrackerInitiative:
+    """Build an initiative from its Linear node.
+
+    Args:
+        node: The initiative.
+        project_ids: Its projects.
+        lead_team_key: Its lead team's key, or None.
+
+    Returns:
+        The initiative, closed when its status is completed.
+    """
+    return TrackerInitiative(
+        initiative_id=field_id(node, "id"),
+        name=field_str(node, "name"),
+        state=_scope_state(node, closed=field_str(node, "status") in CLOSED_INITIATIVE_STATUSES),
+        project_ids=project_ids,
+        lead_team_key=lead_team_key,
+    )
 
 
 def _majority_team_key(

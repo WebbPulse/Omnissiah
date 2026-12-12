@@ -24,6 +24,7 @@ from omnissiah.adapters.linear import LinearClient
 from omnissiah.adapters.polling import PollLoop, lock_queue_sink
 from omnissiah.adapters.standupless import E2eUserConfig
 from omnissiah.core import Runtime, Tracker
+from omnissiah.core.ask import ask_event
 from omnissiah.core.charter import QaAccount, SecretRef, SecretStore
 from omnissiah.core.manifest import (
     Autonomy,
@@ -49,6 +50,7 @@ from omnissiah.core.models import (
     SessionRef,
     Status,
     StatusCategory,
+    TurnOutcome,
     TurnResult,
     Wake,
     WakeReason,
@@ -64,6 +66,7 @@ from omnissiah.core.registry import (
     TrackerInitiative,
     TrackerProject,
 )
+from omnissiah.core.rewake import Rewake
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.subagents import SubagentLauncher, SubagentSpec
 from omnissiah.core.traffic import TrafficPolicy
@@ -82,6 +85,7 @@ from omnissiah.local.app import (
     SyncingWorkspace,
     UpError,
     UpInputs,
+    agent_identity_problem,
     assemble,
     aws_clients,
     build_pollers,
@@ -100,6 +104,8 @@ from omnissiah.local.app import (
     traffic_policies,
 )
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.chat_follow_ups import ChatFollowUps
+from omnissiah.local.chat_store import ChatTurn, SqliteChatStore, TurnState
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
@@ -420,6 +426,49 @@ async def test_follow_up_runtime_schedules_rewakes(tmp_path: Path) -> None:
     await runtime.run_turn(wake, None)
     assert tools.take(CORE) is None
     assert CORE in queue.pending
+    store.close()
+
+
+async def test_follow_up_runtime_posts_a_chat_turns_follow_up_into_its_thread(
+    tmp_path: Path,
+) -> None:
+    """A re-wake asked for while answering a chat ask reports its turn's reply to the thread."""
+    tools, _, store = await _tools(tmp_path)
+    chat = SqliteChatStore(tmp_path)
+    thread = await chat.create_thread(None)
+    ask = ask_event(CORE, NOW, "merge once CI passes")
+    await chat.start_turn(
+        ChatTurn(
+            turn_id=ask.event_id,
+            thread_id=thread.id,
+            agent_id=CORE,
+            message="merge once CI passes",
+            asked_at=NOW,
+            state=TurnState.RUNNING,
+            stream_seq=0,
+        )
+    )
+    config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
+    green = TurnResult(
+        agent_id=CORE,
+        outcome=TurnOutcome.COMPLETED,
+        session=None,
+        cost_micro_usd=0,
+        summary="CI is green",
+    )
+    inner = ScriptedRuntime(
+        config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")), (green, green)
+    )
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    runtime = FollowUpRuntime(inner, tools, queue, chat=ChatFollowUps(chat, lambda: NOW))
+    answered = await _call(tools, "wake_me_in", duration="1h", reason="check CI")
+    due_at = datetime.fromisoformat(json.loads(answered)["due_at"])
+    await runtime.run_turn(Wake(agent_id=CORE, events=(ask,)), None)
+    rewake = Rewake(agent_id=CORE, due_at=due_at, note="check CI")
+    await runtime.run_turn(rewake.wake, None)
+    (posted,) = [message for message in await chat.messages(thread.id) if message.role != "user"]
+    assert posted.text == f"Follow-up from {CORE}: check CI\n\nCI is green"
+    chat.close()
     store.close()
 
 
@@ -1662,6 +1711,52 @@ async def test_open_tracker_reports_a_refused_linear_grant_without_the_secret(
             with pytest.raises(UpError, match="invalid_client") as raised:
                 await open_tracker(_linear_app_config(tmp_path), credentials, stack)
     assert LINEAR_CLIENT_SECRET not in str(raised.value)
+
+
+def test_agent_identity_problem_names_the_keychain_entry_for_a_person(tmp_path: Path) -> None:
+    """A config that requires an agent refuses a person's key and says where the key goes."""
+    config = _config(tmp_path)
+    required = replace(config, tracker=replace(config.tracker, require_agent=True))
+    problem = agent_identity_problem(required, PERSON)
+    assert problem is not None
+    assert "acts as 'tyler' (user-1), a human member" in problem
+    assert f"omnissiah/{config.tracker.keychain_account}" in problem
+    assert config.tracker.credential_env in problem
+    assert agent_identity_problem(required, BOT) is None
+    assert agent_identity_problem(config, PERSON) is None
+
+
+async def test_up_refuses_a_person_key_when_an_agent_is_required(tmp_path: Path) -> None:
+    """`up` stops before polling when the config requires an agent and the key is a person's."""
+    config = _config(tmp_path)
+    required = replace(config, tracker=replace(config.tracker, require_agent=True))
+    tracker = InMemoryTracker(PERSON)
+
+    async def opener(
+        _config: LocalConfig,
+        _token: KeychainCredentials,
+        _stack: AsyncExitStack,
+        _redactor: Redactor,
+    ) -> tuple[Tracker, LinearClient | None]:
+        """Hand over the in-memory tracker.
+
+        Returns:
+            The tracker, and no Linear client.
+        """
+        return tracker, None
+
+    inputs = UpInputs(
+        config=required,
+        manifest=parse_manifest(MANIFEST),
+        claude=_credentials(),
+        tracker_token=_credentials(),
+        redactor=Redactor(["t"]),
+        runtime_factory=lambda runtime: ScriptedRuntime(runtime.config, runtime.credentials),
+        tracker_opener=opener,
+    )
+    async with AsyncExitStack() as stack:
+        with pytest.raises(UpError, match=r"tracker\.require_agent"):
+            await assemble(inputs, stack)
 
 
 async def test_run_up_refuses_an_unsupported_traces_exporter(tmp_path: Path) -> None:

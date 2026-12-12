@@ -1026,6 +1026,25 @@ async def test_list_initiatives_leads_with_the_team_owning_most_projects(
     assert linear.operations.count("Projects") == 3
 
 
+async def test_list_initiatives_prefers_the_lead_team_linear_names(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An initiative with a lead team reads it as is, with no projects read to guess one."""
+    linear.initiatives = [
+        {
+            "id": "i1",
+            "name": "Led",
+            "archivedAt": None,
+            "status": "Active",
+            "leadTeam": {"key": "WEB"},
+            "project_ids": ["p1"],
+        }
+    ]
+    initiatives = await tracker.list_initiatives()
+    assert [initiative.lead_team_key for initiative in initiatives] == ["WEB"]
+    assert "Projects" not in linear.operations
+
+
 async def test_list_initiatives_without_projects_skips_the_projects_read(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:

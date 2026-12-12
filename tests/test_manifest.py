@@ -36,9 +36,11 @@ from omnissiah.core.merging import MergeConventions
 from omnissiah.core.models import (
     Actor,
     ActorKind,
+    IssueKey,
     IssuePriority,
     MergeMethod,
     PullRequest,
+    PullRequestDraft,
     TurnLimits,
 )
 from omnissiah.core.traffic import TrafficPolicy
@@ -560,6 +562,45 @@ def test_merge_block_sets_a_repositorys_conventions() -> None:
     assert manifest.merge_conventions("WebbPulse/web") == MergeConventions()
 
 
+def test_merge_block_sets_a_repositorys_house_rules() -> None:
+    """`title_issue_key` and `body_lines` set the house rules for pull request text."""
+    text = EXAMPLE + (
+        "merge:\n"
+        "  WebbPulse/Omnissiah:\n"
+        "    title_issue_key: true\n"
+        "    body_lines: ['Rule-Check: x']\n"
+    )
+    conventions = parse_manifest(text).merge_conventions("WebbPulse/Omnissiah")
+    assert conventions.title_issue_key
+    assert conventions.body_lines == ("Rule-Check: x",)
+    assert not MergeConventions().house_rule_problems(
+        PullRequestDraft("anything", "", "tw/x", "staging"), IssueKey("OMNI-1")
+    )
+
+
+HOUSE_RULES = MergeConventions(title_issue_key=True, body_lines=("Rule-Check: x",))
+OK_BODY = "Fixes it.\n\nRule-Check: x"
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "head", "broken"),
+    [
+        ("OMNI-1: Fix the retry", OK_BODY, "tw/x", 0),
+        ("Release 2026-12-11: Ship it", OK_BODY, "staging", 0),
+        ("Release 2026-12-11: Ship it", OK_BODY, "tw/x", 1),
+        ("OMNI-1: fix the retry", OK_BODY, "tw/x", 1),
+        ("OMNI-2: Fix the retry", OK_BODY, "tw/x", 1),
+        ("Fix the retry", "Fixes it.", "tw/x", 2),
+        ("OMNI-1: " + "A" * 100, OK_BODY, "tw/x", 1),
+        ("OMNI-1: Fix", "Rule-Check: x and more", "tw/x", 1),
+    ],
+)
+def test_house_rules_read_the_title_and_body(title: str, body: str, head: str, broken: int) -> None:
+    """A title needs the issue key and a capital, and the body every required line."""
+    draft = PullRequestDraft(title, body, head, "main")
+    assert len(HOUSE_RULES.house_rule_problems(draft, IssueKey("OMNI-1"))) == broken
+
+
 @pytest.mark.parametrize(
     "block",
     [
@@ -568,6 +609,8 @@ def test_merge_block_sets_a_repositorys_conventions() -> None:
         "merge: {WebbPulse/x: {retarget: true}}\n",
         "merge: {WebbPulse/x: {release_method: squash}}\n",
         "merge: {WebbPulse/x: {release_method: rebase}}\n",
+        "merge: {WebbPulse/x: {title_issue_key: yes please}}\n",
+        "merge: {WebbPulse/x: {body_lines: ['']}}\n",
     ],
 )
 def test_invalid_merge_block_is_a_problem(block: str) -> None:

@@ -119,6 +119,16 @@
         "delete_branch": {
           "description": "Delete a merged pull request's head branch, after retargeting the pull requests stacked on it onto its base. Defaults to false.",
           "type": "boolean"
+        },
+        "title_issue_key": {
+          "description": "Require every pull request title to be `KEY-N: Capitalised sentence`, naming the issue it works, in at most 100 characters; a release may be titled `Release YYYY-MM-DD: ...`. Checked before a pull request is opened or edited. Defaults to false.",
+          "type": "boolean"
+        },
+        "body_lines": {
+          "description": "Lines every pull request body must carry exactly, each on its own line. Checked before a pull request is opened or edited. Defaults to none.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
         }
       }
     },

@@ -226,6 +226,30 @@ def test_a_check_run_yields_one_change_per_pull_request() -> None:
     assert {change.reason for change in found} == {WakeReason.CI_FAILED}
 
 
+def test_a_passing_check_run_wakes_no_one() -> None:
+    """One green run cannot show the whole head passed, so its webhook yields no change."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    check_run["conclusion"] = "success"
+
+    assert changes_of(Provider.GITHUB, payload, "check_run") == []
+
+
+def test_failing_runs_on_one_head_share_one_event_id() -> None:
+    """Two failing runs on one head key alike, so the head fails once per pull request."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    first = changes_of(Provider.GITHUB, payload, "check_run")
+    check_run["id"] = 32
+    check_run["name"] = "lint"
+
+    second = changes_of(Provider.GITHUB, payload, "check_run")
+
+    assert [change.event_id for change in second] == [change.event_id for change in first]
+
+
 @pytest.mark.parametrize(
     ("event", "head_sha"),
     [

@@ -530,18 +530,39 @@ class Tracker(Protocol):
         """
         ...
 
-    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+    async def create_initiative(
+        self, name: str, *, description: str = "", lead_team_key: str | None = None
+    ) -> TrackerInitiative:
         """Create an initiative with no projects.
 
         Args:
             name: The initiative's name.
             description: The initiative's description, as Markdown.
+            lead_team_key: The team that leads it, or None for a workspace initiative.
 
         Returns:
             The created initiative.
 
         Raises:
             ValueError: If the name is blank.
+            KeyError: If the tracker has no such team.
+        """
+        ...
+
+    async def set_initiative_lead_team(
+        self, initiative_id: str, lead_team_key: str | None
+    ) -> TrackerInitiative:
+        """Set the team that leads an initiative, or make it a workspace initiative.
+
+        Args:
+            initiative_id: The initiative, top level or nested under another.
+            lead_team_key: The lead team's key, or None for a workspace initiative.
+
+        Returns:
+            The initiative after the change.
+
+        Raises:
+            KeyError: If the tracker has no such initiative or team.
         """
         ...
 

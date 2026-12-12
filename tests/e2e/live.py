@@ -53,7 +53,7 @@ SANDBOX_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
     "pull_requests": "write",
 }
 TIMEOUT_SECONDS: Final = 30.0
-LINEAR_E2E_SCOPES: Final = (*APP_ACTOR_SCOPES, "initiative:write")
+LINEAR_E2E_SCOPES: Final = APP_ACTOR_SCOPES
 LINEAR_E2E_APP_NAME: Final = "Omnissiah CI"
 LINEAR_E2E_APP_USER_ID: Final = "43bd05d1-5ae1-4bf4-b8b9-05a7ed866c0d"
 LINEAR_E2E_DELEGATOR_SCOPES: Final = ("read", "write")
@@ -102,10 +102,10 @@ class StanduplessTenant:
 class LinearTenant:
     """The Linear e2e workspace, reached as the dedicated `LINEAR_E2E_APP_NAME` app.
 
-    The e2e suite mints with `LINEAR_E2E_SCOPES`, a different scope set from the
-    product's `APP_ACTOR_SCOPES`. Linear replaces an app's client-credentials tokens
-    whenever a mint asks for a different scope set, so sharing the product's app would
-    make the suite and every running Omnissiah revoke each other's tokens.
+    The e2e suite mints with `LINEAR_E2E_SCOPES`, the product's `APP_ACTOR_SCOPES`, from
+    its own app. Linear replaces an app's client-credentials tokens whenever a mint asks
+    for a different scope set, so a dedicated app keeps the suite and every running
+    Omnissiah from revoking each other's tokens if the two sets ever differ.
 
     Attributes:
         client_id: The e2e app's OAuth client id.
@@ -120,9 +120,9 @@ class LinearTenant:
     async def token(self) -> Secret:
         """Mint an app-actor token with the e2e scopes.
 
-        The e2e app also creates the initiatives the contract lists, so it asks for
-        `initiative:write` on top of the product's scopes. Every e2e mint asks for the
-        same set, because Linear replaces an app's tokens when the scope set changes.
+        The scopes include `initiative:write`, which the contract needs to create the
+        initiatives it lists. Every e2e mint asks for the same set, because Linear
+        replaces an app's tokens when the scope set changes.
 
         Returns:
             The access token.

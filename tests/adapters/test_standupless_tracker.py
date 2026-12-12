@@ -1069,6 +1069,29 @@ async def test_list_initiatives_carries_direct_projects(
     ]
 
 
+async def test_list_initiatives_reads_the_parent_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A sub-initiative carries its parent initiative's id, and a top-level one none."""
+    api.get(f"{BASE}/initiatives").respond(
+        json={
+            "initiatives": [
+                {"initiative_id": "i1", "name": "Top", "status": "active"},
+                {
+                    "initiative_id": "i2",
+                    "name": "Sub",
+                    "status": "active",
+                    "parent_initiative_id": "i1",
+                },
+            ]
+        }
+    )
+
+    initiatives = await tracker.list_initiatives()
+
+    assert [initiative.parent_id for initiative in initiatives] == [None, "i1"]
+
+
 async def test_list_initiatives_reads_the_lead_team_key(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
@@ -1692,6 +1715,63 @@ async def test_create_initiative_posts_name_and_description(
         "name": "Growth",
         "description": "More users",
     }
+
+
+async def test_create_initiative_sends_the_lead_team_id(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A lead team key is sent as its team id, and the initiative reads back led by it."""
+    route = api.post(f"{BASE}/initiatives").respond(
+        201,
+        json={"initiative_id": "i9", "name": "Cars", "status": "planned", "team_id": "team-car"},
+    )
+
+    initiative = await tracker.create_initiative("Cars", lead_team_key="CAR")
+
+    assert initiative.lead_team_key == "CAR"
+    assert json.loads(route.calls.last.request.read()) == {
+        "name": "Cars",
+        "description": "",
+        "team_id": "team-car",
+    }
+
+
+async def test_set_initiative_lead_team_patches_the_team_id(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Setting a lead team patches the initiative's team id."""
+    route = api.patch(f"{BASE}/initiatives/i9").respond(
+        json={"initiative_id": "i9", "name": "Cars", "status": "active", "team_id": "team-car"}
+    )
+
+    initiative = await tracker.set_initiative_lead_team("i9", "CAR")
+
+    assert initiative.lead_team_key == "CAR"
+    assert json.loads(route.calls.last.request.read()) == {"team_id": "team-car"}
+
+
+async def test_set_initiative_lead_team_clears_to_workspace_level(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """No lead team patches a null team id, making it a workspace level initiative."""
+    route = api.patch(f"{BASE}/initiatives/i9").respond(
+        json={"initiative_id": "i9", "name": "Cars", "status": "active", "team_id": None}
+    )
+
+    initiative = await tracker.set_initiative_lead_team("i9", None)
+
+    assert initiative.lead_team_key is None
+    assert json.loads(route.calls.last.request.read()) == {"team_id": None}
+
+
+async def test_set_initiative_lead_team_of_a_missing_initiative_is_a_key_error(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An initiative the workspace does not have is a KeyError."""
+    api.patch(f"{BASE}/initiatives/i404").respond(404, json={"detail": "not found"})
+
+    with pytest.raises(KeyError):
+        await tracker.set_initiative_lead_team("i404", None)
 
 
 async def test_create_initiative_refuses_a_blank_name(tracker: StanduplessTracker) -> None:

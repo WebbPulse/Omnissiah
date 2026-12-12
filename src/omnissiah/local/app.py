@@ -42,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -117,6 +118,7 @@ from omnissiah.core.hub import (
 from omnissiah.core.manifest import Manifest, Model, TrackerScopeKind
 from omnissiah.core.merging import released_event
 from omnissiah.core.models import (
+    ActorKind,
     Event,
     RuntimeConfig,
     Scope,
@@ -126,6 +128,7 @@ from omnissiah.core.models import (
 from omnissiah.core.models import Secret as CoreSecret
 from omnissiah.core.planning import PlanningPolicy, opted_out_projects, planning_reach
 from omnissiah.core.progress import LiveSessions, SessionProgress
+from omnissiah.core.pull_wakes import FinishedPullQueue, FinishedPulls, owner_narrower
 from omnissiah.core.qa_accounts import (
     EnvironmentSecretReader,
     RoutingProvisioner,
@@ -162,6 +165,8 @@ from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
 from omnissiah.local.audit_store import FanOutAuditSink, SqliteAuditSink
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
 from omnissiah.local.budget_notices import BudgetNotices, audited_alarms, open_budget
+from omnissiah.local.chat_follow_ups import ChatFollowUps
+from omnissiah.local.chat_store import SqliteChatStore
 from omnissiah.local.config import (
     API_KEY_VAR,
     LINEAR_CLIENT_ID_ACCOUNT,
@@ -262,7 +267,7 @@ if TYPE_CHECKING:
     from omnissiah.core.ownership import OwnershipConfig
     from omnissiah.core.qa_accounts import SecretRegistrar
     from omnissiah.core.registry import Sme, TrackerProject
-    from omnissiah.core.rewake import OpenWork
+    from omnissiah.core.rewake import OpenWork, Rewake
     from omnissiah.core.rules import RulesResolver
     from omnissiah.core.subagents import FinishedCallback, SubagentLauncher, SubagentReport
     from omnissiah.core.summons import Summons, SummonsLedger, SummonsRouter
@@ -487,6 +492,31 @@ def tracker_credentials(
         config.tracker.keychain_account,
         config.tracker.credential_env,
         environ,
+    )
+
+
+def agent_identity_problem(config: LocalConfig, me: Actor) -> str | None:
+    """Explain why a tracker identity breaks a config that requires an agent.
+
+    A person's key acts as that person, so the person's own delegations and assignments
+    to the agent read as self-authored and never wake an SME.
+
+    Args:
+        config: The local configuration.
+        me: The actor the tracker credential acts as.
+
+    Returns:
+        The problem, or None when the config does not require an agent or the identity
+        is one.
+    """
+    if not config.tracker.require_agent or me.kind is ActorKind.APP:
+        return None
+    return (
+        f"tracker.require_agent: the {config.tracker.kind} credential acts as {me.name!r} "
+        f"({me.actor_id}), a human member, so handing an issue to the agent cannot wake an "
+        f"SME; store a key minted for a {config.tracker.kind} agent in keychain account "
+        f"{config.auth.keychain_service}/{config.tracker.keychain_account} or in "
+        f"{config.tracker.credential_env}"
     )
 
 
@@ -1167,21 +1197,31 @@ class FollowUpRuntime:
     """A `Runtime` that settles each turn's tool requests once the turn ends.
 
     After every turn, the re-wakes the SME asked for are scheduled and its sign-off and
-    advice requests are enqueued as wakes for their targets.
+    advice requests are enqueued as wakes for their targets. Given chat follow-ups, a
+    re-wake asked for while answering a chat message reports back into that chat thread.
     """
 
-    def __init__(self, inner: Runtime, tools: SmeTools, queue: LockQueue) -> None:
+    def __init__(
+        self,
+        inner: Runtime,
+        tools: SmeTools,
+        queue: LockQueue,
+        *,
+        chat: ChatFollowUps | None = None,
+    ) -> None:
         """Wrap a runtime.
 
         Args:
             inner: The runtime that runs each turn.
             tools: The toolset factory the inner runtime was given.
             queue: The queue to schedule follow-up wakes on.
+            chat: Ties re-wakes to the chat threads they follow up on, or None for none.
         """
         self._inner = inner
         self._tools = tools
         self._queue = queue
         self._deliver = lock_queue_sink(queue)
+        self._chat = chat
 
     async def preflight(self) -> RuntimeStatus:
         """Check the inner runtime.
@@ -1202,15 +1242,35 @@ class FollowUpRuntime:
             The inner runtime's result.
         """
         self._tools.expect(wake)
+        result: TurnResult | None = None
         try:
-            return await self._inner.run_turn(wake, session)
+            result = await self._inner.run_turn(wake, session)
+            return result
         finally:
             toolset = self._tools.take(wake.agent_id)
-            if toolset is not None:
-                for rewake in toolset.rewakes:
-                    await schedule_rewake(self._queue, rewake)
-                if toolset.requests:
-                    await self._deliver(toolset.requests)
+            rewakes = () if toolset is None else toolset.rewakes
+            for rewake in rewakes:
+                await schedule_rewake(self._queue, rewake)
+            if toolset is not None and toolset.requests:
+                await self._deliver(toolset.requests)
+            await self._follow_up(wake, result, rewakes)
+
+    async def _follow_up(
+        self, wake: Wake, result: TurnResult | None, rewakes: Sequence[Rewake]
+    ) -> None:
+        """Carry a turn's chat threads to its re-wakes and post a follow-up's reply.
+
+        Args:
+            wake: The wake the turn started from.
+            result: The turn's result, or None if the turn raised.
+            rewakes: The re-wakes the turn asked for.
+        """
+        if self._chat is None:
+            return
+        try:
+            await self._chat.settle(wake, result, rewakes)
+        except sqlite3.Error:
+            logger.exception("cannot post %s's follow-up into its chat thread", wake.agent_id)
 
 
 def overridden_manifest(manifest: Manifest, levels: Mapping[str, Autonomy]) -> Manifest:
@@ -1800,6 +1860,8 @@ class PollerInputs:
             project that works it, or None to ignore linked issues.
         watches: The SMEs' interest watches, which consult each watcher once per pull
             request head, or None to consult no one.
+        finished: Records each pull request the GitHub poller sees merged or closed, so
+            no other event about it reaches the queue, or None to keep them all.
     """
 
     config: LocalConfig
@@ -1819,6 +1881,7 @@ class PollerInputs:
     footprints: FootprintStore | None = None
     issues: IssueLookup | None = None
     watches: WatchStore | None = None
+    finished: FinishedPulls | None = None
 
 
 def root_input_sink(sink: EventSink, registry: RegistryStore) -> EventSink:
@@ -1940,9 +2003,11 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
     The GitHub poller watches the manifest's repositories and every repository the App is
     installed on. A pull request wakes the SMEs whose manifest scopes own its files and,
     with an ownership config in force, the SME of each owning area's linked or footprint
-    project, else its team. A mention of the App on a pull request no scope owns wakes
-    the ad-hoc SME. A comment, mention or delegation a person makes wakes the root SME
-    instead, when there is one.
+    project, else its team, never a team's hub alongside its own project SME. A pull
+    request another App opened wakes no owner. A mention of the App on a pull request no
+    scope owns wakes the ad-hoc SME. A comment, mention or delegation a person makes wakes
+    the root SME instead, when there is one. Once a pull request merges or closes, only
+    its merge or close reaches the queue, and only when this App opened it.
 
     Args:
         inputs: The configuration and collaborators.
@@ -1987,8 +2052,13 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             aliases=mention_aliases(inputs.areas),
             areas=pull_area_router(inputs),
             consults=pull_consulter(inputs),
+            narrow=owner_narrower(inputs.manifest),
+            finished=inputs.finished,
         )
-        github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
+        queued = sink if inputs.finished is None else finished_sink(inputs.finished, sink)
+        github_sink = (
+            queued if inputs.github_events is None else tee_sink(inputs.github_events, queued)
+        )
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
     return pollers
 
@@ -2073,6 +2143,30 @@ def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
                 ]
             )
             await merges.forget(waits)
+
+    return deliver
+
+
+def finished_sink(finished: FinishedPulls, sink: EventSink) -> EventSink:
+    """Drop events about pull requests that already merged or closed.
+
+    Args:
+        finished: The pull requests seen merged or closed.
+        sink: Receives the events that may still wake their agents.
+
+    Returns:
+        A sink that keeps only the events `FinishedPulls.live` keeps.
+    """
+
+    async def deliver(events: Sequence[Event]) -> None:
+        """Forward the live events.
+
+        Args:
+            events: The batch.
+        """
+        live = finished.live(events)
+        if live:
+            await sink(live)
 
     return deliver
 
@@ -2556,7 +2650,7 @@ def _open_up_queue(stack: AsyncExitStack, data_dir: Path) -> tuple[TracedLockQue
 async def _open_up_tracker(
     inputs: UpInputs, stack: AsyncExitStack
 ) -> tuple[Tracker, LinearClient | None, Sequence[TrackerProject]]:
-    """Open the tracker, warn when it acts as a human, and list its projects.
+    """Open the tracker, check who it acts as, and list its projects.
 
     Args:
         inputs: The configuration and collaborators.
@@ -2564,12 +2658,19 @@ async def _open_up_tracker(
 
     Returns:
         The tracker, its Linear client if it is Linear, and every project it holds.
+
+    Raises:
+        UpError: If the config requires an agent and the credential acts as a person.
     """
     config = inputs.config
     tracker, linear = await inputs.tracker_opener(
         config, inputs.tracker_token, stack, inputs.redactor
     )
-    warning = human_identity_warning(await tracker.whoami(), config.tracker.kind)
+    me = await tracker.whoami()
+    problem = agent_identity_problem(config, me)
+    if problem is not None:
+        raise UpError(problem)
+    warning = human_identity_warning(me, config.tracker.kind)
     if warning is not None:
         logger.warning(warning)
     return tracker, linear, await tracker.list_projects()
@@ -2637,6 +2738,49 @@ def _local_delegator(
     return delegator, waiting
 
 
+async def _open_up_pollers(
+    inputs: PollerInputs,
+    head: Sequence[Poller],
+    shaper: TrafficShaper,
+    stack: AsyncExitStack,
+) -> tuple[list[Poller], ShapedLockQueue]:
+    """Build the pollers and the queue the supervisor claims from, sharing finished pulls.
+
+    The GitHub poller records each pull request it sees merged or closed, and the queue
+    drops events about those pull requests from the wakes it hands out.
+
+    Args:
+        inputs: The pollers' configuration and collaborators.
+        head: The pollers that run before the built ones.
+        shaper: Shapes the wakes the queue hands out.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The pollers, and the shaped queue over `inputs.queue`.
+    """
+    finished = FinishedPulls()
+    built = await build_pollers(replace(inputs, finished=finished), stack)
+    return [*head, *built], ShapedLockQueue(FinishedPullQueue(inputs.queue, finished), shaper)
+
+
+async def _open_up_ownership(
+    config: LocalConfig, stack: AsyncExitStack
+) -> tuple[FanOutAuditSink, SqliteOwnershipStore]:
+    """Open the audit sink and the ownership store, migrating stored ownership forward.
+
+    Args:
+        config: The local configuration.
+        stack: Closes both when local mode exits.
+
+    Returns:
+        The audit sink, and the ownership store it records to.
+    """
+    audit = open_audit(config, stack)
+    ownership = open_ownership(config, stack, audit)
+    await migrate_ownership(ownership)
+    return audit, ownership
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2673,9 +2817,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     )
     http, app = await _open_up_http(inputs, stack)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
-    audit = open_audit(config, stack)
-    ownership = open_ownership(config, stack, audit)
-    await migrate_ownership(ownership)
+    audit, ownership = await _open_up_ownership(config, stack)
     subagents = LocalSubagents(
         inputs.launcher_factory,
         LauncherInputs(runtime_config, inputs.claude, manifest, audit),
@@ -2771,12 +2913,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         watches=watches,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
-    pollers = [
-        registry_sync,
-        InterruptPoller(turn_stream, stop),
-        *await build_pollers(poller_inputs, stack),
-    ]
-    shaped = ShapedLockQueue(queue, shaper)
+    pollers, shaped = await _open_up_pollers(
+        poller_inputs, (registry_sync, InterruptPoller(turn_stream, stop)), shaper, stack
+    )
 
     def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
         """Open the daily budgets a config and manifest set, warning of uncovered scopes.
@@ -2798,11 +2937,13 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         return budget, BudgetNotices(budget, tracker).paused
 
     budget, notices = budgets(config, manifest)
+    chat = ChatFollowUps(_closing(stack, SqliteChatStore(config.data_dir)), system_clock)
+    follow_ups = FollowUpRuntime(inner, tools, shaped, chat=chat)
     supervisor = Supervisor(
         queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=OperatorReplyRuntime(FollowUpRuntime(inner, tools, shaped), audit, inputs.redactor),
+        runtime=OperatorReplyRuntime(follow_ups, audit, inputs.redactor),
         project_key=local_project_key(workdir),
         fenced=stored_sessions,
         pollers=pollers,

@@ -481,3 +481,88 @@ async def test_create_initiative_rejects_a_blank_name(
     with pytest.raises(ValueError, match="name"):
         await tracker.create_initiative(" ")
     assert linear.calls == []
+
+
+def _initiative_reply(mutation: str, lead: str | None, project_ids: list[str]) -> Json:
+    """Script a Linear initiative mutation's reply.
+
+    Args:
+        mutation: The mutation's field name.
+        lead: The lead team's key, or None for a workspace initiative.
+        project_ids: The initiative's projects.
+
+    Returns:
+        The reply.
+    """
+    return {
+        "data": {
+            mutation: {
+                "success": True,
+                "initiative": {
+                    "id": "i9",
+                    "name": "Growth",
+                    "archivedAt": None,
+                    "status": "Active",
+                    "leadTeam": None if lead is None else {"key": lead},
+                    "projects": {
+                        "nodes": [{"id": project_id} for project_id in project_ids],
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    },
+                },
+            }
+        }
+    }
+
+
+async def test_create_initiative_sends_the_lead_team(
+    linear: ScriptedLinear, tracker: LinearTracker
+) -> None:
+    """A lead team key is resolved and sent as leadTeamId, and reads back on the initiative."""
+    linear.replies["TeamsByKey"] = TEAMS
+    linear.replies["InitiativeCreate"] = _initiative_reply("initiativeCreate", "ENG", [])
+    initiative = await tracker.create_initiative("Growth", lead_team_key="ENG")
+    assert initiative.lead_team_key == "ENG"
+    assert linear.variables("InitiativeCreate") == {
+        "input": {"name": "Growth", "content": "", "leadTeamId": "team-eng"}
+    }
+
+
+async def test_create_initiative_refuses_an_unknown_lead_team(
+    linear: ScriptedLinear, tracker: LinearTracker
+) -> None:
+    """A lead team Linear does not have is a KeyError, and nothing is created."""
+    linear.replies["TeamsByKey"] = TEAMS
+    with pytest.raises(KeyError):
+        await tracker.create_initiative("Growth", lead_team_key="NOPE")
+    assert "InitiativeCreate" not in linear.operations()
+
+
+async def test_set_initiative_lead_team_sends_the_team(
+    linear: ScriptedLinear, tracker: LinearTracker
+) -> None:
+    """Setting a lead team updates leadTeamId and returns the initiative with its projects."""
+    linear.replies["TeamsByKey"] = TEAMS
+    linear.replies["InitiativeLeadTeamUpdate"] = _initiative_reply(
+        "initiativeUpdate", "OPS", ["p1"]
+    )
+    initiative = await tracker.set_initiative_lead_team("i9", "OPS")
+    assert initiative.lead_team_key == "OPS"
+    assert initiative.project_ids == frozenset({"p1"})
+    assert linear.variables("InitiativeLeadTeamUpdate") == {
+        "id": "i9",
+        "input": {"leadTeamId": "team-ops"},
+    }
+
+
+async def test_set_initiative_lead_team_clears_to_a_workspace_initiative(
+    linear: ScriptedLinear, tracker: LinearTracker
+) -> None:
+    """No lead team sends a null leadTeamId without looking up any team."""
+    linear.replies["InitiativeLeadTeamUpdate"] = _initiative_reply("initiativeUpdate", None, [])
+    initiative = await tracker.set_initiative_lead_team("i9", None)
+    assert initiative.lead_team_key is None
+    assert linear.operations() == ["InitiativeLeadTeamUpdate"]
+    assert linear.variables("InitiativeLeadTeamUpdate") == {
+        "id": "i9",
+        "input": {"leadTeamId": None},
+    }

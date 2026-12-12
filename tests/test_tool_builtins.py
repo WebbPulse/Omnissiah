@@ -106,16 +106,18 @@ def test_sme_below_propose_gets_only_read_tools(
 
 
 @pytest.mark.parametrize("autonomy", [Autonomy.PROPOSE, Autonomy.ACT])
-def test_sme_that_pushes_edits_only_inside_its_worktrees(
+def test_sme_that_pushes_never_edits_files_itself(
     autonomy: Autonomy, dirs: tuple[Path, Path]
 ) -> None:
-    """A propose or act SME may edit in its worktrees and nowhere else."""
+    """A propose or act SME gets no Edit or Write, even in its worktrees; subagents edit."""
     workdir, worktrees = dirs
     policy = sme_policy(_context(autonomy, worktrees), workdir, tool_name(""))
-    assert policy.tools == ("Read", "Glob", "Grep", "Edit", "Write")
-    assert set(policy.disallowed) == set(DANGEROUS)
-    assert policy.refusal("Edit", {"file_path": str(worktrees / "b" / "x.py")}) is None
-    assert policy.refusal("Write", {"file_path": str(workdir / "notes.md")}) is not None
+    assert policy.tools == ("Read", "Glob", "Grep")
+    assert set(policy.disallowed) == {*DANGEROUS, "Edit", "Write"}
+    assert policy.write_roots == (worktrees,)
+    for tool in ("Edit", "Write"):
+        reason = policy.refusal(tool, {"file_path": str(worktrees / "b" / "x.py")})
+        assert reason == f"{tool} is not available to this agent"
     assert policy.refusal("Write", {"file_path": "/etc/hosts"}) is not None
 
 
@@ -132,12 +134,13 @@ def test_initiative_sme_reads_but_never_edits_by_default(
     assert policy.refusal("Edit", {"file_path": str(worktrees / "b" / "x.py")}) is not None
 
 
-def test_initiative_sme_edits_when_given_code_tools(dirs: tuple[Path, Path]) -> None:
-    """Opting an initiative SME into code tools gives it the edit tools too."""
+def test_initiative_sme_with_code_tools_still_never_edits(dirs: tuple[Path, Path]) -> None:
+    """Opting an initiative SME into code tools lets its git commit, but gives it no edits."""
     workdir, worktrees = dirs
     context = _context(Autonomy.PROPOSE, worktrees, AgentId("initiative-PLAT"), code_tools=True)
     policy = sme_policy(context, workdir, tool_name(""))
-    assert policy.tools == ("Read", "Glob", "Grep", "Edit", "Write")
+    assert policy.tools == ("Read", "Glob", "Grep")
+    assert policy.write_roots == (worktrees,)
 
 
 @pytest.mark.parametrize("tool", DANGEROUS)
@@ -299,14 +302,14 @@ def test_subagent_file_tools_refuse_git_paths(tool: str, path: str, tmp_path: Pa
 
 
 @pytest.mark.parametrize("path", ["WORKTREE/repo/.git/config", "WORKTREE/repo/.git"])
-def test_sme_edits_refuse_git_paths_in_its_worktrees(path: str, dirs: tuple[Path, Path]) -> None:
-    """An SME that may edit still may not read or write a worktree's `.git`."""
+def test_sme_reads_refuse_git_paths_in_its_worktrees(path: str, dirs: tuple[Path, Path]) -> None:
+    """An act SME may not read or write a worktree's `.git`."""
     workdir, worktrees = dirs
     policy = sme_policy(_context(Autonomy.ACT, worktrees), workdir, tool_name(""))
     target = path.replace("WORKTREE", str(worktrees))
     for tool in ("Read", "Write", "Edit"):
         assert policy.refusal(tool, {"file_path": target}) is not None
-    assert policy.refusal("Edit", {"file_path": f"{worktrees}/repo/.gitignore"}) is None
+    assert policy.refusal("Read", {"file_path": f"{worktrees}/repo/.gitignore"}) is None
     assert policy.refusal("Read", {"file_path": f"{worktrees}/repo/.github/ci.yml"}) is None
 
 
