@@ -107,8 +107,8 @@ unless a project they touch is marked `omni:off`. The policy is checked before a
 SME's call is recorded, so a refusal reads the same in shadow. Each write posts what
 changed on the issue it touched. `mark_duplicate` relates the duplicate to its original,
 says so and cancels it; nothing is deleted. Duplicates are marked only that way, so the
-other relation tools refuse `duplicate_of`. An SME gets no planning tool while no team is
-opted in.
+other relation tools refuse `duplicate_of`. An SME gets no planning tool while its policy
+reaches no team.
 
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
 issue's project or another project in the SME's scope. The SME may touch the new issue for
@@ -1115,8 +1115,8 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, for a planning tool when no team is
-            opted in to planning, for a watch tool when no watch store is wired, for a
+            when the SME coordinates no projects, for a planning tool when its policy
+            reaches no team, for a watch tool when no watch store is wired, for a
             constraint tool unless the SME is the workspace hub with a constraint store,
             and for `delegate` when the turn has nothing to delegate
             through; otherwise True.
@@ -1124,7 +1124,7 @@ class SmeToolset:
         context = self._context
         gates = (
             (CODE_TOOLS, lambda: context.writes_code),
-            (PLANNING_TOOLS, lambda: bool(context.planning_policy.opted_in_teams)),
+            (PLANNING_TOOLS, lambda: context.planning_policy.reaches_any_team),
             (WATCH_TOOLS, lambda: context.watches is not None),
             (COORDINATION_TOOLS, lambda: context.coordinates),
             (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
