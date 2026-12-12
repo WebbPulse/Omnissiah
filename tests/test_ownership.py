@@ -22,7 +22,9 @@ from omnissiah.core.ownership import (
     WriteRefusedError,
     authorize_write,
     globs_overlap,
+    migrate_removed_keys,
     parse_ownership,
+    removed_key_paths,
     schema_text,
 )
 
@@ -125,6 +127,39 @@ def test_every_removed_key_is_named_alongside_other_problems() -> None:
     assert problems[0].startswith("areas[0].scopes: removed")
     assert problems[1].startswith("areas[0].default_scope: removed")
     assert any("already owned by area 'platform'" in line for line in problems)
+
+
+def test_a_config_with_removed_keys_migrates_to_the_areas_only_shape() -> None:
+    """Migration drops area scopes, default scopes and rule scopes and keeps the rest."""
+    text = PLATFORM.replace(
+        "    teams: [PLAT]\n",
+        "    teams: [PLAT]\n    scopes: [plat]\n    default_scope: plat\n",
+    ).replace(
+        "      - repo: example/modules\n", "      - repo: example/modules\n        scope: plat\n"
+    )
+
+    migrated = migrate_removed_keys(text)
+
+    assert migrated is not None
+    assert removed_key_paths(migrated) == ()
+    assert parse_ownership(migrated) == parse_ownership(PLATFORM)
+    assert removed_key_paths(text) == (
+        "areas[0].scopes",
+        "areas[0].default_scope",
+        "areas[0].repos[0].scope",
+    )
+
+
+def test_migration_leaves_current_and_otherwise_invalid_configs_alone() -> None:
+    """A config with no removed keys, or still invalid without them, is not migrated."""
+    clashing = PLATFORM.replace(
+        "    teams: [PLAT]\n", "    teams: [PLAT]\n    scopes: [plat]\n"
+    ).replace("teams: [PROD]", "teams: [PLAT]")
+
+    assert migrate_removed_keys(PLATFORM) is None
+    assert migrate_removed_keys(clashing) is None
+    assert migrate_removed_keys("areas: [") is None
+    assert removed_key_paths("areas: [") == ()
 
 
 def test_the_schema_has_no_scope_keys() -> None:

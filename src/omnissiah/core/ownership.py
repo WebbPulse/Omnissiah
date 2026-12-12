@@ -28,7 +28,8 @@ project scopes those derive. A ticket in a project goes to that project's scope;
 in an area team that sits in no project goes to the team scope. A path goes to the area
 whose repository rule has the most specific matching glob; a rule with no `paths` owns
 the whole repository. The keys `scopes`, `default_scope` and a repository rule's `scope`
-were removed, and a config that still holds them is refused with each one named.
+were removed, and a config that still holds them is refused with each one named. A stored
+version that still holds them is rewritten without them (`migrate_removed_keys`).
 
 Two areas may not hold globs that can match the same path in the same repository unless
 both rules say `shared: true`. Only people may write the config: an SME never can, for its
@@ -883,3 +884,41 @@ def parse_ownership(text: str, manifest: Manifest | None = None) -> OwnershipCon
     if manifest is not None and (missing := manifest_problems(config, manifest)):
         raise OwnershipError(missing)
     return config
+
+
+def migrate_removed_keys(text: str) -> str | None:
+    """Rewrite config text that still holds removed keys into the current, areas-only shape.
+
+    Args:
+        text: Stored config YAML, written before the keys were removed or after.
+
+    Returns:
+        The YAML without area `scopes`, `default_scope` and rule `scope` when the text held
+        any and is valid without them, otherwise None.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not removed_key_problems(document):
+        return None
+    current = _without_removed_keys(document)
+    if validate(current):
+        return None
+    return str(yaml.safe_dump(current, sort_keys=False, allow_unicode=True))
+
+
+def removed_key_paths(text: str) -> tuple[str, ...]:
+    """Name where config text still holds keys the config format removed.
+
+    Args:
+        text: Config YAML.
+
+    Returns:
+        Each removed key's path, such as `areas[0].scopes`, or nothing for invalid YAML.
+    """
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return ()
+    return tuple(problem.split(": ", 1)[0] for problem in removed_key_problems(document))

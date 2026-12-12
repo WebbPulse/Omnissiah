@@ -2289,19 +2289,36 @@ async def assemble(inputs: UpInputs, stack: AsyncExitStack) -> Supervisor:
     return (await assemble_up(inputs, stack)).supervisor
 
 
-def open_ownership(config: LocalConfig, stack: AsyncExitStack) -> SqliteOwnershipStore:
+def open_ownership(
+    config: LocalConfig, stack: AsyncExitStack, audit: AuditSink | None = None
+) -> SqliteOwnershipStore:
     """Open the ownership config store.
 
     Args:
         config: The local settings, for the data dir.
         stack: Closes the store when `up` exits.
+        audit: Where the store's writes, such as a startup migration, are recorded, or None.
 
     Returns:
         The store.
     """
-    store = SqliteOwnershipStore(config.data_dir)
+    store = SqliteOwnershipStore(config.data_dir, audit)
     stack.callback(store.close)
     return store
+
+
+async def migrate_ownership(store: SqliteOwnershipStore) -> None:
+    """Store the ownership config in force again without the keys the format removed.
+
+    Args:
+        store: The ownership config store.
+    """
+    migrated = await store.migrate()
+    if migrated is not None:
+        logger.info(
+            "ownership config migrated to v%d without area scopes and default scopes",
+            migrated.version,
+        )
 
 
 def open_audit(config: LocalConfig, stack: AsyncExitStack) -> FanOutAuditSink:
@@ -2417,7 +2434,8 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     app = None if config.github is None else github_app(config.github, http, inputs.redactor)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
     audit = open_audit(config, stack)
-    ownership = open_ownership(config, stack)
+    ownership = open_ownership(config, stack, audit)
+    await migrate_ownership(ownership)
     subagents = LocalSubagents(
         inputs.launcher_factory,
         LauncherInputs(runtime_config, inputs.claude, manifest, audit),
