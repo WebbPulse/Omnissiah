@@ -10,6 +10,10 @@ caller supplies the opted-out projects and turns a refusal into its own denial e
 by key, unless the caller names the opted-in teams itself, and `opted_out_projects` reads
 the projects marked `omni:off` from the tracker's listing.
 
+A team named in the manifest's `planning.opted_out_teams` is out of every SME's planning
+reach, the workspace hub's included: its SMEs still answer, but no planning write or search
+lands in it. Team keys match case-insensitively.
+
 `planning_reach` fits the policy to one SME. The workspace hub plans in every team the
 tracker has, opted in or not, so it can plan an unscoped ticket wherever it sits, still
 never in a project marked `omni:off`. A team hub plans only in its own team, and any other
@@ -71,6 +75,25 @@ def _not_opted_in(team_id: str) -> PlanningDecision:
     )
 
 
+def _opted_out_team(team_id: str) -> PlanningDecision:
+    """Refuse a planning call in a team that opted out of planning writes.
+
+    Args:
+        team_id: The tracker ID of the team.
+
+    Returns:
+        The refusal, naming the team.
+    """
+    return PlanningDecision(
+        allowed=False,
+        reason=(
+            f"team {team_id} has opted out of SME planning writes; its issues and projects "
+            "are planned by people only"
+        ),
+        blocker=team_id,
+    )
+
+
 def team_scope_keys(manifest: Manifest) -> frozenset[str]:
     """List the keys of the teams the manifest's opted-in team scopes report to.
 
@@ -113,17 +136,32 @@ class PlanningPolicy:
         projects: The projects an issue may be touched in or moved into, or None for
             any. With a set, no project or initiative may be created either.
         every_team: True to reach every team, whether it is opted in or not.
+        opted_out_teams: The keys of the teams that opted out of planning writes, which
+            the policy never reaches, matched case-insensitively.
     """
 
     opted_in_teams: frozenset[str]
     opted_out_projects: frozenset[str] = frozenset()
     projects: frozenset[str] | None = None
     every_team: bool = False
+    opted_out_teams: frozenset[str] = frozenset()
 
     @property
     def reaches_any_team(self) -> bool:
         """Whether the policy reaches at least one team, so planning tools are worth offering."""
-        return self.every_team or bool(self.opted_in_teams)
+        return self.every_team or any(not self.opted_out(team) for team in self.opted_in_teams)
+
+    def opted_out(self, team_id: str) -> bool:
+        """Tell whether a team opted out of planning writes.
+
+        Args:
+            team_id: The tracker ID of the team.
+
+        Returns:
+            True if the team's key is among the opted-out teams, in any case.
+        """
+        key = team_id.casefold()
+        return any(team.casefold() == key for team in self.opted_out_teams)
 
     def reaches(self, team_id: str) -> bool:
         """Tell whether the policy reaches a team.
@@ -132,8 +170,10 @@ class PlanningPolicy:
             team_id: The tracker ID of the team.
 
         Returns:
-            True if every team is reached or the team is opted in.
+            True if the team did not opt out, and every team is reached or it is opted in.
         """
+        if self.opted_out(team_id):
+            return False
         return self.every_team or team_id in self.opted_in_teams
 
     @classmethod
@@ -147,7 +187,8 @@ class PlanningPolicy:
         """Build the policy for a manifest, opting in its team-scoped teams by default.
 
         Args:
-            manifest: The scope manifest.
+            manifest: The scope manifest, whose `planning.opted_out_teams` the policy never
+                reaches.
             opted_in_teams: The opted-in teams, or None for the key of every team an
                 opted-in team scope reports to.
             opted_out_projects: The tracker IDs of the projects marked `omni:off`.
@@ -157,7 +198,11 @@ class PlanningPolicy:
         """
         if opted_in_teams is None:
             opted_in_teams = team_scope_keys(manifest)
-        return cls(opted_in_teams=opted_in_teams, opted_out_projects=opted_out_projects)
+        return cls(
+            opted_in_teams=opted_in_teams,
+            opted_out_projects=opted_out_projects,
+            opted_out_teams=manifest.planning.opted_out_teams,
+        )
 
     def move(
         self, autonomy: Autonomy, team_id: str, projects: Iterable[str | None]
@@ -213,6 +258,19 @@ class PlanningPolicy:
         Returns:
             The decision, naming the team that blocked a refusal.
         """
+        return self._reach(team_id)
+
+    def _reach(self, team_id: str) -> PlanningDecision:
+        """Check the policy reaches a team, naming why not.
+
+        Args:
+            team_id: The tracker ID of the team.
+
+        Returns:
+            The decision, refusing a team that opted out or is not opted in.
+        """
+        if self.opted_out(team_id):
+            return _opted_out_team(team_id)
         if not self.reaches(team_id):
             return _not_opted_in(team_id)
         return ALLOWED
@@ -257,9 +315,7 @@ class PlanningPolicy:
                 allowed=False,
                 reason=f"planning writes need {PLANNING_AUTONOMY} autonomy, not {autonomy}",
             )
-        if not self.reaches(team_id):
-            return _not_opted_in(team_id)
-        return ALLOWED
+        return self._reach(team_id)
 
 
 def planning_reach(

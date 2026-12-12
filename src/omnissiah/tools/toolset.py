@@ -103,7 +103,10 @@ The planning tools, `PLANNING_TOOLS`, are gated by `ToolContext.planning_policy`
 as `omnissiah.core.planning` describes: `search_issues` reads any opted-in team, and
 `file_into_project`, `decompose`, `create_project`, `link_initiative`, `mark_duplicate`,
 `pull_into_project` and `edit_issue` write in any opted-in team at propose autonomy,
-unless a project they touch is marked `omni:off`. The policy is checked before a shadow
+unless a project they touch is marked `omni:off` or their team opted out of planning
+writes. Called directly, a planning write that touches a project or initiative another SME
+owns is refused and pointed to `propose_restructure`, so the owner is consulted first;
+writes inside the SME's own scope stay direct. The policy is checked before a shadow
 SME's call is recorded, so a refusal reads the same in shadow. Each write posts what
 changed on the issue it touched. `mark_duplicate` relates the duplicate to its original,
 says so and cancels it; nothing is deleted. Duplicates are marked only that way, so the
@@ -113,7 +116,8 @@ reaches no team.
 A restructure batches planning writes into one plan, through `RESTRUCTURE_TOOLS`, offered
 with the planning tools. `propose_restructure` posts the plan on the issue it is for and
 checks each step with its tool's own check. A plan that touches only the SME's own projects
-is applied at once; otherwise each SME owning a touched project is sent an advice request,
+is applied at once; otherwise each SME owning a touched project, or an initiative a touched
+project sits under or a step names, is sent an advice request,
 and the proposer a re-wake when the window `Manifest.planning` sets closes.
 `respond_to_restructure` posts an owner's consent or objection and wakes the proposer.
 `apply_restructure` runs the steps once every owner consented or the window closed with no
@@ -1450,7 +1454,7 @@ class SmeToolset:
                 propose,
                 self._relate_issues,
             ),
-            *self._planning_catalog(),
+            *self._direct_planning_catalog(),
             *self._restructure_catalog(),
             _Tool(
                 "escalate_decision",
@@ -2312,6 +2316,42 @@ class SmeToolset:
                 check=self._check_edit,
             ),
         )
+
+    def _direct_planning_catalog(self) -> tuple[_Tool, ...]:
+        """List the planning tools as the SME calls them, outside a restructure.
+
+        Returns:
+            The planning tools, each plan step tool also refusing a cross-area write.
+        """
+        return tuple(
+            replace(spec, check=self._direct_check(spec)) if spec.name in STEP_TOOLS else spec
+            for spec in self._planning_catalog()
+        )
+
+    def _direct_check(self, spec: _Tool) -> Callable[[Arguments], Awaitable[None]]:
+        """Wrap a plan step tool's check to also refuse writes other SMEs must be consulted on.
+
+        Args:
+            spec: The planning tool.
+
+        Returns:
+            Its own check, then a refusal of any write touching another SME's area.
+        """
+        own = spec.check
+
+        async def check(arguments: Arguments) -> None:
+            """Run the tool's own check, then refuse a write another SME must be consulted on."""
+            if own is not None:
+                await own(arguments)
+            owners = await self._plan_owners((PlanStep(spec.name, arguments),))
+            if owners:
+                msg = (
+                    f"{spec.name} touches the area of {_ids(owners)}; call propose_restructure "
+                    "with this write as a step so they are consulted first"
+                )
+                raise ToolDeniedError(msg)
+
+        return check
 
     def _restructure_catalog(self) -> tuple[_Tool, ...]:
         """List the restructure tools, offered with the planning tools.
@@ -3195,20 +3235,50 @@ class SmeToolset:
             projects.add(target)
         return projects
 
-    def _owners(self, projects: set[str]) -> tuple[str, ...]:
-        """Find the other SMEs that own any of some projects.
+    async def _plan_owners(self, steps: Sequence[PlanStep]) -> tuple[str, ...]:
+        """Find the other SMEs that own what some plan steps touch.
 
         Args:
-            projects: The projects.
+            steps: The steps.
 
         Returns:
             The owning SMEs' ids, sorted, without this SME.
         """
+        projects: set[str] = set()
+        initiatives: set[str] = set()
+        for step in steps:
+            projects |= await self._touched(step)
+            initiative_id = step.arguments.get("initiative_id")
+            if isinstance(initiative_id, str) and initiative_id:
+                initiatives.add(initiative_id)
+        return await self._owners(projects, initiatives)
+
+    async def _owners(self, projects: set[str], initiatives: set[str]) -> tuple[str, ...]:
+        """Find the other SMEs that own any of some projects, or an initiative over them.
+
+        Args:
+            projects: The projects.
+            initiatives: The initiatives named outright.
+
+        Returns:
+            The owning SMEs' ids, sorted, without this SME.
+        """
+        scopes = self._context.manifest.scopes
         owners = {
             sme_id(scope.tracker)
-            for scope in self._context.manifest.scopes
+            for scope in scopes
             if scope.tracker.kind is TrackerScopeKind.PROJECT and scope.tracker.id in projects
         }
+        initiative_kind = TrackerScopeKind.INITIATIVE
+        led = {scope.tracker.id for scope in scopes if scope.tracker.kind is initiative_kind}
+        if led and projects:
+            for initiative in await self._context.tracker.list_initiatives():
+                if initiative.project_ids & projects:
+                    initiatives.add(initiative.initiative_id)
+        owners.update(
+            sme_id(TrackerScope(initiative_kind, initiative_id))
+            for initiative_id in led & initiatives
+        )
         owners.discard(self._context.agent_id)
         return tuple(sorted(owners))
 
@@ -3261,10 +3331,7 @@ class SmeToolset:
         steps = _plan_steps(arguments)
         previous = await self._consultation(key)
         round_ = await self._next_round(key, previous)
-        projects: set[str] = set()
-        for step in steps:
-            projects |= await self._touched(step)
-        owners = self._owners(projects)
+        owners = await self._plan_owners(steps)
         delay = max(self._context.manifest.planning.consult_timeout, self._context.rewake_floor)
         plan = RestructureRecord(
             kind=RecordKind.PLAN,
