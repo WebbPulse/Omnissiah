@@ -1413,6 +1413,35 @@ async def test_a_hub_routed_mention_comment_read_on_a_later_poll_wakes_no_scope_
     assert second.events == ()
 
 
+async def test_prompts_in_a_hub_routed_mention_session_wake_only_the_hub(
+    linear: FakeLinear, client: LinearClient, routing: Routing, clock: ManualClock
+) -> None:
+    """A prompt keyed by its own activity in the hub's session wakes no scope SME."""
+    source = LinearEventSource(client, routing, summons=_to_hub, clock=clock)
+    issue = linear.add_issue("ENG-1", labels=["ops"])
+    cursor = await _settled(source, clock)
+    at = NOW + timedelta(seconds=30)
+    linear.add_comment("comment-1", issue, at, "@Omnissiah who owns this?")
+    session = linear.add_session("session-1", "ENG-1", at, labels=("ops",), comment_id="comment-1")
+    linear.add_prompt("activity-1", session, at, "who owns this?")
+
+    page = await source.poll(cursor)
+    clock.advance(timedelta(minutes=1))
+    linear.add_prompt("activity-2", session, clock.now, "and when?")
+    later = await source.poll(page.cursor)
+
+    assert sorted((e.agent_id, e.reason, e.event_id) for e in page.events) == sorted(
+        [
+            (HUB, WakeReason.MENTION, _comment_key("comment-1", WakeReason.MENTION)),
+            (HUB, WakeReason.COMMENT, event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-1")),
+        ]
+    )
+    assert [(e.agent_id, e.reason, e.event_id) for e in later.events] == [
+        (HUB, WakeReason.COMMENT, event_key(WakeReason.COMMENT, LINEAR_SOURCE, "activity-2"))
+    ]
+    assert {e.agent_session_id for e in (*page.events, *later.events)} == {"session-1"}
+
+
 async def test_a_mention_kept_in_scope_leaves_plain_comments_to_the_scope(
     linear: FakeLinear, summoning: LinearEventSource, clock: ManualClock
 ) -> None:

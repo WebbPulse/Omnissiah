@@ -1935,6 +1935,61 @@ async def test_a_prompt_from_a_reply_and_the_reply_wake_once(
 
 
 @pytest.mark.usefixtures("api")
+async def test_prompts_in_a_hub_routed_session_wake_only_the_hub(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A direct prompt in a session the hub answered wakes the hub, not the watchers."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock, router=_to_hub) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.comment(
+            "OMNI-1",
+            {**stamped_comment("c-1", T0 + timedelta(minutes=19)), "mentions": [ME]},
+        )
+        workspace.sessions = [session_json("s-1", "OMNI-1", source_comment="c-1")]
+        workspace.session_activities["s-1"] = []
+        page = await subject.poll(cursor)
+        settle_clock.advance(timedelta(minutes=5))
+        workspace.sessions = [session_json("s-1", "OMNI-1", source_comment="c-1", updated=24)]
+        workspace.session_activities["s-1"] = [prompt_json("p-1", "s-1", "OMNI-1", created=24)]
+        later = await subject.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), HUB)
+    ]
+    assert reasons(later.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "p-1"), HUB)
+    ]
+    assert later.events[0].agent_session_id == "s-1"
+
+
+@pytest.mark.usefixtures("api")
+async def test_prompts_in_a_session_beside_a_hub_routed_mention_wake_only_the_hub(
+    workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
+) -> None:
+    """A session left to a hub-routed inbox mention takes its later prompts to the hub."""
+    workspace.add(issue_json("OMNI-1"))
+    async with poller_for(scopes, settle_clock, router=_to_hub) as subject:
+        cursor = (await subject.poll(None)).cursor
+        workspace.inbox = [{**mentioned("n-1", "OMNI-1", comment_id="c-1"), "created_at": at(19)}]
+        workspace.sessions = [session_json("s-1", "OMNI-1")]
+        workspace.session_activities["s-1"] = []
+        page = await subject.poll(cursor)
+        workspace.inbox = []
+        settle_clock.advance(timedelta(minutes=5))
+        workspace.sessions = [session_json("s-1", "OMNI-1", updated=24)]
+        workspace.session_activities["s-1"] = [prompt_json("p-1", "s-1", "OMNI-1", created=24)]
+        later = await subject.poll(page.cursor)
+
+    assert reasons(page.events) == [
+        (WakeReason.MENTION, event_key(WakeReason.MENTION, SOURCE, "c-1"), HUB)
+    ]
+    assert reasons(later.events) == [
+        (WakeReason.COMMENT, event_key(WakeReason.COMMENT, SOURCE, "p-1"), HUB)
+    ]
+
+
+@pytest.mark.usefixtures("api")
 async def test_a_stop_prompt_wakes_a_stop_keyed_by_the_activity(
     workspace: FakeWorkspace, scopes: Scopes, settle_clock: ManualClock
 ) -> None:
