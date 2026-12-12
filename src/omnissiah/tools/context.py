@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.core.summons import SummonsLedger
+    from omnissiah.core.watches import WatchStore
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 type WakeSink = Callable[[Sequence[Event]], Awaitable[None]]
@@ -442,6 +443,8 @@ class ToolContext:
         constraints: The cross-area constraints a merge is judged against, which the
             workspace hub SME records and lifts. With None, no constraint holds and the hub
             gets no constraint tools.
+        watches: Where the SME keeps its interest watches. With None, it gets no watch
+            tools and is consulted on nothing.
         delegation: What `delegate` hands requests to other SMEs through and waits for
             their answers by. With None, the SME gets no `delegate` tool.
     """
@@ -468,6 +471,7 @@ class ToolContext:
     merges: MergeLedger | None = None
     wakes: WakeSink | None = None
     constraints: ConstraintStore | None = None
+    watches: WatchStore | None = None
     delegation: Delegation | None = None
 
     @property

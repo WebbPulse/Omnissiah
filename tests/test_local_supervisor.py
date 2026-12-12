@@ -10,7 +10,7 @@ import itertools
 import logging
 import os
 import signal
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -75,13 +75,13 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Generator, Sequence
     from datetime import datetime
     from pathlib import Path
 
     from omnissiah.core import Lease, LockQueue, OpenWork, SessionRef
     from omnissiah.core.registry import KillSwitchState
-    from omnissiah.local.supervisor import BudgetPausedHook, CappedHook, TurnScope
+    from omnissiah.local.supervisor import BudgetPausedHook, CappedHook, TurnLeases, TurnScope
 
 pytestmark = [pytest.mark.anyio, pytest.mark.functional]
 
@@ -434,6 +434,7 @@ def harness(  # noqa: PLR0913
     turn_scope: TurnScope | None = None,
     fenced: InMemorySessionStore | None = None,
     on_budget_paused: BudgetPausedHook | None = None,
+    turn_leases: TurnLeases | None = None,
 ) -> Harness:
     """Wire a supervisor to fakes, with the given SMEs registered.
 
@@ -451,6 +452,7 @@ def harness(  # noqa: PLR0913
         turn_scope: Wraps each turn, or None to run turns bare.
         fenced: The fenced session store, or None to run turns unfenced.
         on_budget_paused: Reports a wake paused at a daily budget, or None for nothing.
+        turn_leases: Holds each running turn's lease, or None to hold none.
 
     Returns:
         The harness.
@@ -479,10 +481,44 @@ def harness(  # noqa: PLR0913
         turn_scope=turn_scope,
         fenced=fenced,
         on_budget_paused=on_budget_paused,
+        turn_leases=turn_leases,
         clock=clock,
         sleep=time.sleep,
     )
     return Harness(clock, time, queue, registry, runtime, supervisor)
+
+
+@dataclass
+class RecordingLeases:
+    """Records each running turn's held lease, as `LeaseInbox` would hold it.
+
+    Attributes:
+        held: Reads the current lease of each turn holding one.
+        released: The SMEs whose turns let their lease go, in order.
+    """
+
+    held: dict[AgentId, Callable[[], Lease]] = field(
+        default_factory=dict[AgentId, "Callable[[], Lease]"]
+    )
+    released: list[AgentId] = field(default_factory=list[AgentId])
+
+    @contextmanager
+    def hold(self, agent_id: AgentId, lease: Callable[[], Lease]) -> Generator[None]:
+        """Record the hold for as long as the block runs.
+
+        Args:
+            agent_id: The SME whose turn runs.
+            lease: Reads the turn's current lease.
+
+        Yields:
+            Nothing; the turn runs inside.
+        """
+        self.held[agent_id] = lease
+        try:
+            yield
+        finally:
+            del self.held[agent_id]
+            self.released.append(agent_id)
 
 
 async def test_runs_a_queued_wake_and_completes_its_lease() -> None:
@@ -542,6 +578,21 @@ async def test_a_stop_cancels_the_running_turn_inside_its_scope_and_reports_it()
     ]
     assert scoped == [f"enter {ALPHA}", f"exit {ALPHA}"]
     assert not h.queue.leases
+    await h.shutdown()
+
+
+async def test_a_running_turn_holds_its_lease_until_it_ends() -> None:
+    """The turn's live lease is held while it runs, so events can reach it, then let go."""
+    leases = RecordingLeases()
+    h = harness(ALPHA, runtime=GatedRuntime(gated=True), turn_leases=leases)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert list(leases.held) == [ALPHA]
+    assert leases.held[ALPHA]().agent_id == ALPHA
+    h.runtime.open(ALPHA)
+    await settle()
+    assert leases.held == {}
+    assert leases.released == [ALPHA]
     await h.shutdown()
 
 

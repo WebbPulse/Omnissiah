@@ -163,6 +163,7 @@ from omnissiah.core.merging import (
 )
 from omnissiah.core.models import (
     MERGEABLE_STATES,
+    AgentId,
     AuditEvent,
     AuditOutcome,
     ChecksState,
@@ -180,7 +181,7 @@ from omnissiah.core.models import (
     combine_checks,
 )
 from omnissiah.core.ownership import Principal, PrincipalKind
-from omnissiah.core.registry import sme_id
+from omnissiah.core.registry import sme_id, sme_tracker
 from omnissiah.core.rewake import wake_me_in
 from omnissiah.core.subagents import (
     SubagentFinishedError,
@@ -194,6 +195,7 @@ from omnissiah.core.verification import (
     plan_checks,
     render_evidence,
 )
+from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, normalize_watch
 from omnissiah.core.worktrees import WorktreeOutcome
 from omnissiah.observability import SpanFields, SpanName, traced
 from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
@@ -246,9 +248,10 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.merging import PullRequestReader, RuleSuite
-    from omnissiah.core.models import AgentId, MergeMethod, PullRequest, RebaseOutcome, Wake
+    from omnissiah.core.models import MergeMethod, PullRequest, RebaseOutcome, Wake
     from omnissiah.core.rewake import Rewake
     from omnissiah.core.subagents import SubagentPool
+    from omnissiah.core.watches import WatchStore
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
@@ -261,6 +264,7 @@ SERVER_NAME = "omnissiah"
 SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
+ADVICE_GIVEN_SOURCE = "omnissiah:advice-given"
 TARGET_KEYS = (
     "repo",
     "number",
@@ -295,6 +299,7 @@ CODE_TOOLS = frozenset(
     }
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
+WATCH_TOOLS = frozenset({"add_watch", "list_watches", "remove_watch"})
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -630,7 +635,13 @@ class _Route:
 
 SIGNOFF = _Route(WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, "Sign-off requested")
 ADVICE = _Route(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "Advice requested")
-CONSULTING_ROUTES = frozenset({(SIGNOFF.reason, SIGNOFF.source), (ADVICE.reason, ADVICE.source)})
+CONSULTING_ROUTES = frozenset(
+    {
+        (SIGNOFF.reason, SIGNOFF.source),
+        (ADVICE.reason, ADVICE.source),
+        (WakeReason.ADVICE_REQUESTED, WATCH_SOURCE),
+    }
+)
 
 
 def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
@@ -640,7 +651,8 @@ def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
         wake: The wake the SME's turn handles, or None.
 
     Returns:
-        The issues named by its sign-off and advice requests from other SMEs.
+        The issues named by its sign-off and advice requests from other SMEs and by the
+        consults its interest watches raised.
     """
     if wake is None:
         return frozenset()
@@ -929,12 +941,15 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, for a constraint tool unless the SME
-            is the workspace hub with a constraint store, and for `delegate` when the
-            turn has nothing to delegate through; otherwise True.
+            when the SME coordinates no projects, for a watch tool when no watch store
+            is wired, for a constraint tool unless the SME is the workspace hub with a
+            constraint store, and for `delegate` when the turn has nothing to delegate
+            through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
+        if name in WATCH_TOOLS:
+            return self._context.watches is not None
         if name in COORDINATION_TOOLS:
             return self._context.coordinates
         if name in CONSTRAINT_TOOLS:
@@ -1682,6 +1697,61 @@ class SmeToolset:
                 observe,
                 self._list_constraints,
                 writes=False,
+            ),
+            _Tool(
+                "send_advice",
+                "Give another SME input on work it owns, such as when a watch of yours "
+                "consulted you on its pull request. Advice is input, not a gate: you do not "
+                "take the work over. Posts the advice on the issue if you name one and wakes "
+                "that SME with it.",
+                _schema(
+                    {
+                        "agent": _string("The SME to advise, such as the consult names it"),
+                        "advice": _string("Your input, as Markdown"),
+                        "issue": ISSUE,
+                        "repo": REPO,
+                        "number": NUMBER,
+                    },
+                    "agent",
+                    "advice",
+                ),
+                observe,
+                self._send_advice,
+            ),
+            _Tool(
+                "add_watch",
+                "Watch for work other SMEs do that you may have something to say about. When "
+                "a pull request matches, you are consulted once per head and may answer with "
+                "send_advice. A path watch is a glob such as src/**/routes/*.py, optionally "
+                "in one repo; a label, issue key, project id or keyword watch matches the "
+                "pull request and its linked issues.",
+                _schema(
+                    {
+                        "kind": _enum("What the watch matches on", [k.value for k in WatchKind]),
+                        "pattern": _string("The glob, label, issue key, project id or keyword"),
+                        "repo": _string("For a path watch, the one repository, as owner/name"),
+                        "reason": _string("Why you watch it, shown when it fires"),
+                    },
+                    "kind",
+                    "pattern",
+                ),
+                observe,
+                self._add_watch,
+            ),
+            _Tool(
+                "list_watches",
+                "List your interest watches.",
+                _schema({}),
+                observe,
+                self._list_watches,
+                writes=False,
+            ),
+            _Tool(
+                "remove_watch",
+                "Remove one of your interest watches.",
+                _schema({"watch_id": _string("The watch's id, from list_watches")}, "watch_id"),
+                observe,
+                self._remove_watch,
             ),
             _Tool(
                 DELEGATE_TOOL,
@@ -3898,6 +3968,130 @@ class SmeToolset:
             The posted question and the SME it wakes.
         """
         return await self._route(arguments, ADVICE, text(arguments, "question"), None)
+
+    async def _send_advice(self, arguments: Arguments) -> str:
+        """Give another SME input on its work, and queue its wake.
+
+        Args:
+            arguments: `agent`, `advice`, and optionally `issue`, `repo` and `number`.
+
+        Returns:
+            The posted advice, if any, and the SME it wakes.
+
+        Raises:
+            ToolDeniedError: If the agent is not an SME or is this SME.
+        """
+        target = AgentId(text(arguments, "agent"))
+        if sme_tracker(target) is None:
+            msg = f"{target!r} is not an SME"
+            raise ToolDeniedError(msg)
+        if target == self._context.agent_id:
+            msg = "an SME does not advise itself"
+            raise ToolDeniedError(msg)
+        advice = text(arguments, "advice")
+        repo = optional_text(arguments, "repo")
+        number = integer(arguments, "number") if "number" in arguments else None
+        where = f" on {repo}#{number}" if repo is not None and number is not None else ""
+        key = None
+        comment = None
+        occurred = self._clock()
+        if "issue" in arguments:
+            key = await self._issue_key(arguments)
+            heading = f"**Advice** from `{self._context.agent_id}` to `{target}`{where}"
+            comment = await self._context.tracker.comment(key, f"{heading}\n\n{advice}")
+            occurred = comment.created_at
+            event_id = event_key(WakeReason.ADVICE_GIVEN, ADVICE_GIVEN_SOURCE, comment.comment_id)
+        else:
+            event_id = event_key(
+                WakeReason.ADVICE_GIVEN,
+                ADVICE_GIVEN_SOURCE,
+                self._context.agent_id,
+                target,
+                occurred.astimezone(UTC).isoformat(),
+            )
+        self._requests.append(
+            Event(
+                event_id=event_id,
+                agent_id=target,
+                reason=WakeReason.ADVICE_GIVEN,
+                occurred_at=occurred,
+                subject=f"Advice from `{self._context.agent_id}`{where}: {advice}",
+                issue=key,
+                pull_request=number,
+                source=ADVICE_GIVEN_SOURCE,
+            )
+        )
+        return render({"comment": comment, "wakes": target})
+
+    def _watch_store(self) -> WatchStore:
+        """Find where this SME keeps its watches.
+
+        Returns:
+            The watch store.
+
+        Raises:
+            ToolDeniedError: If no watch store is wired.
+        """
+        store = self._context.watches
+        if store is None:
+            msg = "this SME keeps no watches"
+            raise ToolDeniedError(msg)
+        return store
+
+    async def _add_watch(self, arguments: Arguments) -> str:
+        """Add one of this SME's interest watches.
+
+        Args:
+            arguments: `kind`, `pattern`, and optionally `repo` and `reason`.
+
+        Returns:
+            The stored watch.
+
+        Raises:
+            ToolDeniedError: If the watch is malformed.
+        """
+        draft = WatchDraft(
+            kind=choice(arguments, "kind", WatchKind),
+            pattern=text(arguments, "pattern"),
+            repo=optional_text(arguments, "repo"),
+            reason=optional_text(arguments, "reason") or "",
+        )
+        try:
+            normalized = normalize_watch(draft)
+        except ValueError as error:
+            raise ToolDeniedError(str(error)) from None
+        store = self._watch_store()
+        return render(await store.add(self._context.agent_id, normalized, self._clock()))
+
+    async def _list_watches(self, arguments: Arguments) -> str:
+        """List this SME's interest watches.
+
+        Args:
+            arguments: None.
+
+        Returns:
+            The watches, oldest first.
+        """
+        del arguments
+        return render(list(await self._watch_store().watches(self._context.agent_id)))
+
+    async def _remove_watch(self, arguments: Arguments) -> str:
+        """Remove one of this SME's interest watches.
+
+        Args:
+            arguments: `watch_id`.
+
+        Returns:
+            Whether the watch was removed.
+
+        Raises:
+            ToolDeniedError: If the SME keeps no such watch.
+        """
+        watch_id = text(arguments, "watch_id")
+        if not await self._watch_store().remove(self._context.agent_id, watch_id):
+            msg = f"you keep no watch {watch_id!r}"
+            raise ToolDeniedError(msg)
+        return render({"removed": watch_id})
 
     async def _delegate(self, arguments: Arguments) -> str:
         """Hand a request to another SME and wait for its answer.

@@ -14,6 +14,10 @@ tables:
   an `AUTOINCREMENT` value, so every lease gets a larger token than any before it, even
   across restarts.
 
+`absorb` hands a live lease the events enqueued for its agent since the claim, so a running
+turn can answer them: they move under the lease, where `complete` drops them and `release`
+or expiry returns them to the queue with the rest of the lease's wake.
+
 Every operation runs in one `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock
 up front, so several queues on the same file, in one process or many, never lease the same
 agent twice. Nothing is held in memory between calls: if the process dies, its leases
@@ -91,6 +95,16 @@ ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
     preference = excluded.preference,
     payload = excluded.payload
 WHERE excluded.preference > events.preference
+"""
+
+NEW_PENDING_EVENTS = """
+SELECT p.payload FROM events AS p
+WHERE p.agent_id = ? AND p.leased = ? AND NOT EXISTS (
+    SELECT 1 FROM events AS l
+    WHERE l.agent_id = p.agent_id AND l.leased = ? AND l.dedup_key = p.dedup_key
+        AND l.preference >= p.preference
+)
+ORDER BY p.occurred_at, p.dedup_key
 """
 
 
@@ -539,6 +553,53 @@ class SqliteLockQueue:
             self._clear_lease(connection, lease.agent_id)
 
         await self._run(operation)
+
+    async def absorb(self, lease: Lease) -> Wake | None:
+        """Move the agent's claimable pending events under its live lease.
+
+        Only a pending wake whose `not_before` has passed is taken, so a deferred re-wake
+        or a shaped wake keeps its time. An event whose key the lease already holds with
+        the same or a more specific reason is merged without being handed out again.
+
+        Args:
+            lease: The live lease of the running turn.
+
+        Returns:
+            The events not yet handed to the lease, as one wake, or None if there are none.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+
+        def operation(connection: sqlite3.Connection, now: int) -> list[bytes]:
+            """Move the pending events under the lease.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                The encoded events the lease did not already hold.
+            """
+            self._check_live(connection, now, lease)
+            agent_id = lease.agent_id
+            row = connection.execute(
+                "SELECT not_before FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if row is None or cast("int", row[0]) > now:
+                return []
+            payloads = connection.execute(
+                NEW_PENDING_EVENTS, (agent_id, PENDING, LEASED)
+            ).fetchall()
+            connection.execute(RETURN_LEASED_EVENTS, (LEASED, agent_id, PENDING))
+            connection.execute(
+                "DELETE FROM events WHERE agent_id = ? AND leased = ?", (agent_id, PENDING)
+            )
+            return [cast("bytes", payload) for (payload,) in payloads]
+
+        payloads = await self._run(operation)
+        wakes = coalesce(decode_event(payload) for payload in payloads)
+        return wakes[0] if wakes else None
 
     async def release(self, lease: Lease, *, retry_at: datetime | None = None) -> None:
         """End a lease without handling it, returning its wake to the queue.
