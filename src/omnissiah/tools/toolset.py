@@ -6,12 +6,13 @@ Each call is checked against the SME's autonomy first:
 - shadow: may attempt everything propose may, but only reads and `wake_me_in` run. Every
   other call is recorded in the audit log as shadowed, with its arguments, and returns
   without writing anything, so the log shows what the SME would have done.
-- observe: read issues, comments, documents, pull requests, reviews and checks; comment on
-  issues and pull requests; review and sign off pull requests; request sign-off and
-  advice; and `wake_me_in`.
+- observe: read issues, comments, documents, pull requests, reviews and checks; search
+  issues; comment on issues and pull requests; review and sign off pull requests; request
+  sign-off and advice; and `wake_me_in`.
 - propose: also move issues, route them to child projects, attach links, file sub-issues
-  and follow-ups, relate issues, create and push branches, spawn, message and stop
-  subagents, open pull requests, mark its own ready for review and request reviews.
+  and follow-ups, relate issues, make the planning writes, create and push branches,
+  spawn, message and stop subagents, open pull requests, mark its own ready for review
+  and request reviews.
 - act: merge-when-allowed. Also merge its own pull requests, as `merge_pull_request`
   describes.
 
@@ -87,15 +88,27 @@ Every call, allowed or not, writes one `AuditEvent` to the `AuditSink`. A refuse
 failed call returns an error result whose text is redacted, and no result ever carries a
 credential: the tracker, forge and git workspace hold those.
 
-Every tracker tool is confined to the SME's own issues and documents, as
-`ToolContext.issue_scope` and `ToolContext.document_scope` define them. A call naming an
-issue or project outside them is refused before anything is read or written. Sign-off and
+Every tracker tool but the planning tools is confined to the SME's own issues and
+documents, as `ToolContext.issue_scope` and `ToolContext.document_scope` define them. A
+call naming an issue or project outside them is refused before anything is read or
+written. Sign-off and
 advice requests post on the issue under discussion, which must be in scope, and reach the
 other SME only through its wake. The SME woken that way may read and comment on that
 issue during the turn, as `consulted_issues` gives them, and on no other issue outside
 its scope. The one exception is a sign-off verdict, which may also
 be posted on an issue the pull request names in its title or head branch, since the issue
 asking for it belongs to the requesting SME.
+
+The planning tools, `PLANNING_TOOLS`, are gated by `ToolContext.planning_policy` instead,
+as `omnissiah.core.planning` describes: `search_issues` reads any opted-in team, and
+`file_into_project`, `decompose`, `create_project`, `link_initiative`, `mark_duplicate`,
+`pull_into_project` and `edit_issue` write in any opted-in team at propose autonomy,
+unless a project they touch is marked `omni:off`. The policy is checked before a shadow
+SME's call is recorded, so a refusal reads the same in shadow. Each write posts what
+changed on the issue it touched. `mark_duplicate` relates the duplicate to its original,
+says so and cancels it; nothing is deleted. Duplicates are marked only that way, so the
+other relation tools refuse `duplicate_of`. An SME gets no planning tool while no team is
+opted in.
 
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
 issue's project or another project in the SME's scope. The SME may touch the new issue for
@@ -171,6 +184,7 @@ from omnissiah.core.models import (
     IssueKey,
     IssuePriority,
     MergeState,
+    ProjectDraft,
     PullRequestDraft,
     PullRequestState,
     RelationKind,
@@ -235,7 +249,9 @@ if TYPE_CHECKING:
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.merging import PullRequestReader, RuleSuite
+    from omnissiah.core.planning import PlanningDecision, PlanningPolicy
     from omnissiah.core.models import AgentId, MergeMethod, PullRequest, RebaseOutcome, Wake
+    from omnissiah.core.registry import TrackerInitiative, TrackerProject
     from omnissiah.core.rewake import Rewake
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
@@ -275,6 +291,20 @@ CODE_TOOLS = frozenset(
     }
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
+PLANNING_TOOLS = frozenset(
+    {
+        "search_issues",
+        "file_into_project",
+        "decompose",
+        "create_project",
+        "link_initiative",
+        "mark_duplicate",
+        "pull_into_project",
+        "edit_issue",
+    }
+)
+LINK_KINDS = (RelationKind.BLOCKS, RelationKind.BLOCKED_BY, RelationKind.RELATES_TO)
+MAX_SUB_ISSUES = 20
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -304,7 +334,7 @@ class ToolDeniedError(Exception):
 
 
 class IssueNotFoundError(Exception):
-    """A tool call named an issue key the tracker does not hold."""
+    """A tool call named an issue, team, project or initiative the tracker does not hold."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,6 +585,142 @@ def _ids(values: Iterable[str]) -> str:
     return ", ".join(f"`{value}`" for value in sorted(values))
 
 
+def _link_kind(arguments: Arguments, name: str) -> RelationKind:
+    """Read a relation an issue link may record: blocks, blocked by or relates to.
+
+    Args:
+        arguments: The tool's arguments.
+        name: The argument's name.
+
+    Returns:
+        The relation.
+
+    Raises:
+        ToolDeniedError: If the relation marks a duplicate, which only `mark_duplicate`
+            records.
+    """
+    kind = choice(arguments, name, RelationKind)
+    if kind not in LINK_KINDS:
+        msg = f"{name} {kind} marks a duplicate; use mark_duplicate, which also cancels it"
+        raise ToolDeniedError(msg)
+    return kind
+
+
+def _sub_issue_drafts(arguments: Arguments, parent: Issue) -> tuple[IssueDraft, ...]:
+    """Read the sub-issues to file under a parent, in its team and project.
+
+    Args:
+        arguments: The tool's arguments, with `sub_issues`.
+        parent: The issue to file them under.
+
+    Returns:
+        One draft per sub-issue, in order.
+
+    Raises:
+        ValueError: If `sub_issues` is not a list of 1 to `MAX_SUB_ISSUES` sub-issues.
+        TypeError: If a sub-issue is not an object.
+    """
+    value = arguments.get("sub_issues")
+    items: list[object] = cast("list[object]", value) if isinstance(value, list) else []
+    if not items or len(items) > MAX_SUB_ISSUES:
+        msg = f"sub_issues must list 1 to {MAX_SUB_ISSUES} sub-issues"
+        raise ValueError(msg)
+    drafts: list[IssueDraft] = []
+    for item in items:
+        if not isinstance(item, dict):
+            msg = "each sub-issue must be an object with a title"
+            raise TypeError(msg)
+        fields = cast("Arguments", item)
+        priority = (
+            choice(fields, "priority", IssuePriority)
+            if "priority" in fields
+            else IssuePriority.NONE
+        )
+        drafts.append(
+            IssueDraft(
+                team_key=parent.team_key,
+                title=text(fields, "title"),
+                body=optional_text(fields, "body") or "",
+                priority=priority,
+                project_id=parent.project_id,
+                parent=parent.key,
+            )
+        )
+    return tuple(drafts)
+
+
+@dataclass(frozen=True, slots=True)
+class _IssueEdit:
+    """The fields `edit_issue` changes; None keeps a field.
+
+    Attributes:
+        title: The new title.
+        body: The new description.
+        priority: The new priority.
+        labels: The label names to replace the issue's labels with.
+        estimate: The new estimate.
+    """
+
+    title: str | None
+    body: str | None
+    priority: IssuePriority | None
+    labels: tuple[str, ...] | None
+    estimate: str | None
+
+    @classmethod
+    def read(cls, arguments: Arguments) -> _IssueEdit:
+        """Read an edit from a call's arguments.
+
+        Args:
+            arguments: Optionally `title`, `body`, `priority`, `labels` and `estimate`.
+
+        Returns:
+            The edit.
+
+        Raises:
+            ValueError: If the call changes no field.
+            TypeError: If `labels` is not a list of strings.
+        """
+        labels: tuple[str, ...] | None = None
+        if "labels" in arguments:
+            value = arguments["labels"]
+            names = cast("list[object]", value) if isinstance(value, list) else None
+            if names is None or not all(isinstance(name, str) and name for name in names):
+                msg = "labels must be a list of label names"
+                raise TypeError(msg)
+            labels = tuple(cast("list[str]", names))
+        edit = cls(
+            title=optional_text(arguments, "title"),
+            body=optional_text(arguments, "body"),
+            priority=(
+                choice(arguments, "priority", IssuePriority) if "priority" in arguments else None
+            ),
+            labels=labels,
+            estimate=optional_text(arguments, "estimate"),
+        )
+        if not edit.changes:
+            msg = "edit_issue needs at least one of title, body, priority, labels or estimate"
+            raise ValueError(msg)
+        return edit
+
+    @property
+    def changes(self) -> list[str]:
+        """Each changed field, with its new value where it is short enough to show."""
+        changes: list[str] = []
+        if self.title is not None:
+            changes.append(f'title to "{self.title}"')
+        if self.body is not None:
+            changes.append("description")
+        if self.priority is not None:
+            changes.append(f"priority to {self.priority}")
+        if self.labels is not None:
+            shown = ", ".join(f"`{label}`" for label in self.labels) or "none"
+            changes.append(f"labels to {shown}")
+        if self.estimate is not None:
+            changes.append(f"estimate to {self.estimate}")
+        return changes
+
+
 def names_issue(pull_request: PullRequest, key: IssueKey) -> bool:
     """Tell whether a pull request names an issue in its title or head branch.
 
@@ -662,6 +828,8 @@ class _Tool:
         run: Performs the action and renders its result.
         writes: Whether it changes the tracker, the forge or a repository, so that a
             shadow SME's call is recorded instead of run.
+        check: Refuses a call its policy does not allow, by raising, before a shadow
+            SME's call is recorded or anyone's is run; None for no such check.
     """
 
     name: str
@@ -670,6 +838,7 @@ class _Tool:
     autonomy: Autonomy
     run: Callable[[Arguments], Awaitable[str]]
     writes: bool = True
+    check: Callable[[Arguments], Awaitable[None]] | None = None
 
 
 class SmeToolset:
@@ -852,6 +1021,11 @@ class SmeToolset:
         redactions = 0
         if spec.writes:
             arguments, redactions = _scrub(arguments, known)
+        if spec.check is not None:
+            try:
+                await spec.check(arguments)
+            except Exception as error:  # noqa: BLE001
+                return await self._failure(spec, arguments, error)
         if spec.writes and self._context.shadowed:
             await self._record(
                 spec, AuditOutcome.SHADOWED, arguments, _shadow_detail(arguments, known)
@@ -905,12 +1079,15 @@ class SmeToolset:
             name: The tool's name.
 
         Returns:
-            False for a code tool when the SME writes no code, and for a coordination
-            tool when the SME coordinates no projects, and for `delegate` when the turn
-            has nothing to delegate through; otherwise True.
+            False for a code tool when the SME writes no code, for a coordination tool
+            when the SME coordinates no projects, for a planning tool when no team is
+            opted in to planning, and for `delegate` when the turn has nothing to delegate
+            through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
+        if name in PLANNING_TOOLS:
+            return bool(self._context.planning_policy.opted_in_teams)
         if name in COORDINATION_TOOLS:
             return self._context.coordinates
         if name == DELEGATE_TOOL:
@@ -935,7 +1112,7 @@ class SmeToolset:
         pr = _schema({"repo": REPO, "number": NUMBER}, "repo", "number")
         statuses = [category.value for category in StatusCategory]
         priorities = [priority.value for priority in IssuePriority]
-        relations = [kind.value for kind in RelationKind]
+        relations = [kind.value for kind in LINK_KINDS]
         return (
             _Tool(
                 "get_issue",
@@ -1073,6 +1250,7 @@ class SmeToolset:
                 propose,
                 self._relate_issues,
             ),
+            *self._planning_catalog(),
             _Tool(
                 "escalate_decision",
                 "Ask the owner a decision only they can make, as a comment on an issue. "
@@ -1641,6 +1819,186 @@ class SmeToolset:
             ),
         )
 
+    def _planning_catalog(self) -> tuple[_Tool, ...]:
+        """List the planning tools, gated by the planning policy rather than tracker scope.
+
+        Returns:
+            The planning tools, search first.
+        """
+        observe, propose = Autonomy.OBSERVE, Autonomy.PROPOSE
+        priorities = [priority.value for priority in IssuePriority]
+        reason = _string("Why, posted with the change")
+        milestone = _string("The project milestone to put it in, if any")
+        names: dict[str, object] = {"type": "array", "items": {"type": "string"}}
+        return (
+            _Tool(
+                "search_issues",
+                "Search an opted-in team's issues by words in their title or description, "
+                "to find where work belongs or whether it is already filed.",
+                _schema(
+                    {
+                        "team": _string("The team's key, such as OMNI"),
+                        "query": _string("The words to search for"),
+                    },
+                    "team",
+                    "query",
+                ),
+                observe,
+                self._search_issues,
+                writes=False,
+                check=self._check_search,
+            ),
+            _Tool(
+                "file_into_project",
+                "File an issue into a project, and optionally one of its milestones, in "
+                "any opted-in team, and post what moved on the issue.",
+                _schema(
+                    {
+                        "issue": ISSUE,
+                        "project_id": _string("The project to file it into"),
+                        "milestone_id": milestone,
+                        "reason": reason,
+                    },
+                    "issue",
+                    "project_id",
+                ),
+                propose,
+                self._file_into_project,
+                check=self._check_file,
+            ),
+            _Tool(
+                "decompose",
+                "Split an issue into sub-issues under it, in its team and project, and "
+                "list them on the issue. You may keep working them afterwards.",
+                _schema(
+                    {
+                        "issue": _string("The issue to split"),
+                        "sub_issues": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_SUB_ISSUES,
+                            "description": "The sub-issues to file, in order",
+                            "items": _schema(
+                                {
+                                    "title": _string("The sub-issue's title"),
+                                    "body": BODY,
+                                    "priority": _enum("The sub-issue's priority", priorities),
+                                },
+                                "title",
+                            ),
+                        },
+                    },
+                    "issue",
+                    "sub_issues",
+                ),
+                propose,
+                self._decompose,
+                check=self._check_decompose,
+            ),
+            _Tool(
+                "create_project",
+                "Create a project in opted-in teams, optionally under an initiative, and "
+                "post it on the issue it is created for.",
+                _schema(
+                    {
+                        "issue": _string("The issue the project is created for"),
+                        "name": _string("The project's name"),
+                        "description": _string("The project's description, as Markdown"),
+                        "team_keys": {
+                            **names,
+                            "minItems": 1,
+                            "description": "The teams it belongs to; the issue's team if "
+                            "omitted",
+                        },
+                        "initiative_id": _string("An existing initiative to put it under"),
+                    },
+                    "issue",
+                    "name",
+                ),
+                propose,
+                self._create_project,
+                check=self._check_create_project,
+            ),
+            _Tool(
+                "link_initiative",
+                "Put a project under an existing initiative, or under a new one you name, "
+                "and post the link on the issue it is done for. Give exactly one of "
+                "initiative_id and initiative_name.",
+                _schema(
+                    {
+                        "issue": _string("The issue the link is made for"),
+                        "project_id": _string("The project to link"),
+                        "initiative_id": _string("An existing initiative"),
+                        "initiative_name": _string("The name of a new initiative to create"),
+                        "initiative_description": _string("The new initiative's description"),
+                    },
+                    "issue",
+                    "project_id",
+                ),
+                propose,
+                self._link_initiative,
+                check=self._check_link_initiative,
+            ),
+            _Tool(
+                "mark_duplicate",
+                "Mark an issue as a duplicate of an original: relate it as duplicate_of, "
+                "comment pointing to the original, then cancel it. Nothing is deleted.",
+                _schema(
+                    {
+                        "issue": _string("The duplicate issue"),
+                        "original": _string("The issue it duplicates, which stays open"),
+                        "reason": reason,
+                    },
+                    "issue",
+                    "original",
+                ),
+                propose,
+                self._mark_duplicate,
+                check=self._check_mark_duplicate,
+            ),
+            _Tool(
+                "pull_into_project",
+                "Pull other issues of opted-in teams into a project, and optionally one of "
+                "its milestones, and post what moved on each issue.",
+                _schema(
+                    {
+                        "project_id": _string("The project to pull them into"),
+                        "issues": {
+                            **names,
+                            "minItems": 1,
+                            "description": "The keys of the issues to pull in",
+                        },
+                        "milestone_id": milestone,
+                        "reason": reason,
+                    },
+                    "project_id",
+                    "issues",
+                ),
+                propose,
+                self._pull_into_project,
+                check=self._check_pull,
+            ),
+            _Tool(
+                "edit_issue",
+                "Edit an issue's title, description, priority, labels or estimate, and post "
+                "what changed on the issue. Labels replace the issue's labels.",
+                _schema(
+                    {
+                        "issue": ISSUE,
+                        "title": _string("The new title"),
+                        "body": _string("The new description, as Markdown"),
+                        "priority": _enum("The new priority", priorities),
+                        "labels": {**names, "description": "The label names to set"},
+                        "estimate": _string("The new estimate, such as M or 3"),
+                    },
+                    "issue",
+                ),
+                propose,
+                self._edit_issue,
+                check=self._check_edit,
+            ),
+        )
+
     async def _issue(self, key: IssueKey) -> Issue:
         """Fetch an issue the SME may touch.
 
@@ -1825,7 +2183,7 @@ class SmeToolset:
         """
         origin = await self._issue(IssueKey(text(arguments, "issue")))
         relation = (
-            choice(arguments, "relation", RelationKind)
+            _link_kind(arguments, "relation")
             if "relation" in arguments
             else RelationKind.RELATES_TO
         )
@@ -1844,9 +2202,449 @@ class SmeToolset:
         """
         issue = await self._issue_key(arguments)
         target = (await self._issue(IssueKey(text(arguments, "target")))).key
-        kind = choice(arguments, "kind", RelationKind)
+        kind = _link_kind(arguments, "kind")
         await self._context.tracker.relate_issues(issue, target, kind)
         return render({"issue": issue, "kind": kind, "target": target})
+
+    @staticmethod
+    def _allow(decision: PlanningDecision) -> None:
+        """Turn a planning refusal into a denial.
+
+        Args:
+            decision: The planning policy's decision.
+
+        Raises:
+            ToolDeniedError: If the decision refuses, with its reason.
+        """
+        if not decision.allowed:
+            msg = f"the planning policy refuses this: {decision.reason}"
+            raise ToolDeniedError(msg)
+
+    @property
+    def _planning(self) -> PlanningPolicy:
+        """The planning policy the planning tools are gated by."""
+        return self._context.planning_policy
+
+    async def _planned_issue(self, key: IssueKey) -> Issue:
+        """Fetch an issue for a planning tool, which is not held to the SME's own scope.
+
+        Args:
+            key: The issue's key.
+
+        Returns:
+            The issue.
+
+        Raises:
+            IssueNotFoundError: If the tracker has no issue with that key.
+        """
+        try:
+            issue = await self._context.tracker.get_issue(key)
+        except KeyError:
+            msg = f"issue {key} does not exist in the tracker"
+            raise IssueNotFoundError(msg) from None
+        return issue
+
+    async def _plan_move(self, key: IssueKey, project_id: str | None = None) -> Issue:
+        """Check the planning policy allows touching an issue, or moving it to a project.
+
+        Args:
+            key: The issue's key.
+            project_id: The project it would move to, or None to leave it where it is.
+
+        Returns:
+            The issue.
+
+        Raises:
+            ToolDeniedError: If its team is not opted in, the SME's autonomy is below
+                propose, or its project or the target is marked `omni:off`.
+        """
+        issue = await self._planned_issue(key)
+        projects = (issue.project_id,) if project_id is None else (issue.project_id, project_id)
+        self._allow(self._planning.move(self._context.autonomy, issue.team_key, projects))
+        return issue
+
+    async def _project(self, project_id: str) -> TrackerProject:
+        """Find a project on the tracker.
+
+        Args:
+            project_id: The project's ID.
+
+        Returns:
+            The project.
+
+        Raises:
+            IssueNotFoundError: If the tracker lists no such project.
+        """
+        for project in await self._context.tracker.list_projects():
+            if project.project_id == project_id:
+                return project
+        msg = f"project {project_id} does not exist in the tracker"
+        raise IssueNotFoundError(msg)
+
+    def _moved_note(self, verb: str, issue: Issue, arguments: Arguments) -> str:
+        """Write the note a planning move posts on the moved issue.
+
+        Args:
+            verb: What the move was, such as "Filed".
+            issue: The issue before the move.
+            arguments: `project_id`, and optionally `milestone_id` and `reason`.
+
+        Returns:
+            The note, as Markdown.
+        """
+        origin = f"project `{issue.project_id}`" if issue.project_id else "no project"
+        target = f"project `{text(arguments, 'project_id')}`"
+        milestone_id = optional_text(arguments, "milestone_id")
+        if milestone_id is not None:
+            target = f"{target}, milestone `{milestone_id}`"
+        note = f"**{verb}** by `{self._context.agent_id}` from {origin} into {target}"
+        reason = optional_text(arguments, "reason")
+        return note if reason is None else f"{note}\n\n{reason}"
+
+    async def _check_search(self, arguments: Arguments) -> None:
+        """Refuse a search of a team that is not opted in.
+
+        Args:
+            arguments: `team` and `query`.
+        """
+        self._allow(self._planning.search(text(arguments, "team")))
+
+    async def _search_issues(self, arguments: Arguments) -> str:
+        """Search a team's issues.
+
+        Args:
+            arguments: `team` and `query`.
+
+        Returns:
+            The matching issues, best match first.
+
+        Raises:
+            IssueNotFoundError: If the tracker has no such team.
+        """
+        team = text(arguments, "team")
+        try:
+            found = await self._context.tracker.search_issues(team, text(arguments, "query"))
+        except KeyError:
+            msg = f"team {team} does not exist in the tracker"
+            raise IssueNotFoundError(msg) from None
+        return render(list(found))
+
+    async def _check_file(self, arguments: Arguments) -> None:
+        """Refuse filing an issue the planning policy does not allow to move.
+
+        Args:
+            arguments: `issue` and `project_id`.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")), text(arguments, "project_id"))
+
+    async def _file_into_project(self, arguments: Arguments) -> str:
+        """Move an issue into a project and milestone, and say so on the issue.
+
+        Args:
+            arguments: `issue`, `project_id`, and optionally `milestone_id` and `reason`.
+
+        Returns:
+            The moved issue and the posted note.
+
+        Raises:
+            ToolDeniedError: If the issue is already in the project and no milestone is
+                named.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        project_id = text(arguments, "project_id")
+        milestone_id = optional_text(arguments, "milestone_id")
+        if issue.project_id == project_id and milestone_id is None:
+            msg = f"issue {issue.key} is already in project {project_id}"
+            raise ToolDeniedError(msg)
+        tracker = self._context.tracker
+        moved = await tracker.move_to_project(issue.key, project_id, milestone_id=milestone_id)
+        note = self._moved_note("Filed", issue, arguments)
+        comment = await tracker.comment(issue.key, note)
+        return render({"issue": moved, "milestone_id": milestone_id, "comment": comment})
+
+    async def _check_decompose(self, arguments: Arguments) -> None:
+        """Refuse splitting an issue the planning policy does not allow to touch.
+
+        Args:
+            arguments: `issue` and `sub_issues`.
+        """
+        parent = await self._plan_move(IssueKey(text(arguments, "issue")))
+        _sub_issue_drafts(arguments, parent)
+
+    async def _decompose(self, arguments: Arguments) -> str:
+        """File sub-issues under an issue and list them on it.
+
+        Args:
+            arguments: `issue` and `sub_issues`.
+
+        Returns:
+            The created sub-issues and the posted note.
+        """
+        parent = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        tracker = self._context.tracker
+        created: list[Issue] = []
+        for draft in _sub_issue_drafts(arguments, parent):
+            child = await tracker.create_issue(draft)
+            await self._adopt(child.key)
+            created.append(child)
+        listing = "\n".join(f"- {child.key}: {child.title}" for child in created)
+        note = (
+            f"**Decomposed** by `{self._context.agent_id}` into {len(created)} "
+            f"sub-issue(s)\n\n{listing}"
+        )
+        comment = await tracker.comment(parent.key, note)
+        return render({"sub_issues": created, "comment": comment})
+
+    @staticmethod
+    def _project_teams(arguments: Arguments, issue: Issue) -> tuple[str, ...]:
+        """Read the teams a new project belongs to.
+
+        Args:
+            arguments: Optionally `team_keys`.
+            issue: The issue the project is created for.
+
+        Returns:
+            The named teams, or the issue's team.
+        """
+        return strings(arguments, "team_keys") if "team_keys" in arguments else (issue.team_key,)
+
+    async def _check_create_project(self, arguments: Arguments) -> None:
+        """Refuse creating a project in a team the planning policy does not allow.
+
+        Args:
+            arguments: `issue`, `name`, and optionally `team_keys`.
+        """
+        issue = await self._plan_move(IssueKey(text(arguments, "issue")))
+        text(arguments, "name")
+        for team in self._project_teams(arguments, issue):
+            self._allow(
+                self._planning.create(self._context.autonomy, team, TrackerScopeKind.PROJECT)
+            )
+
+    async def _create_project(self, arguments: Arguments) -> str:
+        """Create a project and say so on the issue it is created for.
+
+        Args:
+            arguments: `issue`, `name`, and optionally `description`, `team_keys` and
+                `initiative_id`.
+
+        Returns:
+            The created project and the posted note.
+
+        Raises:
+            IssueNotFoundError: If the tracker has no such team or initiative.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        draft = ProjectDraft(
+            name=text(arguments, "name"),
+            team_keys=self._project_teams(arguments, issue),
+            description=optional_text(arguments, "description") or "",
+            initiative_id=optional_text(arguments, "initiative_id"),
+        )
+        try:
+            project = await self._context.tracker.create_project(draft)
+        except KeyError as error:
+            msg = f"the tracker has no team or initiative {error}"
+            raise IssueNotFoundError(msg) from None
+        note = (
+            f"**Created project** `{project.project_id}` ({project.name}) by "
+            f"`{self._context.agent_id}` in {_ids(draft.team_keys)}"
+        )
+        if draft.initiative_id is not None:
+            note = f"{note}, under initiative `{draft.initiative_id}`"
+        comment = await self._context.tracker.comment(issue.key, note)
+        return render({"project": project, "comment": comment})
+
+    async def _check_link_initiative(self, arguments: Arguments) -> None:
+        """Refuse linking a project the planning policy does not allow to change.
+
+        Args:
+            arguments: `issue`, `project_id`, and `initiative_id` or `initiative_name`.
+
+        Raises:
+            ValueError: If neither or both of `initiative_id` and `initiative_name` are
+                given.
+            ToolDeniedError: If the project belongs to no team.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        existing = optional_text(arguments, "initiative_id")
+        if (existing is None) == (optional_text(arguments, "initiative_name") is None):
+            msg = "give exactly one of initiative_id and initiative_name"
+            raise ValueError(msg)
+        project = await self._project(text(arguments, "project_id"))
+        if not project.team_keys:
+            msg = f"project {project.project_id} belongs to no team"
+            raise ToolDeniedError(msg)
+        autonomy = self._context.autonomy
+        for team in sorted(project.team_keys):
+            self._allow(self._planning.move(autonomy, team, (project.project_id,)))
+            if existing is None:
+                self._allow(self._planning.create(autonomy, team, TrackerScopeKind.INITIATIVE))
+
+    async def _initiative(self, arguments: Arguments) -> tuple[TrackerInitiative, bool]:
+        """Find the named initiative, or create the new one.
+
+        Args:
+            arguments: `initiative_id`, or `initiative_name` and optionally
+                `initiative_description`.
+
+        Returns:
+            The initiative, and whether it was created.
+
+        Raises:
+            IssueNotFoundError: If the tracker lists no initiative with that ID.
+        """
+        tracker = self._context.tracker
+        initiative_id = optional_text(arguments, "initiative_id")
+        if initiative_id is None:
+            created = await tracker.create_initiative(
+                text(arguments, "initiative_name"),
+                description=optional_text(arguments, "initiative_description") or "",
+            )
+            return created, True
+        for initiative in await tracker.list_initiatives():
+            if initiative.initiative_id == initiative_id:
+                return initiative, False
+        msg = f"initiative {initiative_id} does not exist in the tracker"
+        raise IssueNotFoundError(msg)
+
+    async def _link_initiative(self, arguments: Arguments) -> str:
+        """Put a project under an initiative and say so on the issue it is done for.
+
+        Args:
+            arguments: `issue`, `project_id`, and `initiative_id` or `initiative_name`
+                with optionally `initiative_description`.
+
+        Returns:
+            The project after the link, the initiative and the posted note.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        project = await self._project(text(arguments, "project_id"))
+        initiative, created = await self._initiative(arguments)
+        tracker = self._context.tracker
+        linked = await tracker.update_project(
+            project.project_id, initiative_id=initiative.initiative_id
+        )
+        kind = "new initiative" if created else "initiative"
+        note = (
+            f"**Linked** project `{project.project_id}` ({project.name}) to {kind} "
+            f"`{initiative.initiative_id}` ({initiative.name}) by `{self._context.agent_id}`"
+        )
+        comment = await tracker.comment(issue.key, note)
+        return render({"project": linked, "initiative": initiative, "comment": comment})
+
+    async def _check_mark_duplicate(self, arguments: Arguments) -> None:
+        """Refuse marking a duplicate the planning policy does not allow to touch.
+
+        Args:
+            arguments: `issue` and `original`.
+
+        Raises:
+            ValueError: If the issue and the original are the same issue.
+        """
+        duplicate = await self._plan_move(IssueKey(text(arguments, "issue")))
+        original = await self._plan_move(IssueKey(text(arguments, "original")))
+        if duplicate.key == original.key:
+            msg = f"issue {duplicate.key} cannot duplicate itself"
+            raise ValueError(msg)
+
+    async def _mark_duplicate(self, arguments: Arguments) -> str:
+        """Relate a duplicate to its original, point to the original, then cancel it.
+
+        The duplicate is never deleted or archived. A tracker that closes a duplicate on
+        the relation already cancelled it, so it is not moved again.
+
+        Args:
+            arguments: `issue`, `original`, and optionally `reason`.
+
+        Returns:
+            The cancelled duplicate, its original and the posted note.
+        """
+        tracker = self._context.tracker
+        duplicate = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        original = await self._planned_issue(IssueKey(text(arguments, "original")))
+        await tracker.relate_issues(duplicate.key, original.key, RelationKind.DUPLICATE_OF)
+        note = (
+            f"**Duplicate** of {original.key}, marked by `{self._context.agent_id}`. "
+            f"Follow {original.key} instead; this issue is cancelled, not deleted."
+        )
+        reason = optional_text(arguments, "reason")
+        if reason is not None:
+            note = f"{note}\n\n{reason}"
+        comment = await tracker.comment(duplicate.key, note)
+        current = await tracker.get_issue(duplicate.key)
+        if current.status.category is not StatusCategory.CANCELLED:
+            current = await tracker.set_status(duplicate.key, StatusCategory.CANCELLED)
+        return render({"issue": current, "duplicate_of": original.key, "comment": comment})
+
+    async def _check_pull(self, arguments: Arguments) -> None:
+        """Refuse pulling in any issue the planning policy does not allow to move.
+
+        Args:
+            arguments: `project_id` and `issues`.
+        """
+        project_id = text(arguments, "project_id")
+        for key in strings(arguments, "issues"):
+            await self._plan_move(IssueKey(key), project_id)
+
+    async def _pull_into_project(self, arguments: Arguments) -> str:
+        """Move issues into a project and milestone, and say so on each.
+
+        Args:
+            arguments: `project_id`, `issues`, and optionally `milestone_id` and `reason`.
+
+        Returns:
+            The moved issues and the keys of those already there, which are left alone.
+        """
+        tracker = self._context.tracker
+        project_id = text(arguments, "project_id")
+        milestone_id = optional_text(arguments, "milestone_id")
+        moved: list[Issue] = []
+        skipped: list[IssueKey] = []
+        for key in dict.fromkeys(strings(arguments, "issues")):
+            issue = await self._planned_issue(IssueKey(key))
+            if issue.project_id == project_id and milestone_id is None:
+                skipped.append(issue.key)
+                continue
+            moved.append(
+                await tracker.move_to_project(issue.key, project_id, milestone_id=milestone_id)
+            )
+            await tracker.comment(issue.key, self._moved_note("Pulled", issue, arguments))
+        return render({"moved": moved, "already_there": skipped})
+
+    async def _check_edit(self, arguments: Arguments) -> None:
+        """Refuse an edit the planning policy does not allow, or one that changes nothing.
+
+        Args:
+            arguments: `issue`, and the fields to change.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        _IssueEdit.read(arguments)
+
+    async def _edit_issue(self, arguments: Arguments) -> str:
+        """Edit an issue and post what changed on it.
+
+        Args:
+            arguments: `issue`, and optionally `title`, `body`, `priority`, `labels` and
+                `estimate`.
+
+        Returns:
+            The edited issue and the posted note.
+        """
+        key = (await self._planned_issue(IssueKey(text(arguments, "issue")))).key
+        edit = _IssueEdit.read(arguments)
+        tracker = self._context.tracker
+        edited = await tracker.update_issue(
+            key,
+            title=edit.title,
+            body=edit.body,
+            priority=edit.priority,
+            labels=edit.labels,
+            estimate=edit.estimate,
+        )
+        note = f"**Edited** by `{self._context.agent_id}`: set {'; '.join(edit.changes)}"
+        comment = await tracker.comment(key, note)
+        return render({"issue": edited, "comment": comment})
 
     def _notifier(self) -> Notifier:
         """The notifier the SME escalates through.
@@ -1983,11 +2781,19 @@ class SmeToolset:
             parent=origin.key if under else None,
         )
         created = await self._context.tracker.create_issue(draft)
-        self._created.append(created.key)
+        await self._adopt(created.key)
+        return created
+
+    async def _adopt(self, key: IssueKey) -> None:
+        """Note an issue the SME created, so it may touch it now and in later turns.
+
+        Args:
+            key: The created issue.
+        """
+        self._created.append(key)
         ledger = self._context.ledger
         if ledger is not None:
-            await ledger.record(self._context.agent_id, created.key, self._clock())
-        return created
+            await ledger.record(self._context.agent_id, key, self._clock())
 
     async def _list_documents(self, arguments: Arguments) -> str:
         """Read a project's documents.

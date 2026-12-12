@@ -83,10 +83,12 @@ query E2eIssueRelations($id: String!) {
 """
 LINEAR_OUTGOING_RELATIONS: Final = {
     "blocks": RelationKind.BLOCKS,
+    "duplicate": RelationKind.DUPLICATE_OF,
     "related": RelationKind.RELATES_TO,
 }
 LINEAR_INCOMING_RELATIONS: Final = {
     "blocks": RelationKind.BLOCKED_BY,
+    "duplicate": RelationKind.DUPLICATED_BY,
     "related": RelationKind.RELATES_TO,
 }
 LINEAR_PRIORITIES: Final = {
@@ -271,7 +273,7 @@ async def standupless_priority(
 async def standupless_relations(
     http: httpx.AsyncClient, tenant: StanduplessTenant, key: IssueKey
 ) -> list[tuple[RelationKind, IssueKey]]:
-    """Read the blocking and related links a Standupless issue holds, from its own side.
+    """Read the blocking, duplicate and related links a Standupless issue holds.
 
     Args:
         http: A client for the e2e workspace.
@@ -500,7 +502,7 @@ async def linear_priority(client: LinearClient, key: IssueKey) -> IssuePriority:
 async def linear_relations(
     client: LinearClient, key: IssueKey
 ) -> list[tuple[RelationKind, IssueKey]]:
-    """Read the blocking and related relations a Linear issue holds, from its own side.
+    """Read the blocking, duplicate and related relations a Linear issue holds.
 
     Args:
         client: The e2e client.

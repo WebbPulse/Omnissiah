@@ -4,9 +4,10 @@ Planning writes (moving or pulling an issue between projects, creating a project
 initiative) are not held to the SME's own tracker scope. They are allowed in any team the
 workspace has opted in, unless a project the write touches is marked `omni:off`, and only
 for an SME at `propose` autonomy or higher. A shadow SME reaches `propose`, since its
-writes are only recorded. The caller supplies the opted-out projects and turns a refusal
-into its own denial error. `PlanningPolicy.for_manifest` opts in the teams the manifest's
-opted-in team scopes name, by key, unless the caller names the opted-in teams itself.
+writes are only recorded. Searching a team's issues needs only the team opted in. The
+caller supplies the opted-out projects and turns a refusal into its own denial error.
+`PlanningPolicy.for_manifest` opts in the teams the manifest's opted-in team scopes name,
+by key, unless the caller names the opted-in teams itself.
 """
 
 from __future__ import annotations
@@ -42,6 +43,22 @@ class PlanningDecision:
 
 
 ALLOWED = PlanningDecision(allowed=True)
+
+
+def _not_opted_in(team_id: str) -> PlanningDecision:
+    """Refuse a planning call in a team that is not opted in.
+
+    Args:
+        team_id: The tracker ID of the team.
+
+    Returns:
+        The refusal, naming the team.
+    """
+    return PlanningDecision(
+        allowed=False,
+        reason=f"team {team_id} is not opted in to Omnissiah",
+        blocker=team_id,
+    )
 
 
 def team_scope_keys(manifest: Manifest) -> frozenset[str]:
@@ -120,6 +137,19 @@ class PlanningPolicy:
                 )
         return ALLOWED
 
+    def search(self, team_id: str) -> PlanningDecision:
+        """Decide a search of a team's issues, a read that needs only the team opted in.
+
+        Args:
+            team_id: The tracker ID of the team to search.
+
+        Returns:
+            The decision, naming the team that blocked a refusal.
+        """
+        if team_id not in self.opted_in_teams:
+            return _not_opted_in(team_id)
+        return ALLOWED
+
     def create(self, autonomy: Autonomy, team_id: str, kind: TrackerScopeKind) -> PlanningDecision:
         """Decide creating a project or an initiative in a team.
 
@@ -156,9 +186,5 @@ class PlanningPolicy:
                 reason=f"planning writes need {PLANNING_AUTONOMY} autonomy, not {autonomy}",
             )
         if team_id not in self.opted_in_teams:
-            return PlanningDecision(
-                allowed=False,
-                reason=f"team {team_id} is not opted in to Omnissiah",
-                blocker=team_id,
-            )
+            return _not_opted_in(team_id)
         return ALLOWED

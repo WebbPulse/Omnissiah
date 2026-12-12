@@ -82,6 +82,7 @@ EPHEMERAL_KINDS: Final = frozenset({ActivityKind.THOUGHT, ActivityKind.ACTION})
 TRIAGE_STATE_TYPE: Final = "triage"
 BLOCKS_RELATION: Final = "blocks"
 RELATED_RELATION: Final = "related"
+DUPLICATE_RELATION: Final = "duplicate"
 UPLOAD_CACHE_CONTROL: Final = "public, max-age=31536000"
 PRIORITIES: Final = {
     IssuePriority.NONE: 0,
@@ -109,6 +110,18 @@ ARCHIVE_MUTATIONS: Final = {
 }
 
 type Locate = Callable[[Mapping[str, object]], Mapping[str, object]]
+
+
+def _directed_relation(kind: RelationKind) -> str:
+    """Name the Linear relation type a directed relation is stored as, from its source.
+
+    Args:
+        kind: `blocks` or `duplicate_of`.
+
+    Returns:
+        Linear's `duplicate` for `duplicate_of`, otherwise `blocks`.
+    """
+    return DUPLICATE_RELATION if kind is RelationKind.DUPLICATE_OF else BLOCKS_RELATION
 
 
 class LinearTracker:
@@ -510,9 +523,9 @@ class LinearTracker:
     async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
         """Relate one issue to another unless Linear already holds the relation.
 
-        Linear stores `blocks` and `related` relations once and shows each from both
-        issues, so `blocked_by` is written as the target blocking the issue. A relation
-        this tracker created counts as held even when Linear's read still omits it.
+        Linear stores `blocks`, `duplicate` and `related` relations once and shows each
+        from both issues, so `blocked_by` and `duplicated_by` are written from the target.
+        A relation this tracker created counts as held even when Linear's read omits it.
 
         Args:
             issue: The issue the relation is read from.
@@ -540,15 +553,18 @@ class LinearTracker:
             (field_str(relation, "type"), field_id(field_object(relation, "issue"), "id"))
             for relation in connection_nodes(node, "inverseRelations")
         }
-        if kind is RelationKind.BLOCKS:
-            held = (BLOCKS_RELATION, target_id) in outgoing
-            source, related, relation_type = issue_id, target_id, BLOCKS_RELATION
-        elif kind is RelationKind.BLOCKED_BY:
-            held = (BLOCKS_RELATION, target_id) in incoming
-            source, related, relation_type = target_id, issue_id, BLOCKS_RELATION
-        else:
-            held = (RELATED_RELATION, target_id) in outgoing | incoming
-            source, related, relation_type = issue_id, target_id, RELATED_RELATION
+        match kind:
+            case RelationKind.BLOCKS | RelationKind.DUPLICATE_OF:
+                relation_type = _directed_relation(kind)
+                held = (relation_type, target_id) in outgoing
+                source, related = issue_id, target_id
+            case RelationKind.BLOCKED_BY | RelationKind.DUPLICATED_BY:
+                relation_type = _directed_relation(kind.inverse)
+                held = (relation_type, target_id) in incoming
+                source, related = target_id, issue_id
+            case RelationKind.RELATES_TO:
+                held = (RELATED_RELATION, target_id) in outgoing | incoming
+                source, related, relation_type = issue_id, target_id, RELATED_RELATION
         if held or self._created_relation(source, related, relation_type):
             return
         created = await self._client.execute(
@@ -565,7 +581,7 @@ class LinearTracker:
         Args:
             source: The Linear id of the issue the relation is stored on.
             related: The Linear id of the other issue.
-            relation_type: Linear's relation type, `blocks` or `related`.
+            relation_type: Linear's relation type: `blocks`, `duplicate` or `related`.
 
         Returns:
             True if this tracker created the relation, in either direction for `related`.

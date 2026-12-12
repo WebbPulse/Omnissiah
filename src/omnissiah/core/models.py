@@ -383,20 +383,30 @@ class RelationKind(StrEnum):
         BLOCKS: The issue must be done before the other can be.
         BLOCKED_BY: The other issue must be done before this one can be.
         RELATES_TO: The issues are related, with no order between them.
+        DUPLICATE_OF: The issue duplicates the other, which is the original.
+        DUPLICATED_BY: The other issue duplicates this one, the original.
     """
 
     BLOCKS = "blocks"
     BLOCKED_BY = "blocked_by"
     RELATES_TO = "relates_to"
+    DUPLICATE_OF = "duplicate_of"
+    DUPLICATED_BY = "duplicated_by"
 
     @property
     def inverse(self) -> "RelationKind":
         """The same relation read from the other issue's side."""
-        if self is RelationKind.BLOCKS:
-            return RelationKind.BLOCKED_BY
-        if self is RelationKind.BLOCKED_BY:
-            return RelationKind.BLOCKS
-        return self
+        match self:
+            case RelationKind.BLOCKS:
+                return RelationKind.BLOCKED_BY
+            case RelationKind.BLOCKED_BY:
+                return RelationKind.BLOCKS
+            case RelationKind.DUPLICATE_OF:
+                return RelationKind.DUPLICATED_BY
+            case RelationKind.DUPLICATED_BY:
+                return RelationKind.DUPLICATE_OF
+            case RelationKind.RELATES_TO:
+                return self
 
 
 @dataclass(frozen=True, slots=True)

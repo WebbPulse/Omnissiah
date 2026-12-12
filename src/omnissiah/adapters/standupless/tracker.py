@@ -55,6 +55,7 @@ from omnissiah.core.models import (
     IssueKey,
     IssueSummary,
     ProjectStatus,
+    RelationKind,
     Status,
     StatusCategory,
     TrackerCapability,
@@ -80,7 +81,6 @@ if TYPE_CHECKING:
         IssuePriority,
         PlanStep,
         ProjectDraft,
-        RelationKind,
         Scope,
         SessionLink,
     )
@@ -622,7 +622,8 @@ class StanduplessTracker:
         """Relate one issue to another through the issue's links.
 
         Standupless stores the inverse on the target itself, and answers a link it already
-        holds with that link, so repeating a call is safe.
+        holds with that link, so repeating a call is safe. It takes no `duplicated_by` link,
+        so that one is posted from the target as `duplicate_of`.
 
         Args:
             issue: The issue the relation is read from.
@@ -639,11 +640,15 @@ class StanduplessTracker:
             raise ValueError(msg)
         issue_id = string(await self._read_issue(issue), "id")
         target_id = string(await self._read_issue(target), "id")
+        source, source_id, linked_id = issue, issue_id, target_id
+        if kind is RelationKind.DUPLICATED_BY:
+            kind = RelationKind.DUPLICATE_OF
+            source, source_id, linked_id = target, target_id, issue_id
         await self._http.request(
             "POST",
-            f"{self._workspace_path}/issues/{quote(issue_id, safe='')}/links",
-            json={"type": kind.value, "target_issue_id": target_id},
-            missing=issue,
+            f"{self._workspace_path}/issues/{quote(source_id, safe='')}/links",
+            json={"type": kind.value, "target_issue_id": linked_id},
+            missing=source,
         )
 
     async def upload_attachment(self, key: IssueKey, upload: FileUpload) -> str:
