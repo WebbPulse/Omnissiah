@@ -531,7 +531,7 @@ class LocalBackend:
         with _reported():
             try:
                 sent = await channel.send(AgentId(sme), message, thread_id=thread_id)
-                reply = await channel.reply(sent, timeout=timedelta(seconds=timeout_seconds))
+                reply = await channel.reply(sent, wait=timedelta(seconds=timeout_seconds))
             except (AskRefusedError, ReplyTimeoutError) as error:
                 raise ControlError(str(error)) from None
         return AskReport(

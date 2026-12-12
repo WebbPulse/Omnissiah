@@ -298,8 +298,9 @@ def test_ask_refuses_while_up_is_not_running(tmp_path: Path) -> None:
 
 def test_ask_refuses_an_unknown_sme(tmp_path: Path) -> None:
     """`ask` names an SME the registry does not hold."""
+    config = _setup(tmp_path)
     write_reload_state(tmp_path / "data", ReloadState(applied_at=NOW))
-    message = _error(_backend(_setup(tmp_path)), "ask", {"sme": "nobody", "message": "hello"})
+    message = _error(_backend(config), "ask", {"sme": "nobody", "message": "hello"})
     assert "nobody" in message
 
 

@@ -35,6 +35,7 @@ from omnissiah.local import control
 from omnissiah.local.app import UpError, local_workdir, log_path, run_up
 from omnissiah.local.ask import (
     DEFAULT_REPLY_TIMEOUT,
+    AskOptions,
     AskRefusedError,
     OperatorChannel,
     ReplyTimeoutError,
@@ -430,7 +431,9 @@ def _ask_once(
     try:
         reply = _call(
             channel.ask(
-                AgentId(sme), message, thread_id=thread_id, on_event=on_event, timeout=timeout
+                AgentId(sme),
+                message,
+                AskOptions(thread_id=thread_id, on_event=on_event, wait=timeout),
             )
         )
     except (control.UnknownSmeError, AskRefusedError, ReplyTimeoutError, ValueError) as error:

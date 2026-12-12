@@ -244,6 +244,23 @@ def budget_refusal(sme: Sme, budgets: BudgetsView) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
+class AskOptions:
+    """How to send an ask and wait for its reply.
+
+    Attributes:
+        thread_id: The conversation thread it belongs to; a new one if None.
+        operator: Who is asking, named in the audit trail.
+        on_event: Receives the turn's streamed events, oldest first, if set.
+        wait: How long to wait for the reply.
+    """
+
+    thread_id: str | None = None
+    operator: Actor = OPERATOR
+    on_event: EventHandler | None = None
+    wait: timedelta = DEFAULT_REPLY_TIMEOUT
+
+
+@dataclass(frozen=True, slots=True)
 class _Ready:
     """What sending needs once the checks pass.
 
@@ -431,7 +448,7 @@ class OperatorChannel:
         sent: AskSent,
         *,
         on_event: EventHandler | None = None,
-        timeout: timedelta = DEFAULT_REPLY_TIMEOUT,
+        wait: timedelta = DEFAULT_REPLY_TIMEOUT,
     ) -> Reply:
         """Wait for the reply to an ask, streaming its turn's events meanwhile.
 
@@ -439,7 +456,7 @@ class OperatorChannel:
             sent: The ask.
             on_event: Receives each text delta, tool call, policy decision and tool result
                 of the turn, oldest first, as they are streamed.
-            timeout: How long to wait.
+            wait: How long to wait.
 
         Returns:
             The reply.
@@ -450,7 +467,7 @@ class OperatorChannel:
             ReplyTimeoutError: If no reply arrives in time.
         """
         agent_id = cast("AgentId", sent.agent_id)
-        deadline = asyncio.get_running_loop().time() + timeout.total_seconds()
+        deadline = asyncio.get_running_loop().time() + wait.total_seconds()
         stream = (
             None
             if on_event is None
@@ -468,31 +485,21 @@ class OperatorChannel:
                     return found
                 await self._check(agent_id, sending=False)
                 if asyncio.get_running_loop().time() >= deadline:
-                    raise ReplyTimeoutError(agent_id, timeout)
+                    raise ReplyTimeoutError(agent_id, wait)
                 await asyncio.sleep(self._poll)
         finally:
             if stream is not None:
                 stream.close()
 
     async def ask(
-        self,
-        agent_id: AgentId,
-        message: str,
-        *,
-        thread_id: str | None = None,
-        operator: Actor = OPERATOR,
-        on_event: EventHandler | None = None,
-        timeout: timedelta = DEFAULT_REPLY_TIMEOUT,
+        self, agent_id: AgentId, message: str, options: AskOptions | None = None
     ) -> Reply:
         """Ask an SME something through the normal runtime and wait for its reply.
 
         Args:
             agent_id: The SME to ask.
             message: What to ask.
-            thread_id: The conversation thread it belongs to; a new one if omitted.
-            operator: Who is asking, named in the audit trail.
-            on_event: Receives the turn's streamed events, oldest first.
-            timeout: How long to wait for the reply.
+            options: The thread, the operator, the event handler and how long to wait.
 
         Returns:
             The reply.
@@ -503,8 +510,11 @@ class OperatorChannel:
             AskRefusedError: If the SME cannot take the turn.
             ReplyTimeoutError: If no reply arrives in time.
         """
-        sent = await self.send(agent_id, message, thread_id=thread_id, operator=operator)
-        return await self.reply(sent, on_event=on_event, timeout=timeout)
+        chosen = options or AskOptions()
+        sent = await self.send(
+            agent_id, message, thread_id=chosen.thread_id, operator=chosen.operator
+        )
+        return await self.reply(sent, on_event=chosen.on_event, wait=chosen.wait)
 
     async def interrupt(self, agent_id: AgentId) -> None:
         """Ask `omnissiah up` to stop the SME's running turn; its ask is answered as stopped.

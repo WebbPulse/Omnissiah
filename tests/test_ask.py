@@ -53,7 +53,12 @@ from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
 from omnissiah.core.stop import StopBoard
 from omnissiah.core.turn import render_wake
 from omnissiah.local import control
-from omnissiah.local.ask import AskRefusedError, OperatorChannel, ReplyTimeoutError
+from omnissiah.local.ask import (
+    AskOptions,
+    AskRefusedError,
+    OperatorChannel,
+    ReplyTimeoutError,
+)
 from omnissiah.local.audit_store import AuditReader, SqliteAuditSink
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.lock_queue import SqliteLockQueue
@@ -80,7 +85,7 @@ pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
 CORE: Final = AgentId("project-OMNI")
 NOW: Final = datetime(2026, 12, 11, 12, tzinfo=UTC)
-SECRET: Final = "sk-ask-test-secret-0123456789"
+CREDENTIAL: Final = "sk-ask-test-secret-0123456789"
 CONFIG: Final = """\
 manifest = "manifest.yaml"
 data_dir = "data"
@@ -348,9 +353,9 @@ async def test_a_turn_with_an_ask_records_the_reply() -> None:
     operator = Actor(actor_id="u-1", name="Ada")
     event = ask_event(CORE, NOW, "status?", operator)
     wake = Wake(agent_id=CORE, events=(event,))
-    redactor = Redactor([SECRET])
+    redactor = Redactor([CREDENTIAL])
     runtime = OperatorReplyRuntime(
-        _Runtime(_completed(f"fine, key {SECRET}")), audit, redactor, clock=lambda: NOW
+        _Runtime(_completed(f"fine, key {CREDENTIAL}")), audit, redactor, clock=lambda: NOW
     )
     await runtime.run_turn(wake, None)
     [record] = audit.events
@@ -359,7 +364,7 @@ async def test_a_turn_with_an_ask_records_the_reply() -> None:
     assert record.target == "Ada"
     assert record.cause == (event.event_id,)
     assert record.at == NOW
-    assert SECRET not in record.detail
+    assert CREDENTIAL not in record.detail
     assert record.detail.startswith("fine, key ")
 
 
@@ -408,11 +413,11 @@ def test_text_deltas_stream_but_a_subagent_s_do_not() -> None:
 
 def test_tool_calls_and_results_stream_masked() -> None:
     """Tool calls, pre-approved decisions and results stream, with credentials masked."""
-    known = Redactor([SECRET])
+    known = Redactor([CREDENTIAL])
     call = AssistantMessage(
         content=[
             TextBlock(text="checking"),
-            ToolUseBlock(id="t-1", name="Bash", input={"command": f"echo {SECRET}"}),
+            ToolUseBlock(id="t-1", name="Bash", input={"command": f"echo {CREDENTIAL}"}),
             ToolUseBlock(id="t-2", name="mcp__omnissiah__comment", input={"body": "hi"}),
         ],
         model="claude-opus-5-5",
@@ -423,14 +428,14 @@ def test_tool_calls_and_results_stream_masked() -> None:
         (TurnEventKind.TOOL_CALL, "mcp__omnissiah__comment", "t-2"),
         (TurnEventKind.TOOL_DECISION, "mcp__omnissiah__comment", "t-2"),
     ]
-    assert SECRET not in events[0].text
+    assert CREDENTIAL not in events[0].text
     assert events[2].allowed is True
     assert events[2].text == PREAPPROVED_REASON
     result = UserMessage(
         content=[
             ToolResultBlock(
                 tool_use_id="t-1",
-                content=[{"type": "text", "text": SECRET}, {"type": "image"}],
+                content=[{"type": "text", "text": CREDENTIAL}, {"type": "image"}],
                 is_error=True,
             )
         ]
@@ -439,7 +444,7 @@ def test_tool_calls_and_results_stream_masked() -> None:
     assert streamed.kind is TurnEventKind.TOOL_RESULT
     assert streamed.tool_use_id == "t-1"
     assert streamed.is_error
-    assert SECRET not in streamed.text
+    assert CREDENTIAL not in streamed.text
     assert "[image]" in streamed.text
 
 
@@ -463,9 +468,9 @@ async def test_policy_decisions_stream_with_the_reason() -> None:
         del arguments, context
         if tool == "Read":
             return PermissionResultAllow()
-        return PermissionResultDeny(message=f"Bash is not granted ({SECRET})")
+        return PermissionResultDeny(message=f"Bash is not granted ({CREDENTIAL})")
 
-    wrapped = observed_check(check, observer, Redactor([SECRET]))
+    wrapped = observed_check(check, observer, Redactor([CREDENTIAL]))
     allowed = await wrapped("Read", {}, ToolPermissionContext(tool_use_id="t-1"))
     denied = await wrapped("Bash", {}, ToolPermissionContext(tool_use_id="t-2"))
     assert isinstance(allowed, PermissionResultAllow)
@@ -479,7 +484,7 @@ async def test_policy_decisions_stream_with_the_reason() -> None:
     )
     assert (second.tool, second.tool_use_id, second.allowed) == ("Bash", "t-2", False)
     assert "Bash is not granted" in second.text
-    assert SECRET not in second.text
+    assert CREDENTIAL not in second.text
 
 
 async def test_the_stream_keeps_each_ask_s_events_in_order(tmp_path: Path) -> None:
@@ -664,7 +669,9 @@ async def test_ask_streams_the_turn_and_returns_the_reply(tmp_path: Path) -> Non
 
     worker = asyncio.create_task(_serve_one(tmp_path / "data", streamed, "All clear."))
     reply = await channel.ask(
-        CORE, "anything new?", thread_id="t-9", on_event=on_event, timeout=timedelta(seconds=10)
+        CORE,
+        "anything new?",
+        AskOptions(thread_id="t-9", on_event=on_event, wait=timedelta(seconds=10)),
     )
     wake = await worker
     assert reply.ok
@@ -684,7 +691,7 @@ async def test_an_unanswered_ask_times_out_and_waits(tmp_path: Path) -> None:
     """No reply in time raises, and the ask is listed as waiting."""
     channel = await _install(tmp_path)
     with pytest.raises(ReplyTimeoutError):
-        await channel.ask(CORE, "hello?", timeout=timedelta(milliseconds=30))
+        await channel.ask(CORE, "hello?", AskOptions(wait=timedelta(milliseconds=30)))
     conversation = await channel.conversation(CORE)
     [message] = conversation.messages
     assert conversation.waiting == (message.event_ids[0],)
