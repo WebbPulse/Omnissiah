@@ -40,6 +40,7 @@ from omnissiah.core.models import (
     IssueKey,
     IssuePriority,
     IssueSummary,
+    ProjectMilestone,
     ProjectStatus,
     RelationKind,
     Status,
@@ -473,7 +474,7 @@ class LinearTracker:
 
         A triage draft goes to the team's triage state when the team has triage turned
         on, and to the team's default state otherwise. A draft with a parent is filed as
-        that issue's sub-issue.
+        that issue's sub-issue. A T-shirt estimate is stored as its points.
 
         Args:
             draft: What to create, and where.
@@ -484,6 +485,7 @@ class LinearTracker:
         Raises:
             KeyError: If Linear has no team with the draft's key, or no issue with the
                 draft's parent key.
+            ValueError: If the estimate is neither a whole number nor a T-shirt size.
         """
         labels = list(dict.fromkeys(draft.labels))
         data = await self._client.execute(
@@ -513,6 +515,10 @@ class LinearTracker:
                 issue_input["stateId"] = field_id(state, "id")
         if draft.project_id is not None:
             issue_input["projectId"] = draft.project_id
+        if draft.milestone_id is not None:
+            issue_input["projectMilestoneId"] = draft.milestone_id
+        if draft.estimate is not None:
+            issue_input["estimate"] = _estimate_points(draft.estimate)
         if draft.parent is not None:
             issue_input["parentId"] = await self._issue_id(draft.parent)
         created = await self._client.execute(
@@ -756,6 +762,35 @@ class LinearTracker:
                 content=field_optional_str(node, "content") or "",
             )
             for node in nodes
+        ]
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones in Linear's order, a fully progressed one as completed.
+
+        Args:
+            project_id: The project's UUID.
+
+        Returns:
+            The milestones.
+
+        Raises:
+            KeyError: If Linear has no such project.
+        """
+        nodes = await self._paginate(
+            "ProjectMilestones",
+            queries.PROJECT_MILESTONES,
+            {"id": project_id},
+            _child("project", project_id),
+            "projectMilestones",
+        )
+        ordered = sorted(nodes, key=lambda node: field_float(node, "sortOrder"))
+        return [
+            ProjectMilestone(
+                milestone_id=field_id(node, "id"),
+                name=field_str(node, "name"),
+                completed=field_float(node, "progress") >= 1,
+            )
+            for node in ordered
         ]
 
     async def list_projects(self) -> Sequence[TrackerProject]:

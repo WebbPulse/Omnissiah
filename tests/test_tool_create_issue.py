@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from omnissiah.core import AuditOutcome, IssueKey, IssuePriority, Scope
+from omnissiah.core import AuditOutcome, IssueKey, IssuePriority, ProjectMilestone, Scope
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.registry import TrackerProject
 from tests.test_tools import HUB, INITIATIVE, SME, World
@@ -46,7 +46,12 @@ async def test_create_issue_files_in_the_own_project_and_adopts_it() -> None:
     """The issue lands in the project's only team with no parent, and the SME keeps it."""
     world = _world()
     result, error = await world.call(
-        "create_issue", project_id="OMNI", title="New work", body="Do it", priority="high"
+        "create_issue",
+        project_id="OMNI",
+        title="New work",
+        body="Do it",
+        priority="high",
+        estimate="M",
     )
     assert not error
     created = IssueKey("OMNI-2")
@@ -80,7 +85,9 @@ async def test_create_issue_needs_a_team_when_the_project_has_several() -> None:
     result, error = await world.call("create_issue", project_id="OMNI", title="X", team="WEB")
     assert error
     assert "team WEB is not one of project OMNI's teams" in result
-    _, error = await world.call("create_issue", project_id="OMNI", title="Plat", team="PLAT")
+    _, error = await world.call(
+        "create_issue", project_id="OMNI", title="Plat", team="PLAT", estimate="S"
+    )
     assert not error
     assert [draft.team_key for draft in world.tracker.drafts] == ["PLAT"]
 
@@ -101,7 +108,7 @@ async def test_create_issue_with_no_project_on_the_tracker_is_not_found() -> Non
 async def test_create_issue_needs_propose(autonomy: Autonomy, outcome: AuditOutcome) -> None:
     """Below propose, nothing is filed and the call is refused or recorded."""
     world = _world(autonomy)
-    await world.call("create_issue", project_id="OMNI", title="Part")
+    await world.call("create_issue", project_id="OMNI", title="Part", estimate="S")
     assert world.tracker.drafts == []
     assert world.outcomes == [("create_issue", outcome)]
 
@@ -113,3 +120,80 @@ async def test_a_shadow_sme_is_refused_another_smes_project_the_same() -> None:
     assert error
     assert "propose_restructure" in result
     assert world.outcomes == [("create_issue", AuditOutcome.DENIED)]
+
+
+async def test_create_issue_needs_a_t_shirt_estimate() -> None:
+    """A missing or unknown estimate is refused with the sizes to pass, filing nothing."""
+    world = _world()
+    result, error = await world.call("create_issue", project_id="OMNI", title="Unsized")
+    assert error
+    assert "pass estimate as one of XS, S, M, L, XL" in result
+    result, error = await world.call(
+        "create_issue", project_id="OMNI", title="Unsized", estimate="huge"
+    )
+    assert error
+    assert "estimate 'huge' is not a T-shirt size" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [
+        ("create_issue", AuditOutcome.DENIED),
+        ("create_issue", AuditOutcome.DENIED),
+    ]
+
+
+async def test_create_issue_stores_the_estimate_upper_cased() -> None:
+    """A lower-case size is stored as its T-shirt size."""
+    world = _world()
+    _, error = await world.call("create_issue", project_id="OMNI", title="Sized", estimate="m")
+    assert not error
+    assert world.tracker.estimates[IssueKey("OMNI-2")] == "M"
+
+
+async def test_create_issue_takes_the_projects_only_open_milestone() -> None:
+    """With one open milestone, the issue goes into it and a completed one is passed over."""
+    world = _world()
+    world.tracker.project_milestones["OMNI"] = [
+        ProjectMilestone("ms-done", "Shipped", completed=True),
+        ProjectMilestone("ms-open", "Next"),
+    ]
+    result, error = await world.call(
+        "create_issue", project_id="OMNI", title="Planned", estimate="L"
+    )
+    assert not error
+    assert '"milestone_id": "ms-open"' in result
+    assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-open"
+    assert world.tracker.estimates[IssueKey("OMNI-2")] == "L"
+
+
+async def test_create_issue_files_without_a_milestone_when_none_is_open() -> None:
+    """A project with no open milestone files the issue without one."""
+    world = _world()
+    world.tracker.project_milestones["OMNI"] = [
+        ProjectMilestone("ms-done", "Shipped", completed=True)
+    ]
+    _, error = await world.call("create_issue", project_id="OMNI", title="Loose", estimate="S")
+    assert not error
+    assert IssueKey("OMNI-2") not in world.tracker.milestones
+
+
+async def test_create_issue_needs_a_milestone_when_several_are_open() -> None:
+    """Several open milestones need one named, from the project's own."""
+    world = _world()
+    world.tracker.project_milestones["OMNI"] = [
+        ProjectMilestone("ms-1", "Alpha"),
+        ProjectMilestone("ms-2", "Beta"),
+    ]
+    result, error = await world.call("create_issue", project_id="OMNI", title="Which", estimate="M")
+    assert error
+    assert "project OMNI has several open milestones" in result
+    assert "pass milestone_id as one of `ms-1` (Alpha), `ms-2` (Beta)" in result
+    result, error = await world.call(
+        "create_issue", project_id="OMNI", title="Which", estimate="M", milestone_id="ms-9"
+    )
+    assert error
+    assert "milestone ms-9 is not one of project OMNI's milestones" in result
+    assert world.tracker.drafts == []
+    _, error = await world.call(
+        "create_issue", project_id="OMNI", title="Which", estimate="M", milestone_id="ms-2"
+    )
+    assert not error
+    assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-2"

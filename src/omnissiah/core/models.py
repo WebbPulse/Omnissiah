@@ -426,6 +426,9 @@ class IssueDraft:
         project_id: The project to put it in, or None.
         parent: The issue to file it under as a sub-issue, or None. It must be in the
             same team.
+        estimate: The estimate in the team's scale, such as "M", or None for none.
+        milestone_id: The milestone of the project to put it in, or None for none. It
+            needs a project.
     """
 
     team_key: str
@@ -436,13 +439,16 @@ class IssueDraft:
     triage: bool = False
     project_id: str | None = None
     parent: IssueKey | None = None
+    estimate: str | None = None
+    milestone_id: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the draft.
 
         Raises:
-            ValueError: If the team key or the title is blank, a label name is, or the
-                parent is in another team.
+            ValueError: If the team key or the title is blank, a label name or the
+                estimate is, the parent is in another team, or a milestone is named
+                without a project.
         """
         if not self.team_key.strip():
             msg = "an issue draft needs a team key"
@@ -456,6 +462,27 @@ class IssueDraft:
         if self.parent is not None and self.parent.rpartition("-")[0] != self.team_key:
             msg = f"a sub-issue must be in its parent {self.parent}'s team, not {self.team_key}"
             raise ValueError(msg)
+        if self.estimate is not None and not self.estimate.strip():
+            msg = "an issue draft's estimate must not be blank"
+            raise ValueError(msg)
+        if self.milestone_id is not None and self.project_id is None:
+            msg = "an issue draft's milestone needs a project"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectMilestone:
+    """A milestone of a tracker project.
+
+    Attributes:
+        milestone_id: The tracker's identifier for the milestone.
+        name: The milestone's display name.
+        completed: Whether the milestone is done, so new issues no longer belong in it.
+    """
+
+    milestone_id: str
+    name: str
+    completed: bool = False
 
 
 class ProjectStatus(StrEnum):

@@ -37,6 +37,7 @@ from omnissiah.core import (
     PlanStep,
     PlanStepStatus,
     ProjectDraft,
+    ProjectMilestone,
     ProjectStatus,
     RelationKind,
     Scope,
@@ -1264,6 +1265,64 @@ async def test_create_issue_files_into_triage_with_existing_labels(
     assert issue.labels == ("bug",)
     assert issue.status.category is StatusCategory.TRIAGE
     assert issue.project_id == "p1"
+
+
+async def test_create_issue_sends_the_estimate_and_the_milestone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A draft's estimate and milestone go out with the issue."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    await tracker.create_issue(
+        IssueDraft("OMNI", "Crash", project_id="p1", estimate="M", milestone_id="ms-1")
+    )
+
+    sent = json.loads(create.calls.last.request.content)
+    assert sent["estimate"] == "M"
+    assert sent["project_milestone_id"] == "ms-1"
+
+
+async def test_list_milestones_marks_a_milestone_with_nothing_left_completed(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Only a milestone that holds issues, none of them open, is completed."""
+
+    def counts(todo: int, in_progress: int, done: int) -> dict[str, int]:
+        total = todo + in_progress + done
+        return {
+            "todo": todo,
+            "in_progress": in_progress,
+            "done": done,
+            "cancelled": 0,
+            "total": total,
+        }
+
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "items": [
+                {"milestone_id": "ms-1", "name": "Alpha", "counts": counts(0, 0, 3)},
+                {"milestone_id": "ms-2", "name": "Beta", "counts": counts(1, 1, 0)},
+                {"milestone_id": "ms-3", "name": "Gamma", "counts": counts(0, 0, 0)},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha", completed=True),
+        ProjectMilestone("ms-2", "Beta"),
+        ProjectMilestone("ms-3", "Gamma"),
+    ]
+
+
+async def test_list_milestones_raises_key_error_for_an_unknown_project(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A project the workspace lacks is a KeyError."""
+    api.get(f"{BASE}/projects/nope/milestones").respond(404)
+
+    with pytest.raises(KeyError):
+        await tracker.list_milestones("nope")
 
 
 async def test_create_issue_creates_a_label_the_team_lacks(

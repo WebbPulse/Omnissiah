@@ -83,6 +83,7 @@ if TYPE_CHECKING:
         MergeMethod,
         PlanStep,
         ProjectDraft,
+        ProjectMilestone,
         PullRequestDraft,
         RelationKind,
         RuntimeConfig,
@@ -221,6 +222,7 @@ class InMemoryTracker:
         self.priorities: dict[IssueKey, IssuePriority] = {}
         self.estimates: dict[IssueKey, str] = {}
         self.milestones: dict[IssueKey, str | None] = {}
+        self.project_milestones: dict[str, list[ProjectMilestone]] = {}
         self.archived_issues: set[IssueKey] = set()
         self.archived_projects: set[str] = set()
         self.project_statuses: dict[str, ProjectStatus] = {}
@@ -533,6 +535,10 @@ class InMemoryTracker:
         )
         self.add_issue(created)
         self.priorities[created.key] = draft.priority
+        if draft.estimate is not None:
+            self.estimates[created.key] = draft.estimate
+        if draft.milestone_id is not None:
+            self.milestones[created.key] = draft.milestone_id
         return created
 
     async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
@@ -567,6 +573,17 @@ class InMemoryTracker:
         self._issue(key)
         self.uploads.setdefault(key, []).append(upload)
         return f"https://files.test/{key}/{upload.filename}"
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones.
+
+        Args:
+            project_id: The project whose milestones to list.
+
+        Returns:
+            The milestones, or none for a project without any.
+        """
+        return tuple(self.project_milestones.get(project_id, ()))
 
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List a project's documents.

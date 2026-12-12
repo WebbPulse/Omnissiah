@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         MergeMethod,
         PlanStep,
         ProjectDraft,
+        ProjectMilestone,
         ProjectStatus,
         PullRequest,
         PullRequestDraft,
@@ -307,6 +308,7 @@ class Tracker(Protocol):
         Labels the team lacks are created on the team first. A tracker or team without
         a triage queue files a triage draft into the team's default status. A draft with
         a parent is filed as that issue's sub-issue, and reads back with it as `parent`.
+        The draft's estimate and milestone are set when it names them.
 
         Args:
             draft: What to create, and where.
@@ -317,6 +319,7 @@ class Tracker(Protocol):
         Raises:
             KeyError: If the tracker has no team with the draft's team key, or no issue
                 with the draft's parent key.
+            ValueError: If the estimate is not one the tracker can store.
         """
         ...
 
@@ -364,6 +367,20 @@ class Tracker(Protocol):
 
         Raises:
             KeyError: If the tracker has no such project or initiative.
+        """
+        ...
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones, completed ones included.
+
+        Args:
+            project_id: The project whose milestones to list.
+
+        Returns:
+            The milestones, in the project's order.
+
+        Raises:
+            KeyError: If the tracker has no such project.
         """
         ...
 
