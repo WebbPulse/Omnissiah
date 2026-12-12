@@ -1211,6 +1211,17 @@
         "title": "NewThread",
         "type": "object"
       },
+      "NodeKind": {
+        "description": "What a node of the SME tree stands for.\n\nAttributes:\n    ROOT: The workspace hub, which the human talks to.\n    TEAM: A tracker team's hub.\n    INITIATIVE: A tracker initiative.\n    PROJECT: A tracker project.",
+        "enum": [
+          "root",
+          "team",
+          "initiative",
+          "project"
+        ],
+        "title": "NodeKind",
+        "type": "string"
+      },
       "PauseChange": {
         "additionalProperties": false,
         "description": "The result of pausing or resuming.\n\nAttributes:\n    paused: True for a pause, False for a resume.\n    changed: The SMEs whose state changed; empty when none needed to.",
@@ -1573,6 +1584,85 @@
         "title": "SmeStatus",
         "type": "string"
       },
+      "SmeTreeNode": {
+        "additionalProperties": false,
+        "description": "One SME in the tree, with every SME below it.\n\nAttributes:\n    id: The scope id, or `root:workspace` for a stand-in root no SME serves.\n    name: The tracker's name for the scope when known, otherwise an identifier.\n    kind: What the node stands for.\n    state: `active` when its SME can take turns, `paused` when it cannot, and\n        `killed` while the kill switch is engaged.\n    state_reason: Why the SME is not plainly active, or None when it is.\n    agent_id: The SME serving the node, or None when none is registered.\n    children: The nodes below it, by level, then name, then id.",
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/SmeTreeNode"
+            },
+            "title": "Children",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NodeKind"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/TreeNodeState"
+          },
+          "state_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State Reason"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "state",
+          "state_reason",
+          "agent_id",
+          "children"
+        ],
+        "title": "SmeTreeNode",
+        "type": "object"
+      },
+      "SmeTreeView": {
+        "additionalProperties": false,
+        "description": "The SME tree the chat's root SME stands over.\n\nAttributes:\n    root: The root node.\n    error: Why the tracker could not be read, or an empty string. When set, the tree\n        holds the manifest's scopes without the tracker's names and hierarchy.",
+        "properties": {
+          "error": {
+            "title": "Error",
+            "type": "string"
+          },
+          "root": {
+            "$ref": "#/components/schemas/SmeTreeNode"
+          }
+        },
+        "required": [
+          "root",
+          "error"
+        ],
+        "title": "SmeTreeView",
+        "type": "object"
+      },
       "SpendSummary": {
         "additionalProperties": false,
         "description": "Today's spend across every SME against the global daily cap.\n\nAttributes:\n    day: The budget day, a UTC calendar date.\n    resets_at: When the next budget day starts.\n    spent_usd: Settled spend today, in US dollars.\n    reserved_usd: What turns still running hold against the cap, in US dollars.\n    cap: The global daily cap in force and where it comes from.\n    remaining_usd: The cap less settled and held spend, never below zero, or None\n        when there is no cap.\n    agents: Each SME with any spend or hold today, sorted by agent ID.",
@@ -1760,6 +1850,14 @@
           "adhoc"
         ],
         "title": "TrackerScopeKind",
+        "type": "string"
+      },
+      "TreeNodeState": {
+        "enum": [
+          "active",
+          "paused",
+          "killed"
+        ],
         "type": "string"
       },
       "TurnAccepted": {
@@ -2774,6 +2872,25 @@
           }
         },
         "summary": "Stop Turn"
+      }
+    },
+    "/api/chat/tree": {
+      "get": {
+        "description": "Read the SME tree under the root SME, with whether each SME can take turns.",
+        "operationId": "getSmeTree",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmeTreeView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Tree"
       }
     },
     "/api/constraints": {
