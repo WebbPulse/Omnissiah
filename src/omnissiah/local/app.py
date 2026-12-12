@@ -3113,8 +3113,6 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         ),
     )
     workdir = local_workdir(config.data_dir)
-    github = config.github
-    repo_conventions = None if github is None else clone_conventions(manifest, github.workspace_dir)
     inner = inputs.runtime_factory(
         RuntimeInputs(
             config=runtime_config,
@@ -3133,7 +3131,11 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
                     audit=audit,
                 ),
                 tree,
-                conventions=repo_conventions,
+                conventions=(
+                    None
+                    if config.github is None
+                    else clone_conventions(manifest, config.github.workspace_dir)
+                ),
             ),
             workdir=workdir,
             tools=tools,
