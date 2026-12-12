@@ -192,7 +192,7 @@ export function useThreadSession(
       const replay = buffered.splice(0).filter((event) => !known.has(event.turn_id));
       const now = Date.now();
       setTranscript((current) =>
-        replay.reduce((next, event) => applyEvent(next, event, now), {
+        replay.reduce<Transcript>((next, event) => applyEvent(next, event, now), {
           turns: [...history.turns, ...current.turns.filter((turn) => !known.has(turn.turn_id))],
         }),
       );
