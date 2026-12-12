@@ -106,7 +106,7 @@ from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
 from omnissiah.observability.redaction import redact_text
-from omnissiah.tools import SmeToolset
+from omnissiah.tools import ADVICE_SOURCE, SmeToolset
 from omnissiah.verification.sandbox import BubblewrapSandbox, SandboxLayout, SeatbeltSandbox
 from tests.fakes import (
     InMemoryAuditSink,
@@ -236,6 +236,26 @@ async def test_tools_apply_the_override_in_force_at_each_turn(tmp_path: Path) ->
     assert "this SME has observe" in await _call(tools, "set_issue_status", **arguments)
     await control.set_autonomy(overrides, parse_manifest(MANIFEST), "omnissiah", Autonomy.SHADOW)
     assert "recorded, not performed" in await _call(tools, "set_issue_status", **arguments)
+    store.close()
+
+
+async def test_an_advice_request_opens_its_issue_for_that_turn_only(tmp_path: Path) -> None:
+    """An SME woken for advice reads the issue in that turn and is refused in the next."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    consulted = IssueKey("WEB-1")
+    tracker.add_issue(
+        Issue(consulted, "Elsewhere", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    tools = SmeTools(store, tracker, parse_manifest(MANIFEST), InMemoryAuditSink(), overrides)
+    event = Event(
+        "advice:1", CORE, WakeReason.ADVICE_REQUESTED, NOW, issue=consulted, source=ADVICE_SOURCE
+    )
+    tools.expect(Wake(CORE, (event,)))
+    assert '"WEB-1"' in await _call(tools, "get_issue", issue="WEB-1")
+    assert "outside this SME's tracker scope" in await _call(tools, "get_issue", issue="WEB-1")
     store.close()
 
 

@@ -14,6 +14,7 @@ from omnissiah.core.escalation import (
 from omnissiah.core.hub import (
     HubReason,
     RouteKind,
+    area_projects,
     involved_areas,
     project_scopes,
     route_ticket,
@@ -219,6 +220,20 @@ def test_the_registry_gives_the_same_project_scopes_as_the_manifest() -> None:
     ]
     sync = plan_sync(projects, [], MANIFEST, [])
     assert sme_project_scopes(sync.smes) == PROJECTS
+
+
+def test_the_hub_routes_into_the_projects_an_area_owns() -> None:
+    """Projects worked by an area's scope are route targets; unowned projects are not."""
+    projects = {**PROJECTS, "P9": frozenset({"loose"})}
+    assert area_projects(AREAS, projects) == {"P1", "P2"}
+    platform_only = replace(AREAS, areas=AREAS.areas[:1])
+    assert area_projects(platform_only, projects) == {"P1"}
+
+
+def test_without_an_ownership_config_the_hub_routes_into_every_project() -> None:
+    """With no areas declared, every live project SME's project is a route target."""
+    projects = {**PROJECTS, "P9": frozenset({"loose"})}
+    assert area_projects(None, projects) == {"P1", "P2", "P9"}
 
 
 def test_workspace_sme_skips_retired_and_manifest_paused_hubs() -> None:

@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
 SHADOW_REACH = Autonomy.PROPOSE
+COORDINATING_KINDS = frozenset({TrackerScopeKind.INITIATIVE, TrackerScopeKind.WORKSPACE})
 
 
 class ReviewingForge(Forge, Protocol):
@@ -354,10 +355,14 @@ class ToolContext:
             shapes, from every write's arguments and every refusal or failure message.
         code_tools: Whether the SME gets the tools that write code or change a pull
             request's state: branches, pushes, subagents, opening, readying, review
-            requests and merges. With None, a project SME gets them and an initiative SME,
-            which coordinates rather than writes code, does not.
+            requests and merges. With None, a project SME gets them and an initiative or
+            workspace hub SME, which coordinates rather than writes code, does not.
         summoned: The issues the SME was summoned to by delegation, assignment or
-            @mention. Its tracker tools may touch them as well as its tracker scope.
+            @mention, or asked to sign off or advise on this turn. Its tracker tools may
+            touch them as well as its tracker scope.
+        area_projects: The tracker projects the workspace hub SME may route an issue
+            into: those of the area scopes that own work. With None, every project a
+            manifest scope reports to. Unused by any other SME.
         tickets: The issues the turn's wake concerns. A call that names a repository
             the GitHub App cannot reach, and no issue of its own, is reported on the first.
         app_slug: The GitHub App's slug, named in what a missing-access report asks
@@ -385,6 +390,7 @@ class ToolContext:
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    area_projects: frozenset[str] | None = None
     tickets: tuple[IssueKey, ...] = ()
     app_slug: str | None = None
     ledger: SummonsLedger | None = None
@@ -396,9 +402,32 @@ class ToolContext:
 
     @property
     def coordinates(self) -> bool:
-        """Whether the SME stands for a tracker initiative and coordinates its projects."""
+        """Whether the SME coordinates other SMEs: an initiative's or the workspace hub."""
         tracker = sme_tracker(self.agent_id)
-        return tracker is not None and tracker.kind is TrackerScopeKind.INITIATIVE
+        return tracker is not None and tracker.kind in COORDINATING_KINDS
+
+    @property
+    def hub(self) -> bool:
+        """Whether the SME is the workspace hub, which routes work between areas."""
+        tracker = sme_tracker(self.agent_id)
+        return tracker is not None and tracker.kind is TrackerScopeKind.WORKSPACE
+
+    @property
+    def route_projects(self) -> frozenset[str]:
+        """The projects `route_issue` may move an issue into.
+
+        The hub's area projects; an initiative SME's child projects; none for others.
+        """
+        if self.hub:
+            if self.area_projects is not None:
+                return self.area_projects
+            return frozenset(
+                scope.tracker.id
+                for scope in self.manifest.scopes
+                if scope.tracker.kind is TrackerScopeKind.PROJECT
+            )
+        scope = self.issue_scope
+        return scope.project_ids if self.coordinates and scope is not None else frozenset()
 
     @property
     def writes_code(self) -> bool:
