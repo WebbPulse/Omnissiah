@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from datetime import datetime
 
+    from omnissiah.core.delegation import DelegationDirectory, DirectoryReader
     from omnissiah.core.directive import DirectiveResolver, EffectiveDirective
     from omnissiah.core.fencing import TurnFence
     from omnissiah.core.interfaces import RegistryStore, Runtime, SessionStore, StopSignal
@@ -48,6 +50,8 @@ if TYPE_CHECKING:
     from omnissiah.core.progress import SessionProgress
     from omnissiah.core.registry import Sme
     from omnissiah.core.rules import OperatingRules, RulesResolver
+
+logger = logging.getLogger(__name__)
 
 UNAVAILABLE_STATUSES = frozenset({SmeStatus.PAUSED, SmeStatus.RETIRED})
 WAKE_PREAMBLE = (
@@ -204,6 +208,7 @@ def sme_system_prompt(
     *,
     directive: EffectiveDirective | None = None,
     rules: OperatingRules | None = None,
+    delegates: DelegationDirectory | None = None,
 ) -> str:
     """Build an SME's system prompt from its manifest scopes.
 
@@ -216,6 +221,7 @@ def sme_system_prompt(
             description is used as before.
         rules: The operator's operating rules for this turn, rendered ahead of the
             directive, or None for none.
+        delegates: The SME tree's SMEs, listed in the workspace hub's prompt, or None.
 
     Returns:
         The system prompt.
@@ -232,7 +238,15 @@ def sme_system_prompt(
         if directive is not None and directive.source is DirectiveSource.TRACKER
         else None
     )
-    return build_prompt(manifest, scope.id, sme_role(scope), version, directive=text, rules=rules)
+    return build_prompt(
+        manifest,
+        scope.id,
+        sme_role(scope),
+        version,
+        directive=text,
+        rules=rules,
+        delegates=delegates,
+    )
 
 
 def sme_profile(
@@ -242,6 +256,7 @@ def sme_profile(
     model_prefix: str = "",
     directive: EffectiveDirective | None = None,
     rules: OperatingRules | None = None,
+    delegates: DelegationDirectory | None = None,
 ) -> TurnProfile:
     """Build the profile an SME's turns run with.
 
@@ -252,6 +267,7 @@ def sme_profile(
         directive: The directive this turn runs under, or None to use the manifest
             description without reading the tracker.
         rules: The operator's operating rules for this turn, or None for none.
+        delegates: The SME tree's SMEs, listed in the workspace hub's prompt, or None.
 
     Returns:
         The SME's model, system prompt, and the strictest turn limits of its scopes; for
@@ -267,7 +283,9 @@ def sme_profile(
     )
     return TurnProfile(
         model=f"{model_prefix}{sme.model.value}",
-        system_prompt=sme_system_prompt(sme, manifest, directive=directive, rules=rules),
+        system_prompt=sme_system_prompt(
+            sme, manifest, directive=directive, rules=rules, delegates=delegates
+        ),
         limits=limits,
         directive_version=_directive_version(sme, manifest, directive),
         rules_version=NO_RULES_VERSION if rules is None else rules.version,
@@ -300,6 +318,7 @@ def registry_profiles(
     model_prefix: str = "",
     directives: DirectiveResolver | None = None,
     rules: RulesResolver | None = None,
+    tree: DirectoryReader | None = None,
 ) -> ProfileResolver:
     """Resolve each SME's profile from the registry at the start of its turn.
 
@@ -311,10 +330,29 @@ def registry_profiles(
             edit applies to the next turn, or None to use the manifest descriptions.
         rules: Reads each SME's operating rules for every turn, so an edit applies at
             the next wake, or None for none.
+        tree: Reads the SME tree for the workspace hub's turns, which list the SMEs it
+            delegates to, or None to leave them out. A failed read leaves them out.
 
     Returns:
         A resolver from agent ID to profile.
     """
+
+    async def delegates_for(sme: Sme) -> DelegationDirectory | None:
+        """Read the SME tree when the SME is the workspace hub.
+
+        Args:
+            sme: The SME.
+
+        Returns:
+            The tree's SMEs, or None for any other SME, without a reader, or on failure.
+        """
+        if tree is None or sme.tracker.kind is not TrackerScopeKind.WORKSPACE:
+            return None
+        try:
+            return await tree()
+        except Exception:
+            logger.exception("reading the SME tree for %s failed", sme.agent_id)
+            return None
 
     async def resolve(agent_id: AgentId) -> TurnProfile:
         """Look up one SME and build its profile.
@@ -333,7 +371,12 @@ def registry_profiles(
         )
         operating = None if rules is None else await rules(sme.scope_ids)
         return sme_profile(
-            sme, manifest, model_prefix=model_prefix, directive=directive, rules=operating
+            sme,
+            manifest,
+            model_prefix=model_prefix,
+            directive=directive,
+            rules=operating,
+            delegates=await delegates_for(sme),
         )
 
     return resolve

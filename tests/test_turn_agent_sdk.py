@@ -581,6 +581,17 @@ def test_environment_blanks_inherited_conflicting_auth() -> None:
     assert env["PATH"] == "/usr/bin"
 
 
+def test_environment_blanks_an_inherited_mcp_tool_timeout() -> None:
+    """An operator's MCP tool timeout never cuts a delegation short."""
+    config = RuntimeConfig(
+        model="claude-opus-5-5", auth_mode=AuthMode.BEDROCK, aws_region="us-east-1"
+    )
+    inherited = {"MCP_TOOL_TIMEOUT": "60000", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "60000"}
+    env = sdk_environment(config.sdk_env(None), inherited)
+    assert env["MCP_TOOL_TIMEOUT"] == ""
+    assert env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == ""
+
+
 async def test_bedrock_runtime_uses_the_aws_chain() -> None:
     """A Bedrock runtime passes no credential and turns Bedrock on."""
     config = RuntimeConfig(
