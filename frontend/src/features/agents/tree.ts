@@ -73,20 +73,23 @@ export function matchesFilters(agent: Agent, filters: AgentFilters): boolean {
 }
 
 /**
- * Finds the agent serving a tree node: the one whose scopes include the node, or the
- * workspace agent for the root.
+ * Finds the agent serving a tree node: the one the node names, else the one whose scopes
+ * include the node, else the workspace agent for the root.
  *
  * @param node - The node.
+ * @param byId - Agents by agent ID.
  * @param byScope - Agents by scope ID.
  * @param workspace - The workspace agent, if listed.
  * @returns The agent, or null.
  */
 function agentFor(
   node: SmeNode,
+  byId: ReadonlyMap<string, Agent>,
   byScope: ReadonlyMap<string, Agent>,
   workspace: Agent | undefined,
 ): Agent | null {
-  return byScope.get(node.id) ?? (node.kind === 'root' ? (workspace ?? null) : null);
+  const named = node.agent_id === null ? undefined : byId.get(node.agent_id);
+  return named ?? byScope.get(node.id) ?? (node.kind === 'root' ? (workspace ?? null) : null);
 }
 
 /**
@@ -105,6 +108,7 @@ export function buildTreeRows(
   filters: AgentFilters,
 ): TreeRow[] {
   const filtering = isFiltering(filters);
+  const byId = new Map(agents.map((agent) => [agent.agent_id, agent] as const));
   const byScope = new Map<string, Agent>();
   for (const agent of agents) {
     for (const scope of agent.scope_ids) {
@@ -116,7 +120,7 @@ export function buildTreeRows(
   const rows: TreeRow[] = [];
 
   const visit = (node: SmeNode, level: number, parent: string | null): boolean => {
-    const agent = agentFor(node, byScope, workspace);
+    const agent = agentFor(node, byId, byScope, workspace);
     if (agent !== null) {
       placed.add(agent.agent_id);
     }

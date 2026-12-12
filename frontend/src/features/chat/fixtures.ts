@@ -51,7 +51,16 @@ export function node(
   children: readonly SmeNode[] = [],
   overrides: Partial<SmeNode> = {},
 ): SmeNode {
-  return { id, name, kind, state: 'active', state_reason: null, children, ...overrides };
+  return {
+    id,
+    name,
+    kind,
+    state: 'active',
+    state_reason: null,
+    agent_id: null,
+    children,
+    ...overrides,
+  };
 }
 
 /** The tree most tests start from. */

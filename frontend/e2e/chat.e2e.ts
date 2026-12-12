@@ -1,7 +1,7 @@
 /**
- * The Chat screen. Sending needs a root SME, which the fixture's manifest does not
- * configure, so those tests answer the chat API, including the event stream, from the
- * page; the paused root and its expert tree come from the fixture itself.
+ * The Chat screen. Sending needs a model, which the fixture never calls, so those tests
+ * answer the threads and the event stream from the page; the expert tree, from the
+ * workspace hub down to the projects, comes from the fixture itself.
  */
 
 import type { Page, Route } from '@playwright/test';
@@ -76,22 +76,6 @@ async function mockChat(page: Page, options: MockOptions): Promise<MockState> {
   const state: MockState = { posted: [], stops: 0, resumedFrom: [] };
   let served = false;
   const created = { id: 't-1', title: 'Refunds', created_at: NOW, updated_at: NOW };
-  const tree = {
-    id: 'root',
-    name: 'Omnissiah',
-    kind: 'root',
-    state: 'active',
-    state_reason: null,
-    children: [
-      {
-        id: 'team-pay',
-        name: 'Payments',
-        kind: 'team',
-        state: 'active',
-        children: [{ id: 'proj-checkout', name: 'Checkout API', kind: 'project', state: 'active' }],
-      },
-    ],
-  };
 
   await page.route('**/api/chat/**', async (route) => {
     const request = route.request();
@@ -99,7 +83,7 @@ async function mockChat(page: Page, options: MockOptions): Promise<MockState> {
     const path = url.pathname.replace(/^\/api\/chat/, '');
     const method = request.method();
     if (path === '/tree') {
-      await json(route, tree);
+      await route.fallback();
     } else if (path === '/threads' && method === 'GET') {
       await json(route, state.posted.length === 0 ? [] : [created]);
     } else if (path === '/threads' && method === 'POST') {
@@ -250,17 +234,26 @@ test('stops a running turn', async ({ page }) => {
   await expect.poll(() => mock.stops).toBe(1);
 });
 
-test('locks the composer while the root is paused and shows the experts', async ({ page }) => {
+test('shows the experts from the workspace hub down to the projects', async ({ page }) => {
   await page.goto('/chat');
-
-  const lock = page.getByRole('status').filter({ hasText: 'is paused' });
-  await expect(lock).toContainText('The manifest has no workspace scope');
-  await expect(page.getByLabel('Message', { exact: true })).toBeDisabled();
+  await expect(page.getByLabel('Message', { exact: true })).toBeEnabled();
 
   await expect(page.getByRole('tree')).toHaveCount(0);
   await page.getByRole('button', { name: 'Show inspector' }).click();
   const tree = page.getByRole('tree', { name: 'Experts' });
-  await expect(tree.getByRole('treeitem', { name: 'Website' })).toBeVisible();
+  const team = tree.getByRole('treeitem', { name: 'OMNI', exact: true });
+  await expect(team).toBeVisible();
+  await expect(tree.getByRole('treeitem', { name: 'Website', exact: true })).toBeVisible();
+
+  const initiative = team.getByRole('treeitem', { name: 'Platform', exact: true });
+  await expect(initiative).toHaveAttribute('aria-expanded', 'false');
+  await initiative.getByRole('button', { name: 'Expand Platform' }).click();
+  await expect(initiative.getByRole('treeitem', { name: 'Omnissiah', exact: true })).toBeVisible();
+  await expect(initiative.getByRole('link', { name: 'Omnissiah', exact: true })).toHaveAttribute(
+    'href',
+    '/agents/project-OMNI',
+  );
+
   await page.getByRole('button', { name: 'Hide inspector' }).first().click();
   await expect(page.getByRole('tree')).toHaveCount(0);
 });
