@@ -222,7 +222,7 @@ class Change:
 
     repo: str
     paths: Sequence[str]
-    linked: frozenset[str] = field(default_factory=frozenset)
+    linked: frozenset[str] = field(default_factory=frozenset[str])
 
 
 def change_owners(

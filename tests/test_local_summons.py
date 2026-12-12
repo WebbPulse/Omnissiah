@@ -173,9 +173,7 @@ async def test_router_reads_the_registry_afresh_for_each_summons() -> None:
     assert (await route(_summons("OMNI-2", "OMNI"))).agent_id == OMNI
 
 
-AREAS = parse_ownership(
-    "version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n"
-)
+AREAS = parse_ownership("version: 1\nowner: alice\nareas:\n  - id: platform\n    teams: [PLAT]\n")
 
 
 def _scope(scope_id: str, kind: TrackerScopeKind, tracker_id: str) -> Scope:
@@ -253,9 +251,7 @@ async def _two_areas() -> OwnershipConfig:
     return TWO_AREAS
 
 
-def _two_area_router(
-    store: InMemoryRegistryStore, ledger: InMemorySummonsLedger
-) -> SummonsRouter:
+def _two_area_router(store: InMemoryRegistryStore, ledger: InMemorySummonsLedger) -> SummonsRouter:
     """Build a router over the two-area config and its manifest."""
     return summons_router(store, ledger, _two_areas, AREA_MANIFEST)
 
