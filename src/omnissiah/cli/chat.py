@@ -22,6 +22,7 @@ from omnissiah.cli.config import CONFIG_OPTION_HELP
 from omnissiah.core.manifest import ManifestError
 from omnissiah.local.ask import DEFAULT_REPLY_TIMEOUT
 from omnissiah.local.chat import ChatError, ChatService
+from omnissiah.local.chat_chain import ChainState
 from omnissiah.local.chat_store import (
     ChatMessage,
     ChatThread,
@@ -44,8 +45,9 @@ SEND_HELP = "Send a follow-up message on a thread and print the ID of the turn i
 SHOW_HELP = (
     "Print a thread's transcript: your messages, the root's replies, each tool call with the "
     "policy's decision and its result, and each delegation with its state. With `--follow`, "
-    "keep printing until the running turn settles and no delegation from the thread is still "
-    "open, or until `--timeout`."
+    "keep printing until the running turn settles, no delegation the thread started is still "
+    "open at any depth, and every reply sent back up the chain has been handled, or until "
+    "`--timeout`."
 )
 LIST_HELP = "List every chat thread, most recently updated first."
 TEXT_HELP = "The message to send."
@@ -53,8 +55,9 @@ THREAD_HELP = "The thread's ID, as `new` prints it and `list` shows it."
 TITLE_HELP = "The thread's title; without one it is named after its first message."
 JSON_HELP = "Print JSON instead of text; with `--follow`, one JSON object per line."
 FOLLOW_HELP = (
-    "Keep printing new messages and changes until the running turn settles and every "
-    "delegation from the thread is answered."
+    "Keep printing new messages and changes until the running turn settles, every "
+    "delegation the thread started, directly or further down the chain, is answered, and "
+    "the turn handling each reply sent back up the chain has settled."
 )
 TIMEOUT_HELP = "Seconds `--follow` waits for the thread to settle before exiting with code 1."
 FOLLOW_POLL: Final = timedelta(milliseconds=500)
@@ -74,13 +77,17 @@ class Transcript(View):
         thread: The thread.
         messages: Its history, oldest first.
         running_turn_id: The turn still running on it, or None.
-        open_delegations: The delegations from it whose reply is still to come.
+        open_delegations: The delegations it started, at any depth, whose reply is still
+            to come.
+        pending_replies: The replies sent back up its chain whose caller's turn has not yet
+            handled them.
     """
 
     thread: ChatThread
     messages: tuple[ChatMessage, ...]
     running_turn_id: str | None
     open_delegations: tuple[str, ...]
+    pending_replies: tuple[str, ...] = ()
 
 
 class FollowLine(View):
@@ -91,12 +98,37 @@ class FollowLine(View):
         message: The message, on a `message` line.
         running_turn_id: The turn still running, on a `timeout` line.
         open_delegations: The delegations still open, on a `timeout` line.
+        pending_replies: The replies still waiting on their caller's turn, on a `timeout`
+            line.
     """
 
     type: str
     message: ChatMessage | None = None
     running_turn_id: str | None = None
     open_delegations: tuple[str, ...] = ()
+    pending_replies: tuple[str, ...] = ()
+
+
+class Pending(View):
+    """What keeps a thread from settling.
+
+    Attributes:
+        running_turn_id: The turn still running on it, or None.
+        open_delegations: The delegations it started, at any depth, still open.
+        pending_replies: The replies sent back up its chain still waiting on their
+            caller's turn.
+    """
+
+    running_turn_id: str | None = None
+    open_delegations: tuple[str, ...] = ()
+    pending_replies: tuple[str, ...] = ()
+
+    @property
+    def settled(self) -> bool:
+        """Whether nothing is still under way."""
+        return (
+            self.running_turn_id is None and not self.open_delegations and not self.pending_replies
+        )
 
 
 def build_chat(config: Path | None) -> ChatService:
@@ -158,20 +190,57 @@ def _run[T](config: Path | None, work: Callable[[ChatService], Awaitable[T]]) ->
         raise _fail(message) from None
 
 
-def _open_delegations(messages: Sequence[ChatMessage]) -> tuple[str, ...]:
-    """Name the delegations in a history whose reply is still to come.
+def _open_delegations(messages: Sequence[ChatMessage], chain: ChainState) -> tuple[str, ...]:
+    """Name the delegations a thread started whose reply is still to come.
 
     Args:
-        messages: The history.
+        messages: The thread's history.
+        chain: What is still under way in the thread's delegation chain.
 
     Returns:
-        Their IDs, oldest first.
+        Their IDs, each once: those the history shows open, then the rest of the chain's.
     """
-    return tuple(
+    shown = (
         message.delegation.delegation_id
         for message in messages
         if message.delegation is not None and message.delegation.status == "open"
     )
+    return tuple(dict.fromkeys((*shown, *chain.open_delegations)))
+
+
+async def pending(chat: ChatService, thread_id: str, messages: Sequence[ChatMessage]) -> Pending:
+    """Read what keeps a thread from settling.
+
+    Args:
+        chat: The chat.
+        thread_id: The thread.
+        messages: The thread's history.
+
+    Returns:
+        The running turn, the open delegations and the replies still being handled.
+    """
+    running = await chat.running(thread_id)
+    chain = await chat.chain(thread_id)
+    return Pending(
+        running_turn_id=running,
+        open_delegations=_open_delegations(messages, chain),
+        pending_replies=chain.pending_replies,
+    )
+
+
+def _reasons(left: Pending) -> list[str]:
+    """Say what keeps a thread from settling, one phrase per item.
+
+    Args:
+        left: What is still under way.
+
+    Returns:
+        The phrases: the running turn, then each open delegation, then each reply.
+    """
+    reasons = [f"turn {left.running_turn_id} is still running"] if left.running_turn_id else []
+    reasons += [f"delegation {delegation} is still open" for delegation in left.open_delegations]
+    reasons += [f"reply {reply} is still being handled" for reply in left.pending_replies]
+    return reasons
 
 
 def _block(label: str, text: str) -> str:
@@ -303,31 +372,33 @@ class _Printer:
             self._shown[message.id] = shown
             typer.echo(shown)
 
-    def end(self, running: str | None, open_delegations: tuple[str, ...]) -> None:
+    def end(self, left: Pending) -> None:
         """Print how following ended when the output is JSON.
 
         Args:
-            running: The turn still running, or None.
-            open_delegations: The delegations still open.
+            left: What was still under way.
         """
         if not self._as_json:
             return
-        settled = running is None and not open_delegations
         line = FollowLine(
-            type="settled" if settled else "timeout",
-            running_turn_id=running,
-            open_delegations=open_delegations,
+            type="settled" if left.settled else "timeout",
+            running_turn_id=left.running_turn_id,
+            open_delegations=left.open_delegations,
+            pending_replies=left.pending_replies,
         )
         typer.echo(line.model_dump_json())
 
 
 async def follow_thread(
     chat: ChatService, thread_id: str, *, as_json: bool, within: timedelta
-) -> tuple[str | None, tuple[str, ...]]:
+) -> Pending:
     """Print a thread's history, then its changes until it settles or the time runs out.
 
     Reading the history watches the thread's running turn, so this process relays it
-    whenever no other process holds its watch lease.
+    whenever no other process holds its watch lease. The thread settles once its turn
+    ended, every delegation it started is answered at any depth, and every reply sent back
+    up the chain was handled by its caller's turn, so a reply the root relays into the
+    thread as a follow-up is printed before following ends.
 
     Args:
         chat: The chat.
@@ -336,20 +407,20 @@ async def follow_thread(
         within: How long to wait for the thread to settle.
 
     Returns:
-        The turn still running and the delegations still open; both empty once settled.
+        What was still under way; nothing once settled.
     """
     printer = _Printer(as_json=as_json)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + within.total_seconds()
     while True:
-        running = await chat.running(thread_id)
         messages = (await chat.messages(thread_id)).messages
-        waiting = _open_delegations(messages)
-        settled = running is None and not waiting
-        if settled or loop.time() >= deadline:
+        left = await pending(chat, thread_id, messages)
+        if left.settled:
+            messages = (await chat.messages(thread_id)).messages
+        if left.settled or loop.time() >= deadline:
             printer.update(messages, final=True)
-            printer.end(running, waiting)
-            return running, waiting
+            printer.end(left)
+            return left
         printer.update(messages)
         await asyncio.sleep(FOLLOW_POLL.total_seconds())
 
@@ -366,13 +437,14 @@ async def transcript(chat: ChatService, thread_id: str) -> Transcript:
     """
     await chat.catch_up(thread_id)
     thread = await chat.thread(thread_id)
-    running = await chat.running(thread_id)
     messages = (await chat.messages(thread_id)).messages
+    left = await pending(chat, thread_id, messages)
     return Transcript(
         thread=thread,
         messages=messages,
-        running_turn_id=running,
-        open_delegations=_open_delegations(messages),
+        running_turn_id=left.running_turn_id,
+        open_delegations=left.open_delegations,
+        pending_replies=left.pending_replies,
     )
 
 
@@ -459,17 +531,15 @@ def show_command(
     """
     if follow:
 
-        async def follow_it(chat: ChatService) -> tuple[str | None, tuple[str, ...]]:
+        async def follow_it(chat: ChatService) -> Pending:
             return await follow_thread(
                 chat, thread, as_json=as_json, within=timedelta(seconds=timeout)
             )
 
-        running, waiting = _run(config, follow_it)
-        if running is None and not waiting:
+        left = _run(config, follow_it)
+        if left.settled:
             return
-        pending = [f"turn {running} is still running"] if running else []
-        pending += [f"delegation {delegation} is still open" for delegation in waiting]
-        message = f"thread {thread} did not settle within {timeout}s: {'; '.join(pending)}"
+        message = f"thread {thread} did not settle within {timeout}s: {'; '.join(_reasons(left))}"
         raise _fail(message)
 
     async def read(chat: ChatService) -> Transcript:
@@ -481,10 +551,13 @@ def show_command(
         return
     for message in found.messages:
         typer.echo(render(message))
-    if found.running_turn_id is not None:
-        typer.echo(f"(turn {found.running_turn_id} is still running)")
-    for delegation in found.open_delegations:
-        typer.echo(f"(delegation {delegation} is still open)")
+    left = Pending(
+        running_turn_id=found.running_turn_id,
+        open_delegations=found.open_delegations,
+        pending_replies=found.pending_replies,
+    )
+    for reason in _reasons(left):
+        typer.echo(f"({reason})")
 
 
 @chat_app.command(name="list", help=LIST_HELP)

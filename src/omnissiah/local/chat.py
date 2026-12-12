@@ -37,6 +37,7 @@ from omnissiah.local.ask import (
     ReplyTimeoutError,
 )
 from omnissiah.local.audit_store import SqliteAuditSink
+from omnissiah.local.chat_chain import ChainState, chain_state
 from omnissiah.local.chat_store import (
     ChatEvent,
     ChatMessage,
@@ -66,6 +67,8 @@ from omnissiah.local.chat_store import (
     clip,
 )
 from omnissiah.local.config_service import LocalConfigService, View
+from omnissiah.local.delegation_store import SqliteDelegationStore
+from omnissiah.local.journal_store import JournalReader
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.turn_stream import SqliteTurnStream, StreamedEvent
 
@@ -683,6 +686,7 @@ class ChatService:
         self._clock = clock
         self._lock = asyncio.Lock()
         self._store: SqliteChatStore | None = None
+        self._delegations: SqliteDelegationStore | None = None
         self._watchers: dict[str, asyncio.Task[None]] = {}
         self._owner = uuid.uuid4().hex
 
@@ -711,6 +715,9 @@ class ChatService:
                 await self._store.release_watch(turn_id, self._owner)
             self._store.close()
             self._store = None
+        if self._delegations is not None:
+            self._delegations.close()
+            self._delegations = None
 
     async def drain(self) -> None:
         """Wait until every turn being watched has ended."""
@@ -889,6 +896,7 @@ class ChatService:
             text=reply.text,
             created_at=reply.at,
             turn_id=turn.turn_id,
+            agent_id=turn.agent_id,
         )
         await store.add_message(turn.thread_id, message)
         await store.end_turn(turn.turn_id, TurnState.COMPLETED)
@@ -908,6 +916,7 @@ class ChatService:
             text=problem.detail,
             created_at=self._clock(),
             turn_id=turn.turn_id,
+            agent_id=turn.agent_id,
         )
         await store.add_message(turn.thread_id, message)
         await store.end_turn(turn.turn_id, TurnState.FAILED)
@@ -1087,6 +1096,28 @@ class ChatService:
         await self._thread(store, thread_id)
         turn = await store.running_turn(thread_id)
         return None if turn is None else turn.turn_id
+
+    async def chain(self, thread_id: str) -> ChainState:
+        """Read what is still under way in the delegation chain a thread started.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The delegations still open at any depth, and the replies still waiting on the
+            turn of the SME they went back to.
+
+        Raises:
+            ChatError: 404 if there is no such thread.
+        """
+        store = self._open()
+        await self._thread(store, thread_id)
+        data_dir = store.path.parent
+        if self._delegations is None or self._delegations.path.parent != data_dir:
+            if self._delegations is not None:
+                self._delegations.close()
+            self._delegations = SqliteDelegationStore(data_dir)
+        return await chain_state(store, self._delegations, JournalReader(data_dir), thread_id)
 
     async def catch_up(self, thread_id: str) -> None:
         """Relay what a thread's running turn streamed so far and record its reply if it has one.

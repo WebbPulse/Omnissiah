@@ -117,6 +117,8 @@ async def test_a_rewake_from_a_chat_turn_posts_its_follow_up_into_the_thread(
         f"Follow-up from {ROOT}: check CI\n\nCI still running",
         f"Follow-up from {ROOT}: check again\n\nCI is green, merged",
     ]
+    posted = [message for message in await store.messages(thread_id) if message.role != "user"]
+    assert {message.agent_id for message in posted} == {ROOT}
     unlinked = Rewake(ROOT, later + timedelta(hours=1), "unlinked")
     await follow_ups.settle(unlinked.wake, _completed(ROOT, "x"), ())
     assert len(await _replies(store, thread_id)) == 2

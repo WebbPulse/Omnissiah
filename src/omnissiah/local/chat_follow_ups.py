@@ -107,6 +107,7 @@ class ChatFollowUps:
                     text=text,
                     created_at=self._clock(),
                     turn_id=follow_up.event_id,
+                    agent_id=wake.agent_id,
                 ),
             )
 
