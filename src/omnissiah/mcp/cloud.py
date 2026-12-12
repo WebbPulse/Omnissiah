@@ -48,6 +48,7 @@ from omnissiah.core.registry import SmeStatus, effective_autonomy
 from omnissiah.local import control
 from omnissiah.mcp.backend import (
     MANIFEST_LEVEL,
+    AskReport,
     AttachReport,
     AutonomyLevel,
     AutonomyReport,
@@ -77,6 +78,10 @@ AUTH_MODE: Final = "aws"
 ATTACH_UNAVAILABLE: Final = (
     "attach has no cloud equivalent: a cloud SME's sessions are sealed in S3 and cannot "
     "be resumed in a local Claude Code"
+)
+ASK_UNAVAILABLE: Final = (
+    "ask has no cloud equivalent yet: a cloud SME's replies are not recorded where this "
+    "server can read them, so use `wake` with a note and read the SME's tracker session"
 )
 PLAN_UNAVAILABLE: Final = (
     "plan has no cloud equivalent: a cloud deployment is applied by Terraform, so read "
@@ -432,6 +437,23 @@ class CloudBackend:
             clock=self._clock,
         )
         return LogsReport(lines=await _aws(tail.tail(lines, sme)))
+
+    async def ask(
+        self, sme: str, message: str, timeout_seconds: int, thread_id: str | None = None
+    ) -> AskReport:
+        """Refuse: a cloud deployment does not record operator replies.
+
+        Args:
+            sme: The SME's agent ID.
+            message: What to ask.
+            timeout_seconds: How long to wait for the reply.
+            thread_id: The conversation thread to continue.
+
+        Raises:
+            ControlError: Always.
+        """
+        del sme, message, timeout_seconds, thread_id
+        raise ControlError(ASK_UNAVAILABLE)
 
     async def attach(self, sme: str) -> AttachReport:
         """Refuse: a cloud session cannot be resumed locally.

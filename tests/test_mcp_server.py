@@ -63,6 +63,7 @@ READY_ENV = {"CLAUDE_CODE_OAUTH_TOKEN": "oauth-sentinel", "STANDUPLESS_API_TOKEN
 TOOLS = {
     "status",
     "wake",
+    "ask",
     "pause",
     "resume",
     "autonomy",
@@ -287,6 +288,19 @@ def test_status_reports_a_pending_rebuild(tmp_path: Path) -> None:
     reload = _ok(_backend(path), "status")["reload"]
     assert reload["pending"] is True
     assert reload["error"] is None
+
+
+def test_ask_refuses_while_up_is_not_running(tmp_path: Path) -> None:
+    """`ask` refuses up front when no `omnissiah up` could take the turn."""
+    message = _error(_backend(_setup(tmp_path)), "ask", {"sme": CORE, "message": "hello"})
+    assert "`omnissiah up` is not running" in message
+
+
+def test_ask_refuses_an_unknown_sme(tmp_path: Path) -> None:
+    """`ask` names an SME the registry does not hold."""
+    write_reload_state(tmp_path / "data", ReloadState(applied_at=NOW))
+    message = _error(_backend(_setup(tmp_path)), "ask", {"sme": "nobody", "message": "hello"})
+    assert "nobody" in message
 
 
 def test_wake_queues_the_note(tmp_path: Path) -> None:

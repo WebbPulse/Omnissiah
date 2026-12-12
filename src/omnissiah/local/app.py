@@ -102,6 +102,7 @@ from omnissiah.adapters.standupless import (
 from omnissiah.adapters.standupless.poller import StanduplessPoller, standupless_poll_loop
 from omnissiah.core import AuthMode as CoreAuthMode
 from omnissiah.core import LeaseFencedSessionStore
+from omnissiah.core.ask import OperatorReplyRuntime
 from omnissiah.core.charter import SecretStore
 from omnissiah.core.directive import tracker_directives
 from omnissiah.core.events import event_key, human_identity_warning
@@ -188,6 +189,7 @@ from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
+from omnissiah.local.turn_stream import InterruptPoller, SqliteTurnStream, StreamObservers
 from omnissiah.observability import (
     JsonFormatter,
     Redactor,
@@ -223,6 +225,7 @@ if TYPE_CHECKING:
         Tracker,
         TurnResult,
     )
+    from omnissiah.core.ask import TurnObservers
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
@@ -1186,6 +1189,7 @@ class RuntimeInputs:
         tools: Builds each turn's toolset.
         grants: Resolves what each SME's tool profile grants, or None for the minimal
             environment.
+        observers: Opens an observer for each turn that streams its events, if any.
     """
 
     config: RuntimeConfig
@@ -1195,6 +1199,7 @@ class RuntimeInputs:
     workdir: WorkdirResolver
     tools: SmeTools
     grants: GrantResolver | None = None
+    observers: TurnObservers | None = None
 
 
 type RuntimeFactory = Callable[[RuntimeInputs], Runtime]
@@ -1217,6 +1222,7 @@ def agent_sdk_runtime(inputs: RuntimeInputs) -> Runtime:
         workdir=inputs.workdir,
         tools=inputs.tools,
         grants=inputs.grants,
+        observers=inputs.observers,
     )
 
 
@@ -2404,6 +2410,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     live = LiveSessions()
     mirror = TrackerAuditMirror(audit, tracker, live=live)
     stop = StopBoard()
+    turn_stream = _closing(stack, SqliteTurnStream(config.data_dir))
     tools = SmeTools(
         store,
         tracker,
@@ -2444,6 +2451,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             grants=registry_grants(
                 store, ownership.current, LocalCredentialSource(os.environ), inputs.redactor.add
             ),
+            observers=StreamObservers(turn_stream),
         )
     )
     poller_inputs = PollerInputs(
@@ -2465,7 +2473,11 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         areas=ownership.current,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
-    pollers = [registry_sync, *await build_pollers(poller_inputs, stack)]
+    pollers = [
+        registry_sync,
+        InterruptPoller(turn_stream, stop),
+        *await build_pollers(poller_inputs, stack),
+    ]
     shaped = ShapedLockQueue(queue, shaper)
 
     def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
@@ -2492,7 +2504,9 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=FollowUpRuntime(inner, tools, shaped),
+        runtime=OperatorReplyRuntime(
+            FollowUpRuntime(inner, tools, shaped), audit, inputs.redactor
+        ),
         project_key=local_project_key(workdir),
         fenced=stored_sessions,
         pollers=pollers,

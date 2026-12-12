@@ -15,6 +15,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from omnissiah.mcp.backend import (
+    AskReport,
     AttachReport,
     AutonomyLevel,
     AutonomyReport,
@@ -35,12 +36,15 @@ if TYPE_CHECKING:
 
 SERVER_NAME = "omnissiah"
 INSTRUCTIONS = (
-    "Operate an Omnissiah deployment: list its SMEs, wake one with a message, pause or "
+    "Operate an Omnissiah deployment: list its SMEs, wake one with a message, ask one "
+    "something and read its reply, pause or "
     "resume them, override a scope's autonomy, opt a scope in or out, read the structured "
     "log, find how to resume an SME's session, check the config and rehearse `omnissiah up`. "
     "Start with `status`."
 )
 MAX_LOG_LINES = 1000
+DEFAULT_ASK_TIMEOUT_SECONDS = 600
+MAX_ASK_TIMEOUT_SECONDS = 3600
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
 WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
 PLAN_ANNOTATIONS = ToolAnnotations(read_only_hint=True, open_world_hint=True)
@@ -112,6 +116,43 @@ def build_server(backend: ControlBackend) -> MCPServer:
             The wake queued.
         """
         return await _run(backend.wake(sme, note))
+
+    @server.tool(
+        description="Ask an SME something and return its reply. The turn runs through the "
+        "running `omnissiah up` in the SME's own session, under its tool profile, budget, "
+        "pause state and the kill switch, and both the message and the reply land in the "
+        "audit trail. Refuses when the SME is paused, out of budget or stopped by the kill "
+        "switch, or when `up` is not running.",
+        annotations=WRITES,
+    )
+    async def ask(
+        sme: SmeParam,
+        message: Annotated[str, Field(description="What to ask.", min_length=1)],
+        timeout_seconds: Annotated[
+            int,
+            Field(description="How long to wait for the reply.", ge=1, le=MAX_ASK_TIMEOUT_SECONDS),
+        ] = DEFAULT_ASK_TIMEOUT_SECONDS,
+        thread_id: Annotated[
+            str | None,
+            Field(
+                description="The `thread_id` of an earlier reply, to continue that thread.",
+                min_length=1,
+                max_length=200,
+            ),
+        ] = None,
+    ) -> AskReport:
+        """Ask an SME and wait for its reply.
+
+        Args:
+            sme: The SME's agent ID.
+            message: What to ask.
+            timeout_seconds: How long to wait for the reply.
+            thread_id: The thread to continue, if any.
+
+        Returns:
+            The reply.
+        """
+        return await _run(backend.ask(sme, message, timeout_seconds, thread_id))
 
     @server.tool(
         description="Pause an SME, or `all`, so it takes no new turns. Wakes stay queued and "
