@@ -5,7 +5,7 @@
 import type { UiMode } from './config';
 
 /** The sections of the UI. */
-export type SectionId = 'home' | 'scopes' | 'budgets' | 'agents' | 'audit';
+export type SectionId = 'home' | 'scopes' | 'budgets' | 'agents' | 'audit' | 'constraints';
 
 /** One entry in the primary navigation. */
 export interface NavItem {
@@ -28,6 +28,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { id: 'budgets', label: 'Budgets', path: '/budgets', modes: BOTH_MODES },
   { id: 'agents', label: 'Agents', path: '/agents', modes: BOTH_MODES },
   { id: 'audit', label: 'Audit', path: '/audit', modes: BOTH_MODES },
+  { id: 'constraints', label: 'Constraints', path: '/constraints', modes: BOTH_MODES },
 ];
 
 /**

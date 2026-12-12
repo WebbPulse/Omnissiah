@@ -170,6 +170,7 @@ from omnissiah.local.config import (
     lookup_secret,
     scope_budget_warnings,
 )
+from omnissiah.local.constraint_store import SqliteConstraintStore
 from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
@@ -226,6 +227,7 @@ if TYPE_CHECKING:
         TurnResult,
     )
     from omnissiah.core.ask import TurnObservers
+    from omnissiah.core.constraints import ConstraintStore
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
@@ -947,6 +949,7 @@ class SmeTools:
         merges: MergeLedger | None = None,
         wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+        constraints: ConstraintStore | None = None,
     ) -> None:
         """Create the factory.
 
@@ -974,8 +977,11 @@ class SmeTools:
                 the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
+            constraints: The hub's cross-area constraints, which every merge is judged
+                against and the hub SME edits, or None for none.
         """
         self._areas = areas
+        self._constraints = constraints
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
@@ -1041,6 +1047,7 @@ class SmeTools:
             escalated_repairs=limits.escalated,
             merges=self._merges,
             wakes=self._wake_sink,
+            constraints=self._constraints,
         )
         toolset = SmeToolset(context, self._audit)
         self._open[agent_id] = toolset
@@ -2377,6 +2384,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
+    constraints = _closing(stack, SqliteConstraintStore(config.data_dir))
     stored_sessions = LocalSessionStore(config.data_dir)
     sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
@@ -2427,6 +2435,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         merges=merges,
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
+        constraints=constraints,
     )
     workdir = local_workdir(config.data_dir)
     inner = inputs.runtime_factory(

@@ -164,6 +164,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/constraints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Constraints
+         * @description Read every constraint, lifted ones included, and whether you may change them.
+         */
+        get: operations["listConstraints"];
+        put?: never;
+        /**
+         * Add Constraint
+         * @description Record a release freeze or a same-release tie, as the owner or a writer.
+         */
+        post: operations["addConstraint"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/constraints/{constraint_id}/lift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lift Constraint
+         * @description Lift a standing constraint, as the owner or a writer.
+         */
+        post: operations["liftConstraint"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/global-cap": {
         parameters: {
             query?: never;
@@ -627,6 +671,79 @@ export interface components {
         /** @enum {string} */
         CapSource: "file" | "environment" | "unset";
         /**
+         * ConstraintView
+         * @description One recorded constraint, as people read it.
+         *
+         *     Attributes:
+         *         id: The constraint's id.
+         *         kind: `release_freeze`, `same_release`, or `unreadable` for a row that no longer parses.
+         *         repo: The frozen repository, for a freeze.
+         *         branch: The frozen branch, or None for every branch or another kind.
+         *         until: When a freeze ends on its own, or None.
+         *         members: The pull requests a same-release constraint ties, as `owner/name#N`.
+         *         detail: Why an unreadable constraint cannot be read, or None.
+         *         reason: Why the constraint holds.
+         *         created_by: Who recorded it.
+         *         created_at: When it was recorded.
+         *         lifted_by: Who lifted it, or None while it stands.
+         *         lifted_at: When it was lifted, or None.
+         *         active: Whether it blocks merges now.
+         */
+        ConstraintView: {
+            /** Active */
+            active: boolean;
+            /** Branch */
+            branch?: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Detail */
+            detail?: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "release_freeze" | "same_release" | "unreadable";
+            /** Lifted At */
+            lifted_at?: string | null;
+            /** Lifted By */
+            lifted_by?: string | null;
+            /**
+             * Members
+             * @default []
+             */
+            members: string[];
+            /** Reason */
+            reason: string;
+            /** Repo */
+            repo?: string | null;
+            /** Until */
+            until?: string | null;
+        };
+        /**
+         * ConstraintsView
+         * @description Every recorded constraint and whether the person asking may change them.
+         *
+         *     Attributes:
+         *         constraints: The constraints, oldest first, lifted ones included.
+         *         principal: The person the service acts as.
+         *         may_write: Whether that person may add and lift constraints.
+         */
+        ConstraintsView: {
+            /** Constraints */
+            constraints: components["schemas"]["ConstraintView"][];
+            /** May Write */
+            may_write: boolean;
+            /** Principal */
+            principal: string;
+        };
+        /**
          * DirectiveSource
          * @description Where the directive a turn ran under came from.
          *
@@ -720,6 +837,11 @@ export interface components {
         GlobalCapUpdate: {
             daily_budget_usd: components["schemas"]["PositiveUsd"] | null;
         };
+        /** HTTPValidationError */
+        HTTPValidationError: {
+            /** Detail */
+            detail?: components["schemas"]["ValidationError"][];
+        };
         /**
          * Health
          * @description The answer to a health check.
@@ -750,6 +872,38 @@ export interface components {
             engaged_at: string;
             /** Reason */
             reason: string;
+        };
+        /**
+         * NewConstraint
+         * @description A constraint to record.
+         *
+         *     Attributes:
+         *         kind: `release_freeze` or `same_release`.
+         *         reason: Why it holds, shown to every SME it blocks.
+         *         repo: For a freeze, the repository as `owner/name`.
+         *         branch: For a freeze, the frozen branch, or None for every branch.
+         *         until: For a freeze, when it ends on its own, with its offset; None to hold until lifted.
+         *         members: For a same-release tie, at least two pull requests as `owner/name#N`.
+         */
+        NewConstraint: {
+            /** Branch */
+            branch?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "release_freeze" | "same_release";
+            /**
+             * Members
+             * @default []
+             */
+            members: string[];
+            /** Reason */
+            reason: string;
+            /** Repo */
+            repo?: string | null;
+            /** Until */
+            until?: string | null;
         };
         /**
          * PauseChange
@@ -1002,6 +1156,19 @@ export interface components {
          * @enum {string}
          */
         TrackerScopeKind: "project" | "initiative" | "workspace" | "team" | "adhoc";
+        /** ValidationError */
+        ValidationError: {
+            /** Context */
+            ctx?: Record<string, never>;
+            /** Input */
+            input?: unknown;
+            /** Location */
+            loc: (string | number)[];
+            /** Message */
+            msg: string;
+            /** Error Type */
+            type: string;
+        };
         /**
          * WakeQueued
          * @description The manual wake that was queued.
@@ -1338,6 +1505,117 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listConstraints: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConstraintsView"];
+                };
+            };
+        };
+    };
+    addConstraint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewConstraint"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConstraintView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    liftConstraint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                constraint_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConstraintView"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
