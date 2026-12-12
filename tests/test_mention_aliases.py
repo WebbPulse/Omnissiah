@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING
 import pytest
 
 from omnissiah.core.mentions import mentions_any
-from omnissiah.core.ownership import OwnershipConfig, OwnershipError, Principal, parse_ownership
+from omnissiah.core.ownership import (
+    OwnershipConfig,
+    OwnershipError,
+    Principal,
+    PrincipalKind,
+    parse_ownership,
+)
 from omnissiah.local.app import mention_aliases
 from omnissiah.local.ownership_store import SqliteOwnershipStore
 
@@ -81,7 +87,7 @@ async def test_the_local_provider_reads_the_stored_aliases(tmp_path: Path) -> No
         provider = mention_aliases(store.current)
         assert provider is not None
         empty = await provider()
-        await store.write(ALIASED, Principal("alice"))
+        await store.write(ALIASED, Principal("alice", PrincipalKind.PERSON))
         stored = await provider()
 
     assert (empty, stored) == (frozenset(), frozenset({"omni"}))
