@@ -1,4 +1,12 @@
-import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import {
+  type BoundFunctions,
+  cleanup,
+  fireEvent,
+  type queries,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -131,10 +139,7 @@ class FakeBudgetsApi implements BudgetsApi {
  * @param path - The starting path.
  * @returns The render result.
  */
-async function renderPage(
-  api: FakeBudgetsApi,
-  path = '/budgets',
-): Promise<RenderGovernanceResult> {
+async function renderPage(api: FakeBudgetsApi, path = '/budgets'): Promise<RenderGovernanceResult> {
   const result = renderGovernance(path, { apis: { budgets: api }, routes: { '/spend': SPEND } });
   await screen.findByRole('table', { name: 'Scope daily budgets' });
   return result;
@@ -146,7 +151,7 @@ async function renderPage(
  * @param scopeId - The scope.
  * @returns The row's queries.
  */
-function rowOf(scopeId: string): ReturnType<typeof within> {
+function rowOf(scopeId: string): BoundFunctions<typeof queries> {
   const table = screen.getByRole('table', { name: 'Scope daily budgets' });
   const element = within(table).getByRole('link', { name: scopeId }).closest('tr');
   if (element === null) {
