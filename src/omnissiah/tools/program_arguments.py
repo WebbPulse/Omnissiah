@@ -15,6 +15,15 @@ option, an `ext::` remote, a `gh` alias or extension. So each is held to an allo
   is refused so a call reaches only the configured forge, and `repo clone` and
   `repo fork` may not pass arguments through to git.
 
+Given the agent's roots, each call is also held to them as the file tools are. git's
+directory, after any `-C`, must be inside the read roots for a subcommand that only reads
+and inside the write roots for any other. Every operand and option value either program
+could read as a path, including gh's `@file` fields and `--input`, must resolve inside the
+read roots, and the destination of `git clone`, `git init`, `git worktree`, `gh repo clone`,
+`gh gist clone`, `gh release download` and `gh run download`, or the working directory of a
+gh command that checks out or clones into it, inside the write roots. Neither may name a
+`.git` path or a path the shell would expand from `~`, and a glob is checked by its matches.
+
 `confined_git_environment` is laid over a turn's environment whenever Bash is granted: it
 drops the system and global git configuration and overrides the repository's, so a hook,
 pager, editor, monitor, ssh command or credential helper set there never runs.
@@ -25,10 +34,11 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,11 +194,12 @@ GIT_CONFIG_OVERRIDES: Final = (
 )
 
 
-def argument_refusal(words: Sequence[str]) -> str | None:
-    """Decide whether a granted program's arguments could make it run another program.
+def argument_refusal(words: Sequence[str], roots: PathRoots | None = None) -> str | None:
+    """Decide whether a granted program's arguments could run a program or escape the roots.
 
     Args:
         words: The command's words, its program first.
+        roots: Where the agent may read and write, or None to check only for programs.
 
     Returns:
         Why the arguments are refused, or None if they may run. Programs without an
@@ -196,11 +207,14 @@ def argument_refusal(words: Sequence[str]) -> str | None:
     """
     if not words:
         return None
+    reason = None
     if words[0] == "git":
-        return _git_refusal(words[1:])
-    if words[0] == "gh":
-        return _gh_refusal(words[1:])
-    return None
+        reason = _git_refusal(words[1:])
+    elif words[0] == "gh":
+        reason = _gh_refusal(words[1:])
+    if reason is not None or roots is None:
+        return reason
+    return path_refusal(words, roots)
 
 
 def confined_git_environment() -> dict[str, str]:
@@ -394,3 +408,522 @@ def _gh_refusal(arguments: Sequence[str]) -> str | None:
     if command == "repo" and subcommand in GH_GIT_PASSTHROUGH and END_OF_OPTIONS in arguments:
         return _refused("gh", END_OF_OPTIONS)
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class PathRoots:
+    """The directories a granted program's arguments may reach, as the file tools see them.
+
+    Attributes:
+        workdir: The directory the program runs in.
+        read: The directories it may read from or upload.
+        write: The directories it may write into.
+    """
+
+    workdir: Path
+    read: tuple[Path, ...]
+    write: tuple[Path, ...] = ()
+
+
+GIT_READ_ONLY: Final = frozenset(
+    {
+        "blame",
+        "cat-file",
+        "config",
+        "describe",
+        "diff",
+        "diff-tree",
+        "for-each-ref",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "merge-base",
+        "rev-list",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "show-ref",
+        "status",
+        "version",
+    }
+)
+GIT_DESTINATIONS: Final = frozenset({"clone", "init", "worktree"})
+GIT_TEXT_LONG: Final = ("--message",)
+TEXT_SHORT: Final = "m"
+GH_TEXT_LONG: Final = frozenset({"--body", "--message", "--notes", "--title"})
+GH_TEXT_SHORT: Final = "bmnt"
+GH_CLONES: Final = frozenset({("repo", "clone"), ("gist", "clone")})
+GH_CLONE_VALUED: Final = frozenset({"-u", "--upstream-remote-name"})
+GH_DOWNLOADS: Final = frozenset({("release", "download"), ("run", "download")})
+GH_DIRECTORY: Final = ("-D", "--dir")
+GH_OUTPUT: Final = ("-O", "--output")
+GH_WRITES_WORKDIR: Final = frozenset(
+    {("attestation", "download"), ("pr", "checkout"), ("repo", "set-default"), ("repo", "sync")}
+)
+GH_CLONE_FLAGS: Final[Mapping[tuple[str, str], tuple[str, ...]]] = {
+    ("issue", "develop"): ("-c", "--checkout"),
+    ("repo", "create"): ("-c", "--clone"),
+    ("repo", "fork"): ("--clone",),
+}
+STDIO: Final = "-"
+FILE_FIELD: Final = "=@"
+FILE_PREFIX: Final = "@"
+HOME: Final = "~"
+GLOB_MAGIC: Final = frozenset("*?[")
+DOT_GIT: Final = ".git"
+SHORT_OPTION: Final = 2
+
+
+def path_refusal(words: Sequence[str], roots: PathRoots) -> str | None:
+    """Decide whether a granted git or gh call reads or writes outside the agent's roots.
+
+    Args:
+        words: The command's words, its program first, already past `argument_refusal`.
+        roots: Where the agent may read and write.
+
+    Returns:
+        Why the call is refused, or None if every path it names stays inside the roots.
+    """
+    if not words:
+        return None
+    if words[0] == "git":
+        return _git_path_refusal(words[1:], roots)
+    if words[0] == "gh":
+        return _gh_path_refusal(words[1:], roots)
+    return None
+
+
+def _git_path_refusal(arguments: Sequence[str], roots: PathRoots) -> str | None:
+    """Hold git's directory, its file operands and its destinations to the roots.
+
+    Args:
+        arguments: The words after `git`.
+        roots: Where the agent may read and write.
+
+    Returns:
+        Why the call is refused, or None if it stays inside the roots.
+    """
+    cwd = roots.workdir
+    index = 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        if arguments[index] == GIT_DIRECTORY_FLAG and index + 1 < len(arguments):
+            directory = arguments[index + 1]
+            if _homeward(directory):
+                return _home_refusal("git", directory)
+            cwd = _resolve(cwd, directory)
+            index += 2
+            continue
+        index += 1
+    if index >= len(arguments):
+        return None
+    subcommand, rest = arguments[index], arguments[index + 1 :]
+    writes = subcommand not in GIT_READ_ONLY
+    reason = _place_refusal("git", subcommand, cwd, roots, writes=writes)
+    if reason is not None:
+        return reason
+    if subcommand in GIT_DESTINATIONS:
+        reason = _writes_refusal("git", cwd, _positionals(rest, _git_text_option), roots)
+        if reason is not None:
+            return reason
+    return _reads_refusal("git", cwd, _candidates(rest, _git_text_option), roots)
+
+
+def _gh_path_refusal(arguments: Sequence[str], roots: PathRoots) -> str | None:
+    """Hold gh's uploaded files, clone targets and downloads to the roots.
+
+    Args:
+        arguments: The words after `gh`.
+        roots: Where the agent may read and write.
+
+    Returns:
+        Why the call is refused, or None if it stays inside the roots.
+    """
+    cwd = roots.workdir
+    pair = (arguments[0] if arguments else "", arguments[1] if len(arguments) > 1 else "")
+    rest = arguments[2:]
+    targets = _gh_write_targets(pair, rest)
+    reason = None
+    if targets == []:
+        reason = _place_refusal("gh", " ".join(pair), cwd, roots, writes=True)
+    elif targets is not None:
+        reason = _writes_refusal("gh", cwd, targets, roots)
+    if reason is not None:
+        return reason
+    return _reads_refusal("gh", cwd, _candidates(arguments, _gh_text_option), roots)
+
+
+def _gh_write_targets(pair: tuple[str, str], rest: Sequence[str]) -> list[str] | None:
+    """Find where a gh call writes files.
+
+    Args:
+        pair: The command and subcommand.
+        rest: The words after them.
+
+    Returns:
+        The paths it writes, an empty list when it writes into its working directory, or
+        None when it writes no local file.
+    """
+    if pair in GH_CLONES:
+        operands = _positionals(rest, _gh_text_option, GH_CLONE_VALUED)
+        return operands[1:]
+    if pair in GH_DOWNLOADS:
+        directories = _option_values(rest, *GH_DIRECTORY)
+        outputs = _option_values(rest, *GH_OUTPUT) if pair[0] == "release" else []
+        files = [value for value in outputs if value != STDIO]
+        if outputs and not files and not directories:
+            return None
+        return directories + files
+    if pair in GH_WRITES_WORKDIR:
+        return []
+    flags = GH_CLONE_FLAGS.get(pair, ())
+    if any(_sets_flag(word, flags) for word in rest):
+        return []
+    return None
+
+
+def _sets_flag(word: str, flags: Sequence[str]) -> bool:
+    """Tell whether a word turns on one of some boolean flags.
+
+    Args:
+        word: The word.
+        flags: The flags, long or short.
+
+    Returns:
+        True for the bare flag or its `=true` form, or a short flag bundled with others.
+    """
+    name, _, value = word.partition("=")
+    if name in flags:
+        return value.lower() != "false"
+    shorts = "".join(flag[1] for flag in flags if len(flag) == SHORT_OPTION)
+    return bool(shorts) and _bundles(word, shorts)
+
+
+def _option_values(arguments: Sequence[str], short: str, long: str) -> list[str]:
+    """Collect the values given to one gh option.
+
+    Args:
+        arguments: The words to search.
+        short: The option's short form, such as `-D`.
+        long: Its long form, such as `--dir`.
+
+    Returns:
+        Every value, whether detached, attached with `=` or attached to the short form.
+    """
+    values: list[str] = []
+    for index, word in enumerate(arguments):
+        if word == END_OF_OPTIONS:
+            break
+        if word in {short, long}:
+            values.extend(arguments[index + 1 : index + 2])
+        elif word.startswith(f"{long}="):
+            values.append(word.split("=", 1)[1])
+        elif word.startswith(short) and not word.startswith("--"):
+            values.append(word[len(short) :].removeprefix("="))
+    return values
+
+
+def _git_text_option(word: str) -> bool:
+    """Tell whether a git option word takes free text as its next word.
+
+    Args:
+        word: The option word.
+
+    Returns:
+        True for `--message`, any abbreviation git expands to it, and `-m` alone or last
+        in a bundle.
+    """
+    if word.startswith("--"):
+        return "=" not in word and _matches_long(word, GIT_TEXT_LONG)
+    return word.startswith("-") and len(word) > 1 and word[-1] in TEXT_SHORT
+
+
+def _gh_text_option(word: str) -> bool:
+    """Tell whether a gh option word takes free text as its next word.
+
+    Args:
+        word: The option word.
+
+    Returns:
+        True for a title, body, notes or message option, long or short.
+    """
+    if word.startswith("--"):
+        return word in GH_TEXT_LONG
+    return len(word) == SHORT_OPTION and word[0] == "-" and word[1] in GH_TEXT_SHORT
+
+
+def _is_text_value(word: str, is_text: Callable[[str], bool]) -> bool:
+    """Tell whether an option word attaches free text, such as `--body=...` or `-mtext`.
+
+    Args:
+        word: The option word.
+        is_text: Whether a bare option word takes free text next.
+
+    Returns:
+        True when the word's own value is free text rather than a path.
+    """
+    if word.startswith("--"):
+        return "=" in word and is_text(word.split("=", 1)[0])
+    return len(word) > SHORT_OPTION and is_text(word[:SHORT_OPTION])
+
+
+def _candidates(arguments: Sequence[str], is_text: Callable[[str], bool]) -> list[str]:
+    """List every argument a program could read as a path.
+
+    Args:
+        arguments: The words to search.
+        is_text: Whether an option word takes free text next, which is skipped.
+
+    Returns:
+        Each operand, each option's attached value, and each `@file` a field names.
+    """
+    found: list[str] = []
+    options = True
+    skip = False
+    for word in arguments:
+        if skip:
+            skip = False
+            continue
+        if options and word == END_OF_OPTIONS:
+            options = False
+            continue
+        if options and word.startswith("-") and word != STDIO:
+            skip = is_text(word)
+            if not _is_text_value(word, is_text):
+                found.extend(_attached(word))
+            continue
+        found.append(word)
+    return [path for word in found for path in _file_references(word)]
+
+
+def _attached(word: str) -> list[str]:
+    """Take the value attached to an option word.
+
+    Args:
+        word: The option word.
+
+    Returns:
+        The value after `=` for a long option, or after the letter for a short one.
+    """
+    if word.startswith("--"):
+        return [word.split("=", 1)[1]] if "=" in word else []
+    value = word[SHORT_OPTION:].removeprefix("=")
+    return [value] if value else []
+
+
+def _file_references(word: str) -> list[str]:
+    """Expand a word into itself and any file it names with gh's `@` syntax.
+
+    Args:
+        word: The word.
+
+    Returns:
+        The word, and the path after `@` or `=@` when it has one.
+    """
+    found = [word]
+    if word.startswith(FILE_PREFIX):
+        found.append(word[1:])
+    if FILE_FIELD in word:
+        found.append(word.split(FILE_FIELD, 1)[1])
+    return [path for path in found if path and path != STDIO]
+
+
+def _positionals(
+    arguments: Sequence[str], is_text: Callable[[str], bool], valued: frozenset[str] = frozenset()
+) -> list[str]:
+    """List a subcommand's operands.
+
+    Args:
+        arguments: The words after the subcommand.
+        is_text: Whether an option word takes free text next, which is skipped.
+        valued: Other options whose next word is a value, not an operand.
+
+    Returns:
+        Every word that is neither an option nor an option's detached value.
+    """
+    found: list[str] = []
+    options = True
+    skip = False
+    for word in arguments:
+        if skip:
+            skip = False
+            continue
+        if options and word == END_OF_OPTIONS:
+            options = False
+        elif options and word.startswith("-") and word != STDIO:
+            skip = is_text(word) or word in valued
+        else:
+            found.append(word)
+    return found
+
+
+def _place_refusal(
+    program: str, subcommand: str, cwd: Path, roots: PathRoots, *, writes: bool
+) -> str | None:
+    """Decide whether a program may run a subcommand in a directory.
+
+    Args:
+        program: The program.
+        subcommand: Its subcommand, for the refusal.
+        cwd: The directory it runs in.
+        roots: Where the agent may read and write.
+        writes: Whether the subcommand writes into that directory.
+
+    Returns:
+        Why it is refused, or None if the directory is inside the right roots and, for a
+        write, outside any `.git` path.
+    """
+    allowed = roots.write if writes else roots.read
+    if _contained(cwd, allowed) and not (writes and _names_dot_git(cwd, allowed)):
+        return None
+    action = "writes" if writes else "reads"
+    where = "worktrees" if writes else "directories"
+    return (
+        f"Bash may not run '{program} {subcommand}' in {cwd}: it {action} there, outside "
+        f"this agent's {where}"
+    )
+
+
+def _reads_refusal(program: str, cwd: Path, words: Sequence[str], roots: PathRoots) -> str | None:
+    """Decide whether every path a call could read stays inside the read roots.
+
+    Args:
+        program: The program.
+        cwd: The directory relative paths start from.
+        words: The words it could read as paths.
+        roots: Where the agent may read.
+
+    Returns:
+        Why the call is refused, or None if every path stays inside.
+    """
+    for word in words:
+        if _homeward(word):
+            return _home_refusal(program, word)
+        for path in _expansions(cwd, word):
+            if not _contained(path, roots.read):
+                return (
+                    f"Bash may not run {program!r} with {word!r}: it reaches {path}, "
+                    "outside this agent's directories"
+                )
+            if _names_dot_git(path, roots.read):
+                return f"Bash may not run {program!r} with {word!r}: it is inside a .git path"
+    return None
+
+
+def _writes_refusal(program: str, cwd: Path, words: Sequence[str], roots: PathRoots) -> str | None:
+    """Decide whether every path a call writes stays inside the write roots.
+
+    Args:
+        program: The program.
+        cwd: The directory relative paths start from.
+        words: The paths it writes.
+        roots: Where the agent may write.
+
+    Returns:
+        Why the call is refused, or None if every path stays inside.
+    """
+    for word in words:
+        if _homeward(word):
+            return _home_refusal(program, word)
+        for path in _expansions(cwd, word):
+            if not _contained(path, roots.write):
+                return (
+                    f"Bash may not run {program!r} with {word!r}: it writes to {path}, "
+                    "outside this agent's worktrees"
+                )
+            if _names_dot_git(path, roots.write):
+                return f"Bash may not run {program!r} with {word!r}: it is inside a .git path"
+    return None
+
+
+def _homeward(word: str) -> bool:
+    """Tell whether the shell could expand a word's `~` to a home directory.
+
+    Args:
+        word: The word.
+
+    Returns:
+        True when it starts with `~`, or holds one after `=` or `:`.
+    """
+    return word.startswith(HOME) or f"={HOME}" in word or f":{HOME}" in word
+
+
+def _home_refusal(program: str, word: str) -> str:
+    """Word the refusal of a path the shell would expand from the home directory.
+
+    Args:
+        program: The program.
+        word: The word.
+
+    Returns:
+        The refusal.
+    """
+    return f"Bash may not run {program!r} with {word!r}: a path with ~ is refused"
+
+
+def _resolve(cwd: Path, word: str) -> Path:
+    """Resolve a word as a path against a directory, through any symlinks.
+
+    Args:
+        cwd: The directory.
+        word: The word.
+
+    Returns:
+        The resolved path.
+    """
+    return (cwd / word).resolve()
+
+
+def _expansions(cwd: Path, word: str) -> Iterator[Path]:
+    """Resolve a word, then every path the shell's globbing could turn it into.
+
+    Args:
+        cwd: The directory relative paths start from.
+        word: The word.
+
+    Yields:
+        The resolved word, then each resolved match when it holds a glob character. A
+        word that cannot be resolved yields the filesystem root, which no root holds.
+    """
+    try:
+        yield _resolve(cwd, word)
+        if not GLOB_MAGIC.intersection(word):
+            return
+        pattern = PurePath(word.replace("**", "*"))
+        base = Path(pattern.anchor) if pattern.is_absolute() else cwd
+        relative = pattern.relative_to(pattern.anchor) if pattern.is_absolute() else pattern
+        for match in base.glob(str(relative)):
+            yield match.resolve()
+    except (OSError, ValueError, NotImplementedError):
+        yield Path(os.sep)
+
+
+def _contained(path: Path, roots: Sequence[Path]) -> bool:
+    """Tell whether a resolved path lies inside any of some directories.
+
+    Args:
+        path: The resolved path.
+        roots: The directories.
+
+    Returns:
+        True if it is one of them or below one.
+    """
+    return any(path.is_relative_to(root.resolve()) for root in roots)
+
+
+def _names_dot_git(path: Path, roots: Sequence[Path]) -> bool:
+    """Tell whether a resolved path passes through a `.git` component below its root.
+
+    Args:
+        path: The resolved path.
+        roots: The directories that may hold it.
+
+    Returns:
+        True if, below every root holding it, some component is `.git` in any case.
+    """
+    holding = [root.resolve() for root in roots if path.is_relative_to(root.resolve())]
+    return any(
+        any(part.casefold() == DOT_GIT for part in path.relative_to(root).parts)
+        for root in holding
+    )
