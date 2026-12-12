@@ -1121,19 +1121,16 @@ class SmeToolset:
             and for `delegate` when the turn has nothing to delegate
             through; otherwise True.
         """
-        if name in CODE_TOOLS:
-            return self._context.writes_code
-        if name in PLANNING_TOOLS:
-            return bool(self._context.planning_policy.opted_in_teams)
-        if name in WATCH_TOOLS:
-            return self._context.watches is not None
-        if name in COORDINATION_TOOLS:
-            return self._context.coordinates
-        if name in CONSTRAINT_TOOLS:
-            return self._context.hub and self._context.constraints is not None
-        if name == DELEGATE_TOOL:
-            return self._context.delegation is not None
-        return True
+        context = self._context
+        gates = (
+            (CODE_TOOLS, lambda: context.writes_code),
+            (PLANNING_TOOLS, lambda: bool(context.planning_policy.opted_in_teams)),
+            (WATCH_TOOLS, lambda: context.watches is not None),
+            (COORDINATION_TOOLS, lambda: context.coordinates),
+            (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
+            (frozenset({DELEGATE_TOOL}), lambda: context.delegation is not None),
+        )
+        return next((allowed() for tools, allowed in gates if name in tools), True)
 
     def _define(self) -> tuple[_Tool, ...]:
         """List the tools this SME gets.
