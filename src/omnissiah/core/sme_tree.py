@@ -7,8 +7,14 @@ parent:
 - A project scope sits under the initiative scope whose tracker initiative holds its
   project, the first in tracker order when several do; the others are kept as `also_in`.
   Without one it sits under the team scope it was derived from
-  (`omnissiah.core.team_scopes`) or whose team its project belongs to, else the root.
-- An initiative scope sits under the team scope of its tracker lead team, else the root.
+  (`omnissiah.core.team_scopes`) or whose team its project belongs to, else the team scope
+  an initiative holding it maps to, else the root. A tracker project without teams can be
+  given the teams of its issues with `with_issue_teams`. Every team scope of the manifest is
+  matched, the first in manifest order winning.
+- An initiative scope sits under the scope of the nearest initiative above it, so a
+  sub-initiative sits under its parent initiative. Without one it sits under the team scope
+  of the nearest initiative in its lineage whose lead team, else one of whose projects'
+  teams, has a team scope, else the root. Levels without a scope are skipped.
 - A team scope sits under the root.
 
 A manifest without a workspace scope gets a stand-in root that no SME serves. Resolution is
@@ -17,7 +23,7 @@ pure and depends on no input order but the tracker's order of initiatives.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, TypedDict
 
@@ -275,18 +281,21 @@ class _Context:
 
     Attributes:
         root_id: The root's node id.
-        team: The team scope, or None.
+        teams: The team scopes, in manifest order.
         projects: The tracker projects, by id.
         initiatives: The tracker initiatives, by id.
         holders: The initiative scope ids holding each project, in tracker order, by
             project id.
+        initiative_scopes: The first initiative scope id, by sorted id, serving each tracker
+            initiative, by initiative id.
     """
 
     root_id: str
-    team: Scope | None
+    teams: tuple[Scope, ...]
     projects: Mapping[str, TrackerProject]
     initiatives: Mapping[str, TrackerInitiative]
     holders: Mapping[str, tuple[str, ...]]
+    initiative_scopes: Mapping[str, str]
 
     def holders_of(self, scope: Scope) -> tuple[str, ...]:
         """List the initiative scopes that hold a project scope's project.
@@ -308,12 +317,90 @@ class _Context:
             keys: The team keys.
 
         Returns:
-            The team scope id, or None when there is none or its team is not listed.
+            The id of the first team scope in manifest order whose team is listed, or None
+            when there is none.
         """
-        team = self.team
-        if team is None or team.tracker.id.casefold() not in {key.casefold() for key in keys}:
-            return None
-        return team.id
+        wanted = {key.casefold() for key in keys}
+        return next((team.id for team in self.teams if team.tracker.id.casefold() in wanted), None)
+
+    def lineage(self, initiative_id: str) -> tuple[TrackerInitiative, ...]:
+        """List an initiative and the initiatives above it, nearest first.
+
+        Args:
+            initiative_id: The tracker initiative's id.
+
+        Returns:
+            The initiative, its parent, the parent's parent and so on, stopping at an
+            initiative the tracker did not list or one already seen. Empty when the
+            initiative itself is not listed.
+        """
+        found: list[TrackerInitiative] = []
+        seen: set[str] = set()
+        current = self.initiatives.get(initiative_id)
+        while current is not None and current.initiative_id not in seen:
+            found.append(current)
+            seen.add(current.initiative_id)
+            parent_id = current.parent_id
+            current = None if parent_id is None else self.initiatives.get(parent_id)
+        return tuple(found)
+
+    def initiative_team(self, initiative: TrackerInitiative) -> str | None:
+        """Find the team scope an initiative maps back to.
+
+        Args:
+            initiative: The tracker initiative.
+
+        Returns:
+            The team scope of its lead team, else of a team owning one of its projects,
+            or None when neither has a team scope.
+        """
+        lead = initiative.lead_team_key
+        held = (self.projects.get(project_id) for project_id in sorted(initiative.project_ids))
+        keys = [key for project in held if project is not None for key in sorted(project.team_keys)]
+        return self.team_of(() if lead is None else (lead,)) or self.team_of(keys)
+
+    def _initiative_parent(self, initiative_id: str) -> str:
+        """Resolve an initiative scope's parent.
+
+        Args:
+            initiative_id: The tracker initiative's id.
+
+        Returns:
+            The nearest initiative above it that a scope serves, unless its lineage loops,
+            else the team scope of the nearest initiative in its lineage that maps to one,
+            else the root.
+        """
+        lineage = self.lineage(initiative_id)
+        seen = {item.initiative_id for item in lineage}
+        looped = bool(lineage) and lineage[-1].parent_id in seen
+        for ancestor in () if looped else lineage[1:]:
+            held = self.initiative_scopes.get(ancestor.initiative_id)
+            if held is not None:
+                return held
+        teams = (self.initiative_team(item) for item in lineage)
+        return next((team for team in teams if team is not None), self.root_id)
+
+    def _project_team(self, project_id: str) -> str | None:
+        """Find the team scope a project maps back to.
+
+        Args:
+            project_id: The tracker project's id.
+
+        Returns:
+            The team scope of one of its teams, else of the team an initiative holding it
+            maps to, or None.
+        """
+        project = self.projects.get(project_id)
+        own = self.team_of(() if project is None else project.team_keys)
+        if own is not None:
+            return own
+        holding = (
+            self.initiative_team(item)
+            for initiative in self.initiatives.values()
+            if project_id in initiative.project_ids
+            for item in self.lineage(initiative.initiative_id)
+        )
+        return next((team for team in holding if team is not None), None)
 
     def parent_of(self, scope: Scope) -> str:
         """Resolve a scope's parent by the module's rules.
@@ -326,16 +413,13 @@ class _Context:
         """
         kind = scope.tracker.kind
         if kind is TrackerScopeKind.INITIATIVE:
-            initiative = self.initiatives.get(scope.tracker.id)
-            lead = None if initiative is None else initiative.lead_team_key
-            return self.team_of(() if lead is None else (lead,)) or self.root_id
+            return self._initiative_parent(scope.tracker.id)
         if kind is not TrackerScopeKind.PROJECT:
             return self.root_id
-        project = self.projects.get(scope.tracker.id)
         found = (
             next(iter(self.holders_of(scope)), None),
             scope.derived_from,
-            self.team_of(() if project is None else project.team_keys),
+            self._project_team(scope.tracker.id),
         )
         return next((parent for parent in found if parent is not None), self.root_id)
 
@@ -392,10 +476,11 @@ def _context(
                 holders.setdefault(project_id, []).append(scope_id)
     return _Context(
         root_id=root_id,
-        team=next((s for s in scopes if s.tracker.kind is TrackerScopeKind.TEAM), None),
+        teams=tuple(s for s in scopes if s.tracker.kind is TrackerScopeKind.TEAM),
         projects={project.project_id: project for project in projects},
         initiatives={initiative.initiative_id: initiative for initiative in initiatives},
         holders={project_id: tuple(dict.fromkeys(ids)) for project_id, ids in holders.items()},
+        initiative_scopes={key: min(ids) for key, ids in by_tracker_id.items()},
     )
 
 
@@ -457,6 +542,27 @@ def _assemble(
     )
     into[node.id] = node
     return node
+
+
+def with_issue_teams(
+    projects: Iterable[TrackerProject], issue_teams: Mapping[str, Collection[str]]
+) -> list[TrackerProject]:
+    """Give each project without teams the teams of its issues.
+
+    Args:
+        projects: The tracker projects.
+        issue_teams: The team keys of each project's issues, by project id.
+
+    Returns:
+        The projects in the same order, a project without teams carrying the teams its
+        issues belong to, and every other project unchanged.
+    """
+    filled: list[TrackerProject] = []
+    for project in projects:
+        teams = frozenset(issue_teams.get(project.project_id, ()))
+        teamless = bool(teams) and not project.team_keys
+        filled.append(replace(project, team_keys=teams) if teamless else project)
+    return filled
 
 
 def build_sme_tree(

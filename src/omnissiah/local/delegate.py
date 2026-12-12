@@ -29,19 +29,21 @@ from omnissiah.core.delegation import (
     delegation_directory,
     delegator_actor,
 )
-from omnissiah.core.models import AuditOutcome, Wake
+from omnissiah.core.manifest import TrackerScopeKind
+from omnissiah.core.models import AuditOutcome, Scope, Wake
 from omnissiah.core.registry import SmeStatus
-from omnissiah.core.sme_tree import build_sme_tree
+from omnissiah.core.sme_tree import build_sme_tree, with_issue_teams
 from omnissiah.local.audit_store import AuditReader
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from omnissiah.core.ask import TurnObservers
     from omnissiah.core.interfaces import AuditSink, KillSwitch, LockQueue, RegistryStore, Tracker
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import AgentId
+    from omnissiah.core.registry import TrackerProject
     from omnissiah.local.turn_stream import SqliteTurnStream
 
 logger = logging.getLogger(__name__)
@@ -270,12 +272,36 @@ class TreeDirectory:
         now = self._clock()
         if self._cached is not None and now - self._cached[0] < self._ttl:
             return self._cached[1]
-        projects = await self._tracker.list_projects()
+        projects = await self._issue_teamed(await self._tracker.list_projects())
         initiatives = await self._tracker.list_initiatives()
         tree = build_sme_tree(self._manifest, projects, initiatives)
         directory = delegation_directory(tree, self._manifest)
         self._cached = (now, directory)
         return directory
+
+    async def _issue_teamed(self, projects: Sequence[TrackerProject]) -> list[TrackerProject]:
+        """Give each manifest project without teams the teams of its open issues.
+
+        Args:
+            projects: The tracker projects.
+
+        Returns:
+            The projects, those the manifest scopes and the tracker gives no team carrying
+            the teams of their open issues.
+        """
+        scoped = {
+            scope.tracker.id
+            for scope in self._manifest.scopes
+            if scope.tracker.kind is TrackerScopeKind.PROJECT
+        }
+        issue_teams: dict[str, set[str]] = {}
+        for project in projects:
+            if project.team_keys or project.project_id not in scoped:
+                continue
+            scope = Scope(project_ids=frozenset({project.project_id}))
+            issues = await self._tracker.list_scope(scope)
+            issue_teams[project.project_id] = {issue.team_key for issue in issues}
+        return with_issue_teams(projects, issue_teams)
 
 
 class LocalDelegations:
