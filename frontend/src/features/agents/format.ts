@@ -32,6 +32,7 @@ const STATUS_LABELS: Readonly<Record<AgentStatus, string>> = {
 const KIND_LABELS: Readonly<Record<Agent['kind'], string>> = {
   project: 'Project',
   initiative: 'Initiative',
+  team: 'Team',
   workspace: 'Workspace',
   adhoc: 'Ad hoc',
 };
@@ -39,6 +40,7 @@ const KIND_LABELS: Readonly<Record<Agent['kind'], string>> = {
 const TREE_KINDS: Readonly<Record<Agent['kind'], SmeKind>> = {
   project: 'project',
   initiative: 'initiative',
+  team: 'team',
   workspace: 'root',
   adhoc: 'area',
 };

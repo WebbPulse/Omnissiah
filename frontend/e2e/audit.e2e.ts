@@ -46,3 +46,4 @@ test('filters to one turn, matching logs --audit --turn', async ({ page }, testI
   await expect(drawer).toContainText(expected[expected.length - 1] ?? '');
   await expect(drawer.getByRole('link', { name: 'Open turn in chat' })).toBeVisible();
 });
+

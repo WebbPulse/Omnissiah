@@ -157,9 +157,9 @@ function AgentsScreen(): ReactElement {
     void navigate(
       paths.agents({
         view: merged.view,
-        status: merged.status ?? undefined,
-        kind: merged.kind ?? undefined,
-        q: merged.q === '' ? undefined : merged.q,
+        ...(merged.status ? { status: merged.status } : {}),
+        ...(merged.kind ? { kind: merged.kind } : {}),
+        ...(merged.q ? { q: merged.q } : {}),
       }),
       { replace: true },
     );

@@ -43,3 +43,4 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   expect(cli('budgets')).toContain('global: $1.75 of $20.00');
 
 });
+
