@@ -88,6 +88,24 @@ class ReviewingForge(Forge, Protocol):
         """
         ...
 
+    async def update_pull_request(
+        self, number: int, *, title: str | None = None, body: str | None = None
+    ) -> PullRequest:
+        """Change a pull request's title or description.
+
+        Args:
+            number: The pull request number.
+            title: The new title, or None to keep it.
+            body: The new description, as Markdown, or None to keep it.
+
+        Returns:
+            The updated pull request.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+        """
+        ...
+
     async def list_files(self, number: int) -> Sequence[str]:
         """List the files a pull request changes.
 

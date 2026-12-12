@@ -75,6 +75,7 @@ from omnissiah.tools.arguments import (
     strings,
     text,
 )
+from omnissiah.tools.ownership import SIGNOFF_TAG
 from omnissiah.tools.toolset import (
     CODE_TOOLS,
     GATE_TOOL,
@@ -1333,6 +1334,167 @@ async def test_a_closed_pull_request_is_not_marked_ready() -> None:
     assert error
     assert "is closed, not open" in text
     assert world.forge.readied == []
+
+
+HOUSE_RULES = parse_manifest(
+    """
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["**"]}]
+    checks: [pytest]
+    autonomy: act
+    model: claude-opus-5-5
+verification:
+  pytest: {command: [uv, run, pytest]}
+merge:
+  WebbPulse/omnissiah:
+    method: squash
+    title_issue_key: true
+    body_lines: ["Rule-Check: house"]
+"""
+)
+
+
+async def test_an_sme_edits_its_own_pull_request_title_and_body() -> None:
+    """The SME fixes its own pull request's title and body to meet the house rules."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    world.add_pull_request()
+    text, error = await world.call(
+        "edit_pull_request",
+        repo=REPO,
+        number=1,
+        issue=ISSUE,
+        title="OMNI-1: Fix it",
+        body="Fixes it.\n\nRule-Check: house",
+    )
+    assert not error
+    edited = world.forge.pull_requests[1]
+    assert edited.title == "OMNI-1: Fix it"
+    assert edited.body.startswith("Fixes it.\n\nRule-Check: house")
+    assert "Issue: " in world.forge.bodies[1]
+    assert '"title": "OMNI-1: Fix it"' in text
+    assert world.outcomes == [("edit_pull_request", AuditOutcome.DONE)]
+
+
+async def test_editing_only_the_title_keeps_the_body() -> None:
+    """A title-only edit leaves the description alone."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(replace(world.add_pull_request(), body="Kept"))
+    _, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="OMNI-1: Better"
+    )
+    assert not error
+    assert world.forge.pull_requests[1].title == "OMNI-1: Better"
+    assert world.forge.pull_requests[1].body == "Kept"
+    assert 1 not in world.forge.bodies
+
+
+async def test_an_edit_that_breaks_the_house_rules_is_refused() -> None:
+    """A title without the issue key or a body without the required line is not sent."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    world.add_pull_request()
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="fix it", body="Fixes it"
+    )
+    assert error
+    assert "house rules are not met" in text
+    assert "`OMNI-1: Capitalised sentence`" in text
+    assert "'Rule-Check: house'" in text
+    assert world.forge.pull_requests[1].title == "t"
+
+
+async def test_an_edit_needs_a_title_or_a_body() -> None:
+    """An edit that changes nothing is refused."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    text, error = await world.call("edit_pull_request", repo=REPO, number=1, issue=ISSUE)
+    assert error
+    assert "give a title, a body or both" in text
+
+
+async def test_an_edit_may_not_carry_a_signoff_record() -> None:
+    """A new body is model-written forge text, so it may not forge a sign-off."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request()
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, body=f"x {SIGNOFF_TAG}"
+    )
+    assert error
+    assert "may not contain" in text
+    assert 1 not in world.forge.bodies
+
+
+async def test_a_human_pull_request_is_not_edited() -> None:
+    """Only a pull request Omnissiah opened can be edited by an SME."""
+    world = World(Autonomy.PROPOSE)
+    world.add_pull_request(author=HUMAN)
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="OMNI-1: Mine"
+    )
+    assert error
+    assert "only pull requests opened by omnissiah may be edited" in text
+    assert world.forge.pull_requests[1].title == "t"
+
+
+async def test_another_smes_pull_request_is_not_edited() -> None:
+    """A pull request changing none of the SME's paths belongs to another SME."""
+    world = World(Autonomy.PROPOSE, manifest=SPLIT, agent_id=DOCS)
+    world.add_pull_request()
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="OMNI-1: Mine"
+    )
+    assert error
+    assert "changes no path this SME's scopes own" in text
+    assert world.forge.pull_requests[1].title == "t"
+
+
+async def test_a_closed_pull_request_is_not_edited() -> None:
+    """Only an open pull request is edited."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(replace(world.add_pull_request(), state=PullRequestState.CLOSED))
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="OMNI-1: Mine"
+    )
+    assert error
+    assert "is closed, not open" in text
+
+
+async def test_editing_a_pull_request_needs_propose() -> None:
+    """An observing SME may not edit a pull request."""
+    world = World(Autonomy.OBSERVE)
+    world.add_pull_request()
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="OMNI-1: Mine"
+    )
+    assert error
+    assert "needs propose autonomy" in text
+    assert world.forge.pull_requests[1].title == "t"
+
+
+async def test_a_pull_request_that_breaks_the_house_rules_is_not_opened() -> None:
+    """The house rules are checked before verification, so nothing runs or opens."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.heads["tw/x"] = HEAD
+    text, error = await _open(world)
+    assert error
+    assert "'Rule-Check: house'" in text
+    assert world.verifier is not None
+    assert world.verifier.calls == []
+    assert world.forge.pull_requests == {}
+
+
+async def test_a_pull_request_that_meets_the_house_rules_opens() -> None:
+    """A keyed title and a body with the required line open as usual."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.heads["tw/x"] = HEAD
+    _, error = await _open(world, body="Fixes OMNI-1\n\nRule-Check: house")
+    assert not error
+    (pull_request,) = world.forge.pull_requests.values()
+    assert pull_request.title == "OMNI-1: Fix it"
 
 
 @pytest.mark.parametrize(

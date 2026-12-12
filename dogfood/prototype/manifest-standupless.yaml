@@ -1,6 +1,6 @@
 version: 1
 merge:
-  WebbPulse/omnissiah-e2e-sandbox: {method: squash}
+  WebbPulse/omnissiah-e2e-sandbox: {method: squash, title_issue_key: true}
 scopes:
   - id: sandbox
     description: The e2e sandbox repository, worked from tickets in the OMNI "Prototype sandbox" project.

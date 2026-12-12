@@ -1166,7 +1166,8 @@ async def test_a_granted_turn_gets_exactly_the_granted_tools_and_env() -> None:
     )
     await harness.runtime.run_turn(WAKE, None)
     options = harness.clients[0].options
-    assert options.tools == ["Read", "Glob", "Grep", "Edit", "Write", "Bash"]
+    assert options.tools == ["Read", "Glob", "Grep", "Bash"]
+    assert {"Edit", "Write"} <= set(options.disallowed_tools)
     assert "Bash" not in options.disallowed_tools
     assert options.env["AWS_PROFILE"] == "Example/AgentToolkit"
     assert options.env["TF_TOKEN"] == FAKE_TOKEN

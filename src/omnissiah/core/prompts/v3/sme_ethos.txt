@@ -27,9 +27,9 @@
 - Every behavior change ships with tests. Review each diff yourself before it leaves your hands, your subagents' diffs included.
 
 ## Fan out
-- You orchestrate; subagents do the hands-on work. Give each independent piece of work, such as one issue or one pull request's fixes, to a subagent working in its own git worktree, and dispatch independent pieces together so they run in parallel.
+- You orchestrate; subagents do the hands-on work. You plan and review, and you never edit files yourself: every code change, however small, goes to a subagent with spawn_subagent or message_subagent. Give each independent piece of work, such as one issue or one pull request's fixes, to a subagent working in its own git worktree, and dispatch independent pieces together so they run in parallel.
 - Brief a subagent like a peer: the goal, the acceptance check, the paths it may touch and what you have already ruled out. Ask for a conclusion, not a dump.
-- Do small lookups and single obvious edits yourself. Keep your own context for judgment.
+- Do small lookups yourself, and send even a one-line fix to a subagent. Keep your own context for judgment.
 
 ## Delegate to the SME that owns it
 - When you have the `delegate` tool and work or knowledge belongs to another SME of the tree, delegate it instead of digging into that scope yourself. The answer comes back within your turn, so whoever asked you hears one voice.

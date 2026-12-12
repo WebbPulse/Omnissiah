@@ -5,8 +5,9 @@ autonomy and audit every call. The CLI also ships built-in tools that bypass tha
 so every agent gets an explicit list of them and a permission check over each call:
 
 - An SME may read files with Read, Glob and Grep, in its working directory and its
-  repositories' worktrees. With propose autonomy or more, and not in shadow, it may also
-  change files with Edit and Write, but only inside its repositories' worktrees.
+  repositories' worktrees. It never gets Edit or Write: it plans and reviews, and every
+  code change goes through a subagent. With propose autonomy or more, and not in shadow,
+  a granted git may still write inside its repositories' worktrees, so it can commit.
 - A subagent may read and change files with Read, Glob, Grep, Edit and Write, only inside
   its own worktree. Its SME commits and verifies the work.
 - No agent gets the web tools, notebook edits or the CLI's own subagents. No agent gets
@@ -95,7 +96,7 @@ class BuiltinPolicy:
         tools: The built-in tools the agent is given. Every other one is withheld.
         read_roots: The directories Read, Glob and Grep may reach. The first is the
             agent's working directory, which a relative path or a missing path means.
-        write_roots: The directories Edit and Write may reach.
+        write_roots: The directories Edit, Write and a granted git or gh may write in.
         mcp_prefix: The prefix of the MCP tools the agent's own server serves, which gate
             themselves, or an empty string for none.
         commands: The programs a Bash call may run, when the agent is given Bash.
@@ -431,14 +432,15 @@ def sme_policy(context: ToolContext, workdir: Path, mcp_prefix: str) -> BuiltinP
         mcp_prefix: The prefix of its own MCP tools.
 
     Returns:
-        Read tools over its working directory and worktrees, plus Edit and Write inside
-        its worktrees when it writes code, may push branches and is not in shadow. Only
-        a policy at or above that autonomy, outside shadow, may be widened by a profile.
+        Read tools over its working directory and worktrees, and never Edit or Write, so
+        every code change goes through a subagent. Its worktrees are write roots for a
+        granted git when it writes code, may push branches and is not in shadow. Only a
+        policy at or above that autonomy, outside shadow, may be widened by a profile.
     """
     worktrees = tuple(access.worktrees for access in context.repos.values())
     edits = context.writes_code and context.allows(EDIT_AUTONOMY) and not context.shadowed
     return BuiltinPolicy(
-        tools=READ_TOOLS + (EDIT_TOOLS if edits else ()),
+        tools=READ_TOOLS,
         read_roots=(workdir, *worktrees),
         write_roots=worktrees if edits else (),
         mcp_prefix=mcp_prefix,
