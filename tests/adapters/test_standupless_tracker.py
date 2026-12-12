@@ -1322,11 +1322,27 @@ async def test_create_issue_refuses_a_status_the_team_lacks(
     assert not create.called
 
 
+def serve_project(api: respx.MockRouter, **overrides: object) -> respx.Route:
+    """Serve project p1, open and in progress unless overridden.
+
+    Args:
+        api: The mocked API.
+        **overrides: Fields of the project to replace.
+
+    Returns:
+        The project's route.
+    """
+    body: Json = {"project_id": "p1", "name": "Dogfood", "status": "in_progress"}
+    body.update(overrides)
+    return api.get(f"{BASE}/projects/p1").respond(json=body)
+
+
 async def test_list_milestones_reads_the_target_date(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
     """A milestone's ISO 8601 target date is read, and a missing one is None."""
     counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    serve_project(api)
     api.get(f"{BASE}/projects/p1/milestones").respond(
         json={
             "milestones": [
@@ -1353,6 +1369,7 @@ async def test_list_milestones_refuses_a_malformed_target_date(
 ) -> None:
     """A target date that is not an ISO 8601 date is a protocol error."""
     counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    serve_project(api)
     api.get(f"{BASE}/projects/p1/milestones").respond(
         json={
             "milestones": [
@@ -1366,27 +1383,101 @@ async def test_list_milestones_refuses_a_malformed_target_date(
         await tracker.list_milestones("p1")
 
 
-async def test_list_milestones_marks_a_milestone_with_nothing_left_completed(
+def milestone_counts(todo: int, in_progress: int, done: int) -> dict[str, int]:
+    """Build a milestone's issue counts.
+
+    Args:
+        todo: Its issues still to do.
+        in_progress: Its issues in progress.
+        done: Its closed issues.
+
+    Returns:
+        The counts as the API lists them.
+    """
+    return {
+        "todo": todo,
+        "in_progress": in_progress,
+        "done": done,
+        "cancelled": 0,
+        "total": todo + in_progress + done,
+    }
+
+
+async def test_list_milestones_keeps_a_milestone_with_every_issue_closed_open(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
-    """Only a milestone that holds issues, none of them open, is completed."""
-
-    def counts(todo: int, in_progress: int, done: int) -> dict[str, int]:
-        total = todo + in_progress + done
-        return {
-            "todo": todo,
-            "in_progress": in_progress,
-            "done": done,
-            "cancelled": 0,
-            "total": total,
-        }
-
+    """A milestone whose issues are all closed is not completed while its project is open."""
+    serve_project(api)
     api.get(f"{BASE}/projects/p1/milestones").respond(
         json={
             "milestones": [
-                {"milestone_id": "ms-1", "name": "Alpha", "counts": counts(0, 0, 3)},
-                {"milestone_id": "ms-2", "name": "Beta", "counts": counts(1, 1, 0)},
-                {"milestone_id": "ms-3", "name": "Gamma", "counts": counts(0, 0, 0)},
+                {
+                    "milestone_id": "ms-1",
+                    "name": "Dogfood-ready",
+                    "counts": milestone_counts(0, 0, 3),
+                },
+                {"milestone_id": "ms-2", "name": "Beta", "counts": milestone_counts(1, 1, 0)},
+                {"milestone_id": "ms-3", "name": "Gamma", "counts": milestone_counts(0, 0, 0)},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Dogfood-ready"),
+        ProjectMilestone("ms-2", "Beta"),
+        ProjectMilestone("ms-3", "Gamma"),
+    ]
+
+
+async def test_a_milestone_with_every_issue_closed_still_takes_new_issues(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """The only milestone of an open project, all its issues closed, is open to filing."""
+    serve_project(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {
+                    "milestone_id": "ms-1",
+                    "name": "Dogfood-ready",
+                    "counts": milestone_counts(0, 0, 5),
+                },
+            ],
+            "next_cursor": None,
+        }
+    )
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    open_milestones = [m for m in await tracker.list_milestones("p1") if not m.completed]
+    assert [m.milestone_id for m in open_milestones] == ["ms-1"]
+    (milestone,) = open_milestones
+    await tracker.create_issue(
+        IssueDraft("OMNI", "Crash", project_id="p1", milestone_id=milestone.milestone_id)
+    )
+
+    sent = json.loads(create.calls.last.request.content)
+    assert sent["project_milestone_id"] == "ms-1"
+
+
+@pytest.mark.parametrize(
+    "project",
+    [
+        pytest.param({"status": "completed"}, id="completed"),
+        pytest.param({"status": "canceled"}, id="cancelled"),
+        pytest.param({"archived_at": "2026-12-01T00:00:00+00:00"}, id="archived"),
+    ],
+)
+async def test_list_milestones_marks_them_completed_when_the_project_is_closed(
+    api: respx.MockRouter, tracker: StanduplessTracker, project: Json
+) -> None:
+    """A completed, cancelled or archived project's milestones are completed, open or not."""
+    serve_project(api, **project)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {"milestone_id": "ms-1", "name": "Alpha", "counts": milestone_counts(0, 0, 3)},
+                {"milestone_id": "ms-2", "name": "Beta", "counts": milestone_counts(1, 1, 0)},
             ],
             "next_cursor": None,
         }
@@ -1394,9 +1485,19 @@ async def test_list_milestones_marks_a_milestone_with_nothing_left_completed(
 
     assert await tracker.list_milestones("p1") == [
         ProjectMilestone("ms-1", "Alpha", completed=True),
-        ProjectMilestone("ms-2", "Beta"),
-        ProjectMilestone("ms-3", "Gamma"),
+        ProjectMilestone("ms-2", "Beta", completed=True),
     ]
+
+
+async def test_list_milestones_of_a_project_without_any_skips_reading_the_project(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A project with no milestones lists none and is not read."""
+    project = serve_project(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(json={"milestones": [], "next_cursor": None})
+
+    assert await tracker.list_milestones("p1") == []
+    assert not project.called
 
 
 async def test_list_milestones_follows_the_next_cursor(
@@ -1404,6 +1505,7 @@ async def test_list_milestones_follows_the_next_cursor(
 ) -> None:
     """Milestones on a later page join the first page's, in order."""
     counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    serve_project(api)
     pages = [
         httpx.Response(
             200,
