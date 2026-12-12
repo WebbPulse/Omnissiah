@@ -409,9 +409,7 @@ class CredentialCache:
         self._held: dict[CredentialKey, CoreSecret] = {}
         self._lock = threading.Lock()
 
-    def read(
-        self, key: CredentialKey, load: Callable[[], CoreSecret | None]
-    ) -> CoreSecret | None:
+    def read(self, key: CredentialKey, load: Callable[[], CoreSecret | None]) -> CoreSecret | None:
         """Return the held credential, loading and holding it on the first read.
 
         Args:
