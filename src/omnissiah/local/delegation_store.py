@@ -25,7 +25,7 @@ from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
 DATABASE_NAME = "delegations.sqlite3"
@@ -64,6 +64,31 @@ SELECT delegation_id, caller, target, kind, request, chain, parents, cause, stat
 FROM delegations WHERE delegation_id IN (
     SELECT delegation_id FROM replies WHERE event_id IN (SELECT value FROM json_each(?))
 )
+"""
+
+SELECT_INVOLVING = """
+SELECT delegation_id, caller, target, kind, request, chain, parents, cause, status,
+    sent_at, answered_at, ok, reply
+FROM delegations
+WHERE delegation_id IN (SELECT value FROM json_each(:ids))
+    OR EXISTS (
+        SELECT 1 FROM json_each(cause) WHERE value IN (SELECT value FROM json_each(:ids))
+    )
+    OR EXISTS (
+        SELECT 1 FROM json_each(parents) WHERE value IN (SELECT value FROM json_each(:ids))
+    )
+ORDER BY sent_at
+"""
+SELECT_OF_AGENT = """
+SELECT delegation_id, caller, target, kind, request, chain, parents, cause, status,
+    sent_at, answered_at, ok, reply
+FROM delegations
+WHERE (caller = :agent OR target = :agent) AND (:since IS NULL OR sent_at >= :since)
+ORDER BY sent_at
+"""
+SELECT_REPLY_EVENTS = """
+SELECT event_id FROM replies WHERE delegation_id IN (SELECT value FROM json_each(?))
+ORDER BY rowid
 """
 
 
@@ -373,3 +398,75 @@ class SqliteDelegationStore:
 
         rows = await asyncio.to_thread(self._call, operation)
         return tuple(_entry(row) for row in rows)
+
+    def _rows(
+        self, query: str, parameters: tuple[object, ...] | Mapping[str, object]
+    ) -> list[tuple[object, ...]]:
+        """Run one read under the thread lock.
+
+        Args:
+            query: The `SELECT` to run.
+            parameters: Its bound parameters, positional or named.
+
+        Returns:
+            The rows.
+        """
+
+        def operation(connection: sqlite3.Connection) -> list[tuple[object, ...]]:
+            """Read the rows.
+
+            Args:
+                connection: The connection.
+
+            Returns:
+                The rows.
+            """
+            rows: list[tuple[object, ...]] = connection.execute(query, parameters).fetchall()
+            return rows
+
+        return self._call(operation)
+
+    async def involving(self, ids: Iterable[str]) -> tuple[DelegationEntry, ...]:
+        """Find the delegations an event set touches.
+
+        A delegation is touched when its ID is in the set, or when the turn that sent it
+        was woken by, or was handling, one of the set's events or delegations.
+
+        Args:
+            ids: Event and delegation IDs.
+
+        Returns:
+            The delegations, oldest first.
+        """
+        parameters = {"ids": json.dumps(list(ids))}
+        rows = await asyncio.to_thread(self._rows, SELECT_INVOLVING, parameters)
+        return tuple(_entry(row) for row in rows)
+
+    async def of_agent(
+        self, agent_id: str, *, since: datetime | None = None
+    ) -> tuple[DelegationEntry, ...]:
+        """Find the delegations an SME sent or was asked.
+
+        Args:
+            agent_id: The SME.
+            since: Keep only delegations sent at or after this time.
+
+        Returns:
+            The delegations, oldest first.
+        """
+        parameters = {"agent": agent_id, "since": None if since is None else _micros(since)}
+        rows = await asyncio.to_thread(self._rows, SELECT_OF_AGENT, parameters)
+        return tuple(_entry(row) for row in rows)
+
+    async def reply_events(self, delegation_ids: Iterable[str]) -> tuple[str, ...]:
+        """Find the reply events delivered to callers for some delegations.
+
+        Args:
+            delegation_ids: The delegations.
+
+        Returns:
+            The reply events' IDs, in the order they were linked.
+        """
+        parameters = (json.dumps(list(delegation_ids)),)
+        rows = await asyncio.to_thread(self._rows, SELECT_REPLY_EVENTS, parameters)
+        return tuple(str(row[0]) for row in rows)

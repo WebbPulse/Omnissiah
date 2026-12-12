@@ -394,7 +394,9 @@ class LocalConfigService:
         queue = SqliteLockQueue(config.data_dir)
         traffic = SqliteTrafficStore(config.data_dir)
         try:
-            rows = await control.status_rows(store, queue, manifest, levels, traffic)
+            rows = await control.status_rows(
+                store, queue, manifest, levels, traffic=traffic, holds=queue
+            )
             killed = await store.kill_switch()
         finally:
             traffic.close()
@@ -539,12 +541,13 @@ class LocalConfigService:
             store.close()
         return PauseChange(paused=paused, changed=tuple(sme.agent_id for sme in changed))
 
-    async def wake(self, agent_id: AgentId, note: str = "") -> Event:
+    async def wake(self, agent_id: AgentId, note: str = "", *, now: bool = False) -> Event:
         """Queue a manual wake for an SME, claimable at once.
 
         Args:
             agent_id: The SME to wake.
             note: Why, which the SME sees as the event's subject.
+            now: Clear any hold on the SME's pending wake so it is claimable at once.
 
         Returns:
             The event queued.
@@ -558,7 +561,7 @@ class LocalConfigService:
         store = SqliteRegistryStore(config.data_dir)
         queue = SqliteLockQueue(config.data_dir)
         try:
-            return await control.wake(store, queue, agent_id, note=note, clock=self._clock)
+            return await control.wake(store, queue, agent_id, note=note, now=now, clock=self._clock)
         finally:
             queue.close()
             store.close()

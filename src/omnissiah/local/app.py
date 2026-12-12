@@ -194,6 +194,7 @@ from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.delegate import LocalDelegations, LocalDelegator, TreeDirectory
 from omnissiah.local.delegation_store import SqliteDelegationStore
 from omnissiah.local.footprint_store import SqliteFootprintStore
+from omnissiah.local.journal_store import JournaledLockQueue, JournaledRuntime, SqliteJournal
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
 from omnissiah.local.ownership_store import SqliteOwnershipStore, stored_config_problems
@@ -3001,18 +3002,22 @@ def _closing[T: _Closeable](stack: AsyncExitStack, resource: T) -> T:
     return resource
 
 
-def _open_up_queue(stack: AsyncExitStack, data_dir: Path) -> tuple[TracedLockQueue, LeaseInbox]:
-    """Open the lock queue, traced, and the inbox that leases its events to running turns.
+def _open_up_queue(
+    stack: AsyncExitStack, data_dir: Path
+) -> tuple[TracedLockQueue, LeaseInbox, SqliteLockQueue, SqliteJournal]:
+    """Open the lock queue, traced and journaled, and the inbox that leases its events.
 
     Args:
         stack: Closes everything opened when local mode exits.
         data_dir: The data directory that holds the queue.
 
     Returns:
-        The traced queue, and the inbox over the same stored queue.
+        The traced queue, the inbox over the same stored queue, the stored queue itself,
+        which keeps why each wake is held, and the journal the queue writes to.
     """
     stored = _closing(stack, SqliteLockQueue(data_dir))
-    return TracedLockQueue(stored), LeaseInbox(stored)
+    journal = _closing(stack, SqliteJournal(data_dir))
+    return TracedLockQueue(JournaledLockQueue(stored, journal)), LeaseInbox(stored), stored, journal
 
 
 async def _open_up_tracker(
@@ -3189,7 +3194,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     listed = inputs.manifest.opted_in()
     config = inputs.config
     store = _closing(stack, SqliteRegistryStore(config.data_dir))
-    queue, inbox = _open_up_queue(stack, config.data_dir)
+    queue, inbox, holds, journal = _open_up_queue(stack, config.data_dir)
     traffic = _closing(stack, SqliteTrafficStore(config.data_dir))
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
@@ -3342,7 +3347,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         queue=shaped,
         registry=store,
         sessions=sessions,
-        runtime=OperatorReplyRuntime(follow_ups, audit, inputs.redactor),
+        runtime=JournaledRuntime(OperatorReplyRuntime(follow_ups, audit, inputs.redactor), journal),
         project_key=local_project_key(workdir),
         fenced=stored_sessions,
         pollers=pollers,
@@ -3357,6 +3362,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         turn_scope=mirror.turn,
         turn_leases=inbox,
         waiting=waiting,
+        holds=holds,
     )
     reload = _deferred_reload(stack, supervisor, subagents)
     registry_sync.on_rescoped = reload

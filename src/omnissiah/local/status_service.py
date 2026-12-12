@@ -443,7 +443,7 @@ class StatusService:
             ReadOnlyQueue(config.data_dir, lambda: now),
             manifest,
             levels,
-            ReadOnlyTraffic(config.data_dir),
+            traffic=ReadOnlyTraffic(config.data_dir),
         )
         killed = await registry.kill_switch()
         spend = await self._spend_today(config.data_dir, now)

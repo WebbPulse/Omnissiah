@@ -16,6 +16,8 @@ tables:
 - `fences`: an `AUTOINCREMENT` sequence that issues fencing tokens. SQLite never reuses
   an `AUTOINCREMENT` value, so every lease gets a larger token than any before it, even
   across restarts.
+- `holds`: why each agent's wake was last pushed back, with the time it was pushed to.
+  It describes the pending wake only while that time is still the wake's `not_before`.
 
 A database from before `retry_at` existed gains the column on open, and an agent-wide
 `not_before` a failure backoff left there is moved onto the events it was holding, so a
@@ -51,6 +53,7 @@ from omnissiah.core import (
     merged_not_before,
 )
 from omnissiah.core.events import PREFERENCE
+from omnissiah.local.holds import HeldWake, Hold, HoldKind
 from omnissiah.local.sqlite_open import open_database
 
 if TYPE_CHECKING:
@@ -86,6 +89,14 @@ CREATE TABLE IF NOT EXISTS events (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS agents_expiry ON agents (expires_at) WHERE fence IS NOT NULL;
 CREATE TABLE IF NOT EXISTS fences (fence INTEGER PRIMARY KEY AUTOINCREMENT);
+CREATE TABLE IF NOT EXISTS holds (
+    agent_id TEXT PRIMARY KEY,
+    not_before INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    attempt INTEGER,
+    detail TEXT NOT NULL,
+    set_at INTEGER NOT NULL
+) STRICT;
 """
 ADD_RETRY_AT = "ALTER TABLE events ADD COLUMN retry_at INTEGER"
 INSERT_EVENT = """
@@ -212,6 +223,15 @@ class QueueEntry:
     holder: str | None
     expires_at: datetime | None
 
+
+HELD = """
+SELECT a.agent_id, a.not_before, h.not_before, h.kind, h.attempt, h.detail,
+    (SELECT COUNT(*) FROM events e WHERE e.agent_id = a.agent_id AND e.leased = 0)
+FROM agents a LEFT JOIN holds h ON h.agent_id = a.agent_id
+WHERE a.not_before > ?
+    AND EXISTS (SELECT 1 FROM events e WHERE e.agent_id = a.agent_id AND e.leased = 0)
+ORDER BY a.agent_id
+"""
 
 SNAPSHOT = """
 SELECT a.agent_id, a.not_before, a.holder, a.expires_at,
@@ -824,3 +844,98 @@ class SqliteLockQueue:
             return entries
 
         return await self._run(operation)
+
+    async def record_hold(self, agent_id: AgentId, until: datetime, hold: Hold) -> None:
+        """Record why an agent's wake was pushed back, replacing the reason kept before.
+
+        Args:
+            agent_id: The agent whose wake was released.
+            until: The `retry_at` it was released with.
+            hold: Why.
+        """
+        values = (agent_id, _micros(until), hold.kind.value, hold.attempt, hold.detail)
+
+        def operation(connection: sqlite3.Connection, now: int) -> None:
+            """Store the reason.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+            """
+            connection.execute(
+                "INSERT OR REPLACE INTO holds VALUES (?, ?, ?, ?, ?, ?)", (*values, now)
+            )
+
+        await self._run(operation)
+
+    async def held(self) -> list[HeldWake]:
+        """Read every pending wake that may not be claimed yet, and why.
+
+        A recorded reason is used while the time it was recorded with is still the wake's
+        `not_before`. Otherwise a wake of nothing but timed re-wakes is a scheduled
+        re-wake, and anything else is deferred.
+
+        Returns:
+            One entry per held agent, sorted by agent ID.
+        """
+
+        def operation(connection: sqlite3.Connection, now: int) -> list[HeldWake]:
+            """Read the held agents and their reasons.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                The held wakes.
+            """
+            held: list[HeldWake] = []
+            for row in connection.execute(HELD, (now,)).fetchall():
+                agent_id, not_before, recorded_at, kind, attempt, detail, pending = cast(
+                    "tuple[str, int, int | None, str | None, int | None, str | None, int]",
+                    tuple(row),
+                )
+                if recorded_at == not_before and kind is not None:
+                    hold = Hold(HoldKind(kind), attempt, detail or "")
+                else:
+                    wake = self._stored_wake(connection, agent_id, PENDING)
+                    rewake = wake is not None and is_rewake_only(wake)
+                    hold = Hold(HoldKind.REWAKE if rewake else HoldKind.DEFERRED)
+                held.append(HeldWake(AgentId(agent_id), _from_micros(not_before), pending, hold))
+            return held
+
+        return await self._run(operation)
+
+    async def clear_hold(self, agent_id: AgentId) -> datetime | None:
+        """Make an agent's held pending wake claimable now and forget why it was held.
+
+        Args:
+            agent_id: The agent.
+
+        Returns:
+            The `not_before` the wake was held until, or None if it was not held.
+        """
+
+        def operation(connection: sqlite3.Connection, now: int) -> int | None:
+            """Move the pending wake's time to now.
+
+            Args:
+                connection: The connection, inside a transaction.
+                now: The current time, in microseconds.
+
+            Returns:
+                The time it was held until, or None.
+            """
+            connection.execute("DELETE FROM holds WHERE agent_id = ?", (agent_id,))
+            row = connection.execute(
+                "SELECT not_before FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if row is None or cast("int", row[0]) <= now:
+                return None
+            connection.execute(
+                "UPDATE agents SET not_before = ? WHERE agent_id = ?", (now, agent_id)
+            )
+            return cast("int", row[0])
+
+        until = await self._run(operation)
+        return None if until is None else _from_micros(until)
