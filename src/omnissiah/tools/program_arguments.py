@@ -924,6 +924,5 @@ def _names_dot_git(path: Path, roots: Sequence[Path]) -> bool:
     """
     holding = [root.resolve() for root in roots if path.is_relative_to(root.resolve())]
     return any(
-        any(part.casefold() == DOT_GIT for part in path.relative_to(root).parts)
-        for root in holding
+        any(part.casefold() == DOT_GIT for part in path.relative_to(root).parts) for root in holding
     )
