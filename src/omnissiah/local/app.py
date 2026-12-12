@@ -194,7 +194,7 @@ from omnissiah.local.repair_store import SqliteRepairLedger
 from omnissiah.local.rule_sources import LocalRuleReader
 from omnissiah.local.session_store import LocalSessionStore
 from omnissiah.local.summons_store import SqliteSummonsLedger
-from omnissiah.local.supervisor import Poller, Supervisor, system_sleep
+from omnissiah.local.supervisor import Poller, ShutdownSignals, Supervisor, system_sleep
 from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.local.turn_stream import InterruptPoller, SqliteTurnStream, StreamObservers
@@ -2408,6 +2408,19 @@ async def _open_up_tracker(
     return tracker, linear, await tracker.list_projects()
 
 
+def _local_sessions(data_dir: Path) -> tuple[LocalSessionStore, LeaseFencedSessionStore]:
+    """Open the stored agent sessions, and the view of them fenced by each turn's lease.
+
+    Args:
+        data_dir: The data directory that holds the sessions.
+
+    Returns:
+        The stored sessions, and the lease-fenced store over them.
+    """
+    stored = LocalSessionStore(data_dir)
+    return stored, LeaseFencedSessionStore(stored, system_clock)
+
+
 def _local_delegator(
     data_dir: Path,
     store: SqliteRegistryStore,
@@ -2464,8 +2477,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
-    stored_sessions = LocalSessionStore(config.data_dir)
-    sessions = LeaseFencedSessionStore(stored_sessions, system_clock)
+    stored_sessions, sessions = _local_sessions(config.data_dir)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
     inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
     manifest = inputs.manifest
@@ -2762,6 +2774,7 @@ async def serve_until_reload(
     inputs: UpInputs,
     settings: Settings,
     watcher_inputs: WatcherInputs,
+    signals: ShutdownSignals,
 ) -> Settings | None:
     """Run local mode from one set of settings until it stops or must be rebuilt.
 
@@ -2769,6 +2782,8 @@ async def serve_until_reload(
         inputs: What local mode is wired from.
         settings: The settings `inputs` came from.
         watcher_inputs: How config edits are watched.
+        signals: Stops the supervisor for SIGINT or SIGTERM, even one received while
+            local mode was being wired.
 
     Returns:
         The settings to rebuild from, or None once local mode stopped.
@@ -2789,7 +2804,7 @@ async def serve_until_reload(
             watcher.watch(watcher_inputs.interval, watcher_inputs.sleep), name="config-watcher"
         )
         try:
-            await supervisor.serve()
+            await signals.serve(supervisor)
         finally:
             watching.cancel()
             await asyncio.gather(watching, return_exceptions=True)
@@ -2845,16 +2860,19 @@ async def run_up(  # noqa: PLR0913
     )
     handlers = start_logging(config.data_dir, redactor, echo)
     configure_tracing(LOCAL_SERVICE_NAME, exporter)
+    signals = ShutdownSignals()
     try:
+        signals.install()
         await recover_after_restart(config.data_dir)
         while True:
-            rebuild = await serve_until_reload(inputs, settings, watching)
-            if rebuild is None:
+            rebuild = await serve_until_reload(inputs, settings, watching, signals)
+            if rebuild is None or signals.received:
                 return
             settings = rebuild
             inputs = build(settings)
             logger.info("config reloaded: local mode rebuilt from the changed settings")
     finally:
+        signals.remove()
         clear_reload_state(config.data_dir)
         reset_tracing()
         stop_logging(handlers)

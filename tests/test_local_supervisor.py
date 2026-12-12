@@ -56,6 +56,7 @@ from omnissiah.local import supervisor as supervisor_module
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.supervisor import (
     CloudRuntimeError,
+    ShutdownSignals,
     Supervisor,
     SupervisorConfig,
     default_holder,
@@ -1551,6 +1552,24 @@ async def test_serve_shuts_down_on_a_signal(signum: signal.Signals) -> None:
     await settle()
     os.kill(os.getpid(), signum)
     await asyncio.wait_for(task, timeout=5)
+    loop = asyncio.get_running_loop()
+    assert not loop.remove_signal_handler(signum)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+async def test_a_signal_between_supervisors_stops_the_next_one(signum: signal.Signals) -> None:
+    """A signal with no supervisor running is held, and stops the next supervisor served."""
+    h = harness()
+    signals = ShutdownSignals()
+    signals.install()
+    try:
+        os.kill(os.getpid(), signum)
+        await settle()
+        assert signals.received
+        await asyncio.wait_for(signals.serve(h.supervisor), timeout=5)
+    finally:
+        signals.remove()
+    assert not h.supervisor.reload_requested
     loop = asyncio.get_running_loop()
     assert not loop.remove_signal_handler(signum)
 
