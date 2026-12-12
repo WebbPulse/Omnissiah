@@ -25,6 +25,13 @@
       },
       "uniqueItems": true
     },
+    "mention_aliases": {
+      "description": "Extra handles, without the @, that summon Omnissiah exactly as its own handle does, such as omni. An alias matches as a whole handle only.",
+      "type": "array",
+      "maxItems": 10,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$", "maxLength": 39 }
+    },
     "areas": {
       "description": "The areas: each is one or more tracker teams and the repositories they own, resolved to SME scopes. Area ids must be unique.",
       "type": "array",

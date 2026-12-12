@@ -362,6 +362,89 @@ async def test_token_reaches_only_network_commands_as_a_header(
     assert {"worktree", "status", "add", "commit", "rev-parse"} <= without_header
 
 
+def _hostile_user_config(tmp_path: Path, origin: Path) -> Path:
+    """Write a user git config that rewrites the origin to ssh and demands signed commits.
+
+    Args:
+        tmp_path: The test's temporary directory.
+        origin: The origin path the rewrite targets.
+
+    Returns:
+        The config file's path.
+    """
+    config = tmp_path / "hostile.gitconfig"
+    config.write_text(
+        f'[url "ssh://git@example.invalid/"]\n\tinsteadOf = {origin}\n'
+        "[commit]\n\tgpgsign = true\n"
+        "[gpg]\n\tprogram = false\n"
+        f"[core]\n\thooksPath = {tmp_path / 'hooks'}\n"
+    )
+    return config
+
+
+async def test_user_and_system_config_cannot_change_git(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A global insteadOf rewrite or signing setting breaks no clone, commit or push."""
+    config = _hostile_user_config(setup.tmp_path, setup.origin)
+    home = setup.tmp_path / "home"
+    (home / ".config" / "git").mkdir(parents=True)
+    shutil.copy(config, home / ".gitconfig")
+    shutil.copy(config, home / ".config" / "git" / "config")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(config))
+
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/isolated")
+    (path / "f").write_text("x")
+    sha = await setup.workspace.commit(path, "c")
+    await setup.workspace.push(path, "tw/isolated")
+
+    assert _git(setup.origin, "rev-parse", "refs/heads/tw/isolated") == sha
+
+
+async def test_every_git_command_skips_user_and_system_config(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each git command runs with no global or system config, whatever the parent set."""
+    shim_dir = setup.tmp_path / "shim"
+    shim_dir.mkdir()
+    log = setup.tmp_path / "git.log"
+    shim = shim_dir / "git"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s|%s|%s|%s\\n\' "$GIT_CONFIG_GLOBAL" "$GIT_CONFIG_NOSYSTEM" '
+        '"$GIT_CONFIG_SYSTEM" "$GIT_CONFIG_KEY_1" >> "$GIT_LOG"\n'
+        'exec "$REAL_GIT" "$@"\n'
+    )
+    shim.chmod(0o755)
+    config = _hostile_user_config(setup.tmp_path, setup.origin)
+    monkeypatch.setenv("REAL_GIT", GIT)
+    monkeypatch.setenv("GIT_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{shim_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "commit.gpgsign")
+    workspace = GitWorkspace(
+        setup.tmp_path / "shimmed",
+        remote_url=str(setup.origin),
+        token=CountingToken(),
+        identity=APP,
+    )
+
+    await workspace.sync()
+    path = await workspace.create_worktree(setup.tmp_path / "wt", "tw/shim")
+    (path / "f").write_text("x")
+    await workspace.commit(path, "c")
+    await workspace.push(path, "tw/shim")
+
+    entries = {tuple(line.split("|")) for line in log.read_text().splitlines()}
+    assert entries == {(os.devnull, "1", "", "")}
+
+
 async def test_list_worktrees_names_each_branch(setup: Setup) -> None:
     """The listing has the main checkout and each worktree with its branch."""
     await setup.workspace.sync()

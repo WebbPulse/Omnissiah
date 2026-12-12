@@ -20,6 +20,10 @@ records, and refuses to run when the worktree's `.git` no longer points back at 
 Every command disables the config-driven ways git runs programs (fsmonitor, hooks,
 submodule recursion) and every transport but the remote's own, and a push goes to the
 remote URL the workspace was built with, never to a remote named in config.
+
+Git reads neither the operator's global nor the system config, so a host's
+`url.*.insteadOf` rewrite, signing setting or credential helper cannot change what a
+command does: everything Omnissiah needs is set on the command itself.
 """
 
 from __future__ import annotations
@@ -56,10 +60,10 @@ _SCRUBBED_VARIABLES = frozenset(
         "GIT_COMMON_DIR",
         "GIT_INDEX_FILE",
         "GIT_OBJECT_DIRECTORY",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
     }
 )
+_SCRUBBED_PREFIX = "GIT_CONFIG"
+_ISOLATED_CONFIG = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 _GITDIR_PREFIX = "gitdir: "
 
@@ -740,7 +744,7 @@ class GitWorkspace:
         return await self._run(args, cwd=worktree, network=network, location=location)
 
     async def _environment(self, *, network: bool) -> Mapping[str, str]:
-        """Build git's environment: the App identity, and the token for network commands.
+        """Build git's environment: no user or system config, the App identity, and the token.
 
         Args:
             network: Whether the command talks to the remote.
@@ -748,8 +752,12 @@ class GitWorkspace:
         Returns:
             The environment.
         """
-        env = {k: v for k, v in os.environ.items() if k not in _SCRUBBED_VARIABLES}
-        env |= {
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in _SCRUBBED_VARIABLES and not k.startswith(_SCRUBBED_PREFIX)
+        }
+        env |= _ISOLATED_CONFIG | {
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_AUTHOR_NAME": self._identity.name,
             "GIT_AUTHOR_EMAIL": self._identity.email,
