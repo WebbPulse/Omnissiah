@@ -4,7 +4,7 @@
 
 import type { ReactElement } from 'react';
 
-import { Icon } from './pages/chat/icons';
+import { Icon } from './features/chat/icons';
 import { themeStore } from './theme';
 import { useTheme } from './vendor/webbpulse-app-shell/src/theme';
 

@@ -9,10 +9,10 @@ import type { PageProps } from './PageProps';
 
 /** The page component for every section, keyed by section. */
 export const SECTION_PAGES: Readonly<Record<SectionId, RecoverableLazy<PageProps>>> = {
-  chat: lazyWithRecovery(() => import('./ChatPage')),
-  scopes: lazyWithRecovery(() => import('./ScopesPage')),
-  budgets: lazyWithRecovery(() => import('./BudgetsPage')),
-  agents: lazyWithRecovery(() => import('./AgentsPage')),
-  audit: lazyWithRecovery(() => import('./AuditPage')),
-  constraints: lazyWithRecovery(() => import('./ConstraintsPage')),
+  chat: lazyWithRecovery(() => import('../features/chat/ChatPage')),
+  scopes: lazyWithRecovery(() => import('../features/scopes/ScopesPage')),
+  budgets: lazyWithRecovery(() => import('../features/budgets/BudgetsPage')),
+  agents: lazyWithRecovery(() => import('../features/agents/AgentsPage')),
+  audit: lazyWithRecovery(() => import('../features/audit/AuditPage')),
+  constraints: lazyWithRecovery(() => import('../features/constraints/ConstraintsPage')),
 };
