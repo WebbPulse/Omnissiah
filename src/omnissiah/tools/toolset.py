@@ -1283,7 +1283,10 @@ class SmeToolset:
         context = self._context
         gates = (
             (CODE_TOOLS, lambda: context.writes_code),
-            (PLANNING_TOOLS | RESTRUCTURE_TOOLS, lambda: bool(context.planning_policy.opted_in_teams)),
+            (
+                PLANNING_TOOLS | RESTRUCTURE_TOOLS,
+                lambda: bool(context.planning_policy.opted_in_teams),
+            ),
             (WATCH_TOOLS, lambda: context.watches is not None),
             (COORDINATION_TOOLS, lambda: context.coordinates),
             (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
