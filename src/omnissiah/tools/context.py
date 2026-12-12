@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         AgentId,
         CheckReport,
         Event,
+        Issue,
         IssueKey,
         PullRequest,
         RebaseOutcome,
@@ -425,7 +426,9 @@ class ToolContext:
             updated or merged. With None, any change that requires a check is refused.
         tracker_scope: The issues the SME may read and write, such as the scope its
             events are routed by. With None, it is the projects of the SME's own
-            project scopes in the manifest; an initiative SME then reaches no issue.
+            project scopes in the manifest; an initiative SME then reaches no issue. A
+            team hub also reaches its whole team and the workspace hub the whole
+            workspace, as `reaches_issue` and `reaches_project` add.
         redactor: The secret values the process holds. They are masked, with the secret
             shapes, from every write's arguments and every refusal or failure message.
         code_tools: Whether the SME gets the tools that write code or change a pull
@@ -556,6 +559,73 @@ class ToolContext:
         own = {scope.tracker.id for scope in caller_scopes(self.manifest, self.agent_id)}
         issues = self.issue_scope
         return frozenset(own | (issues.project_ids if issues is not None else set()))
+
+    @property
+    def own_team(self) -> str | None:
+        """The tracker team a team hub SME's scope covers, or None for any other SME."""
+        tracker = sme_tracker(self.agent_id)
+        if tracker is None or tracker.kind is not TrackerScopeKind.TEAM:
+            return None
+        return tracker.id
+
+    def reaches_issue(self, issue: Issue) -> bool:
+        """Tell whether an issue lies in the SME's tracker scope, as its scope kind sets it.
+
+        The workspace hub reaches every issue, a team hub every issue of its team as well
+        as its routed scope, and any other SME only `issue_scope`. The kind comes from the
+        SME's agent ID, so no config the SME edits can widen it.
+
+        Args:
+            issue: The issue.
+
+        Returns:
+            True if the SME's tracker tools may touch the issue.
+        """
+        if self.hub:
+            return True
+        team = self.own_team
+        if team is not None and issue.team_key.casefold() == team.casefold():
+            return True
+        scope = self.issue_scope
+        return scope is not None and scope.contains(issue)
+
+    async def reaches_project(self, project_id: str) -> bool:
+        """Tell whether a project lies in the SME's tracker scope, as its scope kind sets it.
+
+        The workspace hub reaches every project, a team hub every project its team is on
+        as well as its routed projects, and any other SME only `issue_scope`'s projects.
+
+        Args:
+            project_id: The project's ID.
+
+        Returns:
+            True if the SME may file issues in the project and read its documents.
+        """
+        if self.hub:
+            return True
+        scope = self.issue_scope
+        if scope is not None and project_id in scope.project_ids:
+            return True
+        team = self.own_team
+        if team is None:
+            return False
+        key = team.casefold()
+        return any(
+            project.project_id == project_id
+            and any(other.casefold() == key for other in project.team_keys)
+            for project in await self.tracker.list_projects()
+        )
+
+    async def reaches_documents(self, project_id: str) -> bool:
+        """Tell whether the SME may read a project's or initiative's documents.
+
+        Args:
+            project_id: The project or initiative ID.
+
+        Returns:
+            True if it is in `document_scope` or `reaches_project` reaches it.
+        """
+        return project_id in self.document_scope or await self.reaches_project(project_id)
 
     @property
     def rewake_floor(self) -> timedelta:

@@ -386,7 +386,7 @@ async def _hub_tools(
 
 
 async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> None:
-    """The hub woken by a comment on an issue in no project reads it and routes it."""
+    """The hub woken by a comment on an issue in no project routes it, and reads any other."""
     tools, tracker, store = await _hub_tools(tmp_path, MANIFEST)
     tracker.add_issue(_elsewhere(1, None))
     tracker.add_issue(_elsewhere(2, None))
@@ -401,7 +401,7 @@ async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> No
     )
     assert '"project-OMNI"' in routed
     assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
-    assert OUTSIDE in await _invoke(toolset, "get_issue", issue="WEB-2")
+    assert '"WEB-2"' in await _invoke(toolset, "get_issue", issue="WEB-2")
     store.close()
 
 
