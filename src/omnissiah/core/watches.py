@@ -413,7 +413,7 @@ def watch_consulter(
     active: ActiveSmes | None = None,
     issues: IssueLookup | None = None,
 ) -> Consulter:
-    """Build the consulter the GitHub poller and the SME tools call for each new head.
+    """Build the consulter the GitHub poller calls for each new pull request head.
 
     Args:
         store: Where every SME's watches are kept.

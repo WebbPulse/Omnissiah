@@ -49,7 +49,14 @@ from omnissiah.core.models import (
     WakeReason,
 )
 from omnissiah.core.ownership import OwnershipConfig, parse_ownership
-from tests.fakes import EPOCH, InMemoryFootprintStore, ManualClock, StaticCredentialProvider
+from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, watch_consulter
+from tests.fakes import (
+    EPOCH,
+    InMemoryFootprintStore,
+    InMemoryWatchStore,
+    ManualClock,
+    StaticCredentialProvider,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -64,6 +71,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.github.poller import Discover
     from omnissiah.core.interfaces import EventSource
     from omnissiah.core.mentions import AliasProvider
+    from omnissiah.core.models import Event
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -952,6 +960,52 @@ async def test_a_pull_request_naming_an_issue_wakes_its_projects_sme(
         page = await routed.poll(None)
 
     assert [event.agent_id for event in page.events] == [SITE]
+
+
+SECURITY = AgentId("project-SEC")
+
+
+async def test_a_watch_consults_its_sme_once_per_pull_request_head(
+    private_pem: str, github: respx.MockRouter
+) -> None:
+    """A watching SME gets one consult per head, never on a repeat poll, again on a push."""
+    _serve(github, Served(files=["docs/guide.md"]))
+    store = InMemoryWatchStore()
+    await store.add(SECURITY, WatchDraft(WatchKind.PATH, "docs/**"), EPOCH)
+    await store.add(SECURITY, WatchDraft(WatchKind.PATH, "**/*.md"), EPOCH)
+    await store.add(TEAM_HUB, WatchDraft(WatchKind.PATH, "**"), EPOCH)
+    manifest = _team_manifest()
+    async with httpx.AsyncClient() as client:
+        app = GitHubAppAuth(
+            "123", StaticCredentialProvider(AuthMode.API_KEY, Secret(private_pem)), client=client
+        )
+        poller = GitHubPoller(
+            [REPO],
+            app,
+            app_slug=SLUG,
+            router=manifest_router(manifest),
+            client=client,
+            clock=ManualClock(),
+            policy=PollPolicy(min_remaining=10),
+            areas=area_router(manifest, _areas(AREAS), issues=_lookup),
+            consults=watch_consulter(store, lambda: EPOCH),
+        )
+        first = await poller.poll(None)
+        repeat = await poller.poll(first.cursor)
+        _serve(github, Served(head_sha="b" * 40, files=["docs/guide.md"]))
+        pushed = await poller.poll(repeat.cursor)
+
+    def advice(events: Sequence[Event]) -> list[Event]:
+        """Keep the consults."""
+        return [event for event in events if event.reason is WakeReason.ADVICE_REQUESTED]
+
+    consulted = advice(first.events)
+    assert [event.agent_id for event in consulted] == [SECURITY]
+    assert consulted[0].source == WATCH_SOURCE
+    assert consulted[0].pull_request == 5
+    assert advice(repeat.events) == []
+    assert [event.agent_id for event in advice(pushed.events)] == [SECURITY]
+    assert advice(pushed.events)[0].event_id != consulted[0].event_id
 
 
 def test_the_apps_own_passing_checks_wake_no_one() -> None:

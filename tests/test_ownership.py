@@ -265,9 +265,9 @@ def test_rejects_a_tool_profile_scope_the_manifest_lacks() -> None:
     text += "  scopes:\n    missing: p\n"
     with pytest.raises(OwnershipError) as raised:
         parse_ownership(text, MANIFEST)
-    assert raised.value.problems == [
-        "tools.scopes.missing: 'missing' is not a scope in the manifest"
-    ]
+    assert raised.value.problems == (
+        "tools.scopes.missing: 'missing' is not a scope in the manifest",
+    )
 
 
 def test_schema_errors_name_their_location() -> None:
