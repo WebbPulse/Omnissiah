@@ -1015,30 +1015,57 @@ class StanduplessTracker:
         path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/unarchive"
         await self._http.request("POST", path, missing=project_id)
 
-    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+    async def create_initiative(
+        self, name: str, *, description: str = "", lead_team_key: str | None = None
+    ) -> TrackerInitiative:
         """Create a planned initiative with no projects.
 
         Args:
             name: The initiative's name.
             description: The initiative's description, as Markdown.
+            lead_team_key: The team that leads it, or None for a workspace initiative.
 
         Returns:
             The created initiative.
 
         Raises:
             ValueError: If the name is blank.
+            KeyError: If the workspace has no such team.
             StanduplessAPIError: If the API refuses the request.
         """
         if not name.strip():
             msg = "an initiative needs a name"
             raise ValueError(msg)
+        payload: JsonObject = {"name": name, "description": description}
+        if lead_team_key is not None:
+            payload["team_id"] = await self._team_id(lead_team_key)
         created = await self._http.request(
-            "POST",
-            f"{self._workspace_path}/initiatives",
-            json={"name": name, "description": description},
-            missing=name,
+            "POST", f"{self._workspace_path}/initiatives", json=payload, missing=name
         )
         return (await self._initiatives_from_wire([created]))[0]
+
+    async def set_initiative_lead_team(
+        self, initiative_id: str, lead_team_key: str | None
+    ) -> TrackerInitiative:
+        """Set the team that leads an initiative, or make it a workspace initiative.
+
+        Args:
+            initiative_id: The initiative, top level or nested under another.
+            lead_team_key: The lead team's key, or None for a workspace initiative.
+
+        Returns:
+            The initiative after the change.
+
+        Raises:
+            KeyError: If the workspace has no such initiative or team.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        team_id = None if lead_team_key is None else await self._team_id(lead_team_key)
+        path = f"{self._workspace_path}/initiatives/{quote(initiative_id, safe='')}"
+        edited = await self._http.request(
+            "PATCH", path, json={"team_id": team_id}, missing=initiative_id
+        )
+        return (await self._initiatives_from_wire([edited]))[0]
 
     async def _projects_from_wire(self, rows: Sequence[JsonObject]) -> list[TrackerProject]:
         """Convert the API's projects, resolving team ids to keys and label ids to names.

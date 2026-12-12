@@ -792,26 +792,66 @@ class InMemoryTracker:
         self.archived_projects.discard(project_id)
         self._restate(project_id)
 
-    async def create_initiative(self, name: str, *, description: str = "") -> TrackerInitiative:
+    async def create_initiative(
+        self, name: str, *, description: str = "", lead_team_key: str | None = None
+    ) -> TrackerInitiative:
         """Store a new initiative with no projects.
 
         Args:
             name: The initiative's name.
             description: The initiative's description.
+            lead_team_key: The team that leads it, or None for a workspace initiative.
 
         Returns:
             The created initiative.
 
         Raises:
             ValueError: If the name is blank.
+            KeyError: If `teams` is set and lacks the lead team.
         """
         if not name.strip():
             msg = "an initiative needs a name"
             raise ValueError(msg)
-        initiative = TrackerInitiative(initiative_id=f"initiative-{next(self._ids)}", name=name)
+        self._known_team(lead_team_key)
+        initiative = TrackerInitiative(
+            initiative_id=f"initiative-{next(self._ids)}", name=name, lead_team_key=lead_team_key
+        )
         self.descriptions[initiative.initiative_id] = description
         self.add_initiative(initiative)
         return initiative
+
+    async def set_initiative_lead_team(
+        self, initiative_id: str, lead_team_key: str | None
+    ) -> TrackerInitiative:
+        """Set a stored initiative's lead team, or clear it.
+
+        Args:
+            initiative_id: The initiative.
+            lead_team_key: The lead team's key, or None for a workspace initiative.
+
+        Returns:
+            The initiative after the change.
+
+        Raises:
+            KeyError: If there is no such initiative, or `teams` is set and lacks the team.
+        """
+        initiative = self.initiatives[initiative_id]
+        self._known_team(lead_team_key)
+        updated = replace(initiative, lead_team_key=lead_team_key)
+        self.add_initiative(updated)
+        return updated
+
+    def _known_team(self, team_key: str | None) -> None:
+        """Refuse a team key that `teams` lacks.
+
+        Args:
+            team_key: The team's key, or None for no team.
+
+        Raises:
+            KeyError: If `teams` is set and lacks the team.
+        """
+        if team_key is not None and self.teams is not None and team_key not in self.teams:
+            raise KeyError(team_key)
 
     def _link(self, initiative_id: str, project_id: str) -> None:
         """Add a project to a stored initiative, keeping its other projects.

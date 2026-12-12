@@ -114,6 +114,12 @@ says so and cancels it; nothing is deleted. Duplicates are marked only that way,
 other relation tools refuse `duplicate_of`. An SME gets no planning tool while its policy
 reaches no team.
 
+Initiatives are optional: a project is planned the same with or without one, and every
+project still belongs to a team. `link_initiative` may name a lead team for the initiative
+it creates, and a hub SME, whose policy limits it to no projects, sets or clears an existing
+initiative's lead team, nested or not, with `set_initiative_lead_team`, which needs the
+policy to allow creating an initiative in both the old and the new lead team.
+
 A restructure batches planning writes into one plan, through `RESTRUCTURE_TOOLS`, offered
 with the planning tools. `propose_restructure` posts the plan on the issue it is for and
 checks each step with its tool's own check. A plan that touches only the SME's own projects
@@ -128,7 +134,10 @@ it. The plan and its answers live as records in the issue's comments, as
 `omnissiah.core.restructure` describes, and no write may carry their tag.
 
 A sub-issue or follow-up goes into the team of the issue it comes from, and into that
-issue's project or another project in the SME's scope. The SME may touch the new issue for
+issue's project or another project in the SME's scope. A project SME files a standalone
+issue with `create_issue`, only into one of its own projects and one of that project's
+teams; another SME's project is refused and pointed to `propose_restructure`, as the
+planning gates are. The SME may touch the new issue for
 the rest of the turn, and `ToolContext.ledger` records it as summoned to the SME so later
 turns may too. The audit event of the call that created it names its key.
 
@@ -351,6 +360,7 @@ CODE_TOOLS = frozenset(
     }
 )
 COORDINATION_TOOLS = frozenset({"route_issue"})
+OWN_PROJECT_TOOLS = frozenset({"create_issue"})
 PLANNING_TOOLS = frozenset(
     {
         "search_issues",
@@ -366,6 +376,7 @@ PLANNING_TOOLS = frozenset(
 RESTRUCTURE_TOOLS = frozenset(
     {"propose_restructure", "respond_to_restructure", "apply_restructure", "escalate_restructure"}
 )
+INITIATIVE_TOOLS = frozenset({"set_initiative_lead_team"})
 LINK_KINDS = (RelationKind.BLOCKS, RelationKind.BLOCKED_BY, RelationKind.RELATES_TO)
 MAX_SUB_ISSUES = 20
 MAX_PLAN_STEPS = 20
@@ -1288,13 +1299,15 @@ class SmeToolset:
 
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
-            when the SME coordinates no projects, for a planning or restructure tool when
-            its policy reaches no team, for a watch tool when no watch store is wired, for a
-            constraint tool unless the SME is the workspace hub with a constraint store,
-            and for `delegate` when the turn has nothing to delegate
+            when the SME coordinates no projects, for `create_issue` when it does, for a
+            planning or restructure tool when its policy reaches no team, for an initiative
+            tool unless a hub's policy reaches a team, for a watch tool when no watch store
+            is wired, for a constraint tool unless the SME is the workspace hub with a
+            constraint store, and for `delegate` when the turn has nothing to delegate
             through; otherwise True.
         """
         context = self._context
+        policy = context.planning_policy
         gates = (
             (CODE_TOOLS, lambda: context.writes_code),
             (
@@ -1303,6 +1316,8 @@ class SmeToolset:
             ),
             (WATCH_TOOLS, lambda: context.watches is not None),
             (COORDINATION_TOOLS, lambda: context.coordinates),
+            (OWN_PROJECT_TOOLS, lambda: not context.coordinates),
+            (INITIATIVE_TOOLS, lambda: policy.projects is None and policy.reaches_any_team),
             (CONSTRAINT_TOOLS, lambda: context.hub and context.constraints is not None),
             (frozenset({DELEGATE_TOOL}), lambda: context.delegation is not None),
         )
@@ -1404,6 +1419,27 @@ class SmeToolset:
                 ),
                 propose,
                 self._attach_link,
+            ),
+            _Tool(
+                "create_issue",
+                "File a standalone issue in a project you own. It lands in the project's "
+                "team unless you name another of its teams. You may keep working it "
+                "afterwards. Another SME's project is refused: file it in your own and move "
+                "it with propose_restructure, or ask the hub SME.",
+                _schema(
+                    {
+                        "project_id": _string("The project you own to file it in"),
+                        "title": _string("The issue's title"),
+                        "body": BODY,
+                        "priority": _enum("The issue's priority", priorities),
+                        "team": _string("One of the project's team keys; needed if it has more"),
+                    },
+                    "project_id",
+                    "title",
+                ),
+                propose,
+                self._create_issue,
+                check=self._check_create_issue,
             ),
             _Tool(
                 "create_sub_issue",
@@ -2251,7 +2287,8 @@ class SmeToolset:
                 "link_initiative",
                 "Put a project under an existing initiative, or under a new one you name, "
                 "and post the link on the issue it is done for. Give exactly one of "
-                "initiative_id and initiative_name.",
+                "initiative_id and initiative_name. Initiatives are optional: a project "
+                "needs none to be planned.",
                 _schema(
                     {
                         "issue": _string("The issue the link is made for"),
@@ -2259,6 +2296,9 @@ class SmeToolset:
                         "initiative_id": _string("An existing initiative"),
                         "initiative_name": _string("The name of a new initiative to create"),
                         "initiative_description": _string("The new initiative's description"),
+                        "initiative_lead_team": _string(
+                            "The team key to lead a new initiative; omit for a workspace one"
+                        ),
                     },
                     "issue",
                     "project_id",
@@ -2324,6 +2364,24 @@ class SmeToolset:
                 propose,
                 self._edit_issue,
                 check=self._check_edit,
+            ),
+            _Tool(
+                "set_initiative_lead_team",
+                "Set the team that leads an initiative or sub-initiative, or omit lead_team "
+                "to make it a workspace initiative led by no team, and post the change on the "
+                "issue it is done for.",
+                _schema(
+                    {
+                        "issue": _string("The issue the change is made for"),
+                        "initiative_id": _string("The initiative"),
+                        "lead_team": _string("The key of the team to lead it, if any"),
+                    },
+                    "issue",
+                    "initiative_id",
+                ),
+                propose,
+                self._set_initiative_lead_team,
+                check=self._check_initiative_lead_team,
             ),
         )
 
@@ -2625,6 +2683,73 @@ class SmeToolset:
             key, text(arguments, "url"), text(arguments, "title")
         )
         return render({"attached": key})
+
+    async def _check_create_issue(self, arguments: Arguments) -> None:
+        """Refuse filing an issue outside the SME's own projects or the project's teams.
+
+        Args:
+            arguments: `project_id`, and optionally `team`.
+        """
+        await self._own_project_team(arguments)
+
+    async def _own_project_team(self, arguments: Arguments) -> tuple[str, str]:
+        """Resolve the own project and team a standalone issue is filed in.
+
+        Args:
+            arguments: `project_id`, and optionally `team`.
+
+        Returns:
+            The project's ID and the team key to file in.
+
+        Raises:
+            ToolDeniedError: If the project is not one of the SME's own, or the team is not
+                one of the project's, or none is named and the project has several.
+        """
+        project_id = text(arguments, "project_id")
+        scope = self._context.issue_scope
+        if scope is None or project_id not in scope.project_ids:
+            msg = (
+                f"project {project_id} is not one of this SME's projects; file the issue in "
+                "your own project and move it with propose_restructure, or ask the hub SME"
+            )
+            raise ToolDeniedError(msg)
+        teams = (await self._project(project_id)).team_keys
+        team = optional_text(arguments, "team")
+        if team is None:
+            if len(teams) != 1:
+                msg = f"project {project_id} has teams {_ids(teams)}; name one with team"
+                raise ToolDeniedError(msg)
+            team = next(iter(teams))
+        elif team not in teams:
+            msg = f"team {team} is not one of project {project_id}'s teams {_ids(teams)}"
+            raise ToolDeniedError(msg)
+        return project_id, team
+
+    async def _create_issue(self, arguments: Arguments) -> str:
+        """File a standalone issue in one of the SME's own projects.
+
+        Args:
+            arguments: `project_id`, `title`, and optionally `body`, `priority` and `team`.
+
+        Returns:
+            The created issue.
+        """
+        project_id, team = await self._own_project_team(arguments)
+        priority = (
+            choice(arguments, "priority", IssuePriority)
+            if "priority" in arguments
+            else IssuePriority.NONE
+        )
+        draft = IssueDraft(
+            team_key=team,
+            title=text(arguments, "title"),
+            body=optional_text(arguments, "body") or "",
+            priority=priority,
+            project_id=project_id,
+        )
+        created = await self._context.tracker.create_issue(draft)
+        await self._adopt(created.key)
+        return render(created)
 
     async def _create_sub_issue(self, arguments: Arguments) -> str:
         """File a sub-issue under an issue.
@@ -2948,13 +3073,22 @@ class SmeToolset:
             self._allow(self._planning.move(autonomy, team, (project.project_id,)))
             if existing is None:
                 self._allow(self._planning.create(autonomy, team, TrackerScopeKind.INITIATIVE))
+        lead = optional_text(arguments, "initiative_lead_team")
+        if lead is not None:
+            if existing is not None:
+                msg = (
+                    "initiative_lead_team applies only to a new initiative; "
+                    "use set_initiative_lead_team for an existing one"
+                )
+                raise ValueError(msg)
+            self._allow(self._planning.create(autonomy, lead, TrackerScopeKind.INITIATIVE))
 
     async def _initiative(self, arguments: Arguments) -> tuple[TrackerInitiative, bool]:
         """Find the named initiative, or create the new one.
 
         Args:
             arguments: `initiative_id`, or `initiative_name` and optionally
-                `initiative_description`.
+                `initiative_description` and `initiative_lead_team`.
 
         Returns:
             The initiative, and whether it was created.
@@ -2968,13 +3102,79 @@ class SmeToolset:
             created = await tracker.create_initiative(
                 text(arguments, "initiative_name"),
                 description=optional_text(arguments, "initiative_description") or "",
+                lead_team_key=optional_text(arguments, "initiative_lead_team"),
             )
             return created, True
-        for initiative in await tracker.list_initiatives():
+        return await self._listed_initiative(initiative_id), False
+
+    async def _listed_initiative(self, initiative_id: str) -> TrackerInitiative:
+        """Find an initiative the tracker lists, top level or nested.
+
+        Args:
+            initiative_id: The initiative.
+
+        Returns:
+            The initiative.
+
+        Raises:
+            IssueNotFoundError: If the tracker lists no initiative with that ID.
+        """
+        for initiative in await self._context.tracker.list_initiatives():
             if initiative.initiative_id == initiative_id:
-                return initiative, False
+                return initiative
         msg = f"initiative {initiative_id} does not exist in the tracker"
         raise IssueNotFoundError(msg)
+
+    async def _check_initiative_lead_team(self, arguments: Arguments) -> None:
+        """Refuse a lead team change the planning policy does not allow, or that changes nothing.
+
+        Both the team giving up the lead and the team taking it must be ones the SME may
+        create an initiative in.
+
+        Args:
+            arguments: `issue`, `initiative_id`, and optionally `lead_team`.
+
+        Raises:
+            ToolDeniedError: If the policy refuses a team, or the lead would not change.
+        """
+        await self._plan_move(IssueKey(text(arguments, "issue")))
+        initiative = await self._listed_initiative(text(arguments, "initiative_id"))
+        lead = optional_text(arguments, "lead_team")
+        if lead == initiative.lead_team_key:
+            led = "a workspace initiative" if lead is None else f"led by {lead}"
+            msg = f"initiative {initiative.initiative_id} is already {led}"
+            raise ToolDeniedError(msg)
+        autonomy = self._context.autonomy
+        teams = {team for team in (lead, initiative.lead_team_key) if team is not None}
+        for team in sorted(teams):
+            self._allow(self._planning.create(autonomy, team, TrackerScopeKind.INITIATIVE))
+
+    async def _set_initiative_lead_team(self, arguments: Arguments) -> str:
+        """Set or clear an initiative's lead team and say so on the issue it is done for.
+
+        Args:
+            arguments: `issue`, `initiative_id`, and optionally `lead_team`.
+
+        Returns:
+            The initiative after the change and the posted note.
+        """
+        issue = await self._planned_issue(IssueKey(text(arguments, "issue")))
+        tracker = self._context.tracker
+        lead = optional_text(arguments, "lead_team")
+        try:
+            initiative = await tracker.set_initiative_lead_team(
+                text(arguments, "initiative_id"), lead
+            )
+        except KeyError as error:
+            msg = f"no such initiative or team: {error}"
+            raise IssueNotFoundError(msg) from None
+        led = "a workspace initiative" if lead is None else f"led by team `{lead}`"
+        note = (
+            f"**Lead team** of initiative `{initiative.initiative_id}` ({initiative.name}) "
+            f"set to {led} by `{self._context.agent_id}`"
+        )
+        comment = await tracker.comment(issue.key, note)
+        return render({"initiative": initiative, "comment": comment})
 
     async def _link_initiative(self, arguments: Arguments) -> str:
         """Put a project under an initiative and say so on the issue it is done for.

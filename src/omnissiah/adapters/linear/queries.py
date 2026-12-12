@@ -195,7 +195,7 @@ INITIATIVES: Final = f"""
 query Initiatives($after: String) {{
   initiatives(first: {PAGE_SIZE}, after: $after) {{
     nodes {{
-      id name archivedAt status
+      id name archivedAt status leadTeam {{ key }}
       projects(first: {PAGE_SIZE}) {{ nodes {{ id }} {_PAGE_INFO} }}
     }}
     {_PAGE_INFO}
@@ -410,8 +410,22 @@ INITIATIVE_ID: Final = "query InitiativeId($id: String!) { initiative(id: $id) {
 
 INITIATIVE_CREATE: Final = """
 mutation InitiativeCreate($input: InitiativeCreateInput!) {
-  initiativeCreate(input: $input) { success initiative { id name archivedAt status } }
+  initiativeCreate(input: $input) {
+    success initiative { id name archivedAt status leadTeam { key } }
+  }
 }
+"""
+
+INITIATIVE_LEAD_TEAM_UPDATE: Final = f"""
+mutation InitiativeLeadTeamUpdate($id: String!, $input: InitiativeUpdateInput!) {{
+  initiativeUpdate(id: $id, input: $input) {{
+    success
+    initiative {{
+      id name archivedAt status leadTeam {{ key }}
+      projects(first: {PAGE_SIZE}) {{ nodes {{ id }} {_PAGE_INFO} }}
+    }}
+  }}
+}}
 """
 
 INITIATIVE_TO_PROJECT_CREATE: Final = """
