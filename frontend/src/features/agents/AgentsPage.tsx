@@ -44,7 +44,7 @@ const ANY = 'any';
 
 const STATUSES = ['running', 'dormant', 'paused', 'retired'] as const;
 
-const KINDS = ['workspace', 'initiative', 'project', 'adhoc'] as const;
+const KINDS = ['workspace', 'team', 'initiative', 'project', 'adhoc'] as const;
 
 const VIEW_TABS = [
   { value: 'tree', label: 'Tree' },
