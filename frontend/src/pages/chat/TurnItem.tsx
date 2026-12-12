@@ -40,7 +40,9 @@ export function TurnItem({ turn, assistantName }: TurnItemProps): ReactElement {
       )}
       <div className="chat-reply">
         <div className="chat-reply-head">
-          <span className="chat-avatar" aria-hidden="true">{assistantName.charAt(0)}</span>
+          <span className="chat-avatar" aria-hidden="true">
+            {assistantName.charAt(0)}
+          </span>
           <span className="chat-reply-name">{assistantName}</span>
         </div>
         <div className="chat-reply-body">
@@ -61,7 +63,9 @@ export function TurnItem({ turn, assistantName }: TurnItemProps): ReactElement {
           ) : null}
           {turn.status === 'stopped' ? <p className="chat-stopped">Stopped</p> : null}
           {footer.length === 0 || busy ? null : (
-            <p className="chat-usage" aria-label="Turn usage">{footer.join(' · ')}</p>
+            <p className="chat-usage" aria-label="Turn usage">
+              {footer.join(' · ')}
+            </p>
           )}
         </div>
       </div>

@@ -90,12 +90,7 @@ function TreeNode({ node, depth, assistantName }: TreeNodeProps): ReactElement {
       {hasChildren && open ? (
         <ul role="group" className="chat-tree-group">
           {node.children.map((child) => (
-            <TreeNode
-              key={child.id}
-              node={child}
-              depth={depth + 1}
-              assistantName={assistantName}
-            />
+            <TreeNode key={child.id} node={child} depth={depth + 1} assistantName={assistantName} />
           ))}
         </ul>
       ) : null}

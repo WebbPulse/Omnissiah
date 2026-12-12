@@ -9,12 +9,7 @@ import { Spinner } from '../../vendor/webbpulse-ui/src';
 import { Icon } from './icons';
 import { Markdown } from './Markdown';
 import { ToolCallRow } from './ToolCallRow';
-import {
-  groupBlocks,
-  summarizeDelegations,
-  type Block,
-  type DelegationView,
-} from './transcript';
+import { groupBlocks, summarizeDelegations, type Block, type DelegationView } from './transcript';
 
 /**
  * Joins SME names without repeats.
@@ -159,7 +154,11 @@ export function BlockList({ blocks }: BlockListProps): ReactElement {
           case 'tool':
             return <ToolCallRow key={block.id} call={block.call} />;
           case 'system':
-            return <p key={block.id} className="chat-system">{block.text}</p>;
+            return (
+              <p key={block.id} className="chat-system">
+                {block.text}
+              </p>
+            );
           case 'delegations':
             return <DelegationGroup key={block.id} delegations={block.delegations} />;
         }

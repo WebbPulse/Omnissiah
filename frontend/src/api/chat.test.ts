@@ -176,9 +176,7 @@ describe('parseChatEvent', () => {
   });
 
   it('defaults the optional fields of tool events', () => {
-    expect(
-      parseChatEvent('tool.result', JSON.stringify({ turn_id: 't', call_id: 'c' })),
-    ).toEqual({
+    expect(parseChatEvent('tool.result', JSON.stringify({ turn_id: 't', call_id: 'c' }))).toEqual({
       type: 'tool.result',
       turn_id: 't',
       delegation_id: null,
@@ -228,6 +226,19 @@ describe('subscribe', () => {
     sources[0]?.fire('error');
     expect(statuses).toEqual(['connecting', 'reconnecting']);
     expect(scheduled).toHaveLength(0);
+  });
+
+  it('resumes after the last id itself once events have arrived', () => {
+    const { api, sources, scheduled, statuses } = streamHarness();
+    api.subscribe('t1', { onEvent: () => undefined, onStatus: (s) => statuses.push(s) });
+    const first = sources[0];
+    first?.fire('open');
+    first?.fire('turn.completed', JSON.stringify({ turn_id: 'turn-1' }), '8');
+    first?.fire('error');
+    expect(first?.closed).toBe(true);
+    expect(statuses).toEqual(['connecting', 'open', 'reconnecting']);
+    scheduled[0]?.run();
+    expect(sources[1]?.url).toBe('/api/chat/threads/t1/events?last_event_id=8');
   });
 
   it('starts from a given last event id', () => {

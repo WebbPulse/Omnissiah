@@ -125,9 +125,7 @@ export function ChatScreen({ api, assistantName, treePollMs }: ChatScreenProps):
   const [treeOpen, setTreeOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createNotice, setCreateNotice] = useState<Notice | null>(null);
-  const [firstMessage, setFirstMessage] = useState<{ threadId: string; text: string } | null>(
-    null,
-  );
+  const [firstMessage, setFirstMessage] = useState<{ threadId: string; text: string } | null>(null);
   const refreshThreads = threads.refresh;
   const refreshTree = tree.refresh;
 

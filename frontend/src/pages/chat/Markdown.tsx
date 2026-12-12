@@ -127,7 +127,9 @@ function renderBlocks(blocks: readonly MdBlock[]): ReactNode[] {
           <li key={itemIndex}>{renderBlocks(item.children)}</li>
         ));
         return block.ordered ? (
-          <ol key={index} start={block.start === 1 ? undefined : block.start}>{items}</ol>
+          <ol key={index} start={block.start === 1 ? undefined : block.start}>
+            {items}
+          </ol>
         ) : (
           <ul key={index}>{items}</ul>
         );

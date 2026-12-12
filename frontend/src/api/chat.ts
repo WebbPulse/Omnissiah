@@ -753,7 +753,7 @@ export function createChatApi(options: ChatApiOptions): ChatApi {
           return;
         }
         listener.onStatus('reconnecting');
-        if (stream.readyState !== EVENT_SOURCE_CLOSED) {
+        if (stream.readyState !== EVENT_SOURCE_CLOSED && lastEventId === null) {
           return;
         }
         stream.close();
