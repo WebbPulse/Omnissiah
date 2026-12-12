@@ -464,4 +464,3 @@ def test_a_file_past_a_spent_limit_is_dropped_and_marked() -> None:
 
     assert ".claude/CLAUDE.md" not in section
     assert section.endswith(REPO_CONVENTIONS_TRUNCATED.format(limit=10))
-

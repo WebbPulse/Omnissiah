@@ -2454,4 +2454,3 @@ async def test_an_sme_without_a_repository_reads_no_conventions(tmp_path: Path) 
     read = clone_conventions(parse_manifest(MANIFEST), tmp_path)
 
     assert await read(AgentId("workspace-WebbPulse")) == ()
-
