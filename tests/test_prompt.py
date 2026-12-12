@@ -180,9 +180,7 @@ def test_v3_without_a_directive_renders_v2_plus_delegation(
     start = latest.index("## Delegate to the SME that owns it\n")
     end = latest.index("## When to do nothing\n", start)
     assert "`delegate` tool" in latest[start:end]
-    assert latest[:start] + latest[end:] == build_sme_prompt(
-        manifest, scope_id, PromptVersion.V2
-    )
+    assert latest[:start] + latest[end:] == build_sme_prompt(manifest, scope_id, PromptVersion.V2)
 
 
 def test_directive_is_its_own_section_after_the_scope(manifest: Manifest) -> None:

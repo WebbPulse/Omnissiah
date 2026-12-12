@@ -519,9 +519,7 @@ async def test_local_delegation_queues_the_ask_and_reads_the_target_s_reply(
         waiter = asyncio.create_task(delegator.answer(MODULES, ask_id, timedelta(seconds=5)))
         await asyncio.sleep(FAST.total_seconds())
         assert waiting.count == 1
-        await OperatorReplyRuntime(_Answering("v2 ships Friday"), audit).run_turn(
-            lease.wake, None
-        )
+        await OperatorReplyRuntime(_Answering("v2 ships Friday"), audit).run_turn(lease.wake, None)
         answer = await asyncio.wait_for(waiter, 5)
         assert answer is not None
         assert answer.ok
