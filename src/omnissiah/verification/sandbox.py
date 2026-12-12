@@ -13,7 +13,8 @@ the operating system enforces the rest:
 - `UserSwitchSandbox` (Linux, `sudo`) is the fallback where `bwrap` cannot confine, as on
   Fargate, which grants no user namespaces: the check runs as a dedicated unprivileged
   user that cannot read the operator's HOME, the session files under it, or another
-  user's process environment, which is where the task's credentials endpoint lives.
+  user's process environment, which is where the task's credentials endpoint lives, and
+  under a seccomp filter (`no_network`) that refuses it every Internet socket.
 
 Both keep the worktree's `.git`, and the git directories it points at, read-only, so a
 check cannot rewrite the git state Omnissiah later acts on. Credential paths are denied
@@ -94,6 +95,7 @@ READ_ONLY_FILE_BITS: Final = 0o040
 GROUP_WRITE: Final = 0o020
 OWNER_EXECUTE: Final = 0o100
 GROUP_EXECUTE: Final = 0o010
+NETWORK_BLOCK_PROGRAM: Final = Path(__file__).with_name("no_network.py")
 REAP_PROGRAM: Final = (
     "import os, signal\n"
     "try:\n"
@@ -527,9 +529,13 @@ class UserSwitchSandbox(_Probed):
     task's credentials endpoint token from the operator's processes. Its own environment is
     scrubbed of those variables by the verifier. The worktree and the run's directories are
     shared with it through the operator's group, and the worktree's git state only for
-    reading. Unlike `bwrap` this gives no network isolation or read-only root, and since
-    the verifier cannot signal another user's processes, it reaps them through `sudo`
-    after every check, so only one check may run at a time per host.
+    reading. Every process it runs as the check user starts under the `no_network`
+    seccomp filter, which refuses Internet sockets, so a check cannot send what it reads
+    to any host; the probe runs through it too, so a host where the filter cannot be
+    installed, or does not hold, fails the probe and closes the gate. Unlike `bwrap` this
+    gives no read-only root, and since the verifier cannot signal another user's
+    processes, it reaps them through `sudo` after every check, so only one check may run
+    at a time per host.
 
     Attributes:
         policy: What the check may and may not read.
@@ -596,7 +602,7 @@ class UserSwitchSandbox(_Probed):
     def wrap(
         self, command: Sequence[str], *, worktree: Path, directory: Path, layout: SandboxLayout
     ) -> tuple[str, ...]:
-        """Run the command as the check user, keeping the environment the verifier built.
+        """Run the command as the check user with no network, keeping the verifier's environment.
 
         Args:
             command: The check's command.
@@ -615,11 +621,14 @@ class UserSwitchSandbox(_Probed):
             "--user",
             self.user,
             "--",
-            *command,
+            *_without_network(command),
         )
 
     def reap_command(self) -> tuple[str, ...]:
         """Kill every process the check user has left, from a process running as it.
+
+        The reaper runs under the network block too, so no check-user process is ever
+        without it.
 
         Returns:
             The `sudo` command line.
@@ -630,10 +639,7 @@ class UserSwitchSandbox(_Probed):
             "--user",
             self.user,
             "--",
-            sys.executable,
-            "-I",
-            "-c",
-            REAP_PROGRAM,
+            *_without_network((sys.executable, "-I", "-c", REAP_PROGRAM)),
         )
 
 
@@ -888,6 +894,18 @@ async def _try(sandbox: Sandbox) -> str | None:
         detail = output.decode("utf-8", errors="replace").strip()[:PROBE_OUTPUT_CHARS]
         return f"{sandbox.name} probe exited {process.returncode}: {detail}"
     return None
+
+
+def _without_network(command: Sequence[str]) -> tuple[str, ...]:
+    """Prefix a command with the program that denies it Internet sockets.
+
+    Args:
+        command: The program, as an absolute path, and its arguments.
+
+    Returns:
+        The command line that runs it under the `no_network` seccomp filter.
+    """
+    return (sys.executable, "-I", str(NETWORK_BLOCK_PROGRAM), *command)
 
 
 def _git_state(worktree: Path) -> tuple[Path, ...]:

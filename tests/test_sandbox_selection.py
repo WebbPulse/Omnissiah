@@ -13,6 +13,7 @@ import pytest
 
 from omnissiah.verification.sandbox import (
     CHECK_USER,
+    NETWORK_BLOCK_PROGRAM,
     SandboxLayout,
     SandboxPolicy,
     UserSwitchSandbox,
@@ -154,8 +155,8 @@ def test_scrub_drops_the_container_credential_variables() -> None:
     assert scrub_environment(environment) == {"PATH": "/usr/bin", "HOME": "/scratch/home"}
 
 
-def test_user_switch_runs_the_check_as_the_check_user() -> None:
-    """The check runs through sudo as the dedicated user, keeping the verifier's environment."""
+def test_user_switch_runs_the_check_as_the_check_user_without_network() -> None:
+    """The check runs through sudo as the dedicated user, under the network block."""
     layout = SandboxLayout(Path("/l"), Path("/l/home"), Path("/l/tmp"), Path("/l/cache"))
     sandbox = UserSwitchSandbox(POLICY)
 
@@ -170,17 +171,26 @@ def test_user_switch_runs_the_check_as_the_check_user() -> None:
         "--user",
         CHECK_USER,
         "--",
+        sys.executable,
+        "-I",
+        str(NETWORK_BLOCK_PROGRAM),
         "/usr/bin/true",
     )
 
 
 def test_user_switch_reaps_as_the_check_user() -> None:
-    """Leftover check processes are killed by a process running as the check user."""
+    """Leftover check processes are killed by a check-user process under the network block."""
     reap = UserSwitchSandbox(POLICY, user="checker", executable="/usr/bin/sudo").reap_command()
 
     assert reap[:5] == ("/usr/bin/sudo", "--non-interactive", "--user", "checker", "--")
-    assert reap[5] == sys.executable
+    assert reap[5:8] == (sys.executable, "-I", str(NETWORK_BLOCK_PROGRAM))
+    assert reap[8] == sys.executable
     assert "os.kill(-1, signal.SIGKILL)" in reap[-1]
+
+
+def test_the_network_block_ships_beside_the_sandbox() -> None:
+    """The program the user-switch sandbox runs checks through is part of the package."""
+    assert NETWORK_BLOCK_PROGRAM.is_file()
 
 
 def test_user_switch_lets_git_read_a_worktree_another_user_owns() -> None:

@@ -389,3 +389,30 @@ run "the_router_may_only_launch_turn_tasks" {
     error_message = "Turn tasks may only make HTTPS connections out."
   }
 }
+
+run "turn_task_egress_is_https_only" {
+  command = plan
+
+  override_resource {
+    target          = aws_security_group.turns
+    override_during = plan
+    values = {
+      id = "sg-0123456789abcdef0"
+    }
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.turns_https.ip_protocol == "tcp" && aws_vpc_security_group_egress_rule.turns_https.from_port == 443 && aws_vpc_security_group_egress_rule.turns_https.to_port == 443
+    error_message = "The turn security group's one egress rule allows TCP to port 443 and nothing else."
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.turns_https.cidr_ipv4 == "0.0.0.0/0" && aws_vpc_security_group_egress_rule.turns_https.cidr_ipv6 == null && aws_vpc_security_group_egress_rule.turns_https.prefix_list_id == null && aws_vpc_security_group_egress_rule.turns_https.referenced_security_group_id == null
+    error_message = "HTTPS egress stays open to IPv4 for Bedrock, SQS, ECR, Logs, GitHub and the trackers, which have no free endpoints; a check's own network is blocked in the image."
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_egress_rule.turns_https.security_group_id == aws_security_group.turns.id && aws_lambda_function.router.environment[0].variables["TURN_SECURITY_GROUP"] == aws_security_group.turns.id
+    error_message = "The router launches turns in the security group that carries the HTTPS-only rule."
+  }
+}
