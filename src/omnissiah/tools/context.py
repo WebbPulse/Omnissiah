@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     )
     from omnissiah.core.subagents import SubagentPool
     from omnissiah.core.summons import SummonsLedger
+    from omnissiah.core.watches import WatchStore
 
 type ReviewVerdict = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 type WakeSink = Callable[[Sequence[Event]], Awaitable[None]]
@@ -438,6 +439,8 @@ class ToolContext:
         wakes: Durably hands the SMEs woken by a merge their events, before the waits
             that asked for them are dropped. With None, they go out with the turn's
             requests, which a crash before the turn ends loses.
+        watches: Where the SME keeps its interest watches. With None, it gets no watch
+            tools and is consulted on nothing.
         delegation: What `delegate` hands requests to other SMEs through and waits for
             their answers by. With None, the SME gets no `delegate` tool.
     """
@@ -463,6 +466,7 @@ class ToolContext:
     escalated_repairs: frozenset[tuple[str, int]] = frozenset()
     merges: MergeLedger | None = None
     wakes: WakeSink | None = None
+    watches: WatchStore | None = None
     delegation: Delegation | None = None
 
     @property

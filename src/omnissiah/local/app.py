@@ -155,6 +155,7 @@ from omnissiah.core.traffic import (
     combined_policy,
 )
 from omnissiah.core.turn import registry_profiles
+from omnissiah.core.watches import watch_consulter
 from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
 from omnissiah.local.audit_store import FanOutAuditSink, SqliteAuditSink
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
@@ -199,6 +200,7 @@ from omnissiah.local.traced_queue import TracedLockQueue
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.local.turn_inbox import LeaseInbox
 from omnissiah.local.turn_stream import InterruptPoller, SqliteTurnStream, StreamObservers
+from omnissiah.local.watch_store import SqliteWatchStore
 from omnissiah.observability import (
     JsonFormatter,
     Redactor,
@@ -263,6 +265,7 @@ if TYPE_CHECKING:
     from omnissiah.core.tool_profiles import GrantResolver
     from omnissiah.core.traffic import PolicyResolver
     from omnissiah.core.turn import ProfileResolver, ProjectKeyResolver, TurnProfile
+    from omnissiah.core.watches import Consulter, WatchStore
     from omnissiah.local.config import GitHubConfig, Keychain, LocalConfig
     from omnissiah.local.supervisor import BudgetPausedHook, SupervisorConfig
     from omnissiah.runtime.agent_sdk import TurnInbox, WorkdirResolver
@@ -959,6 +962,7 @@ class SmeTools:
         merges: MergeLedger | None = None,
         wakes: EventSink | None = None,
         areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None,
+        watches: WatchStore | None = None,
         delegations: Callable[[Wake | None], Awaitable[Delegation]] | None = None,
     ) -> None:
         """Create the factory.
@@ -987,11 +991,14 @@ class SmeTools:
                 the turn's requests.
             areas: Reads the ownership config in force, whose area projects the hub SME
                 may route into, or None to let it route into every live project.
+            watches: Where each SME keeps its interest watches, or None to offer no
+                watch tools.
             delegations: Gives each turn what its `delegate` tool hands requests to other
                 SMEs through, from the turn's wake, or None to offer no `delegate` tool.
         """
         self._delegations = delegations
         self._areas = areas
+        self._watches = watches
         self._repairs = repairs
         self._repair_policy = repair_policy if repair_policy is not None else RepairPolicy()
         self._wakes: dict[AgentId, Wake] = {}
@@ -1056,6 +1063,7 @@ class SmeTools:
             escalated_repairs=limits.escalated,
             merges=self._merges,
             wakes=self._wake_sink,
+            watches=self._watches,
             delegation=None if self._delegations is None else await self._delegations(wake),
         )
         toolset = SmeToolset(context, self._audit)
@@ -1707,6 +1715,8 @@ class PollerInputs:
             to route pull requests by linked issue and team alone.
         issues: Fetches the issues a pull request names, so its linked issues pick the
             project that works it, or None to ignore linked issues.
+        watches: The SMEs' interest watches, which consult each watcher once per pull
+            request head, or None to consult no one.
     """
 
     config: LocalConfig
@@ -1725,6 +1735,7 @@ class PollerInputs:
     areas: Callable[[], Awaitable[OwnershipConfig | None]] | None = None
     footprints: FootprintStore | None = None
     issues: IssueLookup | None = None
+    watches: WatchStore | None = None
 
 
 def noticing_sink(sink: EventSink, board: StopBoard) -> EventSink:
@@ -1863,6 +1874,7 @@ async def build_pollers(inputs: PollerInputs, stack: AsyncExitStack) -> list[Pol
             mention_fallback=ADHOC_AGENT_ID,
             aliases=mention_aliases(inputs.areas),
             areas=pull_area_router(inputs),
+            consults=pull_consulter(inputs),
         )
         github_sink = sink if inputs.github_events is None else tee_sink(inputs.github_events, sink)
         pollers.append(PollLoop(github, CursorFile(cursors / "github.cursor"), github_sink))
@@ -1884,6 +1896,31 @@ def pull_area_router(inputs: PollerInputs) -> AreaRouter | None:
     return area_router(
         inputs.manifest, inputs.areas, footprints=inputs.footprints, issues=inputs.issues
     )
+
+
+def pull_consulter(inputs: PollerInputs) -> Consulter | None:
+    """Build the consulter that asks watching SMEs for advice on a pull request.
+
+    Args:
+        inputs: The watch store, the registry and the issue lookup the consulter reads.
+
+    Returns:
+        The consulter, or None when no watch store is wired.
+    """
+    if inputs.watches is None:
+        return None
+    registry = inputs.registry
+
+    async def active() -> frozenset[AgentId]:
+        """Read the SMEs whose watches still fire.
+
+        Returns:
+            Every SME that is not retired.
+        """
+        smes = await registry.list_smes()
+        return frozenset(sme.agent_id for sme in smes if sme.status is not SmeStatus.RETIRED)
+
+    return watch_consulter(inputs.watches, system_clock, active=active, issues=inputs.issues)
 
 
 def merge_release_sink(merges: MergeLedger, sink: EventSink) -> EventSink:
@@ -2439,6 +2476,23 @@ def _local_sessions(data_dir: Path) -> tuple[LocalSessionStore, LeaseFencedSessi
     return stored, LeaseFencedSessionStore(stored, system_clock)
 
 
+async def _open_up_http(
+    inputs: UpInputs, stack: AsyncExitStack
+) -> tuple[httpx.AsyncClient, GitHubAppAuth | None]:
+    """Open the shared HTTP client, and the GitHub App local mode acts as if one is configured.
+
+    Args:
+        inputs: The configuration and collaborators.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The HTTP client, and the GitHub App or None.
+    """
+    http = await stack.enter_async_context(httpx.AsyncClient())
+    github = inputs.config.github
+    return http, None if github is None else github_app(github, http, inputs.redactor)
+
+
 def _local_delegator(
     data_dir: Path,
     store: SqliteRegistryStore,
@@ -2495,6 +2549,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     ledger = _closing(stack, SqliteSummonsLedger(config.data_dir))
     merges = _closing(stack, SqliteMergeLedger(config.data_dir))
     footprints = _closing(stack, SqliteFootprintStore(config.data_dir))
+    watches = _closing(stack, SqliteWatchStore(config.data_dir))
     stored_sessions, sessions = _local_sessions(config.data_dir)
     tracker, linear, projects = await _open_up_tracker(inputs, stack)
     inputs = replace(inputs, manifest=derive_project_scopes(listed, projects))
@@ -2505,8 +2560,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     verifier = SubprocessVerifier(
         redactor=inputs.redactor, sandbox=check_sandbox(config, os.environ)
     )
-    http = await stack.enter_async_context(httpx.AsyncClient())
-    app = None if config.github is None else github_app(config.github, http, inputs.redactor)
+    http, app = await _open_up_http(inputs, stack)
     runtime_config = RuntimeConfig(model=Model.OPUS.value, auth_mode=inputs.claude.auth_mode)
     audit = open_audit(config, stack)
     ownership = open_ownership(config, stack, audit)
@@ -2547,6 +2601,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         merges=merges,
         wakes=lock_queue_sink(queue),
         areas=ownership.current,
+        watches=watches,
         delegations=LocalDelegations(delegator, TreeDirectory(manifest, tracker), observers),
     )
     workdir = local_workdir(config.data_dir)
@@ -2596,6 +2651,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         areas=ownership.current,
         footprints=footprints,
         issues=tracker.get_issue,
+        watches=watches,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
     pollers = [

@@ -66,12 +66,15 @@ from omnissiah.adapters.polling import exponential_backoff
 from omnissiah.core.footprints import (
     Change,
     change_owners,
+    known_team_issue_keys,
+    known_teams,
     learn_footprint,
     linked_issue_keys,
     linked_scopes,
 )
 from omnissiah.core.models import EventPage, IssueKey
 from omnissiah.core.registry import sme_id
+from omnissiah.core.watches import WorkItem
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -82,6 +85,7 @@ if TYPE_CHECKING:
     from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import AgentId, Event, Issue
     from omnissiah.core.ownership import OwnershipConfig
+    from omnissiah.core.watches import Consulter
 
 type Router = Callable[[RepoRef, Sequence[str]], frozenset[AgentId]]
 type AreaRouter = Callable[[RepoRef, Sequence[str], Sequence[str]], Awaitable[frozenset[AgentId]]]
@@ -154,6 +158,7 @@ def area_router(
     its linked issues route to, otherwise to the project whose learned footprint overlaps
     it most, otherwise to the area's team scope (`omnissiah.core.footprints.change_owners`).
     A linked pull request also grows the footprints of the project scopes it works for.
+    Only keys whose team prefix is a known tracker team are looked up.
 
     Args:
         manifest: The scope manifest, with any derived scopes.
@@ -202,6 +207,7 @@ def area_router(
         config = await areas()
         if config is None:
             return frozenset()
+        keys = known_team_issue_keys(keys, known_teams(config, manifest))
         working = linked_scopes(config, manifest, await linked(keys))
         known: Mapping[str, frozenset[str]] = {}
         if footprints is not None:
@@ -302,6 +308,7 @@ class GitHubPoller:
         mention_fallback: AgentId | None = None,
         aliases: AliasProvider | None = None,
         areas: AreaRouter | None = None,
+        consults: Consulter | None = None,
     ) -> None:
         """Configure the poller.
 
@@ -322,6 +329,8 @@ class GitHubPoller:
                 which mention the App as its slug does; or None for none.
             areas: Adds the agents of the areas that own a pull request's files, given
                 the issue keys it names, or None to route by `router` alone.
+            consults: Consults the SMEs whose interest watches match an owned pull
+                request, once per head, or None to consult no one.
         """
         self._repos = tuple(repos)
         self._app = app
@@ -341,6 +350,9 @@ class GitHubPoller:
         self._resume_at: datetime | None = None
         self._failures = 0
         self._owners: dict[tuple[str, int, str], frozenset[AgentId]] = {}
+        self._paths: dict[tuple[str, int, str], tuple[str, ...]] = {}
+        self._consults = consults
+        self._consulted: set[tuple[str, int, str]] = set()
 
     @property
     def resume_at(self) -> datetime | None:
@@ -474,6 +486,7 @@ class GitHubPoller:
                 return
             self._note_conflict(repo, pull, pull_state, owners, events)
             self._note_mergeable(repo, pull, pull_state, owners, events)
+            await self._consult(repo, pull, head_sha, owners, events)
             _set_etag(pull_state, "pull", fetched.etag)
         owners = await self._owners_of(repo, number, pull_state.head_sha)
         if not owners and self._mention_fallback is None:
@@ -482,6 +495,46 @@ class GitHubPoller:
         await self._poll_comments(repo, number, pull_state, owners, events)
         if owners:
             await self._poll_checks(repo, number, pull_state, owners, events)
+
+    async def _consult(
+        self,
+        repo: RepoRef,
+        pull: Mapping[str, object],
+        head_sha: str,
+        owners: frozenset[AgentId],
+        events: list[Event],
+    ) -> None:
+        """Consult the SMEs whose watches match an owned pull request, once per head.
+
+        Args:
+            repo: The repository.
+            pull: The pull request object.
+            head_sha: The head commit.
+            owners: The agents that own the pull request, never consulted on it.
+            events: Where to append the consult events.
+        """
+        number = get_int(pull, "number")
+        key = (repo.full_name, number, head_sha)
+        if self._consults is None or not owners or key in self._consulted:
+            return
+        self._consulted.add(key)
+        labels = frozenset(
+            get_str(as_object(item, "label"), "name")
+            for item in as_list(pull.get("labels") or [], "labels")
+        )
+        title = get_optional_str(pull, "title") or ""
+        body = get_optional_str(pull, "body") or ""
+        work = WorkItem(
+            repo=repo.full_name,
+            number=number,
+            head_sha=head_sha,
+            paths=self._paths.get(key, ()),
+            labels=labels,
+            issues=tuple(IssueKey(k) for k in self._links.get((repo.full_name, number), ())),
+            text=f"{title}\n{body}",
+            url=get_optional_str(pull, "html_url") or "",
+        )
+        events.extend(await self._consults(work, owners))
 
     def _note_conflict(
         self,
@@ -660,6 +713,7 @@ class GitHubPoller:
         fetched = await self._fetch(repo, f"pulls/{number}/files", etag=None)
         body = [] if fetched is None else as_list(fetched.body, "files")
         paths = [get_str(as_object(item, "file"), "filename") for item in body]
+        self._paths[cache_key] = tuple(paths)
         owners = self._router(repo, paths)
         if self._areas is not None:
             keys = self._links.get((repo.full_name, number), ())
@@ -677,6 +731,8 @@ class GitHubPoller:
         stale = [key for key in self._owners if key[:2] == (repo.full_name, number)]
         for key in stale:
             del self._owners[key]
+            self._paths.pop(key, None)
+        self._consulted = {key for key in self._consulted if key[:2] != (repo.full_name, number)}
         self._links.pop((repo.full_name, number), None)
 
     def _emit(self, change: GitHubChange, owners: frozenset[AgentId], events: list[Event]) -> None:

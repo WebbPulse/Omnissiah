@@ -51,8 +51,10 @@ from omnissiah.core.models import CheckAnnotation, CheckReport, ReviewThread, Th
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.turn import render_wake
 from omnissiah.core.verification import CheckStatus as VerificationStatus
+from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind
 from omnissiah.observability import REDACTED, Redactor, TrackerAuditMirror
 from omnissiah.tools import (
+    ADVICE_GIVEN_SOURCE,
     ADVICE_SOURCE,
     SERVER_NAME,
     SIGNOFF_SOURCE,
@@ -89,6 +91,7 @@ from tests.fakes import (
     InMemoryMergeLedger,
     InMemorySummonsLedger,
     InMemoryTracker,
+    InMemoryWatchStore,
     InMemoryWorkspace,
     ManualClock,
     ScriptedVerifier,
@@ -216,6 +219,7 @@ class World:
         merges: The merge ledger of deferrals and merge stops.
         stopwatch: The clock and sleep the merge tool waits on mergeability with.
         wakes: Where the merge tool durably delivers the wakes it releases, or None.
+        watches: Where the SME keeps its interest watches, or None for no watch tools.
         context: The SME's tool context.
         verifier: The verifier, or None to build the toolset without one.
         exhausted_repairs: The pull requests over the repair attempt cap.
@@ -241,6 +245,7 @@ class World:
     merges: InMemoryMergeLedger = field(default_factory=InMemoryMergeLedger)
     stopwatch: Stopwatch = field(default_factory=Stopwatch)
     wakes: WakeSink | None = None
+    watches: InMemoryWatchStore | None = None
     tracker: InMemoryTracker = field(init=False)
     forge: InMemoryForge = field(init=False)
     workspace: InMemoryWorkspace = field(init=False)
@@ -285,6 +290,7 @@ class World:
             escalated_repairs=self.escalated_repairs,
             merges=self.merges,
             wakes=self.wakes,
+            watches=self.watches,
         )
         self.toolset = SmeToolset(
             self.context,
@@ -3370,3 +3376,120 @@ async def test_a_wake_the_sink_refuses_keeps_its_wait() -> None:
     assert not error, merged
     assert "wake" in json.loads(merged)["failed"]
     assert [wait.number for wait in world.merges.waits] == [2]
+
+
+def test_watch_tools_are_offered_only_with_a_watch_store() -> None:
+    """An SME gets the watch tools only when a watch store is wired."""
+    bare = {tool.name for tool in World(Autonomy.OBSERVE).toolset.tools}
+    wired = World(Autonomy.OBSERVE, watches=InMemoryWatchStore())
+    names = {tool.name for tool in wired.toolset.tools}
+    assert {"add_watch", "list_watches", "remove_watch"}.isdisjoint(bare)
+    assert {"add_watch", "list_watches", "remove_watch", "send_advice"} <= names
+
+
+async def test_watch_tools_add_list_and_remove_the_callers_watches() -> None:
+    """An SME adds, lists and removes its own watches, and an equal watch is kept once."""
+    store = InMemoryWatchStore()
+    world = World(Autonomy.OBSERVE, watches=store)
+    text, error = await world.call(
+        "add_watch", kind="path", pattern="./src/**/routes/*.py", reason="new API routes"
+    )
+    assert not error
+    assert json.loads(text)["pattern"] == "src/**/routes/*.py"
+    await world.call("add_watch", kind="path", pattern="src/**/routes/*.py")
+    await world.call("add_watch", kind="keyword", pattern="  IAM   Policy ")
+    await store.add(DOCS, WatchDraft(WatchKind.LABEL, "docs"), EPOCH)
+    text, _ = await world.call("list_watches")
+    listed = json.loads(text)
+    assert [(w["kind"], w["pattern"]) for w in listed] == [
+        ("path", "src/**/routes/*.py"),
+        ("keyword", "iam policy"),
+    ]
+    _, error = await world.call("remove_watch", watch_id=listed[0]["watch_id"])
+    assert not error
+    text, error = await world.call("remove_watch", watch_id=store.held[-1].watch_id)
+    assert error
+    assert "you keep no watch" in text
+    assert [w.kind for w in await store.watches(SME)] == [WatchKind.KEYWORD]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "reason"),
+    [
+        ({"kind": "issue", "pattern": "not a key"}, "is not an issue key"),
+        ({"kind": "keyword", "pattern": "ab"}, "at least 3 characters"),
+        ({"kind": "label", "pattern": "x", "repo": REPO}, "only a path watch"),
+        ({"kind": "path", "pattern": " "}, "non-empty pattern"),
+    ],
+)
+async def test_add_watch_refuses_malformed_watches(
+    arguments: dict[str, object], reason: str
+) -> None:
+    """A malformed watch is denied and nothing is stored."""
+    store = InMemoryWatchStore()
+    world = World(Autonomy.OBSERVE, watches=store)
+    text, error = await world.call("add_watch", **arguments)
+    assert error
+    assert reason in text
+    assert store.held == []
+
+
+async def test_send_advice_comments_and_wakes_the_front_line_sme() -> None:
+    """Advice on an issue is posted there and reaches the advised SME as an event."""
+    world = World(Autonomy.OBSERVE, watches=InMemoryWatchStore())
+    text, error = await world.call(
+        "send_advice", agent="project-WEB", advice="Add auth.", issue=ISSUE, repo=REPO, number=4
+    )
+    assert not error
+    assert json.loads(text)["wakes"] == "project-WEB"
+    (event,) = world.toolset.requests
+    assert event.reason is WakeReason.ADVICE_GIVEN
+    assert event.source == ADVICE_GIVEN_SOURCE
+    assert event.agent_id == AgentId("project-WEB")
+    assert event.issue == ISSUE
+    assert event.pull_request == 4
+    assert event.subject == f"Advice from `{SME}` on {REPO}#4: Add auth."
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body.startswith(f"**Advice** from `{SME}` to `project-WEB` on {REPO}#4")
+    assert event.event_id == event_key(
+        WakeReason.ADVICE_GIVEN, ADVICE_GIVEN_SOURCE, comment.comment_id
+    )
+
+
+async def test_send_advice_without_an_issue_only_wakes() -> None:
+    """Advice on a pull request with no linked issue goes out as an event alone."""
+    world = World(Autonomy.OBSERVE)
+    _, error = await world.call("send_advice", agent="project-WEB", advice="Looks fine.")
+    assert not error
+    (event,) = world.toolset.requests
+    assert event.issue is None
+    assert event.pull_request is None
+    assert world.tracker.comments.get(ISSUE, []) == []
+
+
+@pytest.mark.parametrize(
+    ("agent", "reason"),
+    [("nobody", "is not an SME"), (SME, "does not advise itself")],
+)
+async def test_send_advice_refuses_non_smes_and_itself(agent: str, reason: str) -> None:
+    """Advice goes only to another SME."""
+    world = World(Autonomy.OBSERVE)
+    text, error = await world.call("send_advice", agent=agent, advice="x")
+    assert error
+    assert reason in text
+    assert world.toolset.requests == ()
+
+
+def test_a_watch_consult_grants_access_to_its_issue() -> None:
+    """A consult raised by an interest watch lets the watcher read the linked issue."""
+    consult = Event(
+        event_id="advice_requested:x",
+        agent_id=SME,
+        reason=WakeReason.ADVICE_REQUESTED,
+        occurred_at=EPOCH,
+        issue=IssueKey("WEB-3"),
+        pull_request=4,
+        source=WATCH_SOURCE,
+    )
+    wake = Wake(agent_id=SME, events=(consult,))
+    assert consulted_issues(wake) == frozenset({IssueKey("WEB-3")})
