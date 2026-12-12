@@ -2817,6 +2817,8 @@ async def test_read_check_log_masks_secrets() -> None:
 def test_branch_repairs_are_code_tools() -> None:
     """An SME that writes no code gets neither checkout nor rebase."""
     assert {"checkout_branch", "rebase_branch"} <= CODE_TOOLS
+
+
 def _clean_pull_request(
     world: World,
     number: int = 1,
