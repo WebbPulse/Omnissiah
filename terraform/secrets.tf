@@ -65,11 +65,11 @@ resource "aws_iam_role_policy" "router_github_app_key" {
 }
 
 output "github_app_private_key_parameter_arn" {
-  description = "ARN of the SecureString parameter holding the GitHub App private key, encrypted with the AWS managed aws/ssm key. The router and the agent turn task read it with ssm:GetParameter; the key policy of aws/ssm lets them decrypt through SSM without a KMS grant."
+  description = "ARN of the SecureString parameter holding the GitHub App private key, encrypted with the AWS managed aws/ssm key. Only the router reads it, with ssm:GetParameter; the key policy of aws/ssm lets it decrypt through SSM without a KMS grant."
   value       = aws_ssm_parameter.github_app_private_key.arn
 }
 
 output "tracker_credential_parameter_arns" {
-  description = "ARNs of the SecureString parameters holding each tracker's credential, keyed by tracker kind. The router and the agent turn task read them with ssm:GetParameter."
+  description = "ARNs of the SecureString parameters holding each tracker's credential, keyed by tracker kind. Only the router reads them, with ssm:GetParameter."
   value       = { for kind, parameter in aws_ssm_parameter.tracker_credentials : kind => parameter.arn }
 }

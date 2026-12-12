@@ -42,7 +42,7 @@ from omnissiah.adapters.github._payload import (
     get_str,
 )
 from omnissiah.core.events import event_key
-from omnissiah.core.mentions import mentions
+from omnissiah.core.mentions import mentions_any
 from omnissiah.core.models import (
     MERGEABLE_STATES,
     PASSING_CONCLUSIONS,
@@ -139,7 +139,12 @@ def user_actor(payload: Mapping[str, object]) -> Actor:
 
 
 def review_change(
-    repo: RepoRef, number: int, review: Mapping[str, object], *, app_slug: str | None = None
+    repo: RepoRef,
+    number: int,
+    review: Mapping[str, object],
+    *,
+    app_slug: str | None = None,
+    aliases: Iterable[str] = (),
 ) -> GitHubChange | None:
     """Normalize a pull request review.
 
@@ -149,6 +154,8 @@ def review_change(
         review: The review object.
         app_slug: The App's slug, so a review whose body mentions it is a mention, or
             None to read every review as a review.
+        aliases: The installation's mention aliases, which mention the App as its slug
+            does when there is a slug.
 
     Returns:
         The change, or None for a pending review that was never submitted.
@@ -156,7 +163,7 @@ def review_change(
     state = get_str(review, "state")
     if state == "PENDING":
         return None
-    mentioned = _mentions_app(review, app_slug)
+    mentioned = _mentions_app(review, app_slug, aliases)
     return GitHubChange(
         kind=ChangeKind.MENTION if mentioned else ChangeKind.REVIEW,
         repo=repo,
@@ -196,7 +203,12 @@ def review_comment_change(
 
 
 def issue_comment_change(
-    repo: RepoRef, number: int, comment: Mapping[str, object], *, app_slug: str | None = None
+    repo: RepoRef,
+    number: int,
+    comment: Mapping[str, object],
+    *,
+    app_slug: str | None = None,
+    aliases: Iterable[str] = (),
 ) -> GitHubChange:
     """Normalize a conversation comment on a pull request.
 
@@ -206,11 +218,13 @@ def issue_comment_change(
         comment: The issue comment object.
         app_slug: The App's slug, so a comment that mentions it is a mention, or None to
             read every comment as a comment.
+        aliases: The installation's mention aliases, which mention the App as its slug
+            does when there is a slug.
 
     Returns:
         The change.
     """
-    mentioned = _mentions_app(comment, app_slug)
+    mentioned = _mentions_app(comment, app_slug, aliases)
     return GitHubChange(
         kind=ChangeKind.MENTION if mentioned else ChangeKind.COMMENT,
         repo=repo,
@@ -405,20 +419,24 @@ def change_events(
     )
 
 
-def _mentions_app(payload: Mapping[str, object], app_slug: str | None) -> bool:
+def _mentions_app(
+    payload: Mapping[str, object], app_slug: str | None, aliases: Iterable[str]
+) -> bool:
     """Report whether a comment or review body mentions the App.
 
     Args:
         payload: The comment or review object.
         app_slug: The App's slug, or None.
+        aliases: The installation's mention aliases.
 
     Returns:
-        True when there is a slug and the body mentions it outside code.
+        True when there is a slug and the body mentions it, or one of the aliases,
+        outside code.
     """
     if app_slug is None:
         return False
     body = get_optional_str(payload, "body")
-    return body is not None and mentions(body, app_slug)
+    return body is not None and mentions_any(body, (app_slug, *aliases))
 
 
 def _optional_actor(payload: Mapping[str, object], key: str) -> Actor | None:

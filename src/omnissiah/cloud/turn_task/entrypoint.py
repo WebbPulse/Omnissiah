@@ -17,6 +17,8 @@ The task reads its wiring from the environment:
 - `OMNISSIAH_REPAIR_MAX_ATTEMPTS`, optional: how many wakes may ask an SME to fix the
   checks of, or rebase, one pull request before its tools refuse and it escalates; 3 unless
   set. The attempts are counted in the lease table.
+- `MODEL_ROLE_ARN`: the Bedrock-only role the Agent SDK CLI signs with. The task serves its
+  sessions to the CLI from a loopback endpoint, so the CLI never holds the task role.
 
 `main` builds the boto3 clients, reads the org's manifest and registry, and runs the task
 with the first check sandbox that works here, bubblewrap or else the user-switch fallback,
@@ -46,6 +48,11 @@ from omnissiah.cloud.telemetry import start_telemetry
 from omnissiah.cloud.turn_task.inbox import AgentInbox
 from omnissiah.cloud.turn_task.invocation import gate_client_factory
 from omnissiah.cloud.turn_task.leases import DynamoLeases
+from omnissiah.cloud.turn_task.model_credentials import (
+    CredentialEndpoint,
+    ModelRoleCredentials,
+    cli_environment,
+)
 from omnissiah.cloud.turn_task.repairs import RepairCappedTools
 from omnissiah.cloud.turn_task.task import TaskOutcome, TurnTask
 from omnissiah.core.fencing import LeaseFencedSessionStore, TurnFence
@@ -190,7 +197,7 @@ def repair_max_attempts(environ: Mapping[str, str]) -> int:
 
 @dataclass(frozen=True, slots=True)
 class BedrockCredentials:
-    """The credential provider for Bedrock, which signs with the task role's credentials."""
+    """The credential provider for Bedrock, which signs with the model role's credentials."""
 
     @property
     def auth_mode(self) -> AuthMode:
@@ -198,7 +205,7 @@ class BedrockCredentials:
         return AuthMode.BEDROCK
 
     async def resolve(self) -> Secret | None:
-        """Resolve nothing: the AWS credential chain supplies the task role.
+        """Resolve nothing: the AWS credential chain supplies the model role.
 
         Returns:
             None.
@@ -292,6 +299,7 @@ def build(  # noqa: PLR0913
     client_factory: ClientFactory = default_client,
     clock: Callable[[], datetime] = now,
     holder: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> TurnTask:
     """Wire one turn task.
 
@@ -313,6 +321,7 @@ def build(  # noqa: PLR0913
             set, every client refuses to call a model instead.
         clock: The current time.
         holder: Who the lease is held as. Defaults to a fresh random ID.
+        environ: The environment the Agent SDK CLI inherits. Defaults to the process's.
 
     Returns:
         The task.
@@ -346,6 +355,7 @@ def build(  # noqa: PLR0913
         sessions,
         bedrock_profiles(registry_profiles(registry, manifest), settings.models),
         client_factory=gate_client_factory(client_factory, enabled=settings.model_invocation),
+        environ=environ,
         tools=capped,
         inbox=inbox,
     )
@@ -456,6 +466,8 @@ def main() -> int:
     s3 = boto3.client("s3")
     dynamodb = boto3.client("dynamodb")
     registry = DynamoRegistry(dynamodb, settings.registry_table, org_id=settings.org_id)
+    model_endpoint = CredentialEndpoint.bind()
+    model_role = ModelRoleCredentials(boto3.client("sts"), environ["MODEL_ROLE_ARN"])
     task = build(
         settings,
         s3=s3,
@@ -466,6 +478,7 @@ def main() -> int:
         manifest=org_manifest(s3, settings.config_bucket, settings.org_id),
         repairs=DynamoRepairLedger(dynamodb, settings.lease_table, settings.org_id, now),
         client_factory=model_client_factory(),
+        environ=cli_environment(environ, model_endpoint),
     )
 
     async def start() -> TaskOutcome:
@@ -474,7 +487,8 @@ def main() -> int:
         Returns:
             How the task ended.
         """
-        return await run(task, await check_sandbox(environ), environ)
+        async with model_endpoint.serve(model_role):
+            return await run(task, await check_sandbox(environ), environ)
 
     return exit_code(asyncio.run(start()))
 

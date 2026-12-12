@@ -31,8 +31,8 @@ turn an unrouted `IngressChange` into per-agent `Event`s without reading upstrea
 ```
 
 `handles` is optional, and names each provider's mention handles for the agent: the
-GitHub App's slug, the Linear app actor's user name, and the Standupless app user's
-handle.
+GitHub App's slug, the Linear app actor's user name, the Standupless app user's handle,
+and the org's mention aliases (`omnissiah.core.mentions`).
 
 `paths` is optional, and holds the agent's manifest path globs for some of its repos. An
 agent with no globs for one of its repos owns all of it, as if it held `**` there.
@@ -88,13 +88,13 @@ through it routes no change to them.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, cast
 
 from omnissiah.cloud.ingress.changes import ChangeKind
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.core.manifest import matches, normalize_path, specificity
+from omnissiah.core.mentions import mentioned_handles
 from omnissiah.core.models import AgentId, Event, IssueKey, Scope, StatusCategory, WakeReason
 from omnissiah.core.registry import sme_id
 from omnissiah.core.summons import summons_owner
@@ -118,9 +118,6 @@ _WHOLE_REPO: Final = "**"
 _MENTIONABLE: Final = frozenset({ChangeKind.COMMENT, ChangeKind.PULL_REQUEST})
 _OWN_APP_USER: Final = frozenset({ChangeKind.SESSION, ChangeKind.PROMPT, ChangeKind.ISSUE})
 _BOT_SUFFIX: Final = "[bot]"
-_CODE: Final = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`", re.DOTALL)
-_AT_HANDLE: Final = re.compile(r"(?<![\w@/])@([A-Za-z0-9][A-Za-z0-9_-]*)(?:\[bot\])?")
-_LINEAR_PROFILE: Final = re.compile(r"https?://linear\.app/[^/\s]+/profiles/([A-Za-z0-9_.-]+)")
 
 
 class RoutingError(ValueError):
@@ -510,11 +507,7 @@ def mentions(provider: Provider, body: str) -> frozenset[str]:
     Returns:
         The handles, casefolded and without the `@`.
     """
-    prose = _CODE.sub(" ", body)
-    found = {_fold(match.group(1)) for match in _AT_HANDLE.finditer(prose)}
-    if provider is Provider.LINEAR:
-        found.update(_fold(match.group(1)) for match in _LINEAR_PROFILE.finditer(prose))
-    return frozenset(found)
+    return mentioned_handles(body, linear_profiles=provider is Provider.LINEAR)
 
 
 def _fold(handle: str) -> str:

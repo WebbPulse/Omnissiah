@@ -17,7 +17,9 @@ keys:
 - `mention` or `comment` for a new comment on a watched issue, as
   `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
   own comments are dropped. Sign-off and advice requests never come from comment text;
-  the SME tools deliver them as events.
+  the SME tools deliver them as events. A comment that names one of the installation's
+  mention aliases as text is a `mention` too, even where Standupless did not resolve the
+  alias to the agent; where it did (STUP-970), the alias arrives as an ordinary mention.
 
 A watched issue is an open issue inside an agent's scope, or one an SME was summoned to:
 every scope SME holding it, and every SME summoned to it, gets its own copy of each
@@ -32,7 +34,9 @@ it and a `Mark` of the comments seen. `CursorFile` keeps it on disk and the loop
 neither replays nor misses events. The first poll, or a poll after a scope changes or
 the API asks for a resync, reads the open issues in full; the first one treats the
 delegations, assignments, mentions and comments already there as history rather than as
-events.
+events. The exception is a delegation or assignment made after the poller was created:
+the first poll of a freshly started process summons for it, so a handover made between
+start-up and that poll is not lost.
 
 Standupless stamps `created_at` and `updated_at` before a change is visible, so a change
 stamped earlier than one already read can still appear. The delta read's `synced_at`
@@ -89,6 +93,7 @@ from omnissiah.adapters.standupless.tracker import (
     StanduplessTracker,
 )
 from omnissiah.core.events import comment_reason, event_key
+from omnissiah.core.mentions import mentions_any
 from omnissiah.core.models import (
     Actor,
     AgentId,
@@ -109,6 +114,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.polling import CursorFile, EventSink, PollSchedule, PollTiming
     from omnissiah.adapters.standupless.tracker import StanduplessConfig
     from omnissiah.core.interfaces import CredentialProvider, EventSource
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import Comment, Scope
     from omnissiah.core.summons import SummonsRouter
 
@@ -199,6 +205,8 @@ class _Watch:
         followed: The issues the ad-hoc SME was summoned to, from the summons ledger.
         tracked: The watched issues, by ID.
         held: What the agent holds of each open issue, by ID.
+        since: On the first poll, the time after which a handover is new rather than
+            history, or None to treat every handover on it as history.
         issues: Every issue read this poll, by ID.
     """
 
@@ -207,6 +215,7 @@ class _Watch:
     followed: frozenset[IssueKey]
     tracked: dict[str, _Tracked]
     held: dict[str, Holding]
+    since: datetime | None = None
     issues: dict[str, Issue] = field(default_factory=dict[str, Issue])
 
     async def absorb(
@@ -221,8 +230,8 @@ class _Watch:
 
         Returns:
             The issue's ID, the issue, how it was handed to the agent and its row, when
-            this row newly delegates or assigns it to the agent after the first poll;
-            else None.
+            this row newly delegates or assigns it to the agent after the first poll, or
+            on the first poll changed after `since`; else None.
         """
         issue_id = identifier(row, "id")
         self.issues[issue_id] = issue
@@ -241,9 +250,20 @@ class _Watch:
         else:
             self.tracked.pop(issue_id, None)
         kind = holding.newly(before)
-        if previous is None or kind is None:
+        if kind is None or (previous is None and not self._changed_since(row)):
             return None
         return issue_id, issue, kind, row
+
+    def _changed_since(self, row: JsonObject) -> bool:
+        """Say whether an issue changed after `since`, so a handover on it may be new.
+
+        Args:
+            row: The issue's row from the issue list.
+
+        Returns:
+            True if `since` is set and the row's `updated_at` is later.
+        """
+        return self.since is not None and _utc(timestamp(row, "updated_at")) > self.since
 
 
 class StanduplessPoller:
@@ -262,6 +282,7 @@ class StanduplessPoller:
         *,
         router: SummonsRouter | None = None,
         summoned: SummonedProvider | None = None,
+        aliases: AliasProvider | None = None,
         settle: timedelta = DEFAULT_SETTLE,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -277,22 +298,30 @@ class StanduplessPoller:
             summoned: Returns the issues the ad-hoc SME was summoned to, read again on
                 every poll, whose comments keep waking it; or None for only those this
                 poller's cursor remembers.
+            aliases: Returns the installation's mention aliases, read again on every
+                poll, whose mention in a watched issue's comment is a `mention`; or None
+                for none.
             settle: How long before a poll each issue's comments, and the agent's mention
                 notifications, are read again on the next one, so a change Standupless
                 stamped earlier but showed late is still seen.
-            clock: Returns the current time, timezone-aware.
+            clock: Returns the current time, timezone-aware. The time it reads when the
+                poller is created counts as start-up: the first poll without a cursor
+                summons for a delegation or assignment made after it and treats older
+                ones as history.
         """
         self._tracker = StanduplessTracker(config, credentials, rate_limit_retries=0)
         self._http = self._tracker.http
         self._scopes = scopes
         self._router = router
         self._summoned = summoned
+        self._aliases = aliases
         self._settle = settle
         self._clock = clock
         self._issues_path = f"{self._http.workspace_path}/issues"
         self._inbox_path = f"{self._http.workspace_path}/inbox"
         self._members_path = f"{self._http.workspace_path}/members"
         self._names: dict[str, str] | None = None
+        self._started_at: datetime | None = _utc(clock())
 
     async def __aenter__(self) -> Self:
         """Enter the poller's context.
@@ -339,6 +368,7 @@ class StanduplessPoller:
             MissingCredentialError: If the credential provider returns no key.
         """
         previous = decode_cursor(cursor) if cursor is not None else None
+        since = self._started_at if previous is None else None
         horizon = self._clock().astimezone(UTC) - self._settle
         scopes = dict(await self._scopes())
         digests = {agent_id: _scope_digest(scope) for agent_id, scope in scopes.items()}
@@ -346,7 +376,7 @@ class StanduplessPoller:
         followed = await self._summoned() if self._summoned is not None else frozenset[IssueKey]()
         router = self._router if self._router is not None else _scope_router(scopes)
         synced_at, tracked, held, rows = await self._resume(previous, digests)
-        watch = _Watch(previous, scopes, followed, tracked, held)
+        watch = _Watch(previous, scopes, followed, tracked, held, since)
         handed = [
             await watch.absorb(row, await self._tracker.issue_from_wire(row), me) for row in rows
         ]
@@ -354,6 +384,7 @@ class StanduplessPoller:
             _Summoned(issue_id, issue, await router(summons))
             for issue_id, issue, kind, row in (hand for hand in handed if hand is not None)
             if (summons := await self._handover(issue_id, issue, kind, row, me)) is not None
+            and (since is None or summons.occurred_at > since)
         ]
         notices, inbox = await self._mentions(
             previous.inbox if previous is not None else None, horizon
@@ -365,8 +396,10 @@ class StanduplessPoller:
         for summoned in routed:
             tracked[summoned.issue_id] = _follow(tracked.get(summoned.issue_id), summoned, previous)
         flat = [summoned.event for summoned in routed]
-        flat.extend(await self._watched_comments(tracked, horizon, me))
+        aliases = await self._aliases() if self._aliases is not None else frozenset[str]()
+        flat.extend(await self._watched_comments(tracked, horizon, me, aliases))
         state = _State(synced_at=synced_at, scopes=digests, issues=tracked, held=held, inbox=inbox)
+        self._started_at = None
         return EventPage(
             events=tuple(sorted(_unique(flat), key=event_order)), cursor=encode_cursor(state)
         )
@@ -430,7 +463,11 @@ class StanduplessPoller:
         )
 
     async def _watched_comments(
-        self, tracked: dict[str, _Tracked], horizon: datetime, me: Actor
+        self,
+        tracked: dict[str, _Tracked],
+        horizon: datetime,
+        me: Actor,
+        aliases: frozenset[str],
     ) -> list[Event]:
         """Read the new comments on every watched issue, advancing their marks in place.
 
@@ -438,6 +475,7 @@ class StanduplessPoller:
             tracked: The watched issues, by ID; an issue found gone is dropped.
             horizon: The latest time a comment mark may move to.
             me: The actor Omnissiah acts as.
+            aliases: The installation's mention aliases.
 
         Returns:
             One event per new comment for each agent watching its issue.
@@ -451,7 +489,7 @@ class StanduplessPoller:
             found, tracked[issue_id] = _new_comments(entry, comments, horizon)
             if not entry.baseline:
                 for comment in found:
-                    events.extend(_flatten(_comment_events(entry, comment, me)))
+                    events.extend(_flatten(_comment_events(entry, comment, me, aliases)))
         return events
 
     async def _read_delta(
@@ -778,7 +816,10 @@ def _unique(events: Iterable[Event]) -> list[Event]:
 
 
 def _comment_events(
-    entry: _Tracked, found: tuple[Comment, JsonObject], me: Actor
+    entry: _Tracked,
+    found: tuple[Comment, JsonObject],
+    me: Actor,
+    aliases: frozenset[str] = frozenset(),
 ) -> _Pending | None:
     """Describe a new comment, or drop it.
 
@@ -786,12 +827,16 @@ def _comment_events(
         entry: The watched issue the comment is on.
         found: The comment and its raw row.
         me: The actor Omnissiah acts as.
+        aliases: The installation's mention aliases, which mention the agent as text.
 
     Returns:
         The change, or None for Omnissiah's own comment.
     """
     comment, row = found
-    reason = comment_reason(comment, strings(row, "mentions"), me)
+    mentioned = strings(row, "mentions")
+    if mentions_any(comment.body, aliases):
+        mentioned = (*mentioned, me.actor_id)
+    reason = comment_reason(comment, mentioned, me)
     if reason is None:
         return None
     return _Pending(

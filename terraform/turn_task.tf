@@ -3,6 +3,7 @@ locals {
   turn_container       = "turn"
   turn_role_prefix     = "${var.name_prefix}-turn-org-"
   turn_role_arn_prefix = "arn:${local.partition}:iam::${local.account_id}:role/${local.turn_role_prefix}"
+  turn_model_role      = "${local.turn_name}-model"
   turn_task_family_arn = "arn:${local.partition}:ecs:${var.aws_region}:${local.account_id}:task-definition/${local.turn_name}:*"
   turn_org_tag         = "omnissiah:org_id"
 
@@ -293,6 +294,44 @@ data "aws_iam_policy_document" "turn_org" {
   }
 
   statement {
+    sid       = "ModelRole"
+    actions   = ["sts:AssumeRole"]
+    resources = [aws_iam_role.turn_model.arn]
+  }
+
+  statement {
+    sid       = "Logs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.turns.arn}:*"]
+  }
+}
+
+data "aws_iam_policy_document" "turn_model_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${local.partition}:iam::${local.account_id}:root"]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:PrincipalArn"
+      values   = ["${local.turn_role_arn_prefix}*"]
+    }
+  }
+}
+
+resource "aws_iam_role" "turn_model" {
+  name                 = local.turn_model_role
+  description          = "Signs the ${var.name_prefix} Agent SDK CLI's Bedrock calls in ${var.environment}; only the per-org turn roles may assume it, and it can do nothing but invoke the configured models."
+  assume_role_policy   = data.aws_iam_policy_document.turn_model_assume.json
+  max_session_duration = 3600
+}
+
+data "aws_iam_policy_document" "turn_model" {
+  statement {
     sid       = "BedrockProfiles"
     actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
     resources = [for model in values(var.bedrock_models) : "arn:${local.partition}:bedrock:${var.aws_region}:${local.account_id}:inference-profile/${model}"]
@@ -309,12 +348,12 @@ data "aws_iam_policy_document" "turn_org" {
       values   = ["arn:${local.partition}:bedrock:${var.aws_region}:${local.account_id}:inference-profile/*"]
     }
   }
+}
 
-  statement {
-    sid       = "Logs"
-    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-    resources = ["${aws_cloudwatch_log_group.turns.arn}:*"]
-  }
+resource "aws_iam_role_policy" "turn_model" {
+  name   = "bedrock"
+  role   = aws_iam_role.turn_model.id
+  policy = data.aws_iam_policy_document.turn_model.json
 }
 
 resource "aws_iam_role" "turn_org" {
@@ -372,6 +411,7 @@ resource "aws_ecs_task_definition" "turn" {
         { name = "CONFIG_BUCKET", value = aws_s3_bucket.config.id },
         { name = "REGISTRY_TABLE", value = aws_dynamodb_table.durable["registry"].name },
         { name = "OMNISSIAH_MODEL_INVOCATION_ENABLED", value = tostring(var.model_invocation_enabled) },
+        { name = "MODEL_ROLE_ARN", value = aws_iam_role.turn_model.arn },
       ]
       logConfiguration = {
         logDriver = "awslogs"

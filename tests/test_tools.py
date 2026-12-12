@@ -39,7 +39,6 @@ from omnissiah.core import (
     event_key,
 )
 from omnissiah.core.manifest import Autonomy, Manifest, parse_manifest
-from omnissiah.core.models import CheckAnnotation, CheckReport, ReviewThread, ThreadComment
 from omnissiah.core.merging import (
     RULE_SUITE_DELAYS_SECONDS,
     HaltKind,
@@ -48,6 +47,7 @@ from omnissiah.core.merging import (
     RuleSuiteResult,
     await_mergeability,
 )
+from omnissiah.core.models import CheckAnnotation, CheckReport, ReviewThread, ThreadComment
 from omnissiah.core.registry import ADHOC_AGENT_ID
 from omnissiah.core.turn import render_wake
 from omnissiah.core.verification import CheckStatus as VerificationStatus
@@ -59,6 +59,7 @@ from omnissiah.tools import (
     RepoAccess,
     SmeToolset,
     ToolContext,
+    consulted_issues,
     parse_duration,
     tool_name,
     worktree_path,
@@ -107,6 +108,7 @@ BOT = Actor("app-1", "omnissiah", ActorKind.APP)
 HUMAN = Actor("u-1", "tyler")
 SME = AgentId("project-OMNI")
 INITIATIVE = AgentId("initiative-PLAT")
+HUB = AgentId("workspace-acme")
 REPO = "WebbPulse/omnissiah"
 ISSUE = IssueKey("OMNI-1")
 ROOT = Path("/work/omni/worktrees")
@@ -202,6 +204,7 @@ class World:
         tracker_scope: The SME's explicit tracker scope, or None to derive it.
         code_tools: Whether the SME gets the code tools, or None for its kind's default.
         summoned: The issues the SME was summoned to.
+        area_projects: The projects a workspace hub SME may route into, or None to derive them.
         redactor: The secret values the process holds.
         clock: The clock shared by the tracker and the toolset.
         tracker: The tracker.
@@ -226,6 +229,7 @@ class World:
     tracker_scope: Scope | None = None
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    area_projects: frozenset[str] | None = None
     redactor: Redactor = field(default_factory=Redactor)
     clock: ManualClock = field(default_factory=ManualClock)
     verifier: ScriptedVerifier | None = field(default_factory=ScriptedVerifier)
@@ -275,6 +279,7 @@ class World:
             redactor=self.redactor,
             code_tools=self.code_tools,
             summoned=self.summoned,
+            area_projects=self.area_projects,
             ledger=self.ledger,
             exhausted_repairs=self.exhausted_repairs,
             escalated_repairs=self.escalated_repairs,
@@ -510,6 +515,122 @@ async def test_route_issue_needs_propose(autonomy: Autonomy, outcome: AuditOutco
     assert world.tracker.issues[ISSUE].project_id == "OMNI"
     assert world.tracker.comments[ISSUE] == []
     assert world.outcomes == [("route_issue", outcome)]
+
+
+def _hub(autonomy: Autonomy, *, area_projects: frozenset[str] | None = None) -> World:
+    """Build the workspace hub SME, summoned to the OMNI issue.
+
+    Args:
+        autonomy: The SME's autonomy.
+        area_projects: The projects it may route into, or None to derive them.
+
+    Returns:
+        The world.
+    """
+    return World(
+        autonomy,
+        agent_id=HUB,
+        summoned=frozenset({ISSUE}),
+        area_projects=area_projects,
+    )
+
+
+def test_hub_sme_coordinates_without_code_tools() -> None:
+    """The workspace hub routes issues and writes no code."""
+    names = {tool.name for tool in _hub(Autonomy.ACT).toolset.tools}
+    assert "route_issue" in names
+    assert not names & CODE_TOOLS
+
+
+async def test_hub_routes_a_summoned_issue_into_an_area_project() -> None:
+    """The hub moves an issue it was summoned to into the owning area's project."""
+    world = _hub(Autonomy.PROPOSE, area_projects=frozenset({"WEB"}))
+    result, error = await world.call(
+        "route_issue", issue=ISSUE, project_id="WEB", reason="The web area owns it."
+    )
+    assert not error
+    assert world.tracker.issues[ISSUE].project_id == "WEB"
+    (comment,) = world.tracker.comments[ISSUE]
+    assert comment.body == (
+        "**Routed** by `workspace-acme` from project `OMNI` to project `WEB`, owned by "
+        "`project-WEB`\n\nThe web area owns it."
+    )
+    assert '"owner": "project-WEB"' in result
+    assert world.outcomes == [("route_issue", AuditOutcome.DONE)]
+
+
+async def test_hub_refuses_a_project_outside_the_areas() -> None:
+    """A project no area owns is refused and the issue stays put."""
+    world = _hub(Autonomy.PROPOSE, area_projects=frozenset({"DOCS"}))
+    result, error = await world.call("route_issue", issue=ISSUE, project_id="WEB", reason="x")
+    assert error
+    assert "not one of this SME's area projects" in result
+    assert world.tracker.issues[ISSUE].project_id == "OMNI"
+    assert world.tracker.comments[ISSUE] == []
+    assert world.outcomes == [("route_issue", AuditOutcome.DENIED)]
+
+
+async def test_hub_without_areas_routes_into_any_manifest_project() -> None:
+    """With no area projects given, every project scope in the manifest is a target."""
+    world = _hub(Autonomy.PROPOSE)
+    _, error = await world.call("route_issue", issue=ISSUE, project_id="WEB", reason="x")
+    assert not error
+    assert world.tracker.issues[ISSUE].project_id == "WEB"
+
+
+def _consulting(reason: WakeReason, source: str, issue: str | None) -> Wake:
+    """Build a wake carrying one event.
+
+    Args:
+        reason: The event's reason.
+        source: The event's source.
+        issue: The issue it concerns, if any.
+
+    Returns:
+        The wake.
+    """
+    key = None if issue is None else IssueKey(issue)
+    return Wake(SME, (Event("e-1", SME, reason, EPOCH, issue=key, source=source),))
+
+
+@pytest.mark.parametrize(
+    ("wake", "expected"),
+    [
+        (_consulting(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "WEB-1"), {"WEB-1"}),
+        (_consulting(WakeReason.SIGNOFF_REQUESTED, SIGNOFF_SOURCE, "WEB-1"), {"WEB-1"}),
+        (_consulting(WakeReason.ADVICE_REQUESTED, "standupless", "WEB-1"), set[str]()),
+        (_consulting(WakeReason.SIGNOFF_REQUESTED, ADVICE_SOURCE, "WEB-1"), set[str]()),
+        (_consulting(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, None), set[str]()),
+        (None, set[str]()),
+    ],
+)
+def test_consulted_issues_come_only_from_omnissiah_requests(
+    wake: Wake | None, expected: set[str]
+) -> None:
+    """Only Omnissiah's own sign-off and advice requests name a consulted issue."""
+    assert consulted_issues(wake) == {IssueKey(key) for key in expected}
+
+
+async def test_an_advised_sme_reads_and_comments_on_the_consulted_issue_only() -> None:
+    """An SME asked for advice reaches that issue and is still refused on others."""
+    wake = _consulting(WakeReason.ADVICE_REQUESTED, ADVICE_SOURCE, "WEB-1")
+    world = World(Autonomy.PROPOSE, summoned=consulted_issues(wake))
+    consulted = _elsewhere(world)
+    other = IssueKey("WEB-2")
+    world.tracker.add_issue(
+        Issue(other, "Other", Status("Todo", StatusCategory.UNSTARTED), project_id="WEB")
+    )
+    for name, arguments in (
+        ("get_issue", {}),
+        ("list_comments", {}),
+        ("comment_on_issue", {"body": "Advice."}),
+    ):
+        _, error = await world.call(name, issue=consulted, **arguments)
+        assert not error, name
+    assert [comment.body for comment in world.tracker.comments[consulted]] == ["Advice."]
+    result, error = await world.call("get_issue", issue=other)
+    assert error
+    assert "outside this SME's tracker scope" in result
 
 
 def _elsewhere(world: World) -> IssueKey:

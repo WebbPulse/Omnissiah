@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from omnissiah.adapters.linear.client import LinearClient
     from omnissiah.adapters.polling import CursorFile, EventSink, PollTiming
     from omnissiah.core.interfaces import EventSource
+    from omnissiah.core.mentions import AliasProvider
     from omnissiah.core.models import Actor, AgentId, Event, Scope
     from omnissiah.core.summons import Summons, SummonsRouter
 
@@ -279,6 +280,7 @@ class LinearEventSource:
         *,
         summons: SummonsRouter | None = None,
         summoned: SummonedProvider | None = None,
+        aliases: AliasProvider | None = None,
         source: str = LINEAR_SOURCE,
         lookback: timedelta = DEFAULT_LOOKBACK,
         settle: timedelta = DEFAULT_SETTLE,
@@ -294,6 +296,9 @@ class LinearEventSource:
                 route it by `scopes` alone, ties by agent ID, remembering nothing.
             summoned: Returns the issues the ad-hoc SME was summoned to, read on every
                 poll, or None for none.
+            aliases: Returns the installation's mention aliases, read on every poll, whose
+                mention in a comment summons the app as its own handle does; or None for
+                none.
             source: The upstream stream name stamped on events, shared with webhook ingress.
             lookback: How far before the clock a poll without a cursor starts.
             settle: How long before a poll every stream is read again on the next one,
@@ -304,6 +309,7 @@ class LinearEventSource:
         self._scopes = scopes
         self._summons = summons
         self._summoned = summoned
+        self._aliases = aliases
         self._source = source
         self._lookback = lookback
         self._settle = settle
@@ -338,13 +344,22 @@ class LinearEventSource:
         else:
             commented = await self._new_comments(position.comments)
             summoned = frozenset[IssueKey]() if self._summoned is None else await self._summoned()
+            aliases = frozenset[str]() if self._aliases is None else await self._aliases()
             for change in commented:
-                mention = comment_summons(change, me, me_url=me_url, source=self._source)
+                mention = comment_summons(
+                    change, me, me_url=me_url, source=self._source, aliases=aliases
+                )
                 if mention is not None:
                     summonses.append(mention)
                 events.extend(
                     comment_events(
-                        change, scopes, me, me_url=me_url, summoned=summoned, source=self._source
+                        change,
+                        scopes,
+                        me,
+                        me_url=me_url,
+                        summoned=summoned,
+                        source=self._source,
+                        aliases=aliases,
                     )
                 )
             comments = position.comments.advance(

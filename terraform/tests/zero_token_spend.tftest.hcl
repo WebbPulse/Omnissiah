@@ -92,6 +92,14 @@ override_resource {
 }
 
 override_resource {
+  target          = aws_iam_role.turn_model
+  override_during = plan
+  values = {
+    arn = "arn:aws:iam::123456789012:role/omnissiah-turn-model"
+  }
+}
+
+override_resource {
   target          = aws_s3_bucket.config
   override_during = plan
   values = {

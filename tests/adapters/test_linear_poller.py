@@ -1359,3 +1359,53 @@ async def test_cursor_keeps_only_the_ids_inside_the_settle_window(
     for stream, prefix in streams.items():
         assert ids(first.cursor, stream) == [f"{prefix}-{s}" for s in range(10, 60, 10)]
         assert ids(later.cursor, stream) == [f"{prefix}-50"]
+
+
+async def _omni() -> frozenset[str]:
+    """Answer an installation whose one mention alias is `omni`.
+
+    Returns:
+        The aliases.
+    """
+    return frozenset({"omni"})
+
+
+@pytest.fixture
+def aliased(
+    client: LinearClient, clock: ManualClock, routing: Routing, router: Router
+) -> LinearEventSource:
+    """Make a source that summons through the router and reads the alias `omni`."""
+    return LinearEventSource(client, routing, summons=router, aliases=_omni, clock=clock)
+
+
+@pytest.mark.parametrize("body", [f"Ask [@Omnissiah]({APP_URL})", "Ask @omni to look"])
+async def test_the_alias_in_a_comment_summons_the_sme_the_handle_does(
+    linear: FakeLinear, aliased: LinearEventSource, router: Router, clock: ManualClock, body: str
+) -> None:
+    """Linear cannot alias an app user, so the alias text summons as the profile link does."""
+    source = aliased
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30), body)
+
+    page = await source.poll(cursor)
+
+    assert [(e.agent_id, e.reason, e.event_id) for e in page.events] == [
+        (ENG, WakeReason.MENTION, _comment_key("comment-1", WakeReason.MENTION))
+    ]
+    assert [s.kind for s in router.routed] == [SummonsKind.MENTION]
+
+
+@pytest.mark.parametrize("body", ["@omnibus later", "mail omni@example.com", "`@omni`"])
+async def test_text_that_only_resembles_the_alias_is_a_plain_comment(
+    linear: FakeLinear, client: LinearClient, routing: Routing, clock: ManualClock, body: str
+) -> None:
+    """A longer handle, an email address or code is not the alias."""
+    source = LinearEventSource(client, routing, aliases=_omni, clock=clock)
+    issue = linear.add_issue("ENG-1")
+    cursor = await _settled(source, clock)
+    linear.add_comment("comment-1", issue, NOW + timedelta(seconds=30), body)
+
+    page = await source.poll(cursor)
+
+    assert [e.reason for e in page.events] == [WakeReason.COMMENT]
