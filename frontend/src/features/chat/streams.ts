@@ -198,7 +198,11 @@ export class ChatStreams {
     this.publish();
   }
 
-  /** Opens a stream for a thread and tracks its state. */
+  /**
+   * Opens a stream for a thread and tracks its state.
+   * @param threadId The thread to stream.
+   * @returns The tracked entry.
+   */
   private open(threadId: string): Entry {
     let active = true;
     const entry: Entry = {
@@ -287,7 +291,11 @@ export class ChatStreams {
     return entry;
   }
 
-  /** Merges a change into a thread's state and publishes it. */
+  /**
+   * Merges a change into a thread's state and publishes it.
+   * @param entry The thread's tracked entry.
+   * @param change The fields to update.
+   */
   private setState(entry: Entry, change: Partial<ThreadState>): void {
     entry.state = { ...entry.state, ...change };
     this.publish();
