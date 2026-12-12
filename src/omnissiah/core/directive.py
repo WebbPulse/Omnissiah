@@ -39,7 +39,9 @@ logger = logging.getLogger(__name__)
 DIRECTIVE_HEADING: Final = "Agent directive"
 DIRECTIVE_AUDIT_TOOL: Final = "scope_directive"
 VERSION_HASH_LENGTH: Final = 12
-UNTRACKED_KINDS: Final = frozenset({TrackerScopeKind.ADHOC, TrackerScopeKind.WORKSPACE})
+UNTRACKED_KINDS: Final = frozenset(
+    {TrackerScopeKind.ADHOC, TrackerScopeKind.TEAM, TrackerScopeKind.WORKSPACE}
+)
 UNTRUSTED_AUTHOR: Final = "the directive's last author is not a human member of the workspace"
 
 _ATX_HEADING: Final = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")

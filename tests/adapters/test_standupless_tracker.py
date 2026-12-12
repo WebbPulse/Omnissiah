@@ -46,6 +46,7 @@ from omnissiah.core import (
     TrackerCapability,
 )
 from omnissiah.core.registry import TrackerInitiative, TrackerProject, TrackerScopeState
+from omnissiah.core.team_scopes import ProjectPhase
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -996,11 +997,49 @@ async def test_list_projects_classifies_states(
 
     assert projects == [
         TrackerProject("p1", "Live", TrackerScopeState.OPEN),
-        TrackerProject("p2", "Done", TrackerScopeState.CLOSED),
-        TrackerProject("p3", "Dropped", TrackerScopeState.CLOSED),
+        TrackerProject("p2", "Done", TrackerScopeState.CLOSED, phase=ProjectPhase.COMPLETED),
+        TrackerProject("p3", "Dropped", TrackerScopeState.CLOSED, phase=ProjectPhase.CANCELED),
         TrackerProject("p4", "Old", TrackerScopeState.ARCHIVED),
     ]
     assert route.calls.last.request.url.params["include_archived"] == "true"
+
+
+async def test_list_projects_reads_phases_team_keys_and_label_names(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Each project carries its phase, its teams' keys and its labels' names."""
+    api.get(f"{BASE}/projects").respond(
+        json={
+            "projects": [
+                {
+                    "project_id": "p1",
+                    "name": "Planned",
+                    "status": "planned",
+                    "team_ids": ["team-omni", "team-gone"],
+                    "label_ids": ["pl-off", "pl-gone"],
+                },
+                {"project_id": "p2", "name": "Waiting", "status": "backlog"},
+                {"project_id": "p3", "name": "Held", "status": "paused"},
+            ]
+        }
+    )
+    api.get(f"{BASE}/project-labels").respond(
+        json={"labels": [{"id": "pl-off", "name": "omni:off"}]}
+    )
+
+    projects = await tracker.list_projects()
+
+    assert projects == [
+        TrackerProject(
+            "p1",
+            "Planned",
+            TrackerScopeState.OPEN,
+            team_keys=frozenset({"OMNI"}),
+            labels=frozenset({"omni:off"}),
+        ),
+        TrackerProject("p2", "Waiting", TrackerScopeState.OPEN, phase=ProjectPhase.ACTIVE),
+        TrackerProject("p3", "Held", TrackerScopeState.OPEN, phase=ProjectPhase.ACTIVE),
+    ]
 
 
 async def test_list_initiatives_carries_direct_projects(
