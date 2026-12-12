@@ -236,7 +236,7 @@ function ExpertNode({ node, depth, agents, assistantName }: ExpertNodeProps): Re
           <span aria-hidden className="size-4 shrink-0" />
         )}
         <KindIcon kind={node.kind} />
-        <NodeName name={name} agentId={agentFor(agents, node.id)} />
+        <NodeName name={name} agentId={node.agent_id ?? agentFor(agents, node.id)} />
         <span className="shrink-0 text-2xs text-text-faint">{KIND_LABELS[node.kind]}</span>
         {badge === null ? null : (
           <Badge variant={badge.variant} title={node.state_reason ?? undefined} className="ml-auto">

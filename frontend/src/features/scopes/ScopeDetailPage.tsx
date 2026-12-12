@@ -12,11 +12,18 @@ import type { ScopeRow } from '../../api/scopes';
 import { paths } from '../../app/paths';
 import { useBudgetsQuery } from '../../data/queries';
 import { useBreadcrumbs, type Crumb } from '../../shell/shellSlots';
-import { AgentStatusBadge, Mono, Money, PageHeader, Panel, ProgressBar } from '../../ui';
+import {
+  AgentStatusBadge,
+  Mono,
+  Money,
+  PageHeader,
+  Panel,
+  ProgressBar,
+  QueryBoundary,
+} from '../../ui';
 import { Button, EmptyState, Switch } from '../../vendor/webbpulse-ui/src';
 import { AutonomyControl } from './AutonomyControl';
 import { DirectivePanel } from './DirectivePanel';
-import { QueryBoundary } from './QueryBoundary';
 import { useAutonomyChoice, type AutonomyChoice } from './useAutonomyChoice';
 import { useScopeCommands } from './useScopeCommands';
 import { pauseBlocker, useScopes, type ScopesState } from './useScopes';

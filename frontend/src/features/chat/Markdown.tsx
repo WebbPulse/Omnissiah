@@ -150,7 +150,7 @@ function renderBlocks(blocks: readonly MdBlock[]): ReactNode[] {
                   {block.header.map((cell, column) => (
                     <th
                       key={column}
-                      className="border-b border-line px-3 py-1.5 text-left font-medium"
+                      className="border-b border-line px-3 py-1.5 text-left align-bottom font-medium"
                       style={{ textAlign: block.align[column] ?? undefined }}
                     >
                       {renderInline(cell)}
@@ -164,7 +164,7 @@ function renderBlocks(blocks: readonly MdBlock[]): ReactNode[] {
                     {row.map((cell, column) => (
                       <td
                         key={column}
-                        className="px-3 py-1.5"
+                        className="px-3 py-1.5 align-top"
                         style={{ textAlign: block.align[column] ?? undefined }}
                       >
                         {renderInline(cell)}

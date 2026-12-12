@@ -1,8 +1,8 @@
 @layer theme, base, wp, components, utilities;
 @import 'tailwindcss';
+@import './fonts.css';
 @import './tokens.css';
 @import '../vendor/webbpulse-ui/src/styles.css' layer(wp);
-@import './legacy.css' layer(components);
 
 @custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
 

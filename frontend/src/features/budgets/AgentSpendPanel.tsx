@@ -10,9 +10,8 @@ import { Link } from 'react-router-dom';
 import type { AgentSpend, SpendSummary } from '../../api/agents';
 import { paths } from '../../app/paths';
 import type { ApiQueryResult } from '../../data/apiQuery';
-import { Money, Panel } from '../../ui';
+import { Money, Panel, QueryBoundary } from '../../ui';
 import { EmptyState, Table, type TableColumn } from '../../vendor/webbpulse-ui/src';
-import { QueryBoundary } from '../scopes/QueryBoundary';
 
 /** The spend table's columns. */
 const SPEND_COLUMNS: readonly TableColumn<AgentSpend>[] = [

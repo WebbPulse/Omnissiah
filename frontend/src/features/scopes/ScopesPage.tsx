@@ -10,7 +10,15 @@ import { Link, useSearchParams } from 'react-router-dom';
 
 import type { ScopeListing, ScopeRow } from '../../api/scopes';
 import { paths } from '../../app/paths';
-import { AgentStatusBadge, AutonomyMeter, FilterBar, FilterChip, Mono, PageHeader } from '../../ui';
+import {
+  AgentStatusBadge,
+  AutonomyMeter,
+  FilterBar,
+  FilterChip,
+  Mono,
+  PageHeader,
+  QueryBoundary,
+} from '../../ui';
 import {
   Button,
   EmptyState,
@@ -20,7 +28,6 @@ import {
   type TableColumn,
 } from '../../vendor/webbpulse-ui/src';
 import { AUTONOMY_DESCRIPTIONS } from './autonomy';
-import { QueryBoundary } from './QueryBoundary';
 import { useAutonomyChoice } from './useAutonomyChoice';
 import { useScopeCommands } from './useScopeCommands';
 import { pauseBlocker, useScopes, type ScopesState } from './useScopes';

@@ -8,8 +8,7 @@ import { useCallback, useState, type ReactElement } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import { paths } from '../../app/paths';
-import { PageHeader } from '../../ui';
-import { QueryBoundary } from '../scopes/QueryBoundary';
+import { PageHeader, QueryBoundary } from '../../ui';
 import { AgentSpendPanel } from './AgentSpendPanel';
 import { BudgetEditorDialog, RemoveBudgetDialog } from './BudgetDialogs';
 import { CeilingPanel } from './CeilingPanel';

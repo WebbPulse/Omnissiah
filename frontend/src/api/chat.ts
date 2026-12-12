@@ -17,6 +17,7 @@ export interface SmeNode {
   kind: SmeKind;
   state: SmeState;
   state_reason: string | null;
+  agent_id: string | null;
   children: readonly SmeNode[];
 }
 
@@ -425,6 +426,7 @@ export function parseTree(value: unknown, where = 'tree'): SmeNode {
     ...parseSmeRef(node, where),
     state: oneOf(SME_STATES, node['state'], `${where}.state`),
     state_reason: optionalText(node['state_reason'], `${where}.state_reason`),
+    agent_id: optionalText(node['agent_id'], `${where}.agent_id`),
     children: children.map((child, index) => parseTree(child, `${where}.children[${index}]`)),
   };
 }

@@ -4,7 +4,7 @@ import json
 import stat
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -98,6 +98,41 @@ def test_the_tree_shows_the_seeded_projects(prepared: serve.Fixture) -> None:
         "omnissiah": ("Omnissiah", serve.RUNNING_AGENT),
         "site": ("Website", serve.IDLE_AGENT),
     }
+
+
+def test_the_tree_nests_the_team_and_initiative_under_the_workspace_hub(
+    prepared: serve.Fixture,
+) -> None:
+    """The workspace hub roots the tree, holding the team, its initiative and its project."""
+    root = _client(prepared).get("/api/chat/tree").json()["root"]
+
+    def shape(node: dict[str, object]) -> tuple[object, ...]:
+        """Reduce a node to its id, kind, state and children.
+
+        Args:
+            node: The node as the route serves it.
+
+        Returns:
+            The node's shape.
+        """
+        children = cast("list[dict[str, object]]", node["children"])
+        return (node["id"], node["kind"], node["state"], tuple(shape(child) for child in children))
+
+    assert shape(root) == (
+        "hub",
+        "root",
+        "active",
+        (
+            (
+                "omni-team",
+                "team",
+                "active",
+                (("platform", "initiative", "active", (("omnissiah", "project", "active", ()),)),),
+            ),
+            ("site", "project", "active", ()),
+        ),
+    )
+    assert root["agent_id"] == "workspace-ws-e2e"
 
 
 def test_the_session_url_file_is_private(tmp_path: Path) -> None:

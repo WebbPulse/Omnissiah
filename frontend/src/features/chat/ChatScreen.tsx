@@ -18,7 +18,7 @@ import { Link } from 'react-router-dom';
 import type { ChatApi, ChatThread, SmeNode } from '../../api/chat';
 import { paths } from '../../app/paths';
 import { describeError } from '../../data/apiQuery';
-import { useAgentsQuery, useTreeQuery } from '../../data/queries';
+import { useAgentsQuery, useThreadsQuery, useTreeQuery } from '../../data/queries';
 import { queryKeys } from '../../data/queryKeys';
 import { useRegisterCommands, type PaletteCommand } from '../../shell/commands';
 import { Inspector } from '../../shell/ShellPortals';
@@ -250,6 +250,21 @@ function ThreadTitle({
 }
 
 /**
+ * Picks the more recently updated of two copies of a thread, so a rename made
+ * elsewhere shows here.
+ *
+ * @param first - One copy, if any.
+ * @param second - The other copy, if any.
+ * @returns The newer copy, or null when there is neither.
+ */
+function newer(first: ChatThread | undefined, second: ChatThread | undefined): ChatThread | null {
+  if (first === undefined || second === undefined) {
+    return first ?? second ?? null;
+  }
+  return Date.parse(second.updated_at) > Date.parse(first.updated_at) ? second : first;
+}
+
+/**
  * Renders the chat screen.
  *
  * @param props - The client, the assistant's name, the thread, the inspector and a linked turn.
@@ -265,6 +280,7 @@ export function ChatScreen({
   focusTurnId = null,
 }: ChatScreenProps): ReactElement {
   const threads = useThreads(api);
+  const listed = useThreadsQuery();
   const tree = useTreeQuery();
   const agents = useAgentsQuery({ enabled: inspectOpen });
   const [draft, setDraft] = useState('');
@@ -402,7 +418,10 @@ export function ChatScreen({
     }
   };
 
-  const current = threads.threads?.find((thread) => thread.id === threadId) ?? null;
+  const current = newer(
+    threads.threads?.find((thread) => thread.id === threadId),
+    listed.data?.find((thread) => thread.id === threadId),
+  );
   const title = threadTitle(threadId, current);
   const notice = localNotice ?? session.notice;
   const turns = session.transcript.turns;
