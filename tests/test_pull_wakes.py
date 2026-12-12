@@ -1,6 +1,7 @@
 """Tests for narrowing pull request owners and dropping events about finished pull requests."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -177,12 +178,11 @@ async def test_a_claimed_wake_with_every_event_live_is_returned_as_is() -> None:
 
 async def test_a_wake_left_with_no_live_events_is_completed_and_skipped() -> None:
     """A wake whose events all went stale never reaches the claimer."""
-    clock = ManualClock(NOW)
-    inner = InMemoryLockQueue(clock)
+    inner = InMemoryLockQueue(ManualClock(NOW))
     finished = FinishedPulls()
     queue = FinishedPullQueue(inner, finished)
-    await queue.enqueue(Wake(HUB, (_event(agent_id=HUB),)))
-    clock.now = NOW + timedelta(seconds=1)
+    stale = replace(_event(agent_id=HUB), occurred_at=NOW - timedelta(minutes=1))
+    await queue.enqueue(Wake(HUB, (stale,)))
     live = _event(number=9, agent_id=OTHER_SME)
     await queue.enqueue(Wake(OTHER_SME, (live,)))
     finished.note(REPO, 7, own=False)

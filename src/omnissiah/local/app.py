@@ -2672,6 +2672,31 @@ def _local_delegator(
     return delegator, waiting
 
 
+async def _open_up_pollers(
+    inputs: PollerInputs,
+    head: Sequence[Poller],
+    shaper: TrafficShaper,
+    stack: AsyncExitStack,
+) -> tuple[list[Poller], ShapedLockQueue]:
+    """Build the pollers and the queue the supervisor claims from, sharing finished pulls.
+
+    The GitHub poller records each pull request it sees merged or closed, and the queue
+    drops events about those pull requests from the wakes it hands out.
+
+    Args:
+        inputs: The pollers' configuration and collaborators.
+        head: The pollers that run before the built ones.
+        shaper: Shapes the wakes the queue hands out.
+        stack: Closes everything opened when local mode exits.
+
+    Returns:
+        The pollers, and the shaped queue over `inputs.queue`.
+    """
+    finished = FinishedPulls()
+    built = await build_pollers(replace(inputs, finished=finished), stack)
+    return [*head, *built], ShapedLockQueue(FinishedPullQueue(inputs.queue, finished), shaper)
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -2784,7 +2809,6 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
             inbox=OpeningInbox(inbox, tools),
         )
     )
-    finished = FinishedPulls()
     poller_inputs = PollerInputs(
         config,
         manifest,
@@ -2805,15 +2829,11 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         footprints=_closing(stack, SqliteFootprintStore(config.data_dir)),
         issues=tracker.get_issue,
         watches=watches,
-        finished=finished,
     )
     registry_sync = RegistrySyncPoller(tracker, store, listed, wired=derived_scopes(manifest))
-    pollers = [
-        registry_sync,
-        InterruptPoller(turn_stream, stop),
-        *await build_pollers(poller_inputs, stack),
-    ]
-    shaped = ShapedLockQueue(FinishedPullQueue(queue, finished), shaper)
+    pollers, shaped = await _open_up_pollers(
+        poller_inputs, (registry_sync, InterruptPoller(turn_stream, stop)), shaper, stack
+    )
 
     def budgets(config: LocalConfig, manifest: Manifest) -> tuple[Budget, BudgetPausedHook]:
         """Open the daily budgets a config and manifest set, warning of uncovered scopes.
