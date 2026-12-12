@@ -2861,6 +2861,24 @@ async def _open_up_ownership(
     return audit, ownership
 
 
+def _deferred_reload(
+    stack: AsyncExitStack, supervisor: Supervisor, subagents: SubagentActivity
+) -> DeferredReload:
+    """Wire the supervisor's reload to wait for unfinished subagents.
+
+    Args:
+        stack: Drops a reload still waiting when local mode exits.
+        supervisor: The supervisor whose reload is requested.
+        subagents: The subagents a rebuild would stop.
+
+    Returns:
+        The reload to call for a config or scope change.
+    """
+    reload = DeferredReload(supervisor.request_reload, subagents)
+    stack.push_async_callback(reload.close)
+    return reload
+
+
 async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
     """Open the stores and the tracker, sync the registry and wire the supervisor.
 
@@ -3039,8 +3057,7 @@ async def assemble_up(inputs: UpInputs, stack: AsyncExitStack) -> Assembly:
         turn_leases=inbox,
         waiting=waiting,
     )
-    reload = DeferredReload(supervisor.request_reload, subagents)
-    stack.push_async_callback(reload.close)
+    reload = _deferred_reload(stack, supervisor, subagents)
     registry_sync.on_rescoped = reload
 
     def swap_budgets(config: LocalConfig, manifest: Manifest) -> None:
