@@ -223,8 +223,8 @@ if TYPE_CHECKING:
     from omnissiah.core.directive import DirectiveResolver
     from omnissiah.core.interfaces import AuditSink, RegistryStore, Verifier
     from omnissiah.core.manifest import Autonomy, Manifest
-    from omnissiah.core.merging import MergeLedger
     from omnissiah.core.mentions import AliasProvider
+    from omnissiah.core.merging import MergeLedger
     from omnissiah.core.models import (
         Actor,
         AgentId,
