@@ -9,20 +9,27 @@ itself.
 
 A change is routed in two steps. The paths pick the areas that own them, through the
 config's repository rules. Inside each area the scope is the one a linked issue routes to,
-otherwise the project scope whose footprint overlaps the change on the most paths,
-otherwise the area's team scope. A tie on overlap also goes to the team scope.
+otherwise the project scope whose footprint overlaps the change most, otherwise the
+area's team scope. A touched path the footprint holds counts `EXACT_WEIGHT`; one in a
+directory that holds a footprint path counts `DIRECTORY_WEIGHT`, so a project's new file
+next to its old ones still leans its way. The repository root is no such directory. A tie
+on overlap also goes to the team scope.
+
+A pull request's text links an issue only through a key whose team prefix is a tracker
+team Omnissiah knows, so a token such as `UTF-8` links nothing.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from posixpath import dirname
 from typing import TYPE_CHECKING, Protocol
 
 from omnissiah.core.manifest import TrackerScopeKind, normalize_path
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     from omnissiah.core.manifest import Manifest, Scope
     from omnissiah.core.models import Issue
@@ -30,6 +37,8 @@ if TYPE_CHECKING:
 
 TEXT_ISSUE_KEY = re.compile(r"(?<![A-Za-z0-9-])([A-Z][A-Z0-9]*-[1-9][0-9]*)(?![A-Za-z0-9])")
 BRANCH_ISSUE_KEY = re.compile(r"^(?:[A-Za-z0-9._-]+/)?([A-Za-z][A-Za-z0-9]*-[1-9][0-9]*)(?![0-9])")
+EXACT_WEIGHT = 2
+DIRECTORY_WEIGHT = 1
 
 
 class FootprintStore(Protocol):
@@ -57,13 +66,17 @@ class FootprintStore(Protocol):
         ...
 
 
-def linked_issue_keys(title: str, body: str, head_ref: str) -> tuple[str, ...]:
+def linked_issue_keys(
+    title: str, body: str, head_ref: str, teams: Collection[str] | None = None
+) -> tuple[str, ...]:
     """Find the issue keys a pull request names in its title, body and branch.
 
     Args:
         title: The pull request's title.
         body: The pull request's body, or an empty string.
         head_ref: The pull request's branch, such as `omni-12-fix-login`.
+        teams: The tracker team keys a key's prefix must be one of, matched
+            case-insensitively, or None to keep every key.
 
     Returns:
         The upper-cased keys, first mention first, without repeats.
@@ -72,7 +85,42 @@ def linked_issue_keys(title: str, body: str, head_ref: str) -> tuple[str, ...]:
     branch = BRANCH_ISSUE_KEY.match(head_ref)
     if branch is not None:
         found.append(branch.group(1).upper())
-    return tuple(dict.fromkeys(found))
+    keys = tuple(dict.fromkeys(found))
+    return keys if teams is None else known_team_issue_keys(keys, teams)
+
+
+def known_team_issue_keys(keys: Iterable[str], teams: Collection[str]) -> tuple[str, ...]:
+    """Keep the issue keys whose team prefix is a known tracker team.
+
+    Args:
+        keys: Issue keys such as `OMNI-12`.
+        teams: The known tracker team keys, matched case-insensitively.
+
+    Returns:
+        The keys whose prefix is one of `teams`, in order.
+    """
+    known = {team.casefold() for team in teams}
+    return tuple(key for key in keys if key.rpartition("-")[0].casefold() in known)
+
+
+def known_teams(config: OwnershipConfig | None, manifest: Manifest) -> frozenset[str]:
+    """List the tracker team keys Omnissiah knows: the config's area teams and team scopes.
+
+    Args:
+        config: The ownership config in force, or None.
+        manifest: The scope manifest, with any derived scopes.
+
+    Returns:
+        The upper-cased team keys.
+    """
+    teams = {
+        scope.tracker.id.upper()
+        for scope in manifest.scopes
+        if scope.tracker.kind is TrackerScopeKind.TEAM
+    }
+    if config is not None:
+        teams |= {team.upper() for area in config.areas for team in area.teams}
+    return frozenset(teams)
 
 
 def linked_scopes(
@@ -118,7 +166,7 @@ async def learn_footprint(
 def footprint_winner(
     candidates: Iterable[Scope], footprints: Mapping[str, frozenset[str]], paths: Iterable[str]
 ) -> str | None:
-    """Pick the project scope whose footprint overlaps a change on the most paths.
+    """Pick the project scope whose footprint overlaps a change the most.
 
     Args:
         candidates: The project scopes that may win.
@@ -126,19 +174,40 @@ def footprint_winner(
         paths: The paths the change touches.
 
     Returns:
-        The one scope with the highest overlap, or None when no footprint overlaps or two
-        scopes tie.
+        The one scope with the highest `footprint_overlap`, or None when no footprint
+        overlaps or two scopes tie.
     """
     touched = {normalize_path(path) for path in paths}
     best = 0
     winners: list[str] = []
     for scope in candidates:
-        overlap = len(touched & footprints.get(scope.id, frozenset()))
+        overlap = footprint_overlap(footprints.get(scope.id, frozenset()), touched)
         if overlap > best:
             best, winners = overlap, [scope.id]
         elif overlap == best and overlap > 0:
             winners.append(scope.id)
     return winners[0] if len(winners) == 1 else None
+
+
+def footprint_overlap(footprint: frozenset[str], touched: Iterable[str]) -> int:
+    """Score how much a change overlaps one footprint.
+
+    Args:
+        footprint: The footprint's normalized paths.
+        touched: The change's normalized paths.
+
+    Returns:
+        `EXACT_WEIGHT` for each touched path in the footprint, plus `DIRECTORY_WEIGHT`
+        for each other touched path whose directory, below the root, holds one.
+    """
+    directories = {dirname(path) for path in footprint} - {""}
+    score = 0
+    for path in touched:
+        if path in footprint:
+            score += EXACT_WEIGHT
+        elif dirname(path) in directories:
+            score += DIRECTORY_WEIGHT
+    return score
 
 
 @dataclass(frozen=True, slots=True)

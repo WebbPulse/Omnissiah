@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 
 from omnissiah.cli.config import CONFIG_OPTION_HELP, config_app
+from omnissiah.cli.constraints import CONSTRAINTS_HELP, constraints_app
 from omnissiah.cli.manifest import manifest_app
 from omnissiah.cli.mcp import MCP_HELP, mcp_command
 from omnissiah.cli.ownership import OWNERSHIP_HELP, ownership_app
@@ -72,6 +73,7 @@ app = typer.Typer(name="omnissiah", no_args_is_help=True, add_completion=False)
 app.add_typer(config_app, help="Inspect and validate the local configuration.")
 app.add_typer(manifest_app, help="Work with the scope manifest format.")
 app.add_typer(ownership_app, help=OWNERSHIP_HELP)
+app.add_typer(constraints_app, help=CONSTRAINTS_HELP)
 app.add_typer(service_app, help=SERVICE_HELP)
 app.command(name="validate", help=VALIDATE_HELP)(validate_command)
 app.command(name="mcp", help=MCP_HELP)(mcp_command)

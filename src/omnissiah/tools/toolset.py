@@ -157,6 +157,7 @@ import anyio
 from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
 
 from omnissiah.core.check_logs import filter_log
+from omnissiah.core.constraints import LiftRefusedError
 from omnissiah.core.delegation import (
     DELEGATE_TOOL,
     MAX_DELEGATION_DEPTH,
@@ -205,7 +206,8 @@ from omnissiah.core.models import (
     WakeReason,
     combine_checks,
 )
-from omnissiah.core.registry import sme_id
+from omnissiah.core.ownership import Principal, PrincipalKind
+from omnissiah.core.registry import sme_id, sme_tracker
 from omnissiah.core.restructure import (
     APPLY_OPTION,
     DROP_OPTION,
@@ -237,6 +239,7 @@ from omnissiah.core.verification import (
     plan_checks,
     render_evidence,
 )
+from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, normalize_watch
 from omnissiah.core.worktrees import WorktreeOutcome
 from omnissiah.observability import SpanFields, SpanName, traced
 from omnissiah.observability.redaction import REDACTED, Redactor, redact_text, redact_tokens
@@ -253,6 +256,14 @@ from omnissiah.tools.arguments import (
     text,
 )
 from omnissiah.tools.builtins import BuiltinGuard, sme_policy
+from omnissiah.tools.constraints import (
+    CONSTRAINT_TOOLS,
+    RULE_KINDS,
+    denial,
+    merge_blocks,
+    render_constraint,
+    rule_from_arguments,
+)
 from omnissiah.tools.ownership import (
     SIGNOFF_TAG,
     Ownership,
@@ -277,15 +288,17 @@ if TYPE_CHECKING:
 
     from claude_agent_sdk import McpSdkServerConfig
 
+    from omnissiah.core.constraints import ConstraintStore
     from omnissiah.core.escalation import DecisionAnswer
     from omnissiah.core.interfaces import AuditSink, Notifier
     from omnissiah.core.manifest import Scope, VerificationCheck
     from omnissiah.core.merging import PullRequestReader, RuleSuite
-    from omnissiah.core.planning import PlanningDecision, PlanningPolicy
     from omnissiah.core.models import MergeMethod, PullRequest, RebaseOutcome, Wake
+    from omnissiah.core.planning import PlanningDecision, PlanningPolicy
     from omnissiah.core.registry import TrackerInitiative, TrackerProject
     from omnissiah.core.restructure import Consultation
     from omnissiah.core.subagents import SubagentPool
+    from omnissiah.core.watches import WatchStore
     from omnissiah.tools.context import RepoAccess, ReviewVerdict, ToolContext
 
 type Clock = Callable[[], datetime]
@@ -298,7 +311,17 @@ SERVER_NAME = "omnissiah"
 SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
-TARGET_KEYS = ("repo", "number", "issue", "target", "branch", "scope", "project_id")
+ADVICE_GIVEN_SOURCE = "omnissiah:advice-given"
+TARGET_KEYS = (
+    "repo",
+    "number",
+    "issue",
+    "target",
+    "branch",
+    "scope",
+    "project_id",
+    "constraint",
+)
 SHADOW_DETAIL_LIMIT = 4000
 GATE_TOOL = "verification_gate"
 PR_BODY_LIMIT = 65536
@@ -341,6 +364,7 @@ RESTRUCTURE_TOOLS = frozenset(
 LINK_KINDS = (RelationKind.BLOCKS, RelationKind.BLOCKED_BY, RelationKind.RELATES_TO)
 MAX_SUB_ISSUES = 20
 MAX_PLAN_STEPS = 20
+WATCH_TOOLS = frozenset({"add_watch", "list_watches", "remove_watch"})
 _UNSAFE_PATH = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -934,6 +958,7 @@ CONSULTING_ROUTES = frozenset(
         (SIGNOFF.reason, SIGNOFF.source),
         (ADVICE.reason, ADVICE.source),
         (WakeReason.ADVICE_REQUESTED, RESTRUCTURE_SOURCE),
+        (WakeReason.ADVICE_REQUESTED, WATCH_SOURCE),
     }
 )
 
@@ -945,7 +970,8 @@ def consulted_issues(wake: Wake | None) -> frozenset[IssueKey]:
         wake: The wake the SME's turn handles, or None.
 
     Returns:
-        The issues named by its sign-off and advice requests from other SMEs.
+        The issues named by its sign-off and advice requests from other SMEs and by the
+        consults its interest watches raised.
     """
     if wake is None:
         return frozenset()
@@ -1038,6 +1064,7 @@ class SmeToolset:
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
         self._created: list[IssueKey] = []
+        self._notes: list[str] = []
         self._tools = self._define()
 
     @property
@@ -1200,11 +1227,13 @@ class SmeToolset:
                 "autonomy, so nothing reaches the tracker, forge or repository."
             )
         created = len(self._created)
+        noted = len(self._notes)
         try:
             output = await spec.run(arguments)
         except Exception as error:  # noqa: BLE001
             return await self._failure(spec, arguments, error)
         notes = [f"created {key}" for key in self._created[created:]]
+        notes.extend(self._notes[noted:])
         if redactions:
             notes.append(f"redacted {redactions} secret(s) from the arguments")
         await self._record(spec, AuditOutcome.DONE, arguments, "; ".join(notes))
@@ -1246,15 +1275,21 @@ class SmeToolset:
         Returns:
             False for a code tool when the SME writes no code, for a coordination tool
             when the SME coordinates no projects, for a planning or restructure tool when
-            no team is opted in to planning, and for `delegate` when the turn has nothing to delegate
+            no team is opted in to planning, for a watch tool when no watch store is wired,
+            for a constraint tool unless the SME is the workspace hub with a constraint
+            store, and for `delegate` when the turn has nothing to delegate
             through; otherwise True.
         """
         if name in CODE_TOOLS:
             return self._context.writes_code
         if name in PLANNING_TOOLS or name in RESTRUCTURE_TOOLS:
             return bool(self._context.planning_policy.opted_in_teams)
+        if name in WATCH_TOOLS:
+            return self._context.watches is not None
         if name in COORDINATION_TOOLS:
             return self._context.coordinates
+        if name in CONSTRAINT_TOOLS:
+            return self._context.hub and self._context.constraints is not None
         if name == DELEGATE_TOOL:
             return self._context.delegation is not None
         return True
@@ -1829,7 +1864,10 @@ class SmeToolset:
                 "it must merge after is still open, or review threads are unresolved. The "
                 "evidence is attached to the pull request, the repository's merge "
                 "conventions pick the method, stacked pull requests are retargeted before "
-                "its branch is deleted, and the merge is posted on the issue.",
+                "its branch is deleted, and the merge is posted on the issue. An active hub "
+                "constraint, such as a freeze of its base branch, refuses the merge with its "
+                "reason: comment that reason on the issue and defer, and escalate_decision "
+                "when the freeze has no end.",
                 _schema(
                     {"repo": REPO, "number": NUMBER, "issue": ISSUE},
                     "repo",
@@ -1941,6 +1979,117 @@ class SmeToolset:
                 ),
                 observe,
                 self._request_advice,
+            ),
+            _Tool(
+                "add_constraint",
+                "Record a cross-area constraint every area SME's merges are judged against, "
+                "with the reason it holds. A release_freeze stops merges into one branch of "
+                "a repository, or every branch when none is named, until it is lifted or "
+                "its until passes. A same_release ties pull requests, named owner/name#N, "
+                "so they ship in one release.",
+                _schema(
+                    {
+                        "kind": _enum("What the constraint does", list(RULE_KINDS)),
+                        "reason": _string("Why it holds, shown to every SME it blocks"),
+                        "repo": _string("For a release_freeze, the repository as owner/name"),
+                        "branch": _string(
+                            "For a release_freeze, the frozen branch; omit to freeze every one"
+                        ),
+                        "until": _string(
+                            "For a release_freeze, when it ends on its own, as ISO 8601 with "
+                            "an offset such as 2026-12-24T17:00:00Z; omit to hold until lifted"
+                        ),
+                        "members": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 2,
+                            "description": "For a same_release, the pull requests as owner/name#N",
+                        },
+                    },
+                    "kind",
+                    "reason",
+                ),
+                propose,
+                self._add_constraint,
+            ),
+            _Tool(
+                "lift_constraint",
+                "Lift a constraint you recorded, so it no longer blocks merges. Only a "
+                "person may lift one another principal recorded.",
+                _schema({"constraint": _string("The constraint's id")}, "constraint"),
+                propose,
+                self._lift_constraint,
+            ),
+            _Tool(
+                "list_constraints",
+                "List the recorded constraints, oldest first, with whether each still holds. "
+                "Lifted and expired ones are left out unless include_inactive is true.",
+                _schema(
+                    {
+                        "include_inactive": {
+                            "type": "boolean",
+                            "description": "True to list lifted and expired constraints too",
+                        }
+                    }
+                ),
+                observe,
+                self._list_constraints,
+                writes=False,
+            ),
+            _Tool(
+                "send_advice",
+                "Give another SME input on work it owns, such as when a watch of yours "
+                "consulted you on its pull request. Advice is input, not a gate: you do not "
+                "take the work over. Posts the advice on the issue if you name one and wakes "
+                "that SME with it.",
+                _schema(
+                    {
+                        "agent": _string("The SME to advise, such as the consult names it"),
+                        "advice": _string("Your input, as Markdown"),
+                        "issue": ISSUE,
+                        "repo": REPO,
+                        "number": NUMBER,
+                    },
+                    "agent",
+                    "advice",
+                ),
+                observe,
+                self._send_advice,
+            ),
+            _Tool(
+                "add_watch",
+                "Watch for work other SMEs do that you may have something to say about. When "
+                "a pull request matches, you are consulted once per head and may answer with "
+                "send_advice. A path watch is a glob such as src/**/routes/*.py, optionally "
+                "in one repo; a label, issue key, project id or keyword watch matches the "
+                "pull request and its linked issues.",
+                _schema(
+                    {
+                        "kind": _enum("What the watch matches on", [k.value for k in WatchKind]),
+                        "pattern": _string("The glob, label, issue key, project id or keyword"),
+                        "repo": _string("For a path watch, the one repository, as owner/name"),
+                        "reason": _string("Why you watch it, shown when it fires"),
+                    },
+                    "kind",
+                    "pattern",
+                ),
+                observe,
+                self._add_watch,
+            ),
+            _Tool(
+                "list_watches",
+                "List your interest watches.",
+                _schema({}),
+                observe,
+                self._list_watches,
+                writes=False,
+            ),
+            _Tool(
+                "remove_watch",
+                "Remove one of your interest watches.",
+                _schema({"watch_id": _string("The watch's id, from list_watches")}, "watch_id"),
+                observe,
+                self._remove_watch,
             ),
             _Tool(
                 DELEGATE_TOOL,
@@ -4329,6 +4478,7 @@ class SmeToolset:
         repo = text(arguments, "repo")
         access, pull_request = await self._pull_request(arguments)
         await self._require_merging(repo, access)
+        await self._require_unconstrained(repo, access, pull_request)
         pull_request = await self._computed(access, pull_request)
         if pull_request.author.actor_id != access.identity.actor_id:
             msg = f"only pull requests opened by {access.identity.name} may be merged"
@@ -4371,6 +4521,7 @@ class SmeToolset:
             await access.forge.comment_on_pull_request(pull_request.number, verified.evidence)
         async with self._merge_lock(repo):
             await self._require_merging(repo, access)
+            await self._require_unconstrained(repo, access, pull_request)
             method = access.merge.method_for(pull_request)
             await access.forge.merge(
                 pull_request.number, method=method, expected_head_sha=pull_request.head_sha
@@ -4482,6 +4633,125 @@ class SmeToolset:
             halt = await merges.halted(repo) or halt
         msg = f"merging in {repo} has stopped until it is cleared: {halt.reason}"
         raise ToolDeniedError(msg)
+
+    async def _require_unconstrained(
+        self, repo: str, access: RepoAccess, pull_request: PullRequest
+    ) -> None:
+        """Check that no active hub constraint forbids merging a pull request.
+
+        Args:
+            repo: The repository as `owner/name`.
+            access: The repository's access, for its release branches.
+            pull_request: The pull request about to merge.
+
+        Raises:
+            ToolDeniedError: If a constraint blocks the merge, or the constraint store
+                cannot be read, so the merge fails closed.
+        """
+        store = self._context.constraints
+        if store is None:
+            return
+        try:
+            found = await merge_blocks(
+                self._context, self._clock, repo, pull_request, access.merge.release_heads
+            )
+            recorded = {} if not found else {item.id: item for item in await store.constraints()}
+        except Exception as error:
+            msg = (
+                f"the hub's constraints cannot be read ({type(error).__name__}: {error}), so "
+                "no merge goes ahead until they can. Comment this on the issue and defer."
+            )
+            raise ToolDeniedError(msg) from error
+        if found:
+            raise ToolDeniedError(denial(found, recorded))
+
+    async def _add_constraint(self, arguments: Arguments) -> str:
+        """Record a cross-area constraint as the hub.
+
+        Args:
+            arguments: `kind`, `reason`, and the rule's fields.
+
+        Returns:
+            The recorded constraint.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub.
+            ValueError: If the rule's fields are missing or malformed, or the reason is blank.
+        """
+        store = self._hub_constraints()
+        rule = rule_from_arguments(arguments)
+        reason = text(arguments, "reason")
+        added = await store.add(rule, reason, self._principal())
+        self._notes.append(f"recorded constraint {added.id}: {reason}")
+        return render(render_constraint(added, self._clock()))
+
+    async def _lift_constraint(self, arguments: Arguments) -> str:
+        """Lift a constraint as the hub.
+
+        Args:
+            arguments: `constraint`, the constraint's id.
+
+        Returns:
+            The lifted constraint.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub, or may not lift it.
+            KeyError: If there is no such constraint.
+        """
+        store = self._hub_constraints()
+        constraint_id = text(arguments, "constraint")
+        try:
+            lifted = await store.lift(constraint_id, self._principal())
+        except LiftRefusedError as error:
+            raise ToolDeniedError(str(error)) from error
+        self._notes.append(f"lifted constraint {lifted.id}: {lifted.reason}")
+        return render(render_constraint(lifted, self._clock()))
+
+    async def _list_constraints(self, arguments: Arguments) -> str:
+        """List the recorded constraints as the hub.
+
+        Args:
+            arguments: `include_inactive`, optionally.
+
+        Returns:
+            The constraints, oldest first.
+
+        Raises:
+            ToolDeniedError: If the SME is not the workspace hub.
+        """
+        store = self._hub_constraints()
+        everything = flag(arguments, "include_inactive", default=False)
+        now = self._clock()
+        return render(
+            [
+                render_constraint(item, now)
+                for item in await store.constraints()
+                if everything or item.active(now)
+            ]
+        )
+
+    def _hub_constraints(self) -> ConstraintStore:
+        """Return the constraint store, for the workspace hub SME only.
+
+        Returns:
+            The store.
+
+        Raises:
+            ToolDeniedError: If the SME is not the hub, or no store is configured.
+        """
+        store = self._context.constraints
+        if not self._context.hub or store is None:
+            msg = "only the workspace hub SME records, lists and lifts constraints"
+            raise ToolDeniedError(msg)
+        return store
+
+    def _principal(self) -> Principal:
+        """Name the SME as the principal its constraint writes are recorded under.
+
+        Returns:
+            The SME, as an agent.
+        """
+        return Principal(self._context.agent_id, PrincipalKind.AGENT)
 
     async def _reverify(
         self, repo: str, access: RepoAccess, halt: MergeHalt
@@ -4776,6 +5046,16 @@ class SmeToolset:
         waiting_for: list[int] = []
         if halted is not None:
             blockers.append(f"merging in {repo} has stopped: {halted.reason}")
+        try:
+            constrained = await merge_blocks(
+                self._context, self._clock, repo, pull_request, access.merge.release_heads
+            )
+        except Exception as error:  # noqa: BLE001
+            blockers.append(f"the hub's constraints cannot be read: {type(error).__name__}")
+        else:
+            blockers.extend(
+                f"constraint {block.constraint_id}: {block.reason}" for block in constrained
+            )
         if pull_request.merge_state is not None and (
             pull_request.merge_state not in MERGEABLE_STATES
         ):
@@ -5253,6 +5533,130 @@ class SmeToolset:
             The posted question and the SME it wakes.
         """
         return await self._route(arguments, ADVICE, text(arguments, "question"), None)
+
+    async def _send_advice(self, arguments: Arguments) -> str:
+        """Give another SME input on its work, and queue its wake.
+
+        Args:
+            arguments: `agent`, `advice`, and optionally `issue`, `repo` and `number`.
+
+        Returns:
+            The posted advice, if any, and the SME it wakes.
+
+        Raises:
+            ToolDeniedError: If the agent is not an SME or is this SME.
+        """
+        target = AgentId(text(arguments, "agent"))
+        if sme_tracker(target) is None:
+            msg = f"{target!r} is not an SME"
+            raise ToolDeniedError(msg)
+        if target == self._context.agent_id:
+            msg = "an SME does not advise itself"
+            raise ToolDeniedError(msg)
+        advice = text(arguments, "advice")
+        repo = optional_text(arguments, "repo")
+        number = integer(arguments, "number") if "number" in arguments else None
+        where = f" on {repo}#{number}" if repo is not None and number is not None else ""
+        key = None
+        comment = None
+        occurred = self._clock()
+        if "issue" in arguments:
+            key = await self._issue_key(arguments)
+            heading = f"**Advice** from `{self._context.agent_id}` to `{target}`{where}"
+            comment = await self._context.tracker.comment(key, f"{heading}\n\n{advice}")
+            occurred = comment.created_at
+            event_id = event_key(WakeReason.ADVICE_GIVEN, ADVICE_GIVEN_SOURCE, comment.comment_id)
+        else:
+            event_id = event_key(
+                WakeReason.ADVICE_GIVEN,
+                ADVICE_GIVEN_SOURCE,
+                self._context.agent_id,
+                target,
+                occurred.astimezone(UTC).isoformat(),
+            )
+        self._requests.append(
+            Event(
+                event_id=event_id,
+                agent_id=target,
+                reason=WakeReason.ADVICE_GIVEN,
+                occurred_at=occurred,
+                subject=f"Advice from `{self._context.agent_id}`{where}: {advice}",
+                issue=key,
+                pull_request=number,
+                source=ADVICE_GIVEN_SOURCE,
+            )
+        )
+        return render({"comment": comment, "wakes": target})
+
+    def _watch_store(self) -> WatchStore:
+        """Find where this SME keeps its watches.
+
+        Returns:
+            The watch store.
+
+        Raises:
+            ToolDeniedError: If no watch store is wired.
+        """
+        store = self._context.watches
+        if store is None:
+            msg = "this SME keeps no watches"
+            raise ToolDeniedError(msg)
+        return store
+
+    async def _add_watch(self, arguments: Arguments) -> str:
+        """Add one of this SME's interest watches.
+
+        Args:
+            arguments: `kind`, `pattern`, and optionally `repo` and `reason`.
+
+        Returns:
+            The stored watch.
+
+        Raises:
+            ToolDeniedError: If the watch is malformed.
+        """
+        draft = WatchDraft(
+            kind=choice(arguments, "kind", WatchKind),
+            pattern=text(arguments, "pattern"),
+            repo=optional_text(arguments, "repo"),
+            reason=optional_text(arguments, "reason") or "",
+        )
+        try:
+            normalized = normalize_watch(draft)
+        except ValueError as error:
+            raise ToolDeniedError(str(error)) from None
+        store = self._watch_store()
+        return render(await store.add(self._context.agent_id, normalized, self._clock()))
+
+    async def _list_watches(self, arguments: Arguments) -> str:
+        """List this SME's interest watches.
+
+        Args:
+            arguments: None.
+
+        Returns:
+            The watches, oldest first.
+        """
+        del arguments
+        return render(list(await self._watch_store().watches(self._context.agent_id)))
+
+    async def _remove_watch(self, arguments: Arguments) -> str:
+        """Remove one of this SME's interest watches.
+
+        Args:
+            arguments: `watch_id`.
+
+        Returns:
+            Whether the watch was removed.
+
+        Raises:
+            ToolDeniedError: If the SME keeps no such watch.
+        """
+        watch_id = text(arguments, "watch_id")
+        if not await self._watch_store().remove(self._context.agent_id, watch_id):
+            msg = f"you keep no watch {watch_id!r}"
+            raise ToolDeniedError(msg)
+        return render({"removed": watch_id})
 
     async def _delegate(self, arguments: Arguments) -> str:
         """Hand a request to another SME and wait for its answer.

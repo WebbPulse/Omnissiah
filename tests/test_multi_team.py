@@ -44,6 +44,7 @@ PERSON = Actor("user-1", "tyler", ActorKind.HUMAN)
 TODO = Status("Todo", StatusCategory.UNSTARTED)
 OMNI_HUB = sme_id(TrackerScope(TrackerScopeKind.TEAM, "OMNI"))
 CAR_HUB = sme_id(TrackerScope(TrackerScopeKind.TEAM, "CAR"))
+ROOT = sme_id(TrackerScope(TrackerScopeKind.WORKSPACE, "acme"))
 
 TEAMS_TEXT = """
 version: 1
@@ -85,10 +86,10 @@ def _project_sme(project_id: str) -> AgentId:
     return sme_id(TrackerScope(TrackerScopeKind.PROJECT, project_id))
 
 
-def _summons(key: str, project_id: str | None) -> Summons:
-    """Build an @mention summons on an issue."""
+def _summons(key: str, project_id: str | None, actor: Actor = BOT) -> Summons:
+    """Build an @mention summons on an issue, by an app unless an actor is given."""
     issue = Issue(IssueKey(key), "help", TODO, project_id=project_id)
-    return Summons(SummonsKind.MENTION, issue, f"up-{key}", NOW, "standupless", actor=PERSON)
+    return Summons(SummonsKind.MENTION, issue, f"up-{key}", NOW, "standupless", actor=actor)
 
 
 async def _synced() -> InMemoryRegistryStore:
@@ -168,6 +169,23 @@ async def test_summonses_route_by_project_then_team_then_fall_back(
     """A project issue wakes its SME, a loose team issue its hub, an unscoped team the ad-hoc."""
     route = summons_router(await _synced(), InMemorySummonsLedger())
     assert (await route(_summons(key, project_id))).agent_id == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "project_id", "owner"),
+    [("OMNI-1", "ui", _project_sme("ui")), ("OMNI-3", None, OMNI_HUB), ("WEB-5", None, None)],
+)
+async def test_a_person_summons_wakes_the_root_and_records_the_owner(
+    key: str, project_id: str | None, owner: AgentId | None
+) -> None:
+    """A person's mention wakes the workspace root; the SME routing picked is recorded too."""
+    ledger = InMemorySummonsLedger()
+    route = summons_router(await _synced(), ledger)
+    event = await route(_summons(key, project_id, PERSON))
+    assert event.agent_id == ROOT
+    assert await ledger.summoned(ROOT) == {key}
+    if owner is not None:
+        assert await ledger.summoned(owner) == {key}
 
 
 def test_pull_requests_route_to_the_hub_of_the_team_owning_the_repository() -> None:
