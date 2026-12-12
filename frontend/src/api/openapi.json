@@ -819,7 +819,7 @@
       },
       "DelegationRecord": {
         "additionalProperties": false,
-        "description": "A delegation to another SME as the history records it.\n\nAttributes:\n    delegation_id: The delegation.\n    parent_delegation_id: The delegation it was made from, or None for the root's own.\n    sme: Who it went to.\n    task: What was asked of it.\n    result_summary: What it answered, shortened, or None while it runs.\n    is_error: Whether it ended in an error.",
+        "description": "A delegation to another SME as the history records it.\n\nAttributes:\n    delegation_id: The delegation.\n    parent_delegation_id: The delegation it was made from, or None for the root's own.\n    sme: Who it went to.\n    task: What was asked of it.\n    result_summary: What it answered, shortened, or None while it runs.\n    is_error: Whether it ended in an error.\n    status: `open` while its reply is still to come, `answered` once it arrived, or\n        None for a delegation that was refused before it was sent.",
         "properties": {
           "delegation_id": {
             "title": "Delegation Id",
@@ -855,6 +855,16 @@
           "sme": {
             "$ref": "#/components/schemas/SmeRef"
           },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelegationStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "task": {
             "title": "Task",
             "type": "string"
@@ -867,6 +877,13 @@
         ],
         "title": "DelegationRecord",
         "type": "object"
+      },
+      "DelegationStatus": {
+        "enum": [
+          "open",
+          "answered"
+        ],
+        "type": "string"
       },
       "DirectiveSource": {
         "description": "Where the directive a turn ran under came from.\n\nAttributes:\n    TRACKER: The `Agent directive` section of the tracker project or initiative.\n    MANIFEST: The scope's `description` in the manifest, the fallback.\n    NONE: Neither: the prompt carries no directive.",
