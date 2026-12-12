@@ -1,0 +1,207 @@
+"""Tests for the SME tree: the root, team, initiative and project nodes and their parents."""
+
+from collections.abc import Sequence
+from dataclasses import replace
+
+import pytest
+
+from omnissiah.core.manifest import parse_manifest
+from omnissiah.core.models import Actor, ActorKind
+from omnissiah.core.registry import TrackerInitiative, TrackerProject
+from omnissiah.core.sme_tree import (
+    ROOT_ID,
+    NodeKind,
+    NodeState,
+    SmeTree,
+    SmeTreeError,
+    build_sme_tree,
+)
+from omnissiah.core.team_scopes import ProjectPhase, derive_project_scopes
+from tests.fakes import InMemoryTracker
+
+BOT = Actor("app-1", "omnissiah", ActorKind.APP)
+
+
+def _scope(scope_id: str, kind: str, tracker_id: str, extra: str = "") -> str:
+    """Render one manifest scope as YAML."""
+    repos = "[]" if kind == "workspace" else f'[{{repo: acme/{scope_id}, paths: ["**"]}}]'
+    return (
+        f"  - id: {scope_id}\n"
+        f"    tracker: {{kind: {kind}, id: {tracker_id}}}\n"
+        f"    repos: {repos}\n"
+        "    checks: []\n"
+        "    model: claude-opus-5-5\n"
+        f"{extra}"
+    )
+
+
+MANIFEST_TEXT = "version: 1\nscopes:\n" + "".join(
+    [
+        _scope("hub", "workspace", "acme"),
+        _scope("omni-team", "team", "OMNI"),
+        _scope("platform-init", "initiative", "INIT1"),
+        _scope("chat-init", "initiative", "INIT2"),
+        _scope("modules", "project", "P1"),
+        _scope("shop", "project", "P2"),
+        _scope("legacy", "project", "P3", "    enabled: false\n"),
+        _scope("chat", "project", "P12"),
+        _scope("search", "project", "P13"),
+    ]
+)
+PROJECTS = (
+    TrackerProject("P1", "Modules", team_keys=frozenset({"PLAT"})),
+    TrackerProject("P2", "Shop", team_keys=frozenset({"SHOP"})),
+    TrackerProject("P3", "Legacy", team_keys=frozenset({"SHOP"})),
+    TrackerProject("P10", "Chat UI", team_keys=frozenset({"OMNI"})),
+    TrackerProject("P11", "Old UI", phase=ProjectPhase.COMPLETED, team_keys=frozenset({"omni"})),
+    TrackerProject("P12", "Chat backend", team_keys=frozenset({"OMNI"})),
+    TrackerProject("P13", "Search", team_keys=frozenset({"OMNI"})),
+)
+INITIATIVES = (
+    TrackerInitiative(
+        "INIT1", "Platform", project_ids=frozenset({"P1", "P10"}), lead_team_key="PLAT"
+    ),
+    TrackerInitiative("INIT2", "Chat", project_ids=frozenset({"P10", "P12"}), lead_team_key="omni"),
+)
+
+
+async def _tracker_tree(initiatives: Sequence[TrackerInitiative] = INITIATIVES) -> SmeTree:
+    """Build the tree from a fake tracker holding the projects and initiatives."""
+    tracker = InMemoryTracker(BOT)
+    for project in PROJECTS:
+        tracker.add_project(project)
+    for initiative in initiatives:
+        tracker.add_initiative(initiative)
+    projects = await tracker.list_projects()
+    held = await tracker.list_initiatives()
+    manifest = derive_project_scopes(parse_manifest(MANIFEST_TEXT), projects)
+    return build_sme_tree(manifest, projects, held)
+
+
+def _parents(tree: SmeTree) -> dict[str, str | None]:
+    """Map each node id to its parent id."""
+    return {node_id: node.parent_id for node_id, node in tree.nodes.items()}
+
+
+@pytest.mark.anyio
+async def test_every_scope_resolves_a_parent_from_tracker_state() -> None:
+    """Projects go under initiatives, then teams; initiatives under lead teams; teams the hub."""
+    tree = await _tracker_tree()
+    assert _parents(tree) == {
+        "hub": None,
+        "omni-team": "hub",
+        "platform-init": "hub",
+        "chat-init": "omni-team",
+        "modules": "platform-init",
+        "shop": "hub",
+        "legacy": "hub",
+        "chat": "chat-init",
+        "search": "omni-team",
+        "omni-team--p10": "platform-init",
+        "omni-team--p11": "omni-team",
+    }
+
+
+@pytest.mark.anyio
+async def test_a_project_in_several_initiatives_records_the_rest_as_also_in() -> None:
+    """The first initiative in tracker order is the parent; the others are kept for consults."""
+    tree = await _tracker_tree()
+    assert tree.node("omni-team--p10").also_in == ("chat-init",)
+    assert tree.node("chat").also_in == ()
+    swapped = await _tracker_tree(tuple(reversed(INITIATIVES)))
+    assert swapped.node("omni-team--p10").parent_id == "chat-init"
+    assert swapped.node("omni-team--p10").also_in == ("platform-init",)
+
+
+@pytest.mark.anyio
+async def test_nodes_carry_their_kind_state_and_tracker_name() -> None:
+    """Kinds follow the tracker scope, names come from the tracker, states from the manifest."""
+    tree = await _tracker_tree()
+    summary = {node_id: (node.kind, node.state, node.name) for node_id, node in tree.nodes.items()}
+    assert summary["hub"] == (NodeKind.ROOT, NodeState.ACTIVE, "acme")
+    assert summary["omni-team"] == (NodeKind.TEAM, NodeState.ACTIVE, "OMNI")
+    assert summary["platform-init"] == (NodeKind.INITIATIVE, NodeState.ACTIVE, "Platform")
+    assert summary["modules"] == (NodeKind.PROJECT, NodeState.ACTIVE, "Modules")
+    assert summary["legacy"] == (NodeKind.PROJECT, NodeState.OPTED_OUT, "Legacy")
+    assert summary["omni-team--p11"] == (NodeKind.PROJECT, NodeState.CONSULTANT, "Old UI")
+
+
+@pytest.mark.anyio
+async def test_the_view_is_plain_nested_data_ordered_by_level_then_name() -> None:
+    """The view holds only id, name, kind, state and children, ready to serve as JSON."""
+    view = (await _tracker_tree()).view()
+    assert set(view) == {"id", "name", "kind", "state", "children"}
+    assert (view["id"], view["kind"], view["state"]) == ("hub", "root", "active")
+    assert [child["id"] for child in view["children"]] == [
+        "omni-team",
+        "platform-init",
+        "legacy",
+        "shop",
+    ]
+    team = view["children"][0]
+    assert [child["name"] for child in team["children"]] == ["Chat", "Old UI", "Search"]
+    initiative = view["children"][1]
+    assert [child["name"] for child in initiative["children"]] == ["Chat UI", "Modules"]
+
+
+@pytest.mark.anyio
+async def test_ancestors_climb_nearest_first_to_the_root() -> None:
+    """A project's ancestors run through its initiative and lead team to the hub."""
+    tree = await _tracker_tree()
+    assert [node.id for node in tree.ancestors("chat")] == ["chat-init", "omni-team", "hub"]
+    assert [node.id for node in tree.ancestors("modules")] == ["platform-init", "hub"]
+    assert tree.ancestors("hub") == ()
+    with pytest.raises(KeyError):
+        tree.ancestors("missing")
+
+
+@pytest.mark.anyio
+async def test_nearest_owner_finds_the_lowest_sme_over_every_owner_that_takes_work() -> None:
+    """Routing climbs past consultants and opted-out scopes to a live common SME."""
+    tree = await _tracker_tree()
+
+    def owner(*scope_ids: str) -> str | None:
+        """Return the nearest owner's id."""
+        found = tree.nearest_owner(scope_ids)
+        return None if found is None else found.id
+
+    assert owner("modules") == "modules"
+    assert owner("modules", "shop") == "hub"
+    assert owner("chat", "search") == "omni-team"
+    assert owner("omni-team--p11") == "omni-team"
+    assert owner("legacy") == "hub"
+    assert owner() == "hub"
+    consultant = tree.nearest_owner(
+        ["omni-team--p11"], states={NodeState.ACTIVE, NodeState.CONSULTANT}
+    )
+    assert consultant is not None
+    assert consultant.id == "omni-team--p11"
+
+
+def test_a_manifest_without_a_workspace_scope_gets_a_stand_in_root() -> None:
+    """The stand-in root holds every top scope but no SME serves it."""
+    manifest = parse_manifest("version: 1\nscopes:\n" + _scope("shop", "project", "P2"))
+    tree = build_sme_tree(manifest)
+    assert tree.root.id == ROOT_ID
+    assert tree.root.state is NodeState.UNCONFIGURED
+    assert tree.node("shop").parent_id == ROOT_ID
+    assert tree.nearest_owner([]) is None
+
+
+def test_the_tree_does_not_depend_on_scope_or_project_order() -> None:
+    """Reversing the manifest's scopes and the tracker's projects builds the same tree."""
+    manifest = derive_project_scopes(parse_manifest(MANIFEST_TEXT), PROJECTS)
+    reversed_manifest = replace(manifest, scopes=tuple(reversed(manifest.scopes)))
+    first = build_sme_tree(manifest, PROJECTS, INITIATIVES)
+    second = build_sme_tree(reversed_manifest, reversed(PROJECTS), INITIATIVES)
+    assert first.view() == second.view()
+    assert first.node("omni-team--p10").also_in == second.node("omni-team--p10").also_in
+
+
+def test_the_tree_rejects_an_orphaned_derived_scope() -> None:
+    """A derived scope whose team scope is gone has no parent to attach to."""
+    manifest = parse_manifest("version: 1\nscopes:\n" + _scope("shop", "project", "P2"))
+    orphan = replace(manifest.scopes[0], id="gone--p2", derived_from="gone")
+    with pytest.raises(SmeTreeError) as raised:
+        build_sme_tree(replace(manifest, scopes=(*manifest.scopes, orphan)))
+    assert raised.value.problems == ("gone--p2: parent 'gone' is not a scope",)

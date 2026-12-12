@@ -37,6 +37,7 @@ from omnissiah.core.registry import (
 )
 from omnissiah.mcp import build_server
 from omnissiah.mcp.cloud import (
+    ASK_UNAVAILABLE,
     ATTACH_UNAVAILABLE,
     PLAN_UNAVAILABLE,
     SCOPE_ENABLED_UNAVAILABLE,
@@ -632,6 +633,12 @@ def test_attach_and_plan_have_no_cloud_equivalent(tmp_path: Path) -> None:
     backend = _deploy(tmp_path, World())
     assert ATTACH_UNAVAILABLE in _error(backend, "attach", {"sme": CORE})
     assert PLAN_UNAVAILABLE in _error(backend, "plan")
+
+
+def test_ask_has_no_cloud_equivalent(tmp_path: Path) -> None:
+    """Ask explains that a cloud deployment does not take operator asks."""
+    backend = _deploy(tmp_path, World())
+    assert ASK_UNAVAILABLE in _error(backend, "ask", {"sme": CORE, "message": "hello"})
 
 
 def test_scope_opt_in_has_no_cloud_equivalent(tmp_path: Path) -> None:

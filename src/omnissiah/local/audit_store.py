@@ -84,6 +84,14 @@ WHERE (:agent IS NULL OR agent_id = :agent)
     AND seq > :after
 ORDER BY seq ASC LIMIT :limit
 """
+BY_TOOL: Final = """
+SELECT seq, at, agent_id, tool, outcome, target, detail, writes, shadow, issue, cause, turn
+FROM audit_events
+WHERE agent_id = :agent
+    AND tool IN (SELECT value FROM json_each(:tools))
+    AND seq > :after
+ORDER BY seq DESC LIMIT :limit
+"""
 LATEST_BY_AGENT: Final = """
 SELECT seq, at, agent_id, tool, outcome, target, detail, writes, shadow, issue, cause, turn
 FROM audit_events
@@ -400,6 +408,35 @@ class AuditReader:
         """
         parameters = {**_filters(agent, issue, turn), "after": after, "limit": limit}
         return tuple(await asyncio.to_thread(_select, self.path, SINCE, parameters))
+
+    async def by_tool(
+        self,
+        agent: str,
+        tools: Sequence[str],
+        *,
+        after: int = 0,
+        limit: int = DEFAULT_PAGE_SIZE,
+    ) -> tuple[AuditEntry, ...]:
+        """Read one SME's most recent actions under some tools, oldest first.
+
+        Args:
+            agent: The SME.
+            tools: The tool names to keep.
+            after: Keep only actions with a larger sequence number.
+            limit: The most actions to return, the newest ones, clamped to 1 through
+                `MAX_PAGE_SIZE`.
+
+        Returns:
+            The actions, oldest first.
+        """
+        parameters = {
+            "agent": agent,
+            "tools": json.dumps(list(tools)),
+            "after": after,
+            "limit": min(max(limit, 1), MAX_PAGE_SIZE),
+        }
+        rows = await asyncio.to_thread(_select, self.path, BY_TOOL, parameters)
+        return tuple(reversed(rows))
 
     async def latest(self) -> AuditLatest:
         """Read each SME's most recent action.
