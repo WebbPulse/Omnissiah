@@ -36,7 +36,7 @@ export default function ChatPage(): ReactElement {
 
   const onInspectChange = useCallback(
     (open: boolean) => {
-      const target = paths.chat(current, { turn: turn ?? undefined, inspect: open });
+      const target = paths.chat(current, turn ? { turn, inspect: open } : { inspect: open });
       void navigate(target, { replace: true });
     },
     [navigate, current, turn],
