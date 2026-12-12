@@ -975,6 +975,69 @@ async def test_list_initiatives_reads_every_project_page(
     assert "InitiativeProjects" in linear.operations
 
 
+def _team_project(project_id: str, *keys: str) -> Json:
+    """Shape an open project owned by the given teams."""
+    return {
+        "id": project_id,
+        "name": project_id,
+        "archivedAt": None,
+        "status": {"type": "started"},
+        "teams": {"nodes": [{"key": key} for key in keys]},
+    }
+
+
+async def test_list_initiatives_leads_with_the_team_owning_most_projects(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """The team on most of an initiative's projects leads it, and a tie or no team is None."""
+    linear.projects = [
+        _team_project("p1", "OMNI"),
+        _team_project("p2", "OMNI", "WEB"),
+        _team_project("p3", "WEB"),
+        _team_project("p4", "CAR"),
+        _team_project("p5"),
+    ]
+    linear.initiatives = [
+        {
+            "id": "i1",
+            "name": "Mostly omni",
+            "archivedAt": None,
+            "status": "Active",
+            "project_ids": ["p1", "p2", "p3"],
+        },
+        {
+            "id": "i2",
+            "name": "Tied",
+            "archivedAt": None,
+            "status": "Active",
+            "project_ids": ["p3", "p4"],
+        },
+        {
+            "id": "i3",
+            "name": "Teamless",
+            "archivedAt": None,
+            "status": "Active",
+            "project_ids": ["p5", "p9"],
+        },
+        {"id": "i4", "name": "Empty", "archivedAt": None, "status": "Active", "project_ids": []},
+    ]
+    initiatives = await tracker.list_initiatives()
+    assert [initiative.lead_team_key for initiative in initiatives] == ["OMNI", None, None, None]
+    assert linear.operations.count("Projects") == 1
+
+
+async def test_list_initiatives_without_projects_skips_the_projects_read(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Initiatives holding no projects have no lead team and need no projects read."""
+    linear.initiatives = [
+        {"id": "i1", "name": "Empty", "archivedAt": None, "status": "Active", "project_ids": []}
+    ]
+    initiatives = await tracker.list_initiatives()
+    assert [initiative.lead_team_key for initiative in initiatives] == [None]
+    assert "Projects" not in linear.operations
+
+
 async def test_open_agent_session_reuses_the_apps_open_session(
     linear: FakeLinear, tracker: LinearTracker
 ) -> None:
