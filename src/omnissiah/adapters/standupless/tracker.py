@@ -7,8 +7,9 @@ workspace key, withdraws the capability on its first refusal, so the audit mirro
 back to its edited comment. Standupless has no delegation.
 
 The credential is a Standupless API key, resolved from a `CredentialProvider` before
-every request so that a rotated key is picked up without a restart. It travels only in
-the request's `Authorization` header and never appears in a log, error or repr.
+every request. A provider that holds its key is told to forget it on a 401, so a rotated
+key is picked up without a restart. It travels only in the request's `Authorization`
+header and never appears in a log, error or repr.
 """
 
 from __future__ import annotations

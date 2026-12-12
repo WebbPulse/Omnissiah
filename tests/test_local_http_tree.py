@@ -35,7 +35,8 @@ from omnissiah.core.registry import (
     TrackerProject,
 )
 from omnissiah.core.team_scopes import ProjectPhase
-from omnissiah.local.app import KeychainCredentials
+from omnissiah.local import app as local_app
+from omnissiah.local.app import CredentialCache, KeychainCredentials
 from omnissiah.local.config import DEFAULT_TRACKER_CREDENTIAL_ENV, LocalConfig, TrackerKind
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.http import create_app, new_token
@@ -468,7 +469,8 @@ def test_the_real_reader_gives_teamless_projects_their_issues_teams(
         del config, credentials, stack, redactor
         return fake, None
 
-    monkeypatch.setattr(tree, "SystemKeychain", InMemoryKeychain)
+    monkeypatch.setattr(local_app, "SystemKeychain", InMemoryKeychain)
+    monkeypatch.setattr(local_app, "PROCESS_CREDENTIALS", CredentialCache())
     monkeypatch.setattr(tree, "open_tracker", opener)
     service = LocalConfigService(_install(tmp_path, register=False), {})
     config = service.load()
@@ -507,7 +509,8 @@ def test_a_tracker_failure_never_shows_the_tracker_token(
         raise StanduplessError(msg)
 
     monkeypatch.setenv(DEFAULT_TRACKER_CREDENTIAL_ENV[TrackerKind.STANDUPLESS], SECRET)
-    monkeypatch.setattr(tree, "SystemKeychain", InMemoryKeychain)
+    monkeypatch.setattr(local_app, "SystemKeychain", InMemoryKeychain)
+    monkeypatch.setattr(local_app, "PROCESS_CREDENTIALS", CredentialCache())
     monkeypatch.setattr(tree, "open_tracker", failing_opener)
     body = _client(tmp_path).get("/api/chat/tree").json()
     assert body["error"].startswith("401 for bearer ")

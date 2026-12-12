@@ -84,6 +84,33 @@ class FixedCredentials:
         return self.secret
 
 
+@dataclass(slots=True)
+class RotatingCredentials:
+    """A provider that holds one key until told to forget it, then holds the next."""
+
+    keys: list[str]
+    invalidations: int = 0
+
+    @property
+    def auth_mode(self) -> AuthMode:
+        """The auth mode, which the tracker does not read."""
+        return AuthMode.API_KEY
+
+    async def resolve(self) -> Secret | None:
+        """Return the held key.
+
+        Returns:
+            The key.
+        """
+        return Secret(self.keys[0])
+
+    def invalidate(self) -> None:
+        """Forget the held key, moving on to the next one if there is one."""
+        self.invalidations += 1
+        if len(self.keys) > 1:
+            self.keys.pop(0)
+
+
 def issue_json(key: str = "OMNI-1", **overrides: object) -> Json:
     """Build an issue as the Standupless API returns it.
 
@@ -222,6 +249,42 @@ async def test_whoami_raises_other_refusals(
     assert caught.value.status_code == 401
     assert caught.value.error_code is None
     assert TOKEN not in str(caught.value)
+
+
+async def test_a_refused_key_is_renewed_once_and_the_request_resent(
+    api: respx.MockRouter,
+) -> None:
+    """A 401 makes a renewable provider forget its key, and the resend uses the new one."""
+    rotated = "sk-standupless-rotated"  # noqa: S105
+    route = api.get("/api/users/me")
+    route.side_effect = [
+        httpx.Response(401, json={"detail": "bad token"}),
+        httpx.Response(200, json={"id": "u-ada", "display_name": "ada"}),
+    ]
+    credentials = RotatingCredentials([TOKEN, rotated])
+    config = StanduplessConfig(workspace_id=WS, api_url=API)
+    async with StanduplessTracker(config, credentials) as subject:
+        assert await subject.whoami() == Actor("u-ada", "ada", ActorKind.HUMAN)
+
+    assert credentials.invalidations == 1
+    assert [call.request.headers["Authorization"] for call in route.calls] == [
+        f"Bearer {TOKEN}",
+        f"Bearer {rotated}",
+    ]
+
+
+async def test_a_key_refused_again_after_renewal_raises(api: respx.MockRouter) -> None:
+    """A key still refused after one renewal surfaces the 401 without another resend."""
+    route = api.get("/api/users/me").respond(401, json={"detail": "bad token"})
+    credentials = RotatingCredentials([TOKEN])
+    config = StanduplessConfig(workspace_id=WS, api_url=API)
+    async with StanduplessTracker(config, credentials) as subject:
+        with pytest.raises(StanduplessAPIError) as caught:
+            await subject.whoami()
+
+    assert caught.value.status_code == 401
+    assert credentials.invalidations == 1
+    assert route.call_count == 2
 
 
 async def test_a_missing_credential_is_refused_before_any_request(
