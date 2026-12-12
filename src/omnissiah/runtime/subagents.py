@@ -8,7 +8,9 @@ the SME can send it more messages mid-run.
 A subagent has no shell and no web access: it reads and edits files only inside its
 worktree, through the same guard that pins the SME's built-in tools, and every refusal
 is audited. Its system prompt, from `build_subagent_prompt`, says so, and that the pool
-commits its work.
+commits its work. The worktree's own CLAUDE.md files, read at each launch, are appended
+after those rules as the repository's conventions; the SDK still loads no setting
+sources, so a repository's settings, hooks and permissions never reach the subagent.
 
 Every message is sent with its own uuid. The CLI lists, on each result, the uuids of
 the user messages that turn took in, whether they started it or arrived while it ran,
@@ -19,13 +21,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import uuid
 from typing import TYPE_CHECKING, Protocol
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
 
-from omnissiah.core.prompt import build_subagent_prompt
+from omnissiah.core.prompt import build_subagent_prompt, with_repo_conventions
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.runtime.agent_sdk import (
     DEFAULT_MAX_TURNS,
@@ -34,6 +37,7 @@ from omnissiah.runtime.agent_sdk import (
     log_cli_stderr,
     query_environment,
 )
+from omnissiah.runtime.conventions import describe_conventions, read_repo_conventions
 from omnissiah.tools.builtins import BuiltinGuard, subagent_policy
 
 if TYPE_CHECKING:
@@ -46,6 +50,8 @@ if TYPE_CHECKING:
     from omnissiah.core.models import AgentId, RuntimeConfig
     from omnissiah.core.subagents import SubagentSpec
     from omnissiah.core.worktrees import Worktree
+
+logger = logging.getLogger(__name__)
 
 
 class SubagentSessionEndedError(RuntimeError):
@@ -266,6 +272,9 @@ class AgentSdkSubagentLauncher:
     async def launch(self, spec: SubagentSpec, worktree: Worktree) -> SdkSubagentSession:
         """Start a subagent in its worktree and send it its task.
 
+        The worktree's CLAUDE.md files, if any, are appended to the system prompt as the
+        repository's conventions, and each launch that carries them is logged.
+
         Args:
             spec: The subagent's task.
             worktree: Its worktree, its working directory.
@@ -274,9 +283,17 @@ class AgentSdkSubagentLauncher:
             The running subagent.
         """
         guard = BuiltinGuard(subagent_policy(worktree.path), self._agent_id, self._audit)
+        conventions = await asyncio.to_thread(read_repo_conventions, worktree.path)
+        if conventions:
+            logger.info(
+                "subagent %s of %s carries repository conventions from %s",
+                spec.name,
+                self._agent_id,
+                describe_conventions(worktree.path, conventions),
+            )
         options = ClaudeAgentOptions(
             model=self._model,
-            system_prompt=self._system_prompt,
+            system_prompt=with_repo_conventions(self._system_prompt, conventions),
             cwd=str(worktree.path),
             env=await query_environment(self._config, self._credentials, self._environ),
             setting_sources=[],
