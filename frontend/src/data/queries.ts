@@ -9,6 +9,7 @@ import type { BudgetsView } from '../api/budgets';
 import type { ChatThread, SmeNode } from '../api/chat';
 import type { ConstraintsView } from '../api/constraints';
 import type { Health } from '../api/contract';
+import type { MergeHaltsView } from '../api/mergeHalts';
 import type { ScopeListing } from '../api/scopes';
 import { useApiQuery, type ApiQueryResult } from './apiQuery';
 import { useApis } from './apis';
@@ -22,6 +23,7 @@ export const POLL_MS = {
   budgets: 30_000,
   spend: 10_000,
   constraints: 30_000,
+  mergeHalts: 30_000,
   threads: 15_000,
   health: 15_000,
   latestAudit: 10_000,
@@ -121,6 +123,23 @@ export function useConstraintsQuery(
   return useApiQuery(() => constraints.getConstraints(), {
     key: queryKeys.constraints,
     intervalMs: POLL_MS.constraints,
+    ...options,
+  });
+}
+
+/**
+ * Every repository where merging stopped.
+ *
+ * @param options - Whether the query runs.
+ * @returns The polled result.
+ */
+export function useMergeHaltsQuery(
+  options: SharedQueryOptions = {},
+): ApiQueryResult<MergeHaltsView> {
+  const { mergeHalts } = useApis();
+  return useApiQuery(() => mergeHalts.listMergeHalts(), {
+    key: queryKeys.mergeHalts,
+    intervalMs: POLL_MS.mergeHalts,
     ...options,
   });
 }
