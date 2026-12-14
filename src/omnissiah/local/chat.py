@@ -10,6 +10,11 @@ the turn stream, so its text and tool activity reach the thread under the delega
 `follow` replays that log from any point, so a client that reconnects with `Last-Event-ID`
 misses nothing. A turn is relayed by one process at a time, the one holding its watch lease
 in the chat store, so the UI server and `omnissiah chat` can serve the same threads.
+
+A message posted while a turn runs on its thread is queued, not refused: it waits in the
+chat store, in the order posted, and when the running turn ends the watcher sends the oldest
+one as the thread's next turn, so each gets a turn and a reply of its own. A queued message
+can be cancelled until it is sent.
 """
 
 import asyncio
@@ -21,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from omnissiah.core.ask import OPERATOR, STOPPED_REPLY, TurnEvent, TurnEventKind
 from omnissiah.core.delegation import DelegationOutcome
@@ -29,6 +34,7 @@ from omnissiah.core.manifest import TrackerScopeKind
 from omnissiah.core.models import AgentId, AuditEvent, AuditOutcome
 from omnissiah.core.registry import SmeStatus
 from omnissiah.local.ask import (
+    MAX_MESSAGE_LENGTH,
     NOT_RUNNING,
     AskRefusedError,
     AskSent,
@@ -50,6 +56,7 @@ from omnissiah.local.chat_store import (
     DelegationStarted,
     MessageDelta,
     MessageList,
+    QueuedMessage,
     SmeKind,
     SmeRef,
     SqliteChatStore,
@@ -171,13 +178,19 @@ class NewMessage(View):
 
 
 class TurnAccepted(View):
-    """The turn a message started.
+    """What a posted message became: a turn started at once, or a message queued behind one.
 
     Attributes:
-        turn_id: The turn, named by every event it streams.
+        state: `delivered` when the message started its turn at once, `queued` when it
+            waits behind the thread's running turn.
+        turn_id: The turn it started, named by every event it streams; None while queued.
+        queued_id: The queued message, which `message.delivered` and a cancel name; None
+            when it was delivered at once.
     """
 
-    turn_id: str
+    state: Literal["delivered", "queued"]
+    turn_id: str | None
+    queued_id: str | None
 
 
 class StopResult(View):
@@ -797,20 +810,105 @@ class ChatService:
         self._watchers[turn.turn_id] = task
         task.add_done_callback(lambda _: self._watchers.pop(turn.turn_id, None))
 
-    async def _rewatch(self, store: SqliteChatStore, thread_id: str) -> ChatTurn | None:
-        """Watch a thread's running turn again after a restart.
+    async def _rewatch(
+        self, store: SqliteChatStore, thread_id: str, *, dispatch: bool = True
+    ) -> ChatTurn | None:
+        """Watch a thread's running turn again after a restart, or start its next queued one.
+
+        Args:
+            store: The chat store.
+            thread_id: The thread.
+            dispatch: Whether to send the oldest queued message when no turn runs, which
+                picks up a queue whose watcher stopped before it could.
+
+        Returns:
+            The running turn, or None.
+        """
+        turn = await store.running_turn(thread_id)
+        if turn is None:
+            return await self._dispatch(store, thread_id) if dispatch else None
+        await self._watch(store, turn)
+        return turn
+
+    @staticmethod
+    async def _begin(store: SqliteChatStore, thread_id: str, sent: AskSent) -> ChatTurn:
+        """Record the turn a message sent to the root starts, and the message.
+
+        Args:
+            store: The chat store.
+            thread_id: The thread.
+            sent: The ask sent.
+
+        Returns:
+            The running turn.
+        """
+        turn = ChatTurn(
+            turn_id=sent.event_id,
+            thread_id=thread_id,
+            agent_id=sent.agent_id,
+            message=sent.message,
+            asked_at=sent.asked_at,
+            state=TurnState.RUNNING,
+            stream_seq=0,
+        )
+        await store.start_turn(turn)
+        message = ChatMessage(
+            id=uuid.uuid4().hex,
+            role="user",
+            text=sent.message,
+            created_at=sent.asked_at,
+            turn_id=turn.turn_id,
+        )
+        await store.add_message(thread_id, message)
+        return turn
+
+    async def _dispatch(self, store: SqliteChatStore, thread_id: str) -> ChatTurn | None:
+        """Send the thread's oldest queued message as its next turn, if no turn runs on it.
+
+        A message the root refuses is recorded as a failed turn, with a `message.delivered`
+        and a `turn.failed` event, and the next one is tried. A message whose sending fails
+        any other way before it is sent goes back to its place in line.
 
         Args:
             store: The chat store.
             thread_id: The thread.
 
         Returns:
-            The running turn, or None.
+            The turn started, or None when a turn already runs or nothing is queued.
         """
-        turn = await store.running_turn(thread_id)
-        if turn is not None:
+        while (queued := await store.take_queued(thread_id)) is not None:
+            root: AgentId | None = None
+            try:
+                root = await self._root(store.path.parent)
+                sent = await self._send(root, thread_id, queued.text)
+            except ChatError as error:
+                refused = await self._refused(store, thread_id, root, queued.text, error.problem)
+                await store.deliver_queued(thread_id, queued.id, refused)
+                await store.append_event(
+                    thread_id, TurnFailed(turn_id=refused, problem=error.problem)
+                )
+                continue
+            except BaseException:
+                await store.requeue(queued.id)
+                raise
+            turn = await self._begin(store, thread_id, sent)
+            await store.deliver_queued(thread_id, queued.id, turn.turn_id)
+            await store.append_event(thread_id, TurnStarted(turn_id=turn.turn_id))
             await self._watch(store, turn)
-        return turn
+            return turn
+        return None
+
+    async def _dispatch_next(self, store: SqliteChatStore, thread_id: str) -> None:
+        """Start a thread's next queued message after its turn ended, logging any failure.
+
+        Args:
+            store: The chat store.
+            thread_id: The thread.
+        """
+        try:
+            await self._dispatch(store, thread_id)
+        except Exception:
+            LOG.exception("sending the next queued message of chat thread %s failed", thread_id)
 
     async def _await_reply(
         self, store: SqliteChatStore, turn: ChatTurn, followers: _Followers
@@ -849,6 +947,9 @@ class ChatService:
     async def _follow_turn(self, store: SqliteChatStore, turn: ChatTurn) -> None:
         """Relay a turn's events until it replies, record how it ended, then release it.
 
+        Once the turn has ended, the thread's oldest queued message is sent as its next
+        turn, which this chat then watches in turn.
+
         Args:
             store: The chat store.
             turn: The turn, whose watch lease this chat holds.
@@ -872,6 +973,7 @@ class ChatService:
             hold.cancel()
             await asyncio.gather(hold, return_exceptions=True)
             await store.release_watch(turn.turn_id, self._owner)
+        await self._dispatch_next(store, turn.thread_id)
 
     async def _finish(self, store: SqliteChatStore, turn: ChatTurn, reply: Reply) -> None:
         """Record a turn's reply.
@@ -929,7 +1031,7 @@ class ChatService:
         root: AgentId | None,
         text: str,
         problem: ChatProblem,
-    ) -> None:
+    ) -> str:
         """Record a message refused before any turn ran, so the thread shows why.
 
         The message and a system message carrying the refusal join the thread's history
@@ -942,6 +1044,9 @@ class ChatService:
             root: The root SME the message was for, or None if there is none.
             text: The message.
             problem: Why it was refused.
+
+        Returns:
+            The failed turn's ID.
         """
         now = self._clock()
         turn = ChatTurn(
@@ -970,6 +1075,7 @@ class ChatService:
             turn_id=turn.turn_id,
         )
         await store.add_message(thread_id, refusal)
+        return turn.turn_id
 
     @staticmethod
     async def _root(data_dir: Path) -> AgentId:
@@ -1158,45 +1264,92 @@ class ChatService:
             await store.release_watch(turn.turn_id, self._owner)
 
     async def messages(self, thread_id: str) -> MessageList:
-        """Read a thread's history, watching its running turn again after a restart.
+        """Read a thread's history and queue, watching its running turn again after a restart.
 
         Args:
             thread_id: The thread.
 
         Returns:
-            The messages, oldest first.
+            The messages, oldest first, and the messages still queued.
         """
         store = self._open()
         await self._thread(store, thread_id)
         await self._rewatch(store, thread_id)
-        return MessageList(messages=await store.messages(thread_id))
+        return MessageList(
+            messages=await store.messages(thread_id), queued=await store.queued(thread_id)
+        )
+
+    async def queued(self, thread_id: str) -> tuple[QueuedMessage, ...]:
+        """Read the messages still waiting behind a thread's running turn.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The queued messages, in the order they will run.
+
+        Raises:
+            ChatError: 404 if there is no such thread.
+        """
+        store = self._open()
+        await self._thread(store, thread_id)
+        return await store.queued(thread_id)
+
+    @staticmethod
+    def _check(text: str) -> str:
+        """Check a message the way sending it would, before it is queued.
+
+        Args:
+            text: The message.
+
+        Returns:
+            The message, stripped.
+
+        Raises:
+            ChatError: 422 for an empty or overlong message.
+        """
+        stripped = text.strip()
+        detail = ""
+        if not stripped:
+            detail = "the message is empty"
+        elif len(stripped) > MAX_MESSAGE_LENGTH:
+            detail = f"the message is longer than {MAX_MESSAGE_LENGTH} characters"
+        if detail:
+            raise ChatError(HTTPStatus.UNPROCESSABLE_ENTITY, "Message refused", detail)
+        return stripped
 
     async def post(self, thread_id: str, text: str) -> TurnAccepted:
-        """Send a message to the root SME and start watching the turn it starts.
+        """Send a message to the root SME, or queue it while a turn runs on the thread.
+
+        A message posted to an idle thread starts its turn at once, which this chat then
+        watches. One posted while a turn runs, or while earlier messages still wait, is
+        queued behind them with a `message.queued` event, and is sent as a turn of its
+        own once those ended.
 
         Args:
             thread_id: The thread.
             text: What to say.
 
         Returns:
-            The turn.
+            The turn it started, or the queued message.
 
         Raises:
-            ChatError: 404 for an unknown thread, 409 while a turn runs on it, 422 for an
-                invalid message, 423 when a pause or the kill switch blocks the turn, and
-                503 when there is no root SME or `omnissiah up` is not running. A 423 or
-                503 refusal is also recorded in the thread as a failed turn.
+            ChatError: 404 for an unknown thread, 422 for an invalid message, 423 when a
+                pause or the kill switch blocks the turn, and 503 when there is no root SME
+                or `omnissiah up` is not running. A 423 or 503 refusal is also recorded in
+                the thread as a failed turn. A queued message is refused only for 404 or
+                422; a later refusal is recorded in the thread when it is sent.
         """
         store = self._open()
         await self._thread(store, thread_id)
         async with self._lock:
             running = await self._rewatch(store, thread_id)
-            if running is not None:
-                detail = (
-                    f"turn {running.turn_id} is still running on this thread. "
-                    "Wait for its reply or stop it first."
-                )
-                raise ChatError(HTTPStatus.CONFLICT, "Turn already running", detail)
+            if running is not None or await store.queued(thread_id):
+                queued = await store.queue_message(thread_id, self._check(text))
+                # The running turn may have ended, and found the queue empty, since it was
+                # read; a turn that still runs leaves the message queued.
+                await self._dispatch_next(store, thread_id)
+                return TurnAccepted(state="queued", turn_id=None, queued_id=queued.id)
             root: AgentId | None = None
             try:
                 root = await self._root(store.path.parent)
@@ -1205,30 +1358,41 @@ class ChatService:
                 if error.problem.status in RECORDED_REFUSALS:
                     await self._refused(store, thread_id, root, text, error.problem)
                 raise
-            turn = ChatTurn(
-                turn_id=sent.event_id,
-                thread_id=thread_id,
-                agent_id=sent.agent_id,
-                message=sent.message,
-                asked_at=sent.asked_at,
-                state=TurnState.RUNNING,
-                stream_seq=0,
-            )
-            await store.start_turn(turn)
-            message = ChatMessage(
-                id=uuid.uuid4().hex,
-                role="user",
-                text=sent.message,
-                created_at=sent.asked_at,
-                turn_id=turn.turn_id,
-            )
-            await store.add_message(thread_id, message)
+            turn = await self._begin(store, thread_id, sent)
             await store.append_event(thread_id, TurnStarted(turn_id=turn.turn_id))
             await self._watch(store, turn)
-        return TurnAccepted(turn_id=turn.turn_id)
+        return TurnAccepted(state="delivered", turn_id=turn.turn_id, queued_id=None)
+
+    async def cancel(self, thread_id: str, queued_id: str) -> QueuedMessage:
+        """Cancel a queued message before it is sent, logging a `message.cancelled` event.
+
+        Args:
+            thread_id: The thread.
+            queued_id: The queued message.
+
+        Returns:
+            The message, now cancelled.
+
+        Raises:
+            ChatError: 404 for an unknown thread or queued message, and 409 once the
+                message is being sent, was delivered or was already cancelled.
+        """
+        store = self._open()
+        await self._thread(store, thread_id)
+        found = await store.cancel_queued(thread_id, queued_id)
+        if found is None:
+            detail = f"no queued message {queued_id} on chat thread {thread_id}"
+            raise ChatError(HTTPStatus.NOT_FOUND, "Queued message not found", detail)
+        message, cancelled = found
+        if not cancelled:
+            detail = f"queued message {queued_id} is already {message.state}"
+            raise ChatError(HTTPStatus.CONFLICT, "Message no longer queued", detail)
+        return message
 
     async def stop(self, thread_id: str) -> StopResult:
         """Interrupt the thread's running turn and record the stop in the audit trail.
+
+        Messages queued behind the turn stay queued, and the oldest runs once it stopped.
 
         Args:
             thread_id: The thread.
@@ -1241,7 +1405,7 @@ class ChatService:
         """
         store = self._open()
         await self._thread(store, thread_id)
-        turn = await self._rewatch(store, thread_id)
+        turn = await self._rewatch(store, thread_id, dispatch=False)
         if turn is None:
             return StopResult(turn_id=None)
         agent_id = AgentId(turn.agent_id)

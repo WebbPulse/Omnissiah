@@ -21,7 +21,7 @@ import typer
 from omnissiah.cli.config import CONFIG_OPTION_HELP
 from omnissiah.core.manifest import ManifestError
 from omnissiah.local.ask import DEFAULT_REPLY_TIMEOUT
-from omnissiah.local.chat import ChatError, ChatService
+from omnissiah.local.chat import ChatError, ChatService, TurnAccepted
 from omnissiah.local.chat_chain import ChainState
 from omnissiah.local.chat_store import (
     ChatMessage,
@@ -41,7 +41,11 @@ CHAT_HELP = (
     "budgets, pause state and the kill switch."
 )
 NEW_HELP = "Start a thread with the root SME, send it a message and print the thread's ID."
-SEND_HELP = "Send a follow-up message on a thread and print the ID of the turn it starts."
+SEND_HELP = (
+    "Send a follow-up message on a thread and print the ID of the turn it starts. While a "
+    "turn runs on the thread, the message is queued to run as the next turn instead, and "
+    "its queued ID is printed."
+)
 SHOW_HELP = (
     "Print a thread's transcript: your messages, the root's replies, each tool call with the "
     "policy's decision and its result, and each delegation with its state. With `--follow`, "
@@ -81,6 +85,7 @@ class Transcript(View):
             to come.
         pending_replies: The replies sent back up its chain whose caller's turn has not yet
             handled them.
+        queued: The messages still queued behind the running turn, by queued ID.
     """
 
     thread: ChatThread
@@ -88,6 +93,7 @@ class Transcript(View):
     running_turn_id: str | None
     open_delegations: tuple[str, ...]
     pending_replies: tuple[str, ...] = ()
+    queued: tuple[str, ...] = ()
 
 
 class FollowLine(View):
@@ -100,6 +106,7 @@ class FollowLine(View):
         open_delegations: The delegations still open, on a `timeout` line.
         pending_replies: The replies still waiting on their caller's turn, on a `timeout`
             line.
+        queued: The messages still queued, on a `timeout` line.
     """
 
     type: str
@@ -107,6 +114,7 @@ class FollowLine(View):
     running_turn_id: str | None = None
     open_delegations: tuple[str, ...] = ()
     pending_replies: tuple[str, ...] = ()
+    queued: tuple[str, ...] = ()
 
 
 class Pending(View):
@@ -117,17 +125,22 @@ class Pending(View):
         open_delegations: The delegations it started, at any depth, still open.
         pending_replies: The replies sent back up its chain still waiting on their
             caller's turn.
+        queued: The messages still queued behind the running turn, by queued ID.
     """
 
     running_turn_id: str | None = None
     open_delegations: tuple[str, ...] = ()
     pending_replies: tuple[str, ...] = ()
+    queued: tuple[str, ...] = ()
 
     @property
     def settled(self) -> bool:
         """Whether nothing is still under way."""
         return (
-            self.running_turn_id is None and not self.open_delegations and not self.pending_replies
+            self.running_turn_id is None
+            and not self.open_delegations
+            and not self.pending_replies
+            and not self.queued
         )
 
 
@@ -217,14 +230,17 @@ async def pending(chat: ChatService, thread_id: str, messages: Sequence[ChatMess
         messages: The thread's history.
 
     Returns:
-        The running turn, the open delegations and the replies still being handled.
+        The running turn, the open delegations, the replies still being handled and the
+        messages still queued.
     """
     running = await chat.running(thread_id)
     chain = await chat.chain(thread_id)
+    queued = await chat.queued(thread_id)
     return Pending(
         running_turn_id=running,
         open_delegations=_open_delegations(messages, chain),
         pending_replies=chain.pending_replies,
+        queued=tuple(message.id for message in queued),
     )
 
 
@@ -235,11 +251,13 @@ def _reasons(left: Pending) -> list[str]:
         left: What is still under way.
 
     Returns:
-        The phrases: the running turn, then each open delegation, then each reply.
+        The phrases: the running turn, then each open delegation, then each reply, then
+        each queued message.
     """
     reasons = [f"turn {left.running_turn_id} is still running"] if left.running_turn_id else []
     reasons += [f"delegation {delegation} is still open" for delegation in left.open_delegations]
     reasons += [f"reply {reply} is still being handled" for reply in left.pending_replies]
+    reasons += [f"message {queued} is still queued" for queued in left.queued]
     return reasons
 
 
@@ -385,6 +403,7 @@ class _Printer:
             running_turn_id=left.running_turn_id,
             open_delegations=left.open_delegations,
             pending_replies=left.pending_replies,
+            queued=left.queued,
         )
         typer.echo(line.model_dump_json())
 
@@ -445,6 +464,7 @@ async def transcript(chat: ChatService, thread_id: str) -> Transcript:
         running_turn_id=left.running_turn_id,
         open_delegations=left.open_delegations,
         pending_replies=left.pending_replies,
+        queued=left.queued,
     )
 
 
@@ -490,10 +510,11 @@ def new_command(
 def send_command(
     thread: ThreadArgument, text: TextArgument, *, config: ConfigOption = None
 ) -> None:
-    """Send a follow-up message on a thread and print the turn it starts.
+    """Send a follow-up message on a thread and print the turn it starts or its queued ID.
 
     The thread's last turn is caught up first, so a reply that arrived since it was last
-    watched ends that turn instead of refusing the message as still running.
+    watched ends that turn instead of queueing the message behind it. A queued message is
+    sent once the running turn ends, by whichever chat watches the thread then.
 
     Args:
         thread: The thread.
@@ -501,11 +522,16 @@ def send_command(
         config: The config file, if not the default.
     """
 
-    async def send(chat: ChatService) -> str:
+    async def send(chat: ChatService) -> TurnAccepted:
         await chat.catch_up(thread)
-        return (await chat.post(thread, text)).turn_id
+        return await chat.post(thread, text)
 
-    typer.echo(_run(config, send))
+    accepted = _run(config, send)
+    if accepted.turn_id is not None:
+        typer.echo(accepted.turn_id)
+        return
+    typer.echo(accepted.queued_id)
+    typer.echo("(queued: it runs as the next turn once the running turn ends)", err=True)
 
 
 @chat_app.command(name="show", help=SHOW_HELP)
@@ -555,6 +581,7 @@ def show_command(
         running_turn_id=found.running_turn_id,
         open_delegations=found.open_delegations,
         pending_replies=found.pending_replies,
+        queued=found.queued,
     )
     for reason in _reasons(left):
         typer.echo(f"({reason})")

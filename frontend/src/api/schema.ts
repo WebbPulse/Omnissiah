@@ -243,10 +243,30 @@ export interface paths {
         put?: never;
         /**
          * Post Message
-         * @description Send a message to the root SME, starting a turn whose events the stream carries.
+         * @description Send a message to the root SME, or queue it to run next while a turn runs.
          */
         post: operations["postChatMessage"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/chat/threads/{thread_id}/queue/{queued_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Cancel Queued
+         * @description Cancel a queued message before it is sent; 409 once it was sent or cancelled.
+         */
+        delete: operations["cancelQueuedChatMessage"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1179,10 +1199,16 @@ export interface components {
          *
          *     Attributes:
          *         messages: The messages.
+         *         queued: The messages waiting behind the running turn, in the order they will run.
          */
         MessageList: {
             /** Messages */
             messages: components["schemas"]["ChatMessage"][];
+            /**
+             * Queued
+             * @default []
+             */
+            queued: components["schemas"]["QueuedMessage"][];
         };
         /**
          * NewConstraint
@@ -1291,6 +1317,34 @@ export interface components {
              * @default []
              */
             problems: string[];
+        };
+        /** @enum {string} */
+        QueueState: "queued" | "sending" | "delivered" | "cancelled";
+        /**
+         * QueuedMessage
+         * @description A message posted while a turn ran on its thread, sent as a later turn of its own.
+         *
+         *     Attributes:
+         *         id: The queued message's ID, which a cancel and `message.delivered` name.
+         *         text: What it says.
+         *         queued_at: When it was posted.
+         *         state: `queued` while it waits, `sending` while it is being sent, `delivered` once
+         *             it started its turn, and `cancelled` once cancelled before that.
+         *         turn_id: The turn it started, once delivered.
+         */
+        QueuedMessage: {
+            /** Id */
+            id: string;
+            /**
+             * Queued At
+             * Format: date-time
+             */
+            queued_at: string;
+            state: components["schemas"]["QueueState"];
+            /** Text */
+            text: string;
+            /** Turn Id */
+            turn_id?: string | null;
         };
         /**
          * ScopeBudget
@@ -1761,14 +1815,25 @@ export interface components {
         TreeNodeState: "active" | "paused" | "killed";
         /**
          * TurnAccepted
-         * @description The turn a message started.
+         * @description What a posted message became: a turn started at once, or a message queued behind one.
          *
          *     Attributes:
-         *         turn_id: The turn, named by every event it streams.
+         *         state: `delivered` when the message started its turn at once, `queued` when it
+         *             waits behind the thread's running turn.
+         *         turn_id: The turn it started, named by every event it streams; None while queued.
+         *         queued_id: The queued message, which `message.delivered` and a cancel name; None
+         *             when it was delivered at once.
          */
         TurnAccepted: {
+            /** Queued Id */
+            queued_id: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "delivered" | "queued";
             /** Turn Id */
-            turn_id: string;
+            turn_id: string | null;
         };
         /**
          * TurnUsage
@@ -2360,15 +2425,6 @@ export interface operations {
                     "application/json": components["schemas"]["ChatProblem"];
                 };
             };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ChatProblem"];
-                };
-            };
             /** @description Unprocessable Content */
             422: {
                 headers: {
@@ -2394,6 +2450,56 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+        };
+    };
+    cancelQueuedChatMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+                queued_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuedMessage"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatProblem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
