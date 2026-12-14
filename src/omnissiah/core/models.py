@@ -339,7 +339,7 @@ class Comment:
 
 @dataclass(frozen=True, slots=True)
 class Document:
-    """A document attached to a tracker project or initiative.
+    """A document attached to a tracker project, initiative or team.
 
     Attributes:
         document_id: The document's identifier.

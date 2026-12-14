@@ -373,6 +373,31 @@ class Tracker(Protocol):
         """
         ...
 
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a scope, or rewrite one of its documents.
+
+        This is how an SME keeps its scope's document as durable memory.
+
+        Args:
+            scope_id: The initiative, project or team the document belongs to. A team is
+                named by its key, such as "OMNI".
+            title: The document's title.
+            content: The document's text, as Markdown.
+            document_id: The scope's document to replace the title and content of, or
+                None to create a new document on the scope.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If the tracker has no such scope, or `document_id` names no
+                document of the scope.
+            ValueError: If the tracker cannot keep documents on that kind of scope.
+        """
+        ...
+
     async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
         """List a project's milestones, completed ones included, with their target dates.
 

@@ -19,6 +19,7 @@ from omnissiah.core import (
     BudgetRefusal,
     Comment,
     DailyLedger,
+    Document,
     EventPage,
     Issue,
     IssueKey,
@@ -75,7 +76,6 @@ if TYPE_CHECKING:
         CheckRun,
         CredentialProvider,
         Directive,
-        Document,
         Event,
         FileUpload,
         IssueDraft,
@@ -641,6 +641,41 @@ class InMemoryTracker:
             The documents.
         """
         return tuple(self.documents[project_id])
+
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a scope, or rewrite one of its documents.
+
+        A scope is known if it has documents, is a stored project or initiative, or is
+        one of `teams` when that is set.
+
+        Args:
+            scope_id: The project, initiative or team key.
+            title: The document's title.
+            content: The document's Markdown.
+            document_id: The scope's document to rewrite, or None to create one.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If the scope is unknown, or has no such document.
+        """
+        if document_id is None:
+            teams = self.teams or set()
+            known = {*self.documents, *self.projects, *self.initiatives, *teams}
+            if scope_id not in known:
+                raise KeyError(scope_id)
+            created = Document(f"doc-{next(self._ids)}", title, content)
+            self.documents.setdefault(scope_id, []).append(created)
+            return created
+        documents = self.documents.get(scope_id, [])
+        for index, document in enumerate(documents):
+            if document.document_id == document_id:
+                documents[index] = replace(document, title=title, content=content)
+                return documents[index]
+        raise KeyError(document_id)
 
     def describe_scope(
         self,

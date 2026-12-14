@@ -190,6 +190,18 @@ query InitiativeDocuments($id: String!, $after: String) {{
 }}
 """
 
+DOCUMENT_CREATE: Final = """
+mutation DocumentCreate($input: DocumentCreateInput!) {
+  documentCreate(input: $input) { success document { id title content } }
+}
+"""
+
+DOCUMENT_UPDATE: Final = """
+mutation DocumentUpdate($id: String!, $input: DocumentUpdateInput!) {
+  documentUpdate(id: $id, input: $input) { success document { id title content } }
+}
+"""
+
 PROJECTS: Final = f"""
 query Projects($after: String) {{
   projects(first: {PAGE_SIZE}, after: $after) {{

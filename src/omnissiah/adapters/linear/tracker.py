@@ -772,6 +772,106 @@ class LinearTracker:
             for node in nodes
         ]
 
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a project, initiative or team, or rewrite one of its documents.
+
+        The scope is tried as a project, then an initiative, as `list_documents` does,
+        then as a team key. A new document is created with `projectId`, `initiativeId`
+        or `teamId` to match. A rewrite of a project's or initiative's document first
+        checks that the scope lists it, so an id from another scope is refused; a team's
+        documents are not listed, so a team's rewrite is sent as is.
+
+        Args:
+            scope_id: The project or initiative UUID, or the team key, such as "ENG".
+            title: The document's title.
+            content: The document's Markdown.
+            document_id: The scope's document to rewrite, or None to create one.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If Linear has no such project, initiative, team or document, or the
+                scope does not list the document.
+        """
+        field, target, listed = await self._document_scope(scope_id)
+        if document_id is None:
+            document_input = {"title": title, "content": content, field: target}
+            data = await self._client.execute(
+                "DocumentCreate", queries.DOCUMENT_CREATE, {"input": document_input}
+            )
+            node = field_object(_succeeded("documentCreate", data), "document")
+        else:
+            if listed is not None and document_id not in listed:
+                msg = f"document {document_id} on {scope_id}"
+                raise LinearNotFoundError(msg)
+            data = await self._client.execute(
+                "DocumentUpdate",
+                queries.DOCUMENT_UPDATE,
+                {"id": document_id, "input": {"title": title, "content": content}},
+            )
+            node = field_object(_succeeded("documentUpdate", data), "document")
+        return Document(
+            document_id=field_id(node, "id"),
+            title=field_str(node, "title"),
+            content=field_optional_str(node, "content") or "",
+        )
+
+    async def _document_scope(self, scope_id: str) -> tuple[str, str, frozenset[str] | None]:
+        """Find whether an id is a project, an initiative or a team key.
+
+        Args:
+            scope_id: The project or initiative UUID, or the team key.
+
+        Returns:
+            The `DocumentCreateInput` field that scopes a document to it, the UUID to set
+            that field to, and the ids of the scope's documents, or None for a team.
+
+        Raises:
+            LinearNotFoundError: If no project, initiative or team matches.
+        """
+        listed = await self._listed_document_ids(
+            "ProjectDocuments", queries.PROJECT_DOCUMENTS, "project", scope_id
+        )
+        if listed is not None:
+            return "projectId", scope_id, listed
+        listed = await self._listed_document_ids(
+            "InitiativeDocuments", queries.INITIATIVE_DOCUMENTS, "initiative", scope_id
+        )
+        if listed is not None:
+            return "initiativeId", scope_id, listed
+        keys = list(dict.fromkeys((scope_id, scope_id.upper())))
+        data = await self._client.execute("TeamsByKey", queries.TEAMS_BY_KEY, {"keys": keys})
+        for team in connection_nodes(data, "teams"):
+            if field_str(team, "key").casefold() == scope_id.casefold():
+                return "teamId", field_id(team, "id"), None
+        msg = f"project, initiative or team {scope_id}"
+        raise LinearNotFoundError(msg)
+
+    async def _listed_document_ids(
+        self, operation: str, query: str, kind: str, scope_id: str
+    ) -> frozenset[str] | None:
+        """List the ids of a project's or initiative's documents.
+
+        Args:
+            operation: The listing's operation name, such as "ProjectDocuments".
+            query: The listing query.
+            kind: The root field holding the documents, "project" or "initiative".
+            scope_id: The project or initiative UUID.
+
+        Returns:
+            The document ids, or None if Linear has no such entity.
+        """
+        try:
+            nodes = await self._paginate(
+                operation, query, {"id": scope_id}, _child(kind, scope_id), "documents"
+            )
+        except LinearNotFoundError:
+            return None
+        return frozenset(field_id(node, "id") for node in nodes)
+
     async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
         """List a project's milestones in Linear's order, a fully progressed one as completed.
 

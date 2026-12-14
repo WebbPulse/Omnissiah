@@ -21,6 +21,7 @@ from omnissiah.core import (
     Budget,
     BudgetRefusal,
     CredentialProvider,
+    Document,
     Event,
     EventSource,
     FencedSessionStore,
@@ -52,6 +53,7 @@ from omnissiah.core import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.registry import TrackerInitiative, TrackerProject
 from tests.fakes import (
     InMemoryAuditSink,
     InMemoryAutonomyOverrides,
@@ -192,6 +194,39 @@ async def test_lock_queue_parks_a_released_wake_until_retry_at() -> None:
     assert await queue.claim("w1", TTL) is None
     clock.advance(timedelta(seconds=10))
     assert await queue.claim("w1", TTL) is not None
+
+
+async def test_tracker_saved_documents_list_back_on_each_scope_kind() -> None:
+    """A document created on a project, initiative or team lists back on that scope."""
+    tracker = InMemoryTracker(BOT)
+    tracker.add_project(TrackerProject("proj-1", "Planner"))
+    tracker.add_initiative(TrackerInitiative("init-1", "Growth"))
+    tracker.teams = {"OMNI"}
+    for scope in ("proj-1", "init-1", "OMNI"):
+        saved = await tracker.save_document(scope, "Memory", f"# {scope}")
+        assert await tracker.list_documents(scope) == (saved,)
+        assert (saved.title, saved.content) == ("Memory", f"# {scope}")
+
+
+async def test_tracker_save_document_rewrites_a_scopes_document() -> None:
+    """Saving with a document id replaces its title and content in place."""
+    tracker = InMemoryTracker(BOT)
+    tracker.documents["proj-1"] = [Document("d1", "Old", "old"), Document("d2", "Other", "x")]
+    saved = await tracker.save_document("proj-1", "New", "new", document_id="d1")
+    assert saved == Document("d1", "New", "new")
+    assert await tracker.list_documents("proj-1") == (saved, Document("d2", "Other", "x"))
+
+
+async def test_tracker_save_document_raises_key_error_for_unknown_scopes_and_documents() -> None:
+    """An unknown scope, or a document the scope lacks, is a KeyError."""
+    tracker = InMemoryTracker(BOT)
+    tracker.documents["proj-1"] = [Document("d1", "Mine", "x")]
+    tracker.documents["proj-2"] = [Document("d2", "Theirs", "y")]
+    with pytest.raises(KeyError):
+        await tracker.save_document("nowhere", "Memory", "x")
+    with pytest.raises(KeyError):
+        await tracker.save_document("proj-1", "Memory", "x", document_id="d2")
+    assert tracker.documents["proj-2"] == [Document("d2", "Theirs", "y")]
 
 
 async def test_tracker_without_sessions_posts_final_activities_as_comments() -> None:
