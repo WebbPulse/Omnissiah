@@ -370,7 +370,7 @@ async def test_link_tools_leave_duplicates_to_mark_duplicate(
 ) -> None:
     """The plain link tools refuse a duplicate relation and point to mark_duplicate."""
     world = World(Autonomy.PROPOSE)
-    await world.call("create_sub_issue", issue=ISSUE, title="Part")
+    await world.call("create_sub_issue", issue=ISSUE, title="Part", estimate="S")
     result, error = await world.call(tool, **arguments)
     assert error
     assert "use mark_duplicate" in result
