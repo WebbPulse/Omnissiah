@@ -4,7 +4,8 @@ import re
 
 import pytest
 
-from omnissiah.core.manifest import Manifest, parse_manifest
+from omnissiah.core.delegation import DelegationDirectory, DelegationTarget
+from omnissiah.core.manifest import Manifest, TrackerScopeKind, parse_manifest
 from omnissiah.core.prompt import (
     CONFINED_TEXT,
     GRANTED_SECTION_HEADING,
@@ -12,6 +13,7 @@ from omnissiah.core.prompt import (
     NO_SHELL_SENTENCE,
     REPO_CONVENTIONS_HEADING,
     REPO_CONVENTIONS_TRUNCATED,
+    TRACKER_HYGIENE_HEADING,
     ConventionsFile,
     PromptRole,
     PromptVersion,
@@ -22,6 +24,8 @@ from omnissiah.core.prompt import (
     repo_conventions_section,
     with_repo_conventions,
 )
+from omnissiah.core.registry import sme_id
+from omnissiah.core.sme_tree import NodeKind, NodeState
 
 MANIFEST = """\
 version: 1
@@ -243,22 +247,160 @@ V3_EDITS_GO_TO_SUBAGENTS = (
 def test_v3_without_a_directive_renders_v2_plus_delegation(
     manifest: Manifest, scope_id: str
 ) -> None:
-    """Without a directive, v3 is v2 plus delegation and planning, with code edits delegated."""
+    """Without a directive, v3 is v2 plus delegation, planning and tracker hygiene."""
     latest = build_sme_prompt(manifest, scope_id)
     start = latest.index("## Delegate to the SME that owns it\n")
     planning = latest.index("## Plan every issue\n", start)
     end = latest.index("## When to do nothing\n", planning)
+    hygiene = latest.index(f"\n\n{TRACKER_HYGIENE_HEADING}\n", end)
     assert "`delegate` tool" in latest[start:planning]
     assert "T-shirt estimate, XS to XL" in latest[planning:end]
-    assert (
-        "If the new issue blocks work you own, take it in the same turn: delegate it to a "
-        "subagent and open the PR yourself. If the blocker is outside your scope, route it to "
-        "the owning SME through root." in latest[planning:end]
-    )
+    assert "blocker" not in latest[planning:end]
     expected = build_sme_prompt(manifest, scope_id, PromptVersion.V2)
     for before, after in V3_EDITS_GO_TO_SUBAGENTS:
         expected = expected.replace(before, after)
-    assert latest[:start] + latest[end:] == expected
+    assert latest[:start] + latest[end:hygiene] + "\n" == expected
+
+
+HYGIENE_MANIFEST = """\
+version: 1
+scopes:
+  - id: hub
+    tracker: {kind: workspace, id: webbpulse}
+    repos:
+      - repo: WebbPulse/infra
+        paths: ["**"]
+    checks: [plan]
+    autonomy: act
+    model: claude-opus-5-5
+  - id: omni-team
+    tracker: {kind: team, id: OMNI}
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["docs/**"]
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
+  - id: modules
+    description: The module registry.
+    tracker: {kind: project, id: MODS}
+    repos:
+      - repo: WebbPulse/modules
+        paths: ["src/**"]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: platform
+    tracker: {kind: initiative, id: PLATFORM}
+    repos:
+      - repo: WebbPulse/web
+        paths: ["packages/**"]
+    checks: [test]
+    autonomy: act
+    model: claude-opus-5-5
+"""
+
+HYGIENE_RULES = (
+    "Do not file issues for mechanical steps, such as fast-forwarding a branch, re-running CI "
+    "or closing a duplicate pull request. Do the step yourself, or ask for it inline in your "
+    "reply to root. Issues are for work that changes the product.",
+    "When a blocker falls in your scope, pick it up and open the pull request in the same "
+    "turn: delegate it to a subagent and open the pull request yourself.",
+    "When a blocker falls outside your scope, route it through root to the SME that owns it.",
+)
+
+
+def _hygiene(prompt: str) -> str:
+    """Cut the tracker hygiene section out of a prompt, asserting it appears exactly once.
+
+    Args:
+        prompt: The system prompt.
+
+    Returns:
+        The section, up to the next top-level heading or the end of the prompt.
+    """
+    heading = re.compile(f"^{re.escape(TRACKER_HYGIENE_HEADING)}$", re.MULTILINE)
+    starts = [match.start() for match in heading.finditer(prompt)]
+    assert len(starts) == 1
+    rest = prompt[starts[0] + len(TRACKER_HYGIENE_HEADING) :]
+    following = re.search(r"^# ", rest, re.MULTILINE)
+    return rest if following is None else rest[: following.start()]
+
+
+@pytest.mark.parametrize(
+    ("manifest_text", "scope_id"),
+    [
+        (HYGIENE_MANIFEST, "hub"),
+        (HYGIENE_MANIFEST, "omni-team"),
+        (HYGIENE_MANIFEST, "modules"),
+        (HYGIENE_MANIFEST, "platform"),
+        (MANIFEST, "omnissiah"),
+        (MANIFEST, "watcher"),
+    ],
+)
+def test_every_sme_prompt_carries_tracker_hygiene(manifest_text: str, scope_id: str) -> None:
+    """Every SME prompt, whatever its repo or manifest, has the fixed tracker hygiene rules."""
+    prompt = build_sme_prompt(parse_manifest(manifest_text), scope_id)
+    section = _hygiene(prompt)
+    for rule in HYGIENE_RULES:
+        assert f"- {rule}" in section
+        assert prompt.count(rule) == 1
+    assert "blocks work you own" not in prompt
+
+
+def test_root_prompt_carries_tracker_hygiene() -> None:
+    """The root's prompt, with its SME tree, carries tracker hygiene after its own rules."""
+    manifest = parse_manifest(HYGIENE_MANIFEST)
+    kinds = {
+        TrackerScopeKind.WORKSPACE: NodeKind.ROOT,
+        TrackerScopeKind.TEAM: NodeKind.TEAM,
+        TrackerScopeKind.PROJECT: NodeKind.PROJECT,
+        TrackerScopeKind.INITIATIVE: NodeKind.INITIATIVE,
+    }
+    directory = DelegationDirectory(
+        tuple(
+            DelegationTarget(
+                sme_id(scope.tracker),
+                scope.id,
+                scope.tracker.id,
+                kinds[scope.tracker.kind],
+                NodeState.ACTIVE,
+                None if scope.id == "hub" else "hub",
+                autonomy=scope.autonomy,
+            )
+            for scope in manifest.scopes
+        )
+    )
+    prompt = build_sme_prompt(manifest, "hub", delegates=directory)
+    assert "# You are the one voice" in prompt
+    section = _hygiene(prompt)
+    for rule in HYGIENE_RULES:
+        assert rule in section
+    assert prompt.index("End the turn without acting") < prompt.index(TRACKER_HYGIENE_HEADING)
+
+
+def test_tracker_hygiene_does_not_depend_on_repo_conventions(manifest: Manifest) -> None:
+    """The section is built in, and repository conventions follow it rather than replace it."""
+    prompt = with_repo_conventions(
+        build_sme_prompt(manifest, "omnissiah"),
+        [ConventionsFile("CLAUDE.md", "File an issue for every step.", 30)],
+    )
+    assert prompt.index(TRACKER_HYGIENE_HEADING) < prompt.index(REPO_CONVENTIONS_HEADING)
+    for rule in HYGIENE_RULES:
+        assert rule in _hygiene(prompt)
+
+
+@pytest.mark.parametrize("version", [PromptVersion.V1, PromptVersion.V2])
+def test_earlier_versions_keep_their_text_without_tracker_hygiene(
+    manifest: Manifest, version: PromptVersion
+) -> None:
+    """A published version before tracker hygiene renders without it."""
+    assert TRACKER_HYGIENE_HEADING not in build_sme_prompt(manifest, "omnissiah", version)
+
+
+def test_subagent_prompt_has_no_tracker_hygiene(manifest: Manifest) -> None:
+    """Subagents file no issues, so their prompt leaves the section out."""
+    assert TRACKER_HYGIENE_HEADING not in build_subagent_prompt(manifest, "omnissiah")
 
 
 def test_directive_is_its_own_section_after_the_scope(manifest: Manifest) -> None:
