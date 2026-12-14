@@ -92,11 +92,16 @@ interface NodeNameProps {
  */
 function NodeName({ name, agentId }: NodeNameProps): ReactElement {
   if (agentId === null) {
-    return <span className="truncate text-text">{name}</span>;
+    return (
+      <span className="truncate text-text" title={name}>
+        {name}
+      </span>
+    );
   }
   return (
     <Link
       to={paths.agent(agentId)}
+      title={name}
       className="truncate text-text no-underline hover:text-accent hover:underline"
     >
       {name}

@@ -7,9 +7,22 @@ import type { ReactElement, ReactNode } from 'react';
 import { FiWifiOff } from 'react-icons/fi';
 
 import { describeError, type ApiQueryResult } from '../data/apiQuery';
+import { useInset, type Inset } from './inset';
 import { PageSkeleton } from './layout';
 import { Button, EmptyState, LoadError } from '../vendor/webbpulse-ui/src';
 import { useOnline } from '../vendor/webbpulse-api-client/src/react';
+
+const EMPTY_MARGIN: Readonly<Record<Inset, string>> = {
+  page: 'mx-6 my-8',
+  panel: '',
+  none: 'my-2',
+};
+
+const ERROR_MARGIN: Readonly<Record<Inset, string>> = {
+  page: 'mx-6 my-4',
+  panel: 'm-4',
+  none: '',
+};
 
 /** Props for {@link QueryBoundary}. */
 export interface QueryBoundaryProps<T> {
@@ -38,13 +51,14 @@ export function QueryBoundary<T>({
   children,
 }: QueryBoundaryProps<T>): ReactElement {
   const online = useOnline();
+  const inset = useInset();
   if (query.data !== null) {
     return <>{children(query.data)}</>;
   }
   if (!online) {
     return (
       <EmptyState
-        className="mx-6 my-8"
+        className={EMPTY_MARGIN[inset]}
         icon={<FiWifiOff aria-hidden className="size-5" />}
         title="You are offline"
         message={`The ${noun} load once the local server answers again.`}
@@ -65,7 +79,7 @@ export function QueryBoundary<T>({
   if (query.error !== null) {
     return (
       <LoadError
-        className="mx-6 my-4"
+        className={ERROR_MARGIN[inset]}
         message={`Could not load the ${noun}: ${describeError(query.error)}`}
         retrying={query.isFetching}
         onRetry={() => {

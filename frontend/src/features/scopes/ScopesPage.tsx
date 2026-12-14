@@ -16,7 +16,8 @@ import {
   FilterBar,
   FilterChip,
   Mono,
-  PageHeader,
+  Page,
+  Panel,
   QueryBoundary,
 } from '../../ui';
 import {
@@ -69,7 +70,9 @@ function scopeColumns(state: ScopesState): readonly TableColumn<ScopeRow>[] {
             {scope.scope_id}
           </Link>
           {scope.description === '' ? null : (
-            <span className="truncate text-xs text-text-muted">{scope.description}</span>
+            <span className="truncate text-xs text-text-muted" title={scope.description}>
+              {scope.description}
+            </span>
           )}
         </div>
       ),
@@ -191,7 +194,6 @@ function ScopesList({
   if (listing.scopes.length === 0) {
     return (
       <EmptyState
-        className="my-8"
         icon={<FiLayers className="size-5" />}
         title="No scopes"
         message="Scopes come from the manifest file; add one there and it shows here."
@@ -210,7 +212,7 @@ function ScopesList({
     );
   }
   return (
-    <div className="flex flex-col gap-4">
+    <>
       <Table
         label="Scopes"
         columns={columns}
@@ -228,12 +230,12 @@ function ScopesList({
           />
         }
       />
-      <p className="text-sm text-text-muted">
+      <p className="border-t border-line px-4 py-3 text-xs text-text-muted">
         The ad hoc SME answers summonses outside every enabled scope, at{' '}
         <span className="text-text">{listing.adhoc.autonomy}</span>.{' '}
         {AUTONOMY_DESCRIPTIONS[listing.adhoc.autonomy]}
       </p>
-    </div>
+    </>
   );
 }
 
@@ -262,48 +264,49 @@ export default function ScopesPage(): ReactElement {
   }
 
   return (
-    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
-      <PageHeader
-        title="Scopes"
-        description="Opt scopes in or out, pause their SMEs and open one to change its autonomy. Changes write the same config omnissiah scopes reads."
-      />
-      <FilterBar label="Filter scopes" className="rounded-md border border-line px-3">
-        <Input
-          type="search"
-          aria-label="Search scopes"
-          placeholder="Search scopes"
-          value={search}
-          className="h-7 max-w-64"
-          onChange={(event) => {
-            filter({ tracker, q: event.target.value });
-          }}
-        />
-        {tracker === '' ? null : (
-          <FilterChip
-            name="Tracker"
-            value={tracker}
-            onRemove={() => {
-              filter({ tracker: '', q: search });
+    <Page
+      title="Scopes"
+      description="Opt scopes in or out, pause their SMEs and open one to change its autonomy. Changes write the same config omnissiah scopes reads."
+    >
+      <Panel>
+        <FilterBar label="Filter scopes">
+          <Input
+            type="search"
+            aria-label="Search scopes"
+            placeholder="Search scopes"
+            value={search}
+            className="h-7 max-w-64"
+            onChange={(event) => {
+              filter({ tracker, q: event.target.value });
             }}
           />
-        )}
-      </FilterBar>
-      <QueryBoundary query={state.query} noun="scopes">
-        {() =>
-          state.listing === null ? null : (
-            <ScopesList
-              listing={state.listing}
-              state={state}
-              tracker={tracker}
-              search={search}
-              onClearFilters={() => {
-                filter({ tracker: '', q: '' });
+          {tracker === '' ? null : (
+            <FilterChip
+              name="Tracker"
+              value={tracker}
+              onRemove={() => {
+                filter({ tracker: '', q: search });
               }}
             />
-          )
-        }
-      </QueryBoundary>
+          )}
+        </FilterBar>
+        <QueryBoundary query={state.query} noun="scopes">
+          {() =>
+            state.listing === null ? null : (
+              <ScopesList
+                listing={state.listing}
+                state={state}
+                tracker={tracker}
+                search={search}
+                onClearFilters={() => {
+                  filter({ tracker: '', q: '' });
+                }}
+              />
+            )
+          }
+        </QueryBoundary>
+      </Panel>
       {autonomy.dialog}
-    </div>
+    </Page>
   );
 }

@@ -24,6 +24,7 @@ import { useRegisterCommands, type PaletteCommand } from '../../shell/commands';
 import { Inspector } from '../../shell/ShellPortals';
 import { useBreadcrumbs } from '../../shell/shellSlots';
 import { useShortcut } from '../../shell/shortcuts/context';
+import { Logo } from '../../ui';
 import { invalidateQueries } from '../../vendor/webbpulse-api-client/src';
 import { Button, Spinner } from '../../vendor/webbpulse-ui/src';
 import { Composer, COMPOSER_INPUT_ID } from './Composer';
@@ -232,7 +233,9 @@ function ThreadTitle({
   }
   return (
     <div className="flex min-w-0 items-center gap-1">
-      <h2 className="m-0 truncate text-sm font-medium text-text">{title}</h2>
+      <h2 className="m-0 truncate text-sm font-medium text-text" title={title}>
+        {title}
+      </h2>
       {canRename ? (
         <Button
           variant="ghost"
@@ -511,12 +514,7 @@ export function ChatScreen({
       ) : null}
       {empty ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-          <span
-            aria-hidden="true"
-            className="grid size-10 place-items-center rounded-lg bg-accent-soft text-lg font-semibold text-accent"
-          >
-            {assistantName.charAt(0)}
-          </span>
+          <Logo size={40} className="mb-1 rounded-lg" />
           <p className="m-0 text-xl font-semibold text-text">What should we work on?</p>
           <p className="m-0 max-w-md text-sm text-text-muted">
             Ask {assistantName} anything. It brings in the right experts and shows you what they

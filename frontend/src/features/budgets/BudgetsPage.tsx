@@ -8,7 +8,7 @@ import { useCallback, useState, type ReactElement } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import { paths } from '../../app/paths';
-import { PageHeader, QueryBoundary } from '../../ui';
+import { Page, QueryBoundary } from '../../ui';
 import { AgentSpendPanel } from './AgentSpendPanel';
 import { BudgetEditorDialog, RemoveBudgetDialog } from './BudgetDialogs';
 import { CeilingPanel } from './CeilingPanel';
@@ -42,11 +42,10 @@ export default function BudgetsPage(): ReactElement {
   useBudgetCommands(state.query.data, edit, setRemoving);
 
   return (
-    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
-      <PageHeader
-        title="Budgets"
-        description="Set the global daily ceiling and each scope's daily budget. Changes write the same config omnissiah budgets reads; the next omnissiah up enforces them."
-      />
+    <Page
+      title="Budgets"
+      description="Set the global daily ceiling and each scope's daily budget. Changes write the same config omnissiah budgets reads; the next omnissiah up enforces them."
+    >
       <QueryBoundary query={state.query} noun="budgets">
         {(budgets) => (
           <>
@@ -79,6 +78,6 @@ export default function BudgetsPage(): ReactElement {
           setRemoving(null);
         }}
       />
-    </div>
+    </Page>
   );
 }

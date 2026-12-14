@@ -34,25 +34,66 @@ function groupByScope(
   return [...groups.entries()];
 }
 
+/** Props for {@link ShortcutList}. */
+export interface ShortcutListProps {
+  /**
+   * `columns` lays the headings out side by side, for the dialog; `rows`
+   * stacks them as full-width rows with 16px gutters, for a panel.
+   */
+  layout?: 'columns' | 'rows';
+}
+
 /**
  * Lists every registered shortcut under its heading.
  *
+ * @param props - The layout.
  * @returns The list.
  */
-export function ShortcutList(): ReactElement {
+export function ShortcutList({ layout = 'columns' }: ShortcutListProps): ReactElement {
   const groups = groupByScope(useShortcutList());
+  if (layout === 'rows') {
+    return (
+      <div>
+        {groups.map(([scope, bindings]) => (
+          <section
+            key={scope}
+            aria-label={scope}
+            className="border-b border-line py-1.5 last:border-b-0"
+          >
+            <h3 className="flex h-7 items-center px-4 text-xs font-medium text-text-faint">
+              {scope}
+            </h3>
+            <dl>
+              {bindings.map((binding) => (
+                <div key={binding.id} className="flex h-8 items-center justify-between gap-3 px-4">
+                  <dt className="truncate text-sm text-text" title={binding.label}>
+                    {binding.label}
+                  </dt>
+                  <dd className="shrink-0">
+                    <Shortcut keys={binding.keys} />
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        ))}
+      </div>
+    );
+  }
   return (
-    <div className="grid gap-5 sm:grid-cols-2">
+    <div className="grid items-start gap-x-8 gap-y-5 sm:grid-cols-2">
       {groups.map(([scope, bindings]) => (
         <section key={scope} aria-label={scope}>
-          <h3 className="mb-2 text-xs font-medium tracking-wide text-text-muted uppercase">
+          <h3 className="mb-1 text-xs font-medium tracking-wide text-text-muted uppercase">
             {scope}
           </h3>
-          <dl className="flex flex-col gap-1.5">
+          <dl>
             {bindings.map((binding) => (
-              <div key={binding.id} className="flex items-center justify-between gap-3">
-                <dt className="text-sm text-text">{binding.label}</dt>
-                <dd>
+              <div key={binding.id} className="flex h-8 items-center justify-between gap-3">
+                <dt className="truncate text-sm text-text" title={binding.label}>
+                  {binding.label}
+                </dt>
+                <dd className="shrink-0">
                   <Shortcut keys={binding.keys} />
                 </dd>
               </div>
