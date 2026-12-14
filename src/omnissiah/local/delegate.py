@@ -10,8 +10,8 @@ the turn that handles the reply passes its own final message on to that SME as a
 reply: each delegation records as its parents only the upstream requests it was sent for,
 which a turn handling several names in `for_asks`, and the further reply goes to those
 alone. A delegation recorded before parents were narrowed keeps the parents it has, and
-one with none passes nothing on. While a caller waits, `WaitingTurns` frees its slot of the supervisor's concurrency
-cap.
+one with none passes nothing on. While a caller waits, `WaitingTurns` frees its slot of the
+supervisor's concurrency cap.
 """
 
 from __future__ import annotations
