@@ -40,7 +40,8 @@ scopes:
 """
 REASON: Final = (
     "GitHub refused an installation token for WebbPulse/Omnissiah: "
-    "the installation lacks administration: read"
+    "GitHub answered 422 to a token narrowed to administration: read; "
+    "the installation may lack one of these permissions"
 )
 
 

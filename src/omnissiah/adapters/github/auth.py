@@ -338,7 +338,10 @@ class GitHubAppAuth:
                 asked = sorted(permissions.items())
                 wanted = ", ".join(f"{name}: {level}" for name, level in asked)
                 if response.status_code == _PERMISSIONS_EXCEED_INSTALLATION:
-                    msg = f"{msg}: the installation lacks {wanted}"
+                    msg = (
+                        f"{msg}: GitHub answered 422 to a token narrowed to {wanted}; "
+                        "the installation may lack one of these permissions"
+                    )
                 else:
                     msg = f"{msg} with {wanted}"
             raise GitHubAuthError(msg, status_code=response.status_code)

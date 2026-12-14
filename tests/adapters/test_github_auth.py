@@ -289,10 +289,10 @@ async def test_refused_mint_raises_with_status(
     assert str(raised.value).endswith(f"for {REPO.full_name} with administration: write")
 
 
-async def test_a_narrowed_token_the_installation_lacks_names_the_permissions(
+async def test_a_422_for_a_narrowed_token_names_the_requested_permissions(
     auth: GitHubAppAuth, router: respx.MockRouter
 ) -> None:
-    """A 422 refusal of a narrowed token says which permissions the installation lacks."""
+    """A 422 refusal of a narrowed token names every requested permission as possibly lacking."""
     _install(router, REPO)
     router.post("/app/installations/42/access_tokens").respond(422, json={"message": "no"})
 
@@ -303,7 +303,25 @@ async def test_a_narrowed_token_the_installation_lacks_names_the_permissions(
     assert raised.value.status_code == 422
     assert str(raised.value) == (
         f"GitHub refused an installation token for {REPO.full_name}: "
-        "the installation lacks actions: read, administration: read"
+        "GitHub answered 422 to a token narrowed to actions: read, administration: read; "
+        "the installation may lack one of these permissions"
+    )
+
+
+async def test_a_422_for_one_narrowed_permission_pins_the_message(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A 422 refusal of a single narrowed permission gives the exact halt reason."""
+    _install(router, REPO)
+    router.post("/app/installations/42/access_tokens").respond(422, json={"message": "no"})
+
+    with pytest.raises(GitHubAuthError) as raised:
+        await auth.installation_token(REPO, permissions={"administration": "read"})
+    assert raised.value.status_code == 422
+    assert str(raised.value) == (
+        f"GitHub refused an installation token for {REPO.full_name}: "
+        "GitHub answered 422 to a token narrowed to administration: read; "
+        "the installation may lack one of these permissions"
     )
 
 
