@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import pytest
 
-from omnissiah.core import AuditOutcome, IssueKey, IssuePriority, ProjectMilestone, Scope
+from omnissiah.core import (
+    AuditOutcome,
+    Issue,
+    IssueKey,
+    IssuePriority,
+    ProjectMilestone,
+    RelationKind,
+    Scope,
+    Status,
+    StatusCategory,
+)
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.registry import TrackerProject
-from tests.test_tools import HUB, INITIATIVE, SME, World
+from tests.test_tools import HUB, INITIATIVE, ISSUE, SME, World
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -86,7 +96,7 @@ async def test_create_issue_needs_a_team_when_the_project_has_several() -> None:
     assert error
     assert "team WEB is not one of project OMNI's teams" in result
     _, error = await world.call(
-        "create_issue", project_id="OMNI", title="Plat", team="PLAT", estimate="S"
+        "create_issue", project_id="OMNI", title="Plat", team="PLAT", estimate="S", priority="low"
     )
     assert not error
     assert [draft.team_key for draft in world.tracker.drafts] == ["PLAT"]
@@ -108,7 +118,7 @@ async def test_create_issue_with_no_project_on_the_tracker_is_not_found() -> Non
 async def test_create_issue_needs_propose(autonomy: Autonomy, outcome: AuditOutcome) -> None:
     """Below propose, nothing is filed and the call is refused or recorded."""
     world = _world(autonomy)
-    await world.call("create_issue", project_id="OMNI", title="Part", estimate="S")
+    await world.call("create_issue", project_id="OMNI", title="Part", estimate="S", priority="low")
     assert world.tracker.drafts == []
     assert world.outcomes == [("create_issue", outcome)]
 
@@ -143,7 +153,9 @@ async def test_create_issue_needs_a_t_shirt_estimate() -> None:
 async def test_create_issue_stores_the_estimate_upper_cased() -> None:
     """A lower-case size is stored as its T-shirt size."""
     world = _world()
-    _, error = await world.call("create_issue", project_id="OMNI", title="Sized", estimate="m")
+    _, error = await world.call(
+        "create_issue", project_id="OMNI", title="Sized", estimate="m", priority="low"
+    )
     assert not error
     assert world.tracker.estimates[IssueKey("OMNI-2")] == "M"
 
@@ -156,7 +168,7 @@ async def test_create_issue_takes_the_projects_only_open_milestone() -> None:
         ProjectMilestone("ms-open", "Next"),
     ]
     result, error = await world.call(
-        "create_issue", project_id="OMNI", title="Planned", estimate="L"
+        "create_issue", project_id="OMNI", title="Planned", estimate="L", priority="low"
     )
     assert not error
     assert '"milestone_id": "ms-open"' in result
@@ -170,7 +182,9 @@ async def test_create_issue_files_without_a_milestone_when_none_is_open() -> Non
     world.tracker.project_milestones["OMNI"] = [
         ProjectMilestone("ms-done", "Shipped", completed=True)
     ]
-    _, error = await world.call("create_issue", project_id="OMNI", title="Loose", estimate="S")
+    _, error = await world.call(
+        "create_issue", project_id="OMNI", title="Loose", estimate="S", priority="low"
+    )
     assert not error
     assert IssueKey("OMNI-2") not in world.tracker.milestones
 
@@ -182,18 +196,78 @@ async def test_create_issue_needs_a_milestone_when_several_are_open() -> None:
         ProjectMilestone("ms-1", "Alpha"),
         ProjectMilestone("ms-2", "Beta"),
     ]
-    result, error = await world.call("create_issue", project_id="OMNI", title="Which", estimate="M")
+    result, error = await world.call(
+        "create_issue", project_id="OMNI", title="Which", estimate="M", priority="low"
+    )
     assert error
     assert "project OMNI has several open milestones" in result
     assert "pass milestone_id as one of `ms-1` (Alpha), `ms-2` (Beta)" in result
     result, error = await world.call(
-        "create_issue", project_id="OMNI", title="Which", estimate="M", milestone_id="ms-9"
+        "create_issue",
+        project_id="OMNI",
+        title="Which",
+        estimate="M",
+        priority="low",
+        milestone_id="ms-9",
     )
     assert error
     assert "milestone ms-9 is not one of project OMNI's milestones" in result
     assert world.tracker.drafts == []
     _, error = await world.call(
-        "create_issue", project_id="OMNI", title="Which", estimate="M", milestone_id="ms-2"
+        "create_issue",
+        project_id="OMNI",
+        title="Which",
+        estimate="M",
+        priority="low",
+        milestone_id="ms-2",
     )
     assert not error
     assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-2"
+
+
+async def test_create_issue_needs_a_priority() -> None:
+    """A missing priority is refused with the levels to pass, filing nothing."""
+    world = _world()
+    result, error = await world.call(
+        "create_issue", project_id="OMNI", title="Urgent?", estimate="S"
+    )
+    assert error
+    assert "every issue needs a priority; pass priority as one of" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("create_issue", AuditOutcome.DENIED)]
+
+
+async def test_create_issue_records_what_it_blocks() -> None:
+    """Each issue in blocks is blocked by the new issue, read back from both sides."""
+    world = _world()
+    result, error = await world.call(
+        "create_issue",
+        project_id="OMNI",
+        title="Blocker",
+        estimate="S",
+        priority="high",
+        blocks=[ISSUE, ISSUE],
+    )
+    assert not error
+    created = IssueKey("OMNI-2")
+    assert world.tracker.relations[created] == {(RelationKind.BLOCKS, ISSUE)}
+    assert (RelationKind.BLOCKED_BY, created) in world.tracker.relations[ISSUE]
+    assert f'"blocks": ["{ISSUE}"]' in result
+
+
+async def test_create_issue_refuses_blocking_an_issue_outside_its_scope() -> None:
+    """A blocked issue the SME may not touch is refused before anything is filed."""
+    world = _world()
+    todo = Status("Todo", StatusCategory.UNSTARTED)
+    world.tracker.add_issue(Issue(IssueKey("WEB-1"), "Theirs", todo, project_id="WEB"))
+    result, error = await world.call(
+        "create_issue",
+        project_id="OMNI",
+        title="Blocker",
+        estimate="S",
+        priority="high",
+        blocks=["WEB-1"],
+    )
+    assert error
+    assert "issue WEB-1 is outside this SME's tracker scope" in result
+    assert world.tracker.drafts == []

@@ -250,6 +250,11 @@ def test_v3_without_a_directive_renders_v2_plus_delegation(
     end = latest.index("## When to do nothing\n", planning)
     assert "`delegate` tool" in latest[start:planning]
     assert "T-shirt estimate, XS to XL" in latest[planning:end]
+    assert (
+        "If the new issue blocks work you own, take it in the same turn: delegate it to a "
+        "subagent and open the PR yourself. If the blocker is outside your scope, route it to "
+        "the owning SME through root." in latest[planning:end]
+    )
     expected = build_sme_prompt(manifest, scope_id, PromptVersion.V2)
     for before, after in V3_EDITS_GO_TO_SUBAGENTS:
         expected = expected.replace(before, after)
