@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -25,6 +26,9 @@ from omnissiah.core.registry import TrackerInitiative, TrackerProject
 from omnissiah.tools import SmeToolset
 from omnissiah.tools.toolset import FILED_SOURCE, PLANNING_TOOLS
 from tests.test_tools import ISSUE, SME, World
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -69,7 +73,7 @@ def _add(world: World, key: str, project_id: str | None, title: str = "Other") -
     return issue_key
 
 
-async def _apply_plan(world: World, step: dict[str, object]) -> list[Event]:
+async def _apply_plan(world: World, step: Mapping[str, object]) -> list[Event]:
     """Propose a one-step restructure, let its consultation time out, and apply it.
 
     Args:
