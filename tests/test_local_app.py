@@ -1179,6 +1179,112 @@ async def test_a_subagent_spawned_through_the_tools_wakes_its_sme_when_it_finish
     assert worktree.path.is_relative_to((subagents / ".subagents").resolve())
 
 
+def _land(tmp_path: Path, origin: Path, branch: str, name: str) -> str:
+    """Push a new commit to a branch of the origin made by `_origin`, creating the branch.
+
+    Args:
+        tmp_path: The directory `_origin` seeded from.
+        origin: The bare repository.
+        branch: The branch to land on; one not yet on the origin starts at the seed's HEAD.
+        name: The file the commit adds.
+
+    Returns:
+        The new commit.
+    """
+    seed = tmp_path / "seed"
+    _git(seed, "switch", "--quiet", "-C", branch)
+    (seed / name).write_text(f"{name}\n")
+    _git(seed, "add", name)
+    _git(seed, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", name)
+    _git(seed, "push", "--quiet", str(origin), branch)
+    return _git(seed, "rev-parse", "HEAD")
+
+
+def _contains(worktree: Path, commit: str) -> bool:
+    """Tell whether a worktree's HEAD contains a commit.
+
+    Args:
+        worktree: The worktree.
+        commit: The commit.
+
+    Returns:
+        Whether the commit is an ancestor of, or is, the worktree's HEAD.
+    """
+    result = subprocess.run(  # noqa: S603
+        ["git", "merge-base", "--is-ancestor", commit, "HEAD"],  # noqa: S607
+        cwd=worktree,
+        check=False,
+        capture_output=True,
+    )
+    return result.returncode == 0
+
+
+async def test_create_branch_cuts_from_the_remote_base_as_it_is_now(tmp_path: Path) -> None:
+    """create_branch fetches each time, so a long-running clone still cuts from current heads."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST, origin=origin
+            )
+            _app_key(tmp_path / "key.pem")
+            await _call(inputs.tools, "create_branch", repo=REPO, branch="tw/omni-1")
+            moved = _land(tmp_path, origin, "staging", "moved.txt")
+            default = json.loads(
+                await _call(inputs.tools, "create_branch", repo=REPO, branch="tw/omni-2")
+            )
+            released = _land(tmp_path, origin, "release", "release.txt")
+            explicit = json.loads(
+                await _call(
+                    inputs.tools, "create_branch", repo=REPO, branch="tw/omni-3", base="release"
+                )
+            )
+    assert _git(Path(default["worktree"]), "rev-parse", "HEAD") == moved
+    assert _git(Path(explicit["worktree"]), "rev-parse", "HEAD") == released
+
+
+async def test_spawn_subagent_cuts_from_the_remote_base_as_it_is_now(tmp_path: Path) -> None:
+    """A subagent's worktree has the commits its base gained after the clone was set up."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    launcher = ScriptedSubagentLauncher()
+    manifest = PROPOSING_MANIFEST + "    traffic: {debounce_seconds: 0}\n"
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=manifest, origin=origin, launcher=launcher
+            )
+            _app_key(tmp_path / "key.pem")
+            await _call(inputs.tools, "create_branch", repo=REPO, branch="tw/omni-1")
+            moved = _land(tmp_path, origin, "staging", "moved.txt")
+            await _call(inputs.tools, "spawn_subagent", repo=REPO, name="omni-2", task="go")
+            for _ in range(500):
+                if launcher.launched:
+                    break
+                await anyio.sleep(0.01)
+            released = _land(tmp_path, origin, "release", "release.txt")
+            await _call(
+                inputs.tools,
+                "spawn_subagent",
+                repo=REPO,
+                name="omni-3",
+                task="go",
+                base="release",
+            )
+            for _ in range(500):
+                if len(launcher.launched) > 1:
+                    break
+                await anyio.sleep(0.01)
+            (_, default), (_, explicit) = launcher.launched
+            assert _contains(default.path, moved)
+            assert _contains(explicit.path, released)
+
+
 async def test_a_reload_waits_for_running_subagents_to_finish() -> None:
     """A config or scope change rebuilds local mode only once no subagent is left running."""
     reloads: list[None] = []
