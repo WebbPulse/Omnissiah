@@ -136,8 +136,10 @@ def test_unmapped_scopes_names_scopes_with_no_local_command() -> None:
     assert unmapped_scopes(partial, partial.owners(REPO, paths), REPO) == ()
     bare = parse_manifest(WITHOUT_DEFINITIONS)
     assert unmapped_scopes(bare, bare.owners(REPO, paths), REPO) == (
-        "scope web requires `lint`, `test`, `ci-only` but the manifest defines no local "
-        f"command for any of them in {REPO}; add a `verification` entry for its checks",
+        (
+            "scope web requires `lint`, `test`, `ci-only` but the manifest defines no local "
+            f"command for any of them in {REPO}; add a `verification` entry for its checks"
+        ),
     )
 
 
