@@ -164,10 +164,15 @@ export function AuditLog({
 
   let body: ReactElement;
   if (pages.isLoading) {
-    body = <SkeletonRows count={8} label="Loading activity" />;
+    body = (
+      <div className="px-6 py-3">
+        <SkeletonRows count={8} label="Loading activity" />
+      </div>
+    );
   } else if (pages.loadedAt === null) {
     body = (
       <LoadError
+        className="mx-6 my-4"
         message={describeError(pages.error, 'Could not load the activity.')}
         onRetry={pages.reload}
       />
@@ -175,12 +180,14 @@ export function AuditLog({
   } else if (shown.length === 0 && !pages.hasOlder) {
     body = filtering ? (
       <EmptyState
+        className="my-8"
         title="No matching entries"
         message="No recorded action matches these filters."
         action={clear}
       />
     ) : (
       <EmptyState
+        className="my-8"
         title="No activity yet"
         message="Every tool call an agent makes is recorded here as it happens."
       />
@@ -328,7 +335,10 @@ export function AuditLog({
           </Button>
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-auto" onKeyDown={onKeyDown}>
+      <div
+        className="om-flush-tables om-flush-tables--page min-h-0 flex-1 overflow-auto"
+        onKeyDown={onKeyDown}
+      >
         {body}
       </div>
       <AuditEntryDrawer

@@ -16,8 +16,9 @@ import {
   AgentStatusBadge,
   Mono,
   Money,
-  PageHeader,
+  Page,
   Panel,
+  PanelRow,
   ProgressBar,
   QueryBoundary,
 } from '../../ui';
@@ -164,40 +165,32 @@ function ScopeDetail({ scope, state, choose }: ScopeDetailProps): ReactElement {
         </div>
       </Panel>
       <Panel title="Controls">
-        <div className="flex flex-col gap-4 p-4 text-sm">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <p className="text-text">Enabled</p>
-              <p className="text-text-muted">
-                An opted-out scope gets no SME turns and its budget is not enforced.
-              </p>
-            </div>
-            <Switch
-              aria-label={`Enable ${scope.scope_id}`}
-              checked={scope.enabled}
-              disabled={busy}
-              onCheckedChange={(checked) => {
-                void state.setEnabled(scope.scope_id, checked);
-              }}
-            />
-          </div>
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <p className="text-text">Paused</p>
-              <p className="text-text-muted">
-                {blocker ?? 'A paused SME takes no new work until it is resumed.'}
-              </p>
-            </div>
-            <Switch
-              aria-label={`Pause ${scope.scope_id}`}
-              checked={scope.paused}
-              disabled={busy || blocker !== null}
-              onCheckedChange={(checked) => {
-                void state.setPaused(scope.scope_id, checked);
-              }}
-            />
-          </div>
-        </div>
+        <PanelRow
+          label="Enabled"
+          description="An opted-out scope gets no SME turns and its budget is not enforced."
+        >
+          <Switch
+            aria-label={`Enable ${scope.scope_id}`}
+            checked={scope.enabled}
+            disabled={busy}
+            onCheckedChange={(checked) => {
+              void state.setEnabled(scope.scope_id, checked);
+            }}
+          />
+        </PanelRow>
+        <PanelRow
+          label="Paused"
+          description={blocker ?? 'A paused SME takes no new work until it is resumed.'}
+        >
+          <Switch
+            aria-label={`Pause ${scope.scope_id}`}
+            checked={scope.paused}
+            disabled={busy || blocker !== null}
+            onCheckedChange={(checked) => {
+              void state.setPaused(scope.scope_id, checked);
+            }}
+          />
+        </PanelRow>
       </Panel>
       <BudgetPanel scopeId={scope.scope_id} />
     </div>
@@ -220,20 +213,20 @@ export default function ScopeDetailPage(): ReactElement {
   useScopeCommands(commandScopes, state.setEnabled, state.setPaused, autonomy.choose);
 
   return (
-    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
-      <PageHeader
-        title={scopeId}
-        description={
-          <Link to={paths.scopes()} className="hover:underline">
-            All scopes
-          </Link>
-        }
-      />
+    <Page
+      title={scopeId}
+      width="narrow"
+      description={
+        <Link to={paths.scopes()} className="hover:underline">
+          All scopes
+        </Link>
+      }
+    >
       <QueryBoundary query={state.query} noun="scope">
         {() =>
           scope === undefined ? (
             <EmptyState
-              className="my-8"
+              className="rounded-lg border border-line bg-surface"
               icon={<FiLayers className="size-5" />}
               title="No such scope"
               message={`The manifest has no scope called ${scopeId}.`}
@@ -249,6 +242,6 @@ export default function ScopeDetailPage(): ReactElement {
         }
       </QueryBoundary>
       {autonomy.dialog}
-    </div>
+    </Page>
   );
 }

@@ -48,12 +48,17 @@ export function TopBar({
                 <FiChevronRight aria-hidden className="size-3.5 shrink-0 text-text-faint" />
               )}
               {crumb.to !== undefined && !last ? (
-                <Link to={crumb.to} className="truncate text-text-muted hover:text-text">
+                <Link
+                  to={crumb.to}
+                  title={crumb.label}
+                  className="truncate text-text-muted hover:text-text"
+                >
                   {crumb.label}
                 </Link>
               ) : (
                 <span
                   aria-current={last ? 'page' : undefined}
+                  title={crumb.label}
                   className={last ? 'truncate font-medium text-text' : 'truncate text-text-muted'}
                 >
                   {crumb.label}

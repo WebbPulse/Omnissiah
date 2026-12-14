@@ -162,7 +162,9 @@ function ConversationRow({ thread, active, running }: ConversationRowProps): Rea
   return (
     <li className="group relative">
       <NavLink to={paths.chat(thread.id)} className={cn(rowClass(active, false), 'pr-7')}>
-        <span className="truncate">{title}</span>
+        <span className="truncate" title={title}>
+          {title}
+        </span>
         {running ? (
           <StatusDot tone="accent" pulse label="Running" className="ml-auto shrink-0" />
         ) : null}

@@ -74,7 +74,10 @@ export function ToolCallRow({ call }: ToolCallRowProps): ReactElement {
           {call.name}
         </span>
         {call.input_summary === '' ? null : (
-          <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-muted">
+          <span
+            className="min-w-0 flex-1 truncate font-mono text-xs text-text-muted"
+            title={call.input_summary}
+          >
             {call.input_summary}
           </span>
         )}

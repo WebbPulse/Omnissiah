@@ -8,14 +8,19 @@ export { Drawer, type DrawerProps } from './Drawer';
 export { FilterBar, FilterChip, type FilterBarProps, type FilterChipProps } from './FilterBar';
 export { formatRelative, formatTimestamp, formatUsd } from './format';
 export { Kbd, Shortcut, type KbdProps, type ShortcutProps } from './Kbd';
+export { useInset, type Inset } from './inset';
 export {
+  Page,
   PageHeader,
   PageSkeleton,
   Panel,
+  PanelRow,
   SplitPane,
   type PageHeaderProps,
+  type PageProps,
   type PageSkeletonProps,
   type PanelProps,
+  type PanelRowProps,
   type SplitPaneProps,
 } from './layout';
 export { Logo, Wordmark, type LogoProps, type WordmarkProps } from './Logo';

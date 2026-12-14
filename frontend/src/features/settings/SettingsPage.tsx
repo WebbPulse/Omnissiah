@@ -15,7 +15,7 @@ import {
 import { useAppConfig } from '../../data/apis';
 import { useHealthQuery } from '../../data/queries';
 import { ShortcutList } from '../../shell/shortcuts/ShortcutHelp';
-import { PageHeader, Panel, StatusDot } from '../../ui';
+import { Page, Panel, PanelRow, StatusDot } from '../../ui';
 import { useTheme, type ThemePreference } from '../../vendor/webbpulse-app-shell/src/theme';
 import { cn } from '../../vendor/webbpulse-ui/src';
 
@@ -74,7 +74,7 @@ function Choice<T extends string>({
             onChange(option);
           }}
           className={cn(
-            'rounded-sm px-3 py-1 text-sm text-text-muted hover:text-text',
+            'h-6 rounded-sm px-2.5 text-sm text-text-muted hover:text-text',
             option === value && 'bg-raised text-text',
           )}
         >
@@ -97,48 +97,42 @@ export default function SettingsPage(): ReactElement {
   const config = useAppConfig();
   const connected = health.error === null && health.data !== null;
   return (
-    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
-      <PageHeader title="Settings" description="How this browser shows Omnissiah." />
+    <Page title="Settings" description="How this browser shows Omnissiah." width="narrow">
       <Panel title="Appearance">
-        <div className="flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-text">Theme</span>
-            <Choice
-              label="Theme"
-              options={THEMES}
-              labels={THEME_LABELS}
-              value={theme.preference}
-              onChange={theme.setPreference}
-            />
-          </div>
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-text">Density</span>
-            <Choice
-              label="Density"
-              options={DENSITIES}
-              labels={DENSITY_LABELS}
-              value={density}
-              onChange={setDensity}
-            />
-          </div>
-        </div>
+        <PanelRow label="Theme">
+          <Choice
+            label="Theme"
+            options={THEMES}
+            labels={THEME_LABELS}
+            value={theme.preference}
+            onChange={theme.setPreference}
+          />
+        </PanelRow>
+        <PanelRow label="Density">
+          <Choice
+            label="Density"
+            options={DENSITIES}
+            labels={DENSITY_LABELS}
+            value={density}
+            onChange={setDensity}
+          />
+        </PanelRow>
       </Panel>
       <Panel title="Connection">
-        <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-2 text-sm">
-          <dt className="text-text-muted">Server</dt>
-          <dd className="flex items-center gap-2">
-            <StatusDot tone={connected ? 'success' : 'danger'} />
-            {connected ? 'Connected' : 'Not reachable'}
-          </dd>
-          <dt className="text-text-muted">Mode</dt>
-          <dd>{config.mode === 'local' ? 'Local install' : 'Hosted'}</dd>
-          <dt className="text-text-muted">API</dt>
-          <dd className="font-mono">{config.apiBaseUrl}</dd>
-        </dl>
+        <PanelRow label="Server">
+          <StatusDot tone={connected ? 'success' : 'danger'} />
+          {connected ? 'Connected' : 'Not reachable'}
+        </PanelRow>
+        <PanelRow label="Mode">{config.mode === 'local' ? 'Local install' : 'Hosted'}</PanelRow>
+        <PanelRow label="API">
+          <span className="truncate font-mono" title={config.apiBaseUrl}>
+            {config.apiBaseUrl}
+          </span>
+        </PanelRow>
       </Panel>
       <Panel title="Keyboard shortcuts">
-        <ShortcutList />
+        <ShortcutList layout="rows" />
       </Panel>
-    </div>
+    </Page>
   );
 }

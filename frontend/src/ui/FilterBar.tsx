@@ -6,6 +6,13 @@ import type { ReactElement, ReactNode } from 'react';
 import { FiX } from 'react-icons/fi';
 
 import { cn } from '../vendor/webbpulse-ui/src';
+import { useInset, type Inset } from './inset';
+
+const BAR_PADDING: Readonly<Record<Inset, string>> = {
+  page: 'px-6',
+  panel: 'px-4',
+  none: 'px-0',
+};
 
 /** Props for {@link FilterBar}. */
 export interface FilterBarProps {
@@ -20,18 +27,20 @@ export interface FilterBarProps {
 }
 
 /**
- * Renders a filter row.
+ * Renders a filter row, inset to match the page or panel it sits on.
  *
  * @param props - The label, controls, end controls and classes.
  * @returns The row.
  */
 export function FilterBar({ label, children, end, className }: FilterBarProps): ReactElement {
+  const inset = useInset();
   return (
     <div
       role="group"
       aria-label={label}
       className={cn(
-        'flex min-h-10 flex-wrap items-center gap-2 border-b border-line px-6 py-1.5',
+        'flex min-h-10 flex-wrap items-center gap-2 border-b border-line py-1.5',
+        BAR_PADDING[inset],
         className,
       )}
     >

@@ -1,4 +1,4 @@
-# Omnissiah
+# <img src="assets/logo.svg" alt="" width="32" height="32" align="top"> Omnissiah
 
 Event-driven SME orchestrator agents on the Claude Agent SDK. A tracker workspace, each opted-in tracker team and each of its projects gets a durable agent (an SME) that owns a scope of code. An SME delegates its tickets to subagents, fans work out across worktrees, and asks other SMEs to sign off when a change crosses into their scope. SMEs are dormant at rest and wake only on events.
 

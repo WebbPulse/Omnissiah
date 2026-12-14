@@ -198,7 +198,9 @@ export function DelegationGroup({ delegations }: DelegationGroupProps): ReactEle
             <KindIcon key={kind} kind={kind} />
           ))}
         </span>
-        <span className="min-w-0 truncate font-medium text-text">{label}</span>
+        <span className="min-w-0 truncate font-medium text-text" title={label}>
+          {label}
+        </span>
         <span className="ml-auto flex shrink-0 items-center gap-2">
           {summary.denied > 0 ? (
             <span className="inline-flex items-center gap-1 text-2xs text-danger">

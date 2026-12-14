@@ -12,7 +12,7 @@ import type { ConstraintsView } from '../../api/constraints';
 import { paths, type ConstraintsState as ConstraintsTab } from '../../app/paths';
 import { useBreadcrumbs, type Crumb } from '../../shell/shellSlots';
 import { useShortcut } from '../../shell/shortcuts/context';
-import { PageHeader, Panel, QueryBoundary } from '../../ui';
+import { Page, Panel, QueryBoundary } from '../../ui';
 import { Button, EmptyState, Tabs } from '../../vendor/webbpulse-ui/src';
 import { LiftConstraintDialog, NewConstraintDialog } from './ConstraintDialogs';
 import { ConstraintsTable } from './ConstraintsTable';
@@ -190,8 +190,7 @@ export default function ConstraintsPage(): ReactElement {
   ) : null;
 
   return (
-    <div className="mx-auto flex max-w-(--measure) flex-col gap-6 p-6">
-      <PageHeader title="Constraints" description={INTRO} actions={actions} />
+    <Page title="Constraints" description={INTRO} actions={actions}>
       <QueryBoundary query={state.query} noun="constraints">
         {(loaded) => (
           <ConstraintsList
@@ -212,6 +211,6 @@ export default function ConstraintsPage(): ReactElement {
           setLifting(null);
         }}
       />
-    </div>
+    </Page>
   );
 }

@@ -36,6 +36,7 @@
   --layout-row: 36px;
   --layout-inspector: 360px;
   --layout-measure: 68ch;
+  --layout-page-narrow: 768px;
 
   --motion-fast: 120ms;
   --motion-overlay: 160ms;
