@@ -294,6 +294,28 @@ Each scope:
 
 A path belongs to the scope whose matching glob is most specific; ties are co-owned.
 
+### Local checks
+
+A scope's `checks` are names. Before an SME pushes a branch or opens or updates a pull request, it runs each required check that has a `verification` entry of the same name, in its worktree, and the gate refuses the change unless all of them pass on the head commit. A required check with no entry, such as a CI aggregate like `all-checks-passed`, is verified on the forge only. A scope that requires checks but defines a local command for none of them has nothing to verify, so the gate refuses its changes and names the scope and the unmapped checks. A scope with `checks: []` is not gated.
+
+So list the local checks next to the CI aggregate and define a command for each. For this repository:
+
+```yaml
+scopes:
+  - id: omni
+    tracker: {kind: team, id: OMNI}
+    repos: [{repo: WebbPulse/Omnissiah, paths: ["**"]}]
+    checks: [all-checks-passed, ruff, ruff-format, pyright, pytest]
+    model: claude-opus-5-5
+verification:
+  ruff: {command: [uv, run, ruff, check]}
+  ruff-format: {command: [uv, run, ruff, format, --check]}
+  pyright: {command: [uv, run, pyright], timeout_seconds: 900}
+  pytest:
+    command: [uv, run, pytest, -m, "unit or component or functional"]
+    timeout_seconds: 1800
+```
+
 `dogfood/omni/manifest.yaml` is a real example: a workspace scope and one `team` scope for OMNI that owns `WebbPulse/Omnissiah`, so every OMNI project gets a derived SME.
 
 ### Dogfooding on the OMNI team

@@ -127,8 +127,39 @@ def plan_checks(
     return tuple(plan)
 
 
+def unmapped_scopes(manifest: Manifest, scopes: Iterable[Scope], repo: str) -> tuple[str, ...]:
+    """Find the scopes that require checks but define no local command for any of them.
+
+    A scope that maps some of its required checks to local commands leaves the rest to the
+    forge. A scope that maps none of them would have nothing verified before a push, so
+    each such scope is a reason to close the gate.
+
+    Args:
+        manifest: The manifest that defines the checks.
+        scopes: The scopes that own the changed paths.
+        repo: The repository as `owner/name`.
+
+    Returns:
+        One problem line per such scope, ordered by scope id, naming its required checks.
+    """
+    problems: list[str] = []
+    for scope in sorted(scopes, key=lambda scope: scope.id):
+        if not scope.checks or manifest.verification_checks(scope, repo):
+            continue
+        names = ", ".join(_inline_code(name) for name in scope.checks)
+        target = "it" if len(scope.checks) == 1 else "any of them"
+        problems.append(
+            f"scope {scope.id} requires {names} but the manifest defines no local command "
+            f"for {target} in {repo}; add a `verification` entry for its checks"
+        )
+    return tuple(problems)
+
+
 def gate(
-    checks: Sequence[VerificationCheck], record: VerificationRecord | None, head_sha: str
+    checks: Sequence[VerificationCheck],
+    record: VerificationRecord | None,
+    head_sha: str,
+    unmapped: Sequence[str] = (),
 ) -> GateDecision:
     """Decide whether a pull request may be opened or updated.
 
@@ -136,11 +167,32 @@ def gate(
         checks: The checks the change requires, from `plan_checks`.
         record: The evidence gathered, or None if nothing was verified.
         head_sha: The commit the pull request would point at.
+        unmapped: The problems from `unmapped_scopes`: scopes whose required checks have
+            no local command. Any one closes the gate.
 
     Returns:
-        An open gate when there is nothing to check, or when the record is for `head_sha`
-        and the latest run of every required check passed. Otherwise a closed gate with
-        every problem found.
+        An open gate when nothing is unmapped and there is nothing to check, or when the
+        record is for `head_sha` and the latest run of every required check passed.
+        Otherwise a closed gate with every problem found.
+    """
+    decision = _gate_evidence(checks, record, head_sha)
+    if not unmapped:
+        return decision
+    return GateDecision(allowed=False, problems=(*unmapped, *decision.problems))
+
+
+def _gate_evidence(
+    checks: Sequence[VerificationCheck], record: VerificationRecord | None, head_sha: str
+) -> GateDecision:
+    """Judge the evidence for the planned checks alone.
+
+    Args:
+        checks: The checks the change requires.
+        record: The evidence gathered, or None if nothing was verified.
+        head_sha: The commit the pull request would point at.
+
+    Returns:
+        The decision `gate` makes when no scope is unmapped.
     """
     if not checks:
         return GateDecision(allowed=True)

@@ -256,7 +256,7 @@
     },
     "verification": {
       "title": "verification checks",
-      "description": "How to run checks locally, by check name. An SME runs every check its scope requires that has a definition, in its worktree, before it opens or updates a pull request. A required check with no definition is verified on the forge only.",
+      "description": "How to run checks locally, by check name. An SME runs every check its scope requires that has a definition, in its worktree, before it opens or updates a pull request. A required check with no definition is verified on the forge only, but a scope that requires checks must define at least one of them, or its pushes and pull requests are refused.",
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/check" },
       "additionalProperties": { "$ref": "#/$defs/verificationCheck" }
