@@ -115,8 +115,7 @@ def test_listing_shows_every_halt_and_whether_it_may_be_cleared(tmp_path: Path) 
     }
     assert body == {
         "halts": [
-            {"repository": "webbpulse/omnissiah", "kind": "unverified", "clearable": True}
-            | common,
+            {"repository": "webbpulse/omnissiah", "kind": "unverified", "clearable": True} | common,
             {"repository": "webbpulse/site", "kind": "bypass", "clearable": False} | common,
         ]
     }

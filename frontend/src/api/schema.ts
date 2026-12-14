@@ -1234,21 +1234,21 @@ export interface components {
          *         clearable: Whether the halt may be cleared here, which only `unverified` may.
          */
         MergeHaltView: {
-            /** Repository */
-            repository: string;
-            kind: components["schemas"]["HaltKind"];
-            /** Reason */
-            reason: string;
             /** Base Ref */
             base_ref: string;
-            /** Pull Request */
-            pull_request: number;
-            /** Issue */
-            issue: string;
-            /** Merge Sha */
-            merge_sha: string | null;
             /** Clearable */
             clearable: boolean;
+            /** Issue */
+            issue: string;
+            kind: components["schemas"]["HaltKind"];
+            /** Merge Sha */
+            merge_sha: string | null;
+            /** Pull Request */
+            pull_request: number;
+            /** Reason */
+            reason: string;
+            /** Repository */
+            repository: string;
         };
         /**
          * MergeHaltsView

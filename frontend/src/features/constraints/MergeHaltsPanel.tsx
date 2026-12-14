@@ -76,9 +76,7 @@ function haltColumns({ clearing, onClear }: ColumnOptions): TableColumn<MergeHal
           {item.pull_request > 0 ? (
             <span className="text-text">{`PR #${String(item.pull_request)}`}</span>
           ) : null}
-          {item.issue === '' ? null : (
-            <Mono className="text-xs text-text-faint">{item.issue}</Mono>
-          )}
+          {item.issue !== '' && <Mono className="text-xs text-text-faint">{item.issue}</Mono>}
         </div>
       ),
     },

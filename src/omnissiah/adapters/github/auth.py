@@ -56,6 +56,7 @@ type PermissionLevel = Literal["read", "write", "admin"]
 type Clock = Callable[[], datetime]
 
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_PERMISSIONS_EXCEED_INSTALLATION = HTTPStatus.UNPROCESSABLE_ENTITY
 
 
 class GitHubAuthError(GitHubApiError):
@@ -336,8 +337,7 @@ class GitHubAppAuth:
             if permissions:
                 asked = sorted(permissions.items())
                 wanted = ", ".join(f"{name}: {level}" for name, level in asked)
-                # GitHub answers 422 when the token asks for more than the installation holds.
-                if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
+                if response.status_code == _PERMISSIONS_EXCEED_INSTALLATION:
                     msg = f"{msg}: the installation lacks {wanted}"
                 else:
                     msg = f"{msg} with {wanted}"
