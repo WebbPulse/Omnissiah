@@ -7,6 +7,7 @@
 import type {
   ChatEvent,
   ChatMessage,
+  DelegationRecord,
   Problem,
   SmeRef,
   ToolDecision,
@@ -319,6 +320,19 @@ function upsertTurn(
 }
 
 /**
+ * Where a stored delegation stands: running while its reply is still to come.
+ *
+ * @param record - The delegation as the history records it.
+ * @returns Its status.
+ */
+function delegationStatus(record: DelegationRecord): DelegationView['status'] {
+  if (record.status === 'open') {
+    return 'running';
+  }
+  return record.is_error ? 'failed' : 'completed';
+}
+
+/**
  * Builds the conversation from the stored history, grouping items by turn.
  *
  * @param messages - The history, in order.
@@ -381,7 +395,7 @@ export function fromHistory(messages: readonly ChatMessage[]): Transcript {
             sme: record.sme,
             task: record.task,
             blocks: [],
-            status: record.is_error ? 'failed' : 'completed',
+            status: delegationStatus(record),
             result_summary: record.result_summary,
           };
           return {
@@ -404,28 +418,51 @@ export function fromHistory(messages: readonly ChatMessage[]): Transcript {
 }
 
 /**
- * Marks every unfinished delegation and tool call in a tree as ended.
+ * Marks the unfinished tool calls of an ended turn as ended. Delegations run
+ * asynchronously and usually outlive the turn that made them, so a running
+ * delegation is left running with everything inside it untouched.
  *
  * @param blocks - The blocks.
- * @returns The blocks, nothing left running.
+ * @returns The blocks, nothing left running outside a running delegation.
  */
 function settle(blocks: readonly Block[]): readonly Block[] {
   return blocks.map((block): Block => {
     if (block.kind === 'tool' && !block.call.finished) {
       return { ...block, call: { ...block.call, finished: true } };
     }
-    if (block.kind === 'delegation') {
+    if (block.kind === 'delegation' && block.delegation.status !== 'running') {
       return {
         ...block,
-        delegation: {
-          ...block.delegation,
-          status: block.delegation.status === 'running' ? 'failed' : block.delegation.status,
-          blocks: settle(block.delegation.blocks),
-        },
+        delegation: { ...block.delegation, blocks: settle(block.delegation.blocks) },
       };
     }
     return block;
   });
+}
+
+/**
+ * Whether an event shows the turn itself at work, so a turn that looked ended
+ * is running again. Delegation events and work inside a delegation do not: a
+ * delegation outlives its turn, and its late events never reopen it.
+ *
+ * @param event - The event.
+ * @returns True when the event sets the turn running.
+ */
+function revivesTurn(event: ChatEvent): boolean {
+  switch (event.type) {
+    case 'turn.started':
+      return true;
+    case 'message.delta':
+    case 'tool.call':
+    case 'tool.decision':
+    case 'tool.result':
+      return event.delegation_id === null;
+    case 'delegation.started':
+    case 'delegation.completed':
+    case 'turn.completed':
+    case 'turn.failed':
+      return false;
+  }
 }
 
 /**
@@ -439,7 +476,7 @@ function settle(blocks: readonly Block[]): readonly Block[] {
 export function applyEvent(transcript: Transcript, event: ChatEvent, now: number): Transcript {
   return upsertTurn(transcript, event.turn_id, (turn) => {
     const live: TurnView =
-      turn.status === 'running' || event.type === 'turn.completed' || event.type === 'turn.failed'
+      turn.status === 'running' || !revivesTurn(event)
         ? turn
         : { ...turn, status: 'running', problem: null };
     switch (event.type) {
