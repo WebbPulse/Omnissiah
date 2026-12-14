@@ -1481,20 +1481,18 @@ def milestone_counts(todo: int, in_progress: int, done: int) -> dict[str, int]:
     }
 
 
-def project_route(api: respx.MockRouter, project_id: str = "p1", **fields: object) -> respx.Route:
-    """Mock reading a project, in progress unless the fields say otherwise.
+def project_route(api: respx.MockRouter, fields: Json | None = None) -> respx.Route:
+    """Mock reading project p1, in progress unless the fields say otherwise.
 
     Args:
         api: The mocked API.
-        project_id: The project's id.
-        **fields: Fields to replace.
+        fields: Fields to replace in the project's body, if any.
 
     Returns:
         The project's route.
     """
-    body: Json = {"project_id": project_id, "name": "Dogfood", "status": "in_progress"}
-    body.update(fields)
-    return api.get(f"{BASE}/projects/{project_id}").respond(json=body)
+    body: Json = {"project_id": "p1", "name": "Dogfood", "status": "in_progress", **(fields or {})}
+    return api.get(f"{BASE}/projects/p1").respond(json=body)
 
 
 async def test_list_milestones_keeps_a_milestone_with_nothing_left_open(
@@ -1562,7 +1560,7 @@ async def test_list_milestones_marks_a_closed_projects_milestones_completed(
     api: respx.MockRouter, tracker: StanduplessTracker, fields: Json
 ) -> None:
     """A completed, canceled or archived project's milestones are all completed."""
-    project_route(api, **fields)
+    project_route(api, fields)
     api.get(f"{BASE}/projects/p1/milestones").respond(
         json={
             "milestones": [
