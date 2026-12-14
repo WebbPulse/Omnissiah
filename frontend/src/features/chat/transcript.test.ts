@@ -75,6 +75,7 @@ describe('fromHistory', () => {
           task: 'Find the bug',
           result_summary: 'Found it',
           is_error: false,
+          status: 'answered',
         },
       }),
       message({
@@ -87,6 +88,7 @@ describe('fromHistory', () => {
           task: 'Patch it',
           result_summary: 'Could not patch',
           is_error: true,
+          status: 'answered',
         },
       }),
       message({
@@ -131,6 +133,29 @@ describe('fromHistory', () => {
       ]),
     );
     expect(turn.blocks).toEqual([{ kind: 'system', id: 'u2', text: 'Also this' }]);
+  });
+
+  it('keeps a delegation whose reply is still to come running', () => {
+    const turn = onlyTurn(
+      fromHistory([
+        message({ id: 'u1', role: 'user', text: 'Ship the fix' }),
+        message({
+          id: 'd1',
+          role: 'delegation',
+          delegation: {
+            delegation_id: 'del-1',
+            parent_delegation_id: null,
+            sme: PAYMENTS,
+            task: 'Find the bug',
+            result_summary: null,
+            is_error: false,
+            status: 'open',
+          },
+        }),
+      ]),
+    );
+    expect(turn.status).toBe('completed');
+    expect(delegationAt(turn.blocks, 0).status).toBe('running');
   });
 });
 
@@ -247,7 +272,7 @@ describe('applyEvent', () => {
     });
   });
 
-  it('records usage and settles running work when the turn completes', () => {
+  it('records usage and leaves a running delegation running when the turn completes', () => {
     const turn = onlyTurn(
       play([
         { type: 'turn.started', turn_id: 'turn-1' },
@@ -276,7 +301,99 @@ describe('applyEvent', () => {
     expect(turn.cost_usd).toBe(0.05);
     expect(turn.usage?.input_tokens).toBe(1200);
     expect(turn.elapsed_ms).toBe(200);
-    expect(delegationAt(turn.blocks, 0).status).toBe('failed');
+    expect(delegationAt(turn.blocks, 0).status).toBe('running');
+  });
+
+  const ended: readonly ChatEvent[] = [
+    {
+      type: 'turn.completed',
+      turn_id: 'turn-1',
+      usage: null,
+      cost_usd: null,
+    },
+    {
+      type: 'turn.failed',
+      turn_id: 'turn-1',
+      problem: { type: null, title: 'Boom', status: null, detail: null },
+    },
+  ];
+
+  it.each(ended)('keeps a running delegation and its tool calls running after $type', (end) => {
+    const turn = onlyTurn(
+      play([
+        { type: 'turn.started', turn_id: 'turn-1' },
+        {
+          type: 'tool.call',
+          turn_id: 'turn-1',
+          delegation_id: null,
+          call_id: 'root-call',
+          name: 'Read',
+          input_summary: 'notes.md',
+        },
+        {
+          type: 'delegation.started',
+          turn_id: 'turn-1',
+          delegation_id: 'del-1',
+          parent_delegation_id: null,
+          sme: PAYMENTS,
+          task: 'Work',
+        },
+        {
+          type: 'tool.call',
+          turn_id: 'turn-1',
+          delegation_id: 'del-1',
+          call_id: 'inner-call',
+          name: 'Grep',
+          input_summary: 'refund',
+        },
+        end,
+      ]),
+    );
+    expect(turn.status).toBe(end.type === 'turn.completed' ? 'completed' : 'failed');
+    expect(turn.blocks[0]).toMatchObject({ kind: 'tool', call: { finished: true } });
+    const delegation = delegationAt(turn.blocks, 1);
+    expect(delegation.status).toBe('running');
+    expect(delegation.blocks[0]).toMatchObject({
+      kind: 'tool',
+      call: { call_id: 'inner-call', finished: false },
+    });
+  });
+
+  it('applies a late delegation result without reopening the ended turn', () => {
+    const turn = onlyTurn(
+      play([
+        { type: 'turn.started', turn_id: 'turn-1' },
+        {
+          type: 'delegation.started',
+          turn_id: 'turn-1',
+          delegation_id: 'del-1',
+          parent_delegation_id: null,
+          sme: PAYMENTS,
+          task: 'Work',
+        },
+        { type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null },
+        {
+          type: 'tool.result',
+          turn_id: 'turn-1',
+          delegation_id: 'del-1',
+          call_id: 'c1',
+          result_summary: 'ok',
+          is_error: false,
+        },
+        {
+          type: 'delegation.completed',
+          turn_id: 'turn-1',
+          delegation_id: 'del-1',
+          result_summary: 'Done',
+          is_error: false,
+        },
+      ]),
+    );
+    expect(turn.status).toBe('completed');
+    const delegation = delegationAt(turn.blocks, 0);
+    expect(delegation.status).toBe('completed');
+    expect(delegation.result_summary).toBe('Done');
+    expect(delegation.blocks[0]).toMatchObject({ kind: 'tool', call: { finished: true } });
   });
 
   it('keeps the problem of a failed turn', () => {

@@ -50,6 +50,9 @@ export interface ToolRecord {
   is_error: boolean;
 }
 
+/** Whether a stored delegation's reply is still to come (`open`) or arrived (`answered`). */
+export type DelegationStatus = 'open' | 'answered';
+
 /** A delegation as the history records it. */
 export interface DelegationRecord {
   delegation_id: string;
@@ -58,6 +61,8 @@ export interface DelegationRecord {
   task: string;
   result_summary: string | null;
   is_error: boolean;
+  /** Null for a delegation refused before it was sent. */
+  status: DelegationStatus | null;
 }
 
 /** Who wrote a history item. */
@@ -256,6 +261,7 @@ const SME_KINDS = [
 ] as const satisfies readonly SmeKind[];
 const SME_STATES = ['active', 'paused', 'killed'] as const satisfies readonly SmeState[];
 const DECISIONS = ['allowed', 'denied'] as const satisfies readonly ToolDecision[];
+const DELEGATION_STATUSES = ['open', 'answered'] as const satisfies readonly DelegationStatus[];
 const ROLES = [
   'user',
   'assistant',
@@ -540,6 +546,10 @@ function parseDelegationRecord(value: unknown, where: string): DelegationRecord 
     task: text(body['task'], `${where}.task`),
     result_summary: optionalText(body['result_summary'], `${where}.result_summary`),
     is_error: flag(body['is_error'], `${where}.is_error`),
+    status:
+      body['status'] === undefined || body['status'] === null
+        ? null
+        : oneOf(DELEGATION_STATUSES, body['status'], `${where}.status`),
   };
 }
 
