@@ -84,7 +84,11 @@ DELEGATION_HEADING: Final = (
     "to answer; reply with what you did or found. Act only within your normal rules and "
     "autonomy. Your autonomy is the one your system prompt states, not the caller's: an "
     "SME that may not merge cannot stop you merging, so when your autonomy lets you merge "
-    "your own pull requests, say you will merge once the checks and any sign-offs pass."
+    "your own pull requests, say you will merge once the checks and any sign-offs pass. "
+    "When you answer more than one request, write one "
+    '`<reply ask="EVENT_ID">...</reply>` block per request, since each caller sees only '
+    "its own block, and when you delegate or ask another SME for some of them, name "
+    "those in the tool's `for_asks`, so what comes of it goes back only to them."
 )
 MERGE_AUTHORITY: Final[dict[Autonomy, str]] = {
     Autonomy.SHADOW: ("its writes are recorded for review and not performed, and it never merges"),
@@ -133,8 +137,10 @@ DELEGATION_REPLY_HEADING: Final = (
     "An SME you delegated to or asked has replied, in the events whose reason is "
     "`delegation_replied`; each subject names the delegation, the SME and its reply. "
     "Carry on the work the delegation was for. When you passed on a request another SME "
-    "sent you, your final message goes back to that SME as a further reply, so say there "
-    "what came of it."
+    "sent you, your final message goes back as a further reply only to the request that "
+    "delegation was sent for, so say there what came of it; nothing goes to your other "
+    "open requests. To delegate onward from here, name in `for_asks` the delegation ID "
+    "whose request the new one serves."
 )
 
 
@@ -735,14 +741,16 @@ class Delegator(Protocol):
             kind: What it asks of the target.
             issue: The tracker issue the request is about, carried on the ask so the
                 target may read and comment on it while it answers, or None.
-            serves: The operator asks of the caller's turn the request is for, as the
-                model named them; empty when it is for all of them.
+            serves: The asks of the caller's turn, or the delegations whose replies it
+                brings back, that the request is for, as the model named them; empty
+                when it is for all of them.
 
         Returns:
             The ask's event ID.
 
         Raises:
-            DelegationRefusedError: If the target cannot take a turn now.
+            DelegationRefusedError: If the target cannot take a turn now, or the caller's
+                turn handles several requests from other SMEs and `serves` names none.
         """
         ...
 

@@ -527,7 +527,7 @@ def _wait_seconds() -> dict[str, object]:
 
 
 def _for_asks() -> dict[str, object]:
-    """Describe the operator asks a delegation is sent for.
+    """Describe the asks and delegations a delegation is sent for.
 
     Returns:
         The argument's schema.
@@ -535,9 +535,11 @@ def _for_asks() -> dict[str, object]:
     return {
         "type": "array",
         "items": {"type": "string"},
-        "description": "When this turn answers several operator asks, the `event_id` of "
-        "each ask this is for, so its reply reaches only those conversations; leave it "
-        "out when it is for all of them",
+        "description": "When this turn answers several asks, the `event_id` of each ask "
+        "this is for, or for a `delegation_replied` event the delegation ID it names, so "
+        "its reply reaches only those conversations and SMEs. Required when this turn "
+        "handles more than one request from other SMEs; otherwise leave it out when it "
+        "is for all of them",
     }
 
 

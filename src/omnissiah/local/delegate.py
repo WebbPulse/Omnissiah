@@ -7,8 +7,11 @@ When the target's turn ends, `settle` records its final message as the reply and
 the caller is still waiting for it within its own turn, queues it back to the caller as a
 `delegation_replied` wake. When the caller was passing on a request another SME sent it,
 the turn that handles the reply passes its own final message on to that SME as a further
-reply. While a caller waits, `WaitingTurns` frees its slot of the supervisor's concurrency
-cap.
+reply: each delegation records as its parents only the upstream requests it was sent for,
+which a turn handling several names in `for_asks`, and the further reply goes to those
+alone. A delegation recorded before parents were narrowed keeps the parents it has, and
+one with none passes nothing on. While a caller waits, `WaitingTurns` frees its slot of the
+supervisor's concurrency cap.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from omnissiah.core.ask import (
     ask_event,
     ask_ids,
     asked_record,
+    replies_by_ask,
     reply_of,
     served_asks,
     with_absorbed,
@@ -49,7 +53,7 @@ from omnissiah.core.sme_tree import build_sme_tree, with_issue_teams
 from omnissiah.local.delegation_store import DelegationEntry, DelegationStatus
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from omnissiah.core.ask import TurnObservers
     from omnissiah.core.interfaces import (
@@ -251,7 +255,11 @@ class LocalDelegator:
         caller still waiting for it, otherwise queued back to the caller as a
         `delegation_replied` wake. When the turn handled replies to delegations it had
         sent while passing on another SME's request, or other work started while handling
-        one, its final message also goes to that SME as a further reply.
+        one, its final message also goes to that SME as a further reply: only to the
+        requests each replied delegation recorded as its parents when it was sent, so a
+        reply traced to no request passes nothing on. When several delegations share the
+        message, each gets its own `<reply ask="...">` block, or the rest of the message
+        with a note that the turn answered the others too, as `replies_by_ask` gives it.
 
         Args:
             wake: The wake the turn started from.
@@ -265,14 +273,17 @@ class LocalDelegator:
         """
         taken = wake if result is None else with_absorbed(wake, result)
         outcome, text = reply_of(result)
-        answer = DelegationAnswer(ok=outcome is AuditOutcome.DONE, text=text)
+        ok = outcome is AuditOutcome.DONE
+        delegated = tuple(
+            dict.fromkeys(e.event_id for e in taken.events if delegating_sme(e) is not None)
+        )
+        firsts = replies_by_ask(text, delegated) if ok else {}
         now = self._clock()
         done: set[str] = set()
         queued: list[QueuedReply] = []
-        for event in taken.events:
-            if delegating_sme(event) is None:
-                continue
-            entry = await self._store.answer(event.event_id, answer, now)
+        for ask_id in delegated:
+            answer = DelegationAnswer(ok=ok, text=firsts.get(ask_id, text))
+            entry = await self._store.answer(ask_id, answer, now)
             if entry is None:
                 continue
             done.add(entry.delegation_id)
@@ -283,16 +294,21 @@ class LocalDelegator:
             event_id = await self._reply(entry, answer, now, further=False)
             queued.append(QueuedReply(entry, event_id, further=False))
         replied = await self._store.replied(event.event_id for event in taken.events)
-        parents = dict.fromkeys((*(p for entry in replied for p in entry.parents), *upstream))
-        for parent_id in parents:
+        parent_ids = dict.fromkeys((*(p for entry in replied for p in entry.parents), *upstream))
+        parents: list[DelegationEntry] = []
+        for parent_id in parent_ids:
             if parent_id in done:
                 continue
             parent = await self._store.get(parent_id)
             if parent is None or parent.target != wake.agent_id:
                 continue
             if parent.status is DelegationStatus.ANSWERED:
-                event_id = await self._reply(parent, answer, now, further=True)
-                queued.append(QueuedReply(parent, event_id, further=True))
+                parents.append(parent)
+        further = replies_by_ask(text, [p.delegation_id for p in parents]) if ok else {}
+        for parent in parents:
+            answer = DelegationAnswer(ok=ok, text=further.get(parent.delegation_id, text))
+            event_id = await self._reply(parent, answer, now, further=True)
+            queued.append(QueuedReply(parent, event_id, further=True))
         return tuple(queued)
 
     async def _reply(
@@ -354,10 +370,28 @@ class LocalDelegator:
             The delegated asks it carries, then the upstream delegations of the replies it
             brings back, each once.
         """
-        asks = [event.event_id for event in wake.events if delegating_sme(event) is not None]
-        replied = await self._store.replied(event.event_id for event in wake.events)
-        upstream = [parent for entry in replied for parent in entry.parents]
-        return tuple(dict.fromkeys((*asks, *upstream)))
+        upstream = await self.upstream_of(wake)
+        return tuple(dict.fromkeys(parent for ids in upstream.values() for parent in ids))
+
+    async def upstream_of(self, wake: Wake) -> dict[str, tuple[str, ...]]:
+        """Map what a turn may name in `for_asks` to the delegations it stands for.
+
+        Args:
+            wake: The turn's wake.
+
+        Returns:
+            Each delegated ask the wake carries, standing for itself, then each delegation
+            whose reply it brings back, standing for the upstream delegations that one was
+            sent for, which may be none.
+        """
+        found: dict[str, tuple[str, ...]] = {
+            event.event_id: (event.event_id,)
+            for event in wake.events
+            if delegating_sme(event) is not None
+        }
+        for entry in await self._store.replied(event.event_id for event in wake.events):
+            found.setdefault(entry.delegation_id, entry.parents)
+        return found
 
 
 class _TurnDelegator:
@@ -366,7 +400,7 @@ class _TurnDelegator:
     def __init__(
         self,
         delegator: LocalDelegator,
-        parents: Sequence[str],
+        upstream: Mapping[str, Sequence[str]],
         cause: Sequence[str] = (),
         asks: Sequence[str] = (),
     ) -> None:
@@ -374,14 +408,46 @@ class _TurnDelegator:
 
         Args:
             delegator: The process's delegator.
-            parents: The delegations the turn is handling.
+            upstream: What the turn may name in `for_asks`, each mapped to the
+                delegations it stands for, as `LocalDelegator.upstream_of` gives them.
             cause: The IDs of the events that woke the turn.
             asks: The operator asks among them.
         """
         self._delegator = delegator
-        self._parents = tuple(parents)
+        self._upstream = {name: tuple(ids) for name, ids in upstream.items()}
+        self._parents = tuple(dict.fromkeys(p for ids in self._upstream.values() for p in ids))
         self._cause = tuple(cause)
         self._asks = tuple(asks)
+
+    def _parents_for(self, serves: Sequence[str]) -> tuple[str, ...]:
+        """Choose the delegations upstream whose callers hear what comes of a request.
+
+        Args:
+            serves: What the model named in `for_asks`, if anything.
+
+        Returns:
+            The delegations the names stand for when the model named any of the turn's
+            asks or delegations, which is none when it named only operator asks;
+            otherwise the one delegation the turn is handling, or none.
+
+        Raises:
+            DelegationRefusedError: If the turn handles several delegations and the model
+                named none of them, so the request cannot be traced to one.
+        """
+        names = tuple(self._upstream)
+        named = served_asks(serves, tuple(dict.fromkeys((*names, *self._asks))))
+        if named:
+            chosen = (p for name in named for p in self._upstream.get(name, ()))
+            return tuple(dict.fromkeys(chosen))
+        if len(self._parents) <= 1:
+            return self._parents
+        listed = ", ".join(names)
+        msg = (
+            f"this turn is handling {len(self._parents)} requests from other SMEs, so "
+            "name in for_asks the ones this is for, and what comes of it goes back only "
+            f"to them. Name any of: {listed}"
+        )
+        raise DelegationRefusedError(msg)
 
     def _cause_for(self, serves: Sequence[str]) -> tuple[str, ...]:
         """Narrow the turn's cause to the asks a request is sent for.
@@ -418,11 +484,15 @@ class _TurnDelegator:
             chain: The chain the target's turn runs under, the caller included.
             kind: What it asks of the target.
             issue: The tracker issue the request is about, or None.
-            serves: The operator asks of the turn it is for, as the model named them, or
-                empty for all of them.
+            serves: The asks and delegations of the turn it is for, as the model named
+                them, or empty for all of them.
 
         Returns:
             The delegation's ID.
+
+        Raises:
+            DelegationRefusedError: If the request cannot be traced to one of several
+                delegations the turn handles, as `_parents_for` decides.
         """
         return await self._delegator.send(
             caller,
@@ -431,7 +501,7 @@ class _TurnDelegator:
             chain,
             kind,
             issue=issue,
-            parents=self._parents,
+            parents=self._parents_for(serves),
             cause=self._cause_for(serves),
         )
 
@@ -560,12 +630,12 @@ class LocalDelegations:
             The delegation, under the chain the wake's delegations carry.
         """
         chain = DelegationChain()
-        parents: tuple[str, ...] = ()
+        upstream: dict[str, tuple[str, ...]] = {}
         cause: tuple[str, ...] = ()
         asks: tuple[str, ...] = ()
         if wake is not None:
             chain = await self._delegator.chain_for(wake)
-            parents = await self._delegator.parents_for(wake)
+            upstream = await self._delegator.upstream_of(wake)
             cause = tuple(event.event_id for event in wake.events)
             asks = ask_ids(wake)
         observer = None
@@ -575,7 +645,7 @@ class LocalDelegations:
             except Exception:
                 logger.exception("opening a turn observer for delegation failed")
         return Delegation(
-            delegator=_TurnDelegator(self._delegator, parents, cause, asks),
+            delegator=_TurnDelegator(self._delegator, upstream, cause, asks),
             directory=self._directory,
             chain=chain,
             observer=observer,

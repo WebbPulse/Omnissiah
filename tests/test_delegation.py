@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -90,10 +91,10 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from omnissiah.core.models import RuntimeStatus, SessionRef
+    from omnissiah.core.models import Event, RuntimeStatus, SessionRef
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -1259,6 +1260,181 @@ async def test_work_started_for_a_delegation_reports_back_to_its_caller(tmp_path
         assert passed.entry.delegation_id == first
         (event,) = (await _claim_all(queue))[ROOT].events
         assert "v2 is merged" in event.subject
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
+
+
+def _ticking() -> Callable[[], datetime]:
+    """Return a clock that advances a millisecond on every read."""
+    ticks = itertools.count()
+    return lambda: NOW + timedelta(milliseconds=next(ticks))
+
+
+async def _claim_events(queue: SqliteLockQueue) -> dict[AgentId, list[Event]]:
+    """Claim and complete every wake now claimable, gathering each SME's events in order."""
+    events: dict[AgentId, list[Event]] = {}
+    while (lease := await queue.claim("worker", timedelta(minutes=1))) is not None:
+        events.setdefault(lease.wake.agent_id, []).extend(lease.wake.events)
+        await queue.complete(lease)
+    return events
+
+
+def _by_heading(events: Sequence[Event]) -> dict[str, str]:
+    """Key reply events' subjects by what precedes the reply text."""
+    return {event.subject.split(": ", 1)[0]: event.subject for event in events}
+
+
+async def _two_delegations_to_team(
+    delegator: LocalDelegator, queue: SqliteLockQueue
+) -> tuple[str, str, Wake]:
+    """Send two delegations from the root to the team and take them in one team turn."""
+    chain = DelegationChain((ROOT,))
+    first = await delegator.send(ROOT, TEAM, "ship v2", chain, DelegationKind.DELEGATE)
+    second = await delegator.send(ROOT, TEAM, "fix the docs", chain, DelegationKind.DELEGATE)
+    team_wake = Wake(agent_id=TEAM, events=tuple((await _claim_events(queue))[TEAM]))
+    assert [event.event_id for event in team_wake.events] == [first, second]
+    return first, second, team_wake
+
+
+async def test_a_downstream_reply_reaches_only_the_delegation_it_was_sent_for(
+    tmp_path: Path,
+) -> None:
+    """Of two open delegations from one caller, a downstream reply reaches only its own."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry)
+        await _register(registry, agent_id=TEAM)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+            clock=_ticking(),
+        )
+        first, second, team_wake = await _two_delegations_to_team(delegator, queue)
+        team_turn = await LocalDelegations(delegator, _directory)(team_wake)
+        with pytest.raises(DelegationRefusedError, match="for_asks"):
+            await delegate(team_turn, TEAM, "modules", "ship v2")
+        assert await _claim_events(queue) == {}
+        sent = await delegate(team_turn, TEAM, "modules", "ship v2", serves=(first,))
+        stored = await delegations.get(sent.handle.delegation_id)
+        assert stored is not None
+        assert stored.parents == (first,)
+        await delegator.settle(team_wake, await _ended(team_wake, "on both"))
+        woken = await _claim_events(queue)
+        assert len(woken[ROOT]) == 2
+        modules_wake = Wake(agent_id=MODULES, events=tuple(woken[MODULES]))
+        await delegator.settle(modules_wake, await _ended(modules_wake, "v2 shipped"))
+        reply = Wake(agent_id=TEAM, events=tuple((await _claim_events(queue))[TEAM]))
+        assert await delegator.parents_for(reply) == (first,)
+        (passed,) = await delegator.settle(reply, await _ended(reply, "modules shipped v2"))
+        assert passed.further
+        assert passed.entry.delegation_id == first
+        (event,) = (await _claim_events(queue))[ROOT]
+        assert f"sent more on delegation {first}" in event.subject
+        assert second not in event.subject
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
+
+
+async def test_a_reply_for_several_delegations_gives_each_its_own_part(tmp_path: Path) -> None:
+    """A turn serving two delegations answers, and later passes on, each its own block."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry)
+        await _register(registry, agent_id=TEAM)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+            clock=_ticking(),
+        )
+        first, second, team_wake = await _two_delegations_to_team(delegator, queue)
+        team_turn = await LocalDelegations(delegator, _directory)(team_wake)
+        await delegate(team_turn, TEAM, "modules", "ship v2, fix docs", serves=(first, second))
+        blocks = (
+            f'<reply ask="{first}">v2 is underway</reply><reply ask="{second}">docs too</reply>'
+        )
+        await delegator.settle(team_wake, await _ended(team_wake, blocks))
+        woken = await _claim_events(queue)
+        replies = _by_heading(woken[ROOT])
+        own = replies[f"{TEAM} replied to delegation {first}"]
+        assert "v2 is underway" in own
+        assert "docs too" not in own
+        modules_wake = Wake(agent_id=MODULES, events=tuple(woken[MODULES]))
+        await delegator.settle(modules_wake, await _ended(modules_wake, "both done"))
+        reply = Wake(agent_id=TEAM, events=tuple((await _claim_events(queue))[TEAM]))
+        relayed = f'<reply ask="{first}">v2 shipped</reply><reply ask="{second}">docs fixed</reply>'
+        passed = await delegator.settle(reply, await _ended(reply, relayed))
+        assert [queued.entry.delegation_id for queued in passed] == [first, second]
+        further = _by_heading((await _claim_events(queue))[ROOT])
+        on_first = further[f"{TEAM} sent more on delegation {first}"]
+        on_second = further[f"{TEAM} sent more on delegation {second}"]
+        assert "v2 shipped" in on_first
+        assert "docs fixed" not in on_first
+        assert "docs fixed" in on_second
+        assert "v2 shipped" not in on_second
+        assert "together with 1 other request" in on_second
+    finally:
+        registry.close()
+        queue.close()
+        stream.close()
+        delegations.close()
+
+
+async def test_a_downstream_reply_traced_to_no_delegation_passes_nothing_on(
+    tmp_path: Path,
+) -> None:
+    """A delegation sent only for an operator's ask relays nothing to an SME's delegation."""
+    registry = SqliteRegistryStore(tmp_path)
+    queue = SqliteLockQueue(tmp_path)
+    stream = SqliteTurnStream(tmp_path)
+    delegations = SqliteDelegationStore(tmp_path)
+    try:
+        await _register(registry)
+        await _register(registry, agent_id=TEAM)
+        delegator = LocalDelegator(
+            registry=registry,
+            queue=queue,
+            stream=stream,
+            audit=InMemoryAuditSink(),
+            store=delegations,
+            clock=_ticking(),
+        )
+        chain = DelegationChain((ROOT,))
+        first = await delegator.send(ROOT, TEAM, "ship v2", chain, DelegationKind.DELEGATE)
+        (asked,) = (await _claim_events(queue))[TEAM]
+        operator = ask_event(TEAM, NOW + timedelta(seconds=1), "is CI green?")
+        team_wake = Wake(agent_id=TEAM, events=(asked, operator))
+        team_turn = await LocalDelegations(delegator, _directory)(team_wake)
+        sent = await delegate(team_turn, TEAM, "modules", "CI?", serves=(operator.event_id,))
+        stored = await delegations.get(sent.handle.delegation_id)
+        assert stored is not None
+        assert stored.parents == ()
+        await delegator.settle(team_wake, await _ended(team_wake, "checking"))
+        woken = await _claim_events(queue)
+        (answered,) = woken[ROOT]
+        assert f"{TEAM} replied to delegation {first}" in answered.subject
+        modules_wake = Wake(agent_id=MODULES, events=tuple(woken[MODULES]))
+        await delegator.settle(modules_wake, await _ended(modules_wake, "CI is green"))
+        reply = Wake(agent_id=TEAM, events=tuple((await _claim_events(queue))[TEAM]))
+        assert await delegator.settle(reply, await _ended(reply, "CI is green")) == ()
+        assert await _claim_events(queue) == {}
     finally:
         registry.close()
         queue.close()
