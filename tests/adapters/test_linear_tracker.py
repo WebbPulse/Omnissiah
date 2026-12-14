@@ -26,6 +26,7 @@ from omnissiah.core.models import (
     ActorKind,
     AgentActivity,
     AgentSessionRef,
+    Document,
     FileUpload,
     IssueDraft,
     IssueKey,
@@ -479,6 +480,41 @@ class FakeLinear:
     def _op_InitiativeDocuments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `initiative { documents }`."""
         return self._documents("initiative", variables)
+
+    def _op_TeamsByKey(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `teams(filter: key in)`, matching keys exactly."""
+        keys = variables["keys"]
+        assert isinstance(keys, list)
+        nodes = [
+            {"id": team["id"], "key": team["key"]} for team in self.teams if team["key"] in keys
+        ]
+        return {"data": {"teams": {"nodes": nodes}}}
+
+    def _op_DocumentCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `documentCreate`, filing the document under its one scope field."""
+        document_input = field_object(variables, "input")
+        scopes = [
+            field_str(document_input, name)
+            for name in ("projectId", "initiativeId", "teamId")
+            if name in document_input
+        ]
+        assert len(scopes) == 1
+        document: Json = {
+            "id": f"doc-{sum(len(nodes) for nodes in self.documents.values()) + 1}",
+            "title": field_str(document_input, "title"),
+            "content": field_str(document_input, "content"),
+        }
+        self.documents.setdefault(scopes[0], []).append(document)
+        return {"data": {"documentCreate": {"success": True, "document": document}}}
+
+    def _op_DocumentUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `documentUpdate`, rewriting a stored document's title and content."""
+        document_id = field_str(variables, "id")
+        for document in (node for nodes in self.documents.values() for node in nodes):
+            if document["id"] == document_id:
+                document.update(field_object(variables, "input"))
+                return {"data": {"documentUpdate": {"success": True, "document": document}}}
+        return _not_found("Document")
 
     def _op_Projects(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `projects`."""
@@ -939,6 +975,103 @@ async def test_list_documents_reads_projects_then_initiatives(
     ]
     with pytest.raises(KeyError):
         await tracker.list_documents("nothing")
+
+
+async def test_save_document_creates_on_a_project(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A project id creates the document with `projectId`, and it lists back."""
+    linear.projects = [{"id": "proj-1"}]
+
+    saved = await tracker.save_document("proj-1", "Memory", "# Notes")
+
+    assert linear.variables[-1] == {
+        "input": {"title": "Memory", "content": "# Notes", "projectId": "proj-1"}
+    }
+    assert await tracker.list_documents("proj-1") == [saved]
+    assert (saved.title, saved.content) == ("Memory", "# Notes")
+
+
+async def test_save_document_creates_on_an_initiative(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An id that is no project is tried as an initiative and created with `initiativeId`."""
+    linear.initiatives = [{"id": "init-1"}]
+
+    saved = await tracker.save_document("init-1", "Memory", "x")
+
+    assert linear.operations == ["ProjectDocuments", "InitiativeDocuments", "DocumentCreate"]
+    assert linear.variables[-1] == {
+        "input": {"title": "Memory", "content": "x", "initiativeId": "init-1"}
+    }
+    assert await tracker.list_documents("init-1") == [saved]
+
+
+async def test_save_document_creates_on_a_team_by_key(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A team key, in any case, creates the document with the team's `teamId`."""
+    linear.add_team("ENG")
+
+    saved = await tracker.save_document("eng", "Memory", "x")
+
+    assert linear.variables[-1] == {
+        "input": {"title": "Memory", "content": "x", "teamId": "team-ENG"}
+    }
+    stored = {"id": saved.document_id, "title": "Memory", "content": "x"}
+    assert linear.documents["team-ENG"] == [stored]
+
+
+async def test_save_document_updates_a_scopes_document(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A document id rewrites that document's title and content with `documentUpdate`."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.documents = {"proj-1": [{"id": "d1", "title": "Old", "content": "old"}]}
+
+    saved = await tracker.save_document("proj-1", "New", "new", document_id="d1")
+
+    assert linear.variables[-1] == {"id": "d1", "input": {"title": "New", "content": "new"}}
+    assert saved == Document("d1", "New", "new")
+    assert await tracker.list_documents("proj-1") == [saved]
+
+
+async def test_save_document_updates_a_teams_document(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A team's document is rewritten by id, and a missing one is a KeyError."""
+    linear.add_team("ENG")
+    linear.documents = {"team-ENG": [{"id": "d1", "title": "Old", "content": "old"}]}
+
+    saved = await tracker.save_document("ENG", "New", "new", document_id="d1")
+
+    assert saved == Document("d1", "New", "new")
+    with pytest.raises(KeyError):
+        await tracker.save_document("ENG", "New", "new", document_id="d404")
+
+
+async def test_save_document_refuses_a_document_of_another_scope(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A document the scope does not list is a KeyError, and nothing is written."""
+    linear.projects = [{"id": "proj-1"}, {"id": "proj-2"}]
+    linear.documents = {"proj-2": [{"id": "d2", "title": "Theirs", "content": "x"}]}
+
+    with pytest.raises(KeyError):
+        await tracker.save_document("proj-1", "Mine", "y", document_id="d2")
+
+    assert "DocumentUpdate" not in linear.operations
+    assert linear.documents["proj-2"][0]["title"] == "Theirs"
+
+
+async def test_save_document_raises_key_error_for_an_unknown_scope(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An id that is no project, initiative or team key is a KeyError, and nothing is created."""
+    with pytest.raises(KeyError):
+        await tracker.save_document("nothing", "Memory", "x")
+
+    assert "DocumentCreate" not in linear.operations
 
 
 async def test_list_milestones_orders_them_and_marks_full_progress_completed(

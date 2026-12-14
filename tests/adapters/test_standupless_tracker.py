@@ -831,6 +831,93 @@ async def test_list_documents_rejects_a_listing_that_is_not_an_array(
         await tracker.list_documents("pr-1")
 
 
+@pytest.mark.parametrize("collection", ["projects", "initiatives"])
+async def test_save_document_creates_on_a_project_or_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker, collection: str
+) -> None:
+    """A new document is posted to the scope's documents, tried as a project first."""
+    if collection == "initiatives":
+        api.get(f"{BASE}/projects/sc-1/documents").respond(404)
+    api.get(f"{BASE}/{collection}/sc-1/documents").respond(json={"documents": []})
+    route = api.post(f"{BASE}/{collection}/sc-1/documents").respond(
+        201, json={"document_id": "d9", "title": "Memory", "body": "# Notes"}
+    )
+
+    saved = await tracker.save_document("sc-1", "Memory", "# Notes")
+
+    assert saved == Document("d9", "Memory", "# Notes")
+    assert json.loads(route.calls.last.request.content) == {"title": "Memory", "body": "# Notes"}
+
+
+async def test_save_document_keeps_what_it_sent_when_the_reply_omits_it(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A reply carrying only the new id still returns the saved title and content."""
+    api.get(f"{BASE}/projects/pr-1/documents").respond(json={"documents": []})
+    api.post(f"{BASE}/projects/pr-1/documents").respond(201, json={"document_id": "d9"})
+
+    assert await tracker.save_document("pr-1", "Memory", "x") == Document("d9", "Memory", "x")
+
+
+@pytest.mark.parametrize("collection", ["projects", "initiatives"])
+async def test_save_document_updates_a_scopes_document(
+    api: respx.MockRouter, tracker: StanduplessTracker, collection: str
+) -> None:
+    """A listed document is patched with the new title and body."""
+    if collection == "initiatives":
+        api.get(f"{BASE}/projects/sc-1/documents").respond(404)
+    api.get(f"{BASE}/{collection}/sc-1/documents").respond(
+        json={"documents": [{"document_id": "d1", "title": "Old"}]}
+    )
+    route = api.patch(f"{BASE}/documents/d1").respond(
+        json={"document_id": "d1", "title": "New", "body": "new"}
+    )
+
+    saved = await tracker.save_document("sc-1", "New", "new", document_id="d1")
+
+    assert saved == Document("d1", "New", "new")
+    assert json.loads(route.calls.last.request.content) == {"title": "New", "body": "new"}
+
+
+async def test_save_document_refuses_a_document_the_scope_does_not_list(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A document id from another scope is a KeyError, and nothing is patched."""
+    api.get(f"{BASE}/projects/pr-1/documents").respond(json={"documents": []})
+    route = api.patch(f"{BASE}/documents/d2")
+
+    with pytest.raises(KeyError):
+        await tracker.save_document("pr-1", "Mine", "x", document_id="d2")
+
+    assert not route.called
+
+
+@pytest.mark.parametrize("team", ["OMNI", "omni", "team-omni"])
+async def test_save_document_refuses_a_team_clearly(
+    api: respx.MockRouter, tracker: StanduplessTracker, team: str
+) -> None:
+    """A team key or id is a ValueError, since Standupless has no team documents."""
+    api.get(f"{BASE}/projects/{team}/documents").respond(404)
+    api.get(f"{BASE}/initiatives/{team}/documents").respond(404)
+
+    with pytest.raises(ValueError, match="no team documents"):
+        await tracker.save_document(team, "Memory", "x")
+
+
+async def test_save_document_raises_key_error_for_an_unknown_scope(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An id that is no project, initiative or team is a KeyError, and nothing is posted."""
+    api.get(f"{BASE}/projects/x/documents").respond(404)
+    api.get(f"{BASE}/initiatives/x/documents").respond(404)
+    posts = [api.post(f"{BASE}/{kind}/x/documents") for kind in ("projects", "initiatives")]
+
+    with pytest.raises(KeyError):
+        await tracker.save_document("x", "Memory", "y")
+
+    assert not any(post.called for post in posts)
+
+
 def session_json(session_id: str = "ses-1", **overrides: object) -> Json:
     """Build an agent session as the Standupless API returns it.
 

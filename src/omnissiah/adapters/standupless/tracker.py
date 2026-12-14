@@ -785,6 +785,57 @@ class StanduplessTracker:
             )
         return documents
 
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a project or initiative, or rewrite one of its documents.
+
+        The scope is tried as a project, then as an initiative, as `list_documents`
+        does. A rewrite first checks that the scope lists the document, so an id from
+        another scope is refused. Standupless has no team documents.
+
+        Args:
+            scope_id: The project or initiative id.
+            title: The document's title.
+            content: The document's Markdown.
+            document_id: The scope's document to rewrite, or None to create one.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If the workspace has no such project, initiative or team, or the
+                scope does not list the document.
+            ValueError: If the id names a team, which cannot hold documents.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        try:
+            path, listing = await self._document_scope(scope_id)
+        except KeyError:
+            if await self._is_team(scope_id):
+                msg = (
+                    f"Standupless has no team documents: {scope_id} is a team, so keep the "
+                    "document on one of its projects or initiatives instead"
+                )
+                raise ValueError(msg) from None
+            raise
+        payload: JsonObject = {"title": title, "body": content}
+        if document_id is None:
+            saved = await self._http.request("POST", path, json=payload, missing=scope_id)
+        else:
+            listed = {identifier(row, "document_id") for row in objects(listing, "documents")}
+            if document_id not in listed:
+                raise KeyError(document_id)
+            document_path = f"{self._workspace_path}/documents/{quote(document_id, safe='')}"
+            saved = await self._http.request(
+                "PATCH", document_path, json=payload, missing=document_id
+            )
+        return Document(
+            document_id=identifier(saved, "document_id"),
+            title=optional_string(saved, "title") or title,
+            content=optional_string(saved, "body") or content,
+        )
+
     async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
         """List a project's milestones in its manual order.
 
@@ -1315,17 +1366,47 @@ class StanduplessTracker:
         Raises:
             KeyError: If neither a project nor an initiative has the id.
         """
-        encoded = quote(project_id, safe="")
+        return (await self._document_scope(project_id))[1]
+
+    async def _document_scope(self, scope_id: str) -> tuple[str, JsonObject]:
+        """Find whether an id is a project or an initiative, reading its document listing.
+
+        Args:
+            scope_id: The project or initiative id.
+
+        Returns:
+            The scope's documents path, such as `.../projects/<id>/documents`, and its
+            listing as the API returns it.
+
+        Raises:
+            KeyError: If neither a project nor an initiative has the id.
+        """
+        encoded = quote(scope_id, safe="")
+        project = f"{self._workspace_path}/projects/{encoded}/documents"
         try:
-            return await self._http.request(
-                "GET", f"{self._workspace_path}/projects/{encoded}/documents", missing=project_id
-            )
+            return project, await self._http.request("GET", project, missing=scope_id)
         except KeyError:
-            return await self._http.request(
-                "GET",
-                f"{self._workspace_path}/initiatives/{encoded}/documents",
-                missing=project_id,
-            )
+            initiative = f"{self._workspace_path}/initiatives/{encoded}/documents"
+            return initiative, await self._http.request("GET", initiative, missing=scope_id)
+
+    async def _is_team(self, scope_id: str) -> bool:
+        """Tell whether an id names one of the workspace's teams, by key or by id.
+
+        Args:
+            scope_id: The candidate team key, such as "OMNI", or team id.
+
+        Returns:
+            True if a team has that key, in any case, or that id, re-reading the teams
+            once if none matches.
+        """
+        wanted = scope_id.casefold()
+        for refresh in (False, True):
+            if refresh:
+                self._team_ids_by_key = None
+            teams = await self._team_ids_by_key_map()
+            if any(wanted == key.casefold() or scope_id == ident for key, ident in teams.items()):
+                return True
+        return False
 
     async def issue_from_wire(self, raw: JsonObject) -> Issue:
         """Convert the API's issue into the domain model.
