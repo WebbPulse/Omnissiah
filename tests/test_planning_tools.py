@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
 from omnissiah.core import (
     AuditOutcome,
+    Event,
     Issue,
     IssueKey,
     IssuePriority,
@@ -17,11 +19,11 @@ from omnissiah.core import (
     StatusCategory,
     WakeReason,
 )
-from omnissiah.core.manifest import Autonomy
+from omnissiah.core.manifest import DEFAULT_CONSULT_TIMEOUT, Autonomy
 from omnissiah.core.planning import PlanningPolicy
 from omnissiah.core.registry import TrackerInitiative, TrackerProject
 from omnissiah.tools import SmeToolset
-from omnissiah.tools.toolset import PLANNING_TOOLS
+from omnissiah.tools.toolset import FILED_SOURCE, PLANNING_TOOLS
 from tests.test_tools import ISSUE, SME, World
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
@@ -65,6 +67,26 @@ def _add(world: World, key: str, project_id: str | None, title: str = "Other") -
         Issue(issue_key, title, Status("Todo", StatusCategory.UNSTARTED), project_id=project_id)
     )
     return issue_key
+
+
+async def _apply_plan(world: World, step: dict[str, object]) -> list[Event]:
+    """Propose a one-step restructure, let its consultation time out, and apply it.
+
+    Args:
+        world: The world.
+        step: The plan step, a planning tool and its arguments.
+
+    Returns:
+        The wakes the applied filings queued for the SMEs of the projects they filed into.
+    """
+    _, error = await world.call(
+        "propose_restructure", issue=ISSUE, summary="It is their work.", steps=[step]
+    )
+    assert not error
+    world.clock.advance(DEFAULT_CONSULT_TIMEOUT + timedelta(minutes=1))
+    _, error = await world.call("apply_restructure", issue=ISSUE)
+    assert not error
+    return [event for event in world.toolset.requests if event.source == FILED_SOURCE]
 
 
 def _last_note(world: World, key: IssueKey) -> str:
@@ -131,9 +153,8 @@ async def test_file_into_project_moves_the_issue_and_says_so() -> None:
 async def test_file_into_project_wakes_the_sme_of_the_project() -> None:
     """Filing an issue into a project another scope owns wakes that project's SME."""
     world = _planning(Autonomy.PROPOSE)
-    _, error = await world.call("file_into_project", issue=ISSUE, project_id="WEB")
-    assert not error
-    (event,) = world.toolset.requests
+    step = {"tool": "file_into_project", "arguments": {"issue": str(ISSUE), "project_id": "WEB"}}
+    (event,) = await _apply_plan(world, step)
     assert event.agent_id == "project-WEB"
     assert event.reason is WakeReason.ISSUE_ENTERED_SCOPE
     assert event.issue == ISSUE
@@ -144,15 +165,16 @@ async def test_pull_into_project_wakes_the_sme_once_per_moved_issue() -> None:
     """Each issue pulled into another SME's project wakes that SME on it."""
     world = _planning(Autonomy.PROPOSE)
     loose = _add(world, "OMNI-2", None)
-    _, error = await world.call(
-        "pull_into_project", project_id="WEB", issues=[str(ISSUE), str(loose)]
-    )
-    assert not error
-    assert [(event.agent_id, event.issue) for event in world.toolset.requests] == [
+    step = {
+        "tool": "pull_into_project",
+        "arguments": {"project_id": "WEB", "issues": [str(ISSUE), str(loose)]},
+    }
+    wakes = await _apply_plan(world, step)
+    assert [(event.agent_id, event.issue) for event in wakes] == [
         ("project-WEB", ISSUE),
         ("project-WEB", loose),
     ]
-    assert len({event.event_id for event in world.toolset.requests}) == 2
+    assert len({event.event_id for event in wakes}) == 2
 
 
 async def test_file_into_project_refuses_a_move_that_changes_nothing() -> None:
