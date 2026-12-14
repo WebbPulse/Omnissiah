@@ -14,7 +14,12 @@ import { FakeChatApi, node, thread } from './fixtures';
 
 const PAYMENTS = { id: 'team-pay', name: 'Payments', kind: 'team' as const };
 const CHECKOUT = { id: 'proj-checkout', name: 'Checkout API', kind: 'project' as const };
-const AGENTS = { as_of: '2026-12-10T12:00:00Z', kill_switch: null, agents: [] };
+const AGENTS = {
+  as_of: '2026-12-10T12:00:00Z',
+  kill_switch: null,
+  agents: [],
+  swarm: { smes: 0, subagents: 0, queued: 0, running: 0, finished: 0, failed: 0, total: 0 },
+};
 
 let api: FakeChatApi;
 let startThread: string | null;

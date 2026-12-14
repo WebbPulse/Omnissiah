@@ -1,5 +1,6 @@
 /**
- * The cards on an agent's page: its state, queue, lease, spend today and scopes.
+ * The cards on an agent's page: its state, queue, lease, spend today, scopes and the
+ * subagents it spawned.
  */
 
 import type { ReactElement, ReactNode } from 'react';
@@ -19,6 +20,7 @@ import {
 } from '../../ui';
 import { Badge } from '../../vendor/webbpulse-ui/src';
 import { formatCountdown, kindLabel, treeKind } from './format';
+import { SubagentsPanel } from './Subagents';
 
 /** Props for {@link AgentCards}. */
 export interface AgentCardsProps {
@@ -60,7 +62,7 @@ function When({ at, none }: { at: string | null; none: string }): ReactElement {
 }
 
 /**
- * Renders the agent's state, queue, lease, spend and scopes as cards.
+ * Renders the agent's state, queue, lease, spend, scopes and subagents as cards.
  *
  * @param props - The agent, today's spend and the current time.
  * @returns The cards.
@@ -172,6 +174,7 @@ export function AgentCards({ agent, spend, now }: AgentCardsProps): ReactElement
           </ul>
         )}
       </Panel>
+      <SubagentsPanel agent={agent} />
     </div>
   );
 }

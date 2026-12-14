@@ -13,6 +13,7 @@ from omnissiah.core.subagents import (
     SubagentExistsError,
     SubagentFinishedError,
     SubagentLauncher,
+    SubagentObserver,
     SubagentPool,
     SubagentReply,
     SubagentReport,
@@ -41,6 +42,48 @@ TESTS = VerificationCheck(name="tests", command=("pytest",))
 
 class BoomError(Exception):
     """Raised by a test to stand in for a crashing subagent."""
+
+
+class RecordingObserver:
+    """A `SubagentObserver` that keeps what it hears."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        """Start with nothing heard.
+
+        Args:
+            fail: Whether each call raises after recording.
+        """
+        self.reports: list[SubagentReport] = []
+        self.links: list[tuple[str, int, str]] = []
+        self._fail = fail
+
+    async def changed(self, report: SubagentReport) -> None:
+        """Keep a report.
+
+        Args:
+            report: The report.
+
+        Raises:
+            BoomError: When told to fail.
+        """
+        self.reports.append(report)
+        if self._fail:
+            raise BoomError
+
+    async def linked(self, name: str, number: int, url: str) -> None:
+        """Keep a pull request link.
+
+        Args:
+            name: The subagent's name.
+            number: The pull request's number.
+            url: Its web address.
+
+        Raises:
+            BoomError: When told to fail.
+        """
+        self.links.append((name, number, url))
+        if self._fail:
+            raise BoomError
 
 
 async def _settle() -> None:
@@ -100,8 +143,10 @@ def test_fakes_satisfy_the_protocols() -> None:
     """Pyright checks the fakes against the subagent Protocols through these annotations."""
     launcher: SubagentLauncher = ScriptedSubagentLauncher()
     heads: WorktreeSnapshots = StaticSnapshots()
+    observer: SubagentObserver = RecordingObserver()
     assert launcher is not None
     assert heads is not None
+    assert observer is not None
 
 
 async def test_each_subagent_works_in_its_own_worktree_and_branch() -> None:
@@ -512,3 +557,41 @@ def test_the_pool_refuses_a_bad_configuration(
             limit=limit,
             verify_attempts=attempts,
         )
+
+
+async def test_the_observer_hears_each_change_and_pull_request() -> None:
+    """The observer hears a subagent queue, start in its worktree, finish and open a PR."""
+    observer = RecordingObserver()
+    manager = WorktreeManager(_backend(), root=ROOT, owner=SME)
+    pool = SubagentPool(manager, ScriptedSubagentLauncher(), observer=observer)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="work"))
+    report = await pool.wait("omni-1")
+    assert report.worktree is not None
+    linked = await pool.link_pull_request(report.worktree.branch, 9, "https://example.test/9")
+    missing = await pool.link_pull_request("no-such-branch", 10, "https://example.test/10")
+
+    statuses = [heard.status for heard in observer.reports]
+    assert statuses[0] is SubagentStatus.QUEUED
+    assert observer.reports[0].worktree is None
+    assert any(
+        heard.status is SubagentStatus.RUNNING and heard.worktree is not None
+        for heard in observer.reports
+    )
+    assert statuses[-1] is SubagentStatus.DONE
+    assert (linked, missing) == ("omni-1", None)
+    assert observer.links == [("omni-1", 9, "https://example.test/9")]
+
+
+async def test_a_failing_observer_never_stops_a_subagent() -> None:
+    """What the observer raises is logged, and the subagent still finishes."""
+    observer = RecordingObserver(fail=True)
+    manager = WorktreeManager(_backend(), root=ROOT, owner=SME)
+    pool = SubagentPool(manager, ScriptedSubagentLauncher(), observer=observer)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="work"))
+    report = await pool.wait("omni-1")
+    assert report.status is SubagentStatus.DONE
+    assert report.worktree is not None
+    assert await pool.link_pull_request(report.worktree.branch, 9, "u") == "omni-1"
+    assert observer.reports

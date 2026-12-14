@@ -158,8 +158,18 @@ def test_agents_list_every_sme_with_its_status_and_spend(tmp_path: Path) -> None
             "lease_expires_at": None,
             "last_capped": None,
             "spent_today_usd": 0.0,
+            "subagents": [],
         }
     ]
+    assert body["swarm"] == {
+        "smes": 1,
+        "subagents": 0,
+        "queued": 0,
+        "running": 0,
+        "finished": 0,
+        "failed": 0,
+        "total": 1,
+    }
 
 
 def test_spend_reports_today_against_the_global_cap(tmp_path: Path) -> None:

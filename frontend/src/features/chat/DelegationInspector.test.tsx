@@ -29,6 +29,7 @@ const CHECKOUT_AGENT: Agent = {
   lease_expires_at: null,
   last_capped: null,
   spent_today_usd: 0,
+  subagents: [],
 };
 
 afterEach(() => {
