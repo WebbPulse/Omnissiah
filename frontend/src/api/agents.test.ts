@@ -191,6 +191,11 @@ describe('parseAgentList', () => {
       'agents[0].subagents[0].status',
     ],
     [
+      'a string subagent spend',
+      { ...agent(), subagents: [{ ...subagent(), spent_usd: '0.42' }] },
+      'agents[0].subagents[0].spent_usd',
+    ],
+    [
       'an unknown subagent state',
       { ...agent(), subagents: [{ ...subagent(), state: 'lost' }] },
       'agents[0].subagents[0].state',

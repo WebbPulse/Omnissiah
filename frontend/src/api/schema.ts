@@ -1576,6 +1576,7 @@ export interface components {
          *         started_at: When it was spawned.
          *         updated_at: When it last changed.
          *         finished_at: When it finished, or None while queued or running.
+         *         spent_usd: What its session has cost so far, in US dollars.
          *         delegations: The delegations its launching turn was handling.
          *         chats: The chat threads its launching turn reported to, where any were found.
          */
@@ -1600,6 +1601,8 @@ export interface components {
             pull_request_url: string | null;
             /** Repo */
             repo: string;
+            /** Spent Usd */
+            spent_usd: number;
             /**
              * Started At
              * Format: date-time

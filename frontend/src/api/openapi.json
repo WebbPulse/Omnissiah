@@ -1828,7 +1828,7 @@
       },
       "SubagentView": {
         "additionalProperties": false,
-        "description": "One subagent an SME spawned, as the Agents screens show it.\n\nAttributes:\n    name: Its name, unique per SME and repository.\n    repo: Its repository, as `owner/name`.\n    status: Where it is in its life.\n    state: Its status folded into queued, running, finished or failed.\n    branch: Its worktree's branch, or None until it leases one.\n    issue: The issue its launching turn worked on, or None.\n    pull_request: The number of the pull request its branch was opened as, or None.\n    pull_request_url: That pull request's web address, or None.\n    error: Why it failed, or None.\n    started_at: When it was spawned.\n    updated_at: When it last changed.\n    finished_at: When it finished, or None while queued or running.\n    delegations: The delegations its launching turn was handling.\n    chats: The chat threads its launching turn reported to, where any were found.",
+        "description": "One subagent an SME spawned, as the Agents screens show it.\n\nAttributes:\n    name: Its name, unique per SME and repository.\n    repo: Its repository, as `owner/name`.\n    status: Where it is in its life.\n    state: Its status folded into queued, running, finished or failed.\n    branch: Its worktree's branch, or None until it leases one.\n    issue: The issue its launching turn worked on, or None.\n    pull_request: The number of the pull request its branch was opened as, or None.\n    pull_request_url: That pull request's web address, or None.\n    error: Why it failed, or None.\n    started_at: When it was spawned.\n    updated_at: When it last changed.\n    finished_at: When it finished, or None while queued or running.\n    spent_usd: What its session has cost so far, in US dollars.\n    delegations: The delegations its launching turn was handling.\n    chats: The chat threads its launching turn reported to, where any were found.",
         "properties": {
           "branch": {
             "anyOf": [
@@ -1919,6 +1919,10 @@
             "title": "Repo",
             "type": "string"
           },
+          "spent_usd": {
+            "title": "Spent Usd",
+            "type": "number"
+          },
           "started_at": {
             "format": "date-time",
             "title": "Started At",
@@ -1949,6 +1953,7 @@
           "started_at",
           "updated_at",
           "finished_at",
+          "spent_usd",
           "delegations",
           "chats"
         ],

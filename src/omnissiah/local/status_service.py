@@ -91,6 +91,7 @@ class SubagentView(View):
         started_at: When it was spawned.
         updated_at: When it last changed.
         finished_at: When it finished, or None while queued or running.
+        spent_usd: What its session has cost so far, in US dollars.
         delegations: The delegations its launching turn was handling.
         chats: The chat threads its launching turn reported to, where any were found.
     """
@@ -107,6 +108,7 @@ class SubagentView(View):
     started_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    spent_usd: float
     delegations: tuple[str, ...]
     chats: tuple[ChatLinkView, ...]
 
@@ -472,7 +474,13 @@ def _read_subagents(data_dir: Path) -> list[StoredSubagent]:
         The subagents, oldest spawn first.
     """
     path = data_dir / subagent_store.DATABASE_NAME
-    return [subagent_store.decode(row) for row in _select(path, subagent_store.SELECT_ALL)]
+    columns = {str(row[0]) for row in _select(path, subagent_store.COLUMNS)}
+    query = (
+        subagent_store.SELECT_ALL
+        if "cost_micro_usd" in columns
+        else subagent_store.SELECT_ALL_WITHOUT_COST
+    )
+    return [subagent_store.decode(row) for row in _select(path, query)]
 
 
 def _read_chat_links(
@@ -531,6 +539,7 @@ def _subagent_view(subagent: StoredSubagent, links: dict[str, ChatLinkView]) -> 
         started_at=subagent.spawned_at,
         updated_at=subagent.updated_at,
         finished_at=subagent.finished_at,
+        spent_usd=_usd(subagent.cost_micro_usd),
         delegations=subagent.parents,
         chats=tuple(dict.fromkeys(chats)),
     )

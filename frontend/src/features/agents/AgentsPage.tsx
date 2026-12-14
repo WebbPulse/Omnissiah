@@ -14,7 +14,7 @@ import {
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { paths, type AgentsView } from '../../app/paths';
-import type { Agent } from '../../api/agents';
+import type { Agent, Subagent } from '../../api/agents';
 import type { AuditEntry } from '../../api/audit';
 import { describeError } from '../../data/apiQuery';
 import { useAgentsQuery, useLatestAuditQuery, useTreeQuery } from '../../data/queries';
@@ -31,11 +31,11 @@ import {
   Tabs,
 } from '../../vendor/webbpulse-ui/src';
 import { AgentsTable } from './AgentsTable';
-import { agentFromHash, kindLabel, statusLabel } from './format';
+import { agentFromHash, kindLabel, statusLabel, swarmStateLabel } from './format';
 import { SmeTree } from './SmeTree';
 import { StaleNotice } from './StaleNotice';
 import { SwarmSummary } from './Subagents';
-import { buildTreeRows, isFiltering, matchesFilters, type AgentFilters } from './tree';
+import { buildTreeRows, isFiltering, listRows, SUBAGENT_KIND, type AgentFilters } from './tree';
 import { canPause, canWake, useAgentActions } from './useAgentActions';
 import { useAgentCommands } from './useAgentCommands';
 import { useNow } from './useNow';
@@ -44,6 +44,8 @@ import { WakeDialog } from './WakeDialog';
 const ANY = 'any';
 
 const STATUSES = ['running', 'dormant', 'paused', 'retired'] as const;
+
+const SUBAGENT_STATES = ['queued', 'finished', 'failed'] as const;
 
 const KINDS = ['workspace', 'team', 'initiative', 'project', 'adhoc'] as const;
 
@@ -55,14 +57,18 @@ const VIEW_TABS = [
 const STATUS_OPTIONS = [
   { value: ANY, label: 'Any status' },
   ...STATUSES.map((status) => ({ value: status, label: statusLabel(status) })),
+  ...SUBAGENT_STATES.map((state) => ({ value: state, label: swarmStateLabel(state) })),
 ];
 
 const KIND_OPTIONS = [
   { value: ANY, label: 'Any kind' },
   ...KINDS.map((kind) => ({ value: kind, label: kindLabel(kind) })),
+  { value: SUBAGENT_KIND, label: 'Subagent' },
 ];
 
 const CRUMBS = [{ label: 'Agents' }];
+
+const LINKS = 'a[data-agent-id], a[data-subagent-key]';
 
 const STEPS: Readonly<Record<string, number>> = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 };
 
@@ -101,8 +107,8 @@ function AgentsScreen(): ReactElement {
   const [params] = useSearchParams();
   const view: AgentsView = params.get('view') === 'table' ? 'table' : 'tree';
   const filters: AgentFilters = {
-    status: oneOf(params.get('status'), STATUSES),
-    kind: oneOf(params.get('kind'), KINDS),
+    status: oneOf(params.get('status'), [...STATUSES, ...SUBAGENT_STATES]),
+    kind: oneOf(params.get('kind'), [...KINDS, SUBAGENT_KIND]),
     q: params.get('q') ?? '',
   };
 
@@ -173,6 +179,13 @@ function AgentsScreen(): ReactElement {
     [navigate],
   );
 
+  const openSubagent = useCallback(
+    (agent: Agent, subagent: Subagent) => {
+      void navigate(paths.subagent(agent.agent_id, subagent.repo, subagent.name));
+    },
+    [navigate],
+  );
+
   const onFocus = (event: FocusEvent<HTMLDivElement>): void => {
     const target = event.target.closest('[data-agent-id]');
     setFocusedAgentId(target?.getAttribute('data-agent-id') ?? null);
@@ -198,7 +211,7 @@ function AgentsScreen(): ReactElement {
     if (step === undefined) {
       return;
     }
-    const links = [...event.currentTarget.querySelectorAll<HTMLElement>('a[data-agent-id]')];
+    const links = [...event.currentTarget.querySelectorAll<HTMLElement>(LINKS)];
     const index = links.findIndex((link) => link === document.activeElement);
     const next = links[Math.min(Math.max(index + step, 0), links.length - 1)];
     if (next !== undefined) {
@@ -255,7 +268,7 @@ function AgentsScreen(): ReactElement {
   } else if (view === 'table') {
     body = (
       <AgentsTable
-        agents={agents.filter((agent) => matchesFilters(agent, filters))}
+        rows={listRows(agents, filters)}
         latest={latest}
         now={now}
         emptyState={noMatch}
@@ -278,6 +291,7 @@ function AgentsScreen(): ReactElement {
             focusedKey={focusedKey}
             onFocusKey={setFocusedKey}
             onOpen={open}
+            onOpenSubagent={openSubagent}
             now={now}
             busy={busy}
           />
@@ -312,7 +326,7 @@ function AgentsScreen(): ReactElement {
         <Input
           type="search"
           aria-label="Search agents"
-          placeholder="Search by name, ID or scope"
+          placeholder="Search by name, ID, scope, issue or branch"
           value={filters.q}
           onChange={(event) => {
             update({ q: event.target.value });
