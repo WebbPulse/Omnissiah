@@ -1689,6 +1689,83 @@ async def test_a_pull_request_that_meets_the_house_rules_opens() -> None:
     assert pull_request.title == "OMNI-1: Fix it"
 
 
+async def _open_titled(world: World, title: str) -> tuple[str, bool]:
+    """Open a house-rule pull request from `tw/x` into `staging` with a given title.
+
+    Args:
+        world: The world.
+        title: The pull request title.
+
+    Returns:
+        The result's text, and whether it is an error.
+    """
+    world.check_out("tw/x", HEAD, "src/a.py")
+    world.forge.heads["tw/x"] = HEAD
+    return await world.call(
+        "open_pull_request",
+        repo=REPO,
+        issue=ISSUE,
+        title=title,
+        body="Fixes OMNI-1\n\nRule-Check: house",
+        head="tw/x",
+        base="staging",
+    )
+
+
+async def test_a_lowercase_first_word_is_capitalised_before_opening() -> None:
+    """Only the first letter after `KEY-N: ` is upper-cased, and the pull request opens."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    _, error = await _open_titled(world, "OMNI-1: continue an existing branch for iOS")
+    assert not error
+    (pull_request,) = world.forge.pull_requests.values()
+    assert pull_request.title == "OMNI-1: Continue an existing branch for iOS"
+
+
+async def test_a_title_without_the_issue_key_is_not_opened() -> None:
+    """A title missing `KEY-N: ` is refused with the rule quoted, and nothing opens."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    text, error = await _open_titled(world, "continue an existing branch")
+    assert error
+    assert "`OMNI-1: Capitalised sentence`" in text
+    assert world.forge.pull_requests == {}
+
+
+async def test_a_title_is_left_alone_without_the_house_rule() -> None:
+    """A repository without the keyed-title rule opens the title as given."""
+    world = World(Autonomy.PROPOSE)
+    _, error = await _open_titled(world, "OMNI-1: continue")
+    assert not error
+    (pull_request,) = world.forge.pull_requests.values()
+    assert pull_request.title == "OMNI-1: continue"
+
+
+async def test_an_edit_capitalises_a_lowercase_first_word() -> None:
+    """An edited title with a lowercase first word is capitalised and sent."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    world.forge.add_pull_request(
+        replace(world.add_pull_request(), body="Fixes it.\n\nRule-Check: house")
+    )
+    _, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="OMNI-1: continue it"
+    )
+    assert not error
+    assert world.forge.pull_requests[1].title == "OMNI-1: Continue it"
+
+
+async def test_an_edit_without_the_issue_key_is_refused() -> None:
+    """An edited title missing `KEY-N: ` is refused with the rule quoted, and not sent."""
+    world = World(Autonomy.PROPOSE, manifest=HOUSE_RULES)
+    world.forge.add_pull_request(
+        replace(world.add_pull_request(), body="Fixes it.\n\nRule-Check: house")
+    )
+    text, error = await world.call(
+        "edit_pull_request", repo=REPO, number=1, issue=ISSUE, title="continue it"
+    )
+    assert error
+    assert "`OMNI-1: Capitalised sentence`" in text
+    assert world.forge.pull_requests[1].title == "t"
+
+
 @pytest.mark.parametrize(
     ("autonomy", "denied", "shadowed"),
     [

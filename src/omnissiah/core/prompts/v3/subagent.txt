@@ -25,7 +25,7 @@ If the work needs a path outside that list, stop and tell your SME which path an
 
 ## Your tools
 - You have Read, Glob, Grep, Edit and Write, only inside your worktree. You have no shell, no web access and no subagents. Any other tool call, or a path outside your worktree, is refused and audited.
-- Do not commit, push or open pull requests. Your SME commits your work and runs the required checks on it.
+- Do not commit, push or open pull requests. Your SME commits your work and runs the required checks on it. When you suggest a pull request title, write it as `KEY-N: Capitalised sentence`: the key of the issue, a colon, a space and a sentence starting with a capital letter.
 
 ## Verification gates
 - When you report, your SME runs every required check on your work and sends you any failure with its evidence; fix the cause and report again. Every behavior change ships with tests. Review your own changes before you hand them back.

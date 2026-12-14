@@ -5098,7 +5098,8 @@ class SmeToolset:
         """Verify a branch's worktree, then open a pull request linked to its issue.
 
         The body carries the evidence and names the issue, and the issue gets a link back
-        to the pull request. A subagent working on the branch is linked to it too.
+        to the pull request. A subagent working on the branch is linked to it too. A keyed
+        title whose first word is lowercase is capitalised first, when the house rules key it.
 
         Args:
             arguments: `repo`, `issue`, `title`, `body`, `head`, `base` and optionally
@@ -5118,7 +5119,8 @@ class SmeToolset:
         issue = linked_issue.key
         head = text(arguments, "head")
         base = text(arguments, "base")
-        title = _forge_text(arguments, "title")
+        conventions = self._context.manifest.merge_conventions(repo)
+        title = conventions.normalised_title(_forge_text(arguments, "title"), issue)
         body = _forge_text(arguments, "body")
         self._meet_house_rules(repo, PullRequestDraft(title, body, head, base), issue)
         path = self._worktree(access, head)
@@ -5197,6 +5199,9 @@ class SmeToolset:
     async def _edit_pull_request(self, arguments: Arguments) -> str:
         """Change the title or body of the SME's own open pull request.
 
+        A new keyed title whose first word is lowercase is capitalised first, when the
+        house rules key it.
+
         Args:
             arguments: `repo`, `number`, `issue` and at least one of `title` and `body`.
 
@@ -5224,6 +5229,9 @@ class SmeToolset:
             )
             raise ToolDeniedError(msg)
         linked_issue = await self._issue(IssueKey(text(arguments, "issue")))
+        if title is not None:
+            conventions = self._context.manifest.merge_conventions(repo)
+            title = conventions.normalised_title(title, linked_issue.key)
         if body is not None:
             body = link_issue(body, linked_issue)
             if len(body) > PR_BODY_LIMIT:
