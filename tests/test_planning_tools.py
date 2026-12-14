@@ -15,6 +15,7 @@ from omnissiah.core import (
     RelationKind,
     Status,
     StatusCategory,
+    WakeReason,
 )
 from omnissiah.core.manifest import Autonomy
 from omnissiah.core.planning import PlanningPolicy
@@ -124,6 +125,34 @@ async def test_file_into_project_moves_the_issue_and_says_so() -> None:
         "\n\nIt is lab work."
     )
     assert world.outcomes == [("file_into_project", AuditOutcome.DONE)]
+    assert world.toolset.requests == ()
+
+
+async def test_file_into_project_wakes_the_sme_of_the_project() -> None:
+    """Filing an issue into a project another scope owns wakes that project's SME."""
+    world = _planning(Autonomy.PROPOSE)
+    _, error = await world.call("file_into_project", issue=ISSUE, project_id="WEB")
+    assert not error
+    (event,) = world.toolset.requests
+    assert event.agent_id == "project-WEB"
+    assert event.reason is WakeReason.ISSUE_ENTERED_SCOPE
+    assert event.issue == ISSUE
+    assert f"`{SME}`" in event.subject
+
+
+async def test_pull_into_project_wakes_the_sme_once_per_moved_issue() -> None:
+    """Each issue pulled into another SME's project wakes that SME on it."""
+    world = _planning(Autonomy.PROPOSE)
+    loose = _add(world, "OMNI-2", None)
+    _, error = await world.call(
+        "pull_into_project", project_id="WEB", issues=[str(ISSUE), str(loose)]
+    )
+    assert not error
+    assert [(event.agent_id, event.issue) for event in world.toolset.requests] == [
+        ("project-WEB", ISSUE),
+        ("project-WEB", loose),
+    ]
+    assert len({event.event_id for event in world.toolset.requests}) == 2
 
 
 async def test_file_into_project_refuses_a_move_that_changes_nothing() -> None:
@@ -362,7 +391,10 @@ async def test_mark_duplicate_refuses_an_original_in_a_project_marked_off() -> N
     ("tool", "arguments"),
     [
         ("relate_issues", {"issue": "OMNI-1", "target": "OMNI-2", "kind": "duplicate_of"}),
-        ("file_follow_up", {"issue": "OMNI-1", "title": "Again", "relation": "duplicated_by"}),
+        (
+            "file_follow_up",
+            {"issue": "OMNI-1", "title": "Again", "estimate": "S", "relation": "duplicated_by"},
+        ),
     ],
 )
 async def test_link_tools_leave_duplicates_to_mark_duplicate(

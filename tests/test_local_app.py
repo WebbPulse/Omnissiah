@@ -411,6 +411,12 @@ async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> No
     )
     assert '"project-OMNI"' in routed
     assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
+    (woken,) = toolset.requests
+    assert (woken.agent_id, woken.reason, woken.issue) == (
+        AgentId("project-OMNI"),
+        WakeReason.ISSUE_ENTERED_SCOPE,
+        IssueKey("WEB-1"),
+    )
     assert '"WEB-2"' in await _invoke(toolset, "get_issue", issue="WEB-2")
     store.close()
 

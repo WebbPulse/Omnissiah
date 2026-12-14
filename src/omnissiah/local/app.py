@@ -1617,18 +1617,19 @@ class FollowUpRuntime:
         self,
         wake: Wake,
         result: TurnResult | None,
-        spawned: Sequence[tuple[str, str]],
+        spawned: Sequence[tuple[str, str, IssueKey | None]],
         launches: Sequence[SubagentLaunch],
     ) -> None:
         """Remember what a turn was working on for each subagent it spawned.
 
         A subagent spawned while handling another SME's delegation reports through that
-        delegation's caller, so it carries no chat threads of its own.
+        delegation's caller, so it carries no chat threads of its own. A subagent the SME
+        named an issue for reports on that issue; any other on the issue of the wake.
 
         Args:
             wake: The wake the turn started from.
             result: The turn's result, or None if the turn raised.
-            spawned: The subagents, as repository and name.
+            spawned: The subagents, as repository, name and the issue named for it.
             launches: The launches of the finished subagents that woke the turn.
         """
         if self._launches is None:
@@ -1652,12 +1653,13 @@ class FollowUpRuntime:
             origins=origins,
             parents=parents,
         )
-        for repo, name in spawned:
-            self._launches.launched(wake.agent_id, repo, name, launch)
+        for repo, name, own in spawned:
+            placed = launch if own is None else replace(launch, issue=own)
+            self._launches.launched(wake.agent_id, repo, name, placed)
             if self._swarm is None:
                 continue
             try:
-                await self._swarm.launched(wake.agent_id, repo, name, launch)
+                await self._swarm.launched(wake.agent_id, repo, name, placed)
             except sqlite3.Error:
                 logger.exception("cannot record the launch of subagent %s", name)
 

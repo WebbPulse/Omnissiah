@@ -344,6 +344,7 @@ SERVER_VERSION = "1.0.0"
 SIGNOFF_SOURCE = "omnissiah:signoff"
 ADVICE_SOURCE = "omnissiah:advice"
 ADVICE_GIVEN_SOURCE = "omnissiah:advice-given"
+FILED_SOURCE = "omnissiah:filed"
 TARGET_KEYS = (
     "repo",
     "number",
@@ -1235,7 +1236,7 @@ class SmeToolset:
         self._mergeability = mergeability
         self._rewakes: list[Rewake] = []
         self._requests: list[Event] = []
-        self._spawned: list[tuple[str, str]] = []
+        self._spawned: list[tuple[str, str, IssueKey | None]] = []
         self._records: dict[_EvidenceKey, VerificationRecord] = {}
         self._asked: set[tuple[AgentId, str]] = set()
         self._missing: set[tuple[IssueKey, str]] = set()
@@ -1267,12 +1268,16 @@ class SmeToolset:
 
     @property
     def requests(self) -> tuple[Event, ...]:
-        """The sign-off and advice requests the SME sent, as events for their targets."""
+        """The requests the SME sent, and the wakes its filings owe, as events for their targets."""
         return tuple(self._requests)
 
     @property
-    def spawned(self) -> tuple[tuple[str, str], ...]:
-        """The subagents the SME spawned during the turn, as repository and name, in order."""
+    def spawned(self) -> tuple[tuple[str, str, IssueKey | None], ...]:
+        """The subagents the SME spawned during the turn, in order.
+
+        Each is its repository, its name, and the issue it works on, or None when the SME
+        named none.
+        """
         return tuple(self._spawned)
 
     @property
@@ -1665,20 +1670,26 @@ class SmeToolset:
                 "file_follow_up",
                 "File a follow-up issue for work found while on an issue, in the issue's "
                 "team, and relate it to the issue. It lands in the issue's project unless "
-                "you name another project in your scope, in no milestone unless you name "
-                "one of that project's, and in the team's default status unless you name "
-                "one. You may keep working it afterwards.",
+                "you name another project in your scope, and in the team's default status "
+                "unless you name one. Every follow-up needs a T-shirt estimate, XS to XL. It "
+                "goes into the project's open milestone when there is exactly one; when "
+                "there are several, pass milestone_id, listed by list_milestones. You may "
+                "keep working it afterwards.",
                 _schema(
                     {
                         "issue": _string("The issue the follow-up comes from"),
                         "title": _string("The follow-up's title"),
                         "body": BODY,
                         "priority": _enum("The follow-up's priority", priorities),
+                        "estimate": _enum(
+                            "The follow-up's T-shirt estimate; required", list(ISSUE_ESTIMATES)
+                        ),
                         "project_id": _string(
                             "A project in your tracker scope to file it in instead"
                         ),
                         "milestone_id": _string(
-                            "A milestone of the project it lands in to put it in"
+                            "The milestone of the project it lands in to put it in; needed "
+                            "when the project has more than one open milestone"
                         ),
                         "status": STATUS,
                         "relation": _enum(
@@ -1688,9 +1699,11 @@ class SmeToolset:
                     },
                     "issue",
                     "title",
+                    "estimate",
                 ),
                 propose,
                 self._file_follow_up,
+                check=self._check_file_follow_up,
             ),
             _Tool(
                 "relate_issues",
@@ -2021,13 +2034,19 @@ class SmeToolset:
                 "slots frees up, keeps going after your turn ends, and you are woken with its "
                 "result when it finishes. Until then, do not tell anyone it has made progress. "
                 "When it reports done, its branch has passed your scope's checks: push it "
-                "with push_branch and open its pull request.",
+                "with push_branch and open its pull request. Name the issue it works on: "
+                "you are woken on that issue when it finishes, and its progress and result "
+                "belong on that issue, not on the one that woke you.",
                 _schema(
                     {
                         "repo": REPO,
                         "name": _string("A short name, unique among your subagents, like omni-12"),
                         "task": _string("The whole task: the issue, what to change, and why"),
                         "base": _string("The branch to cut from, if not the default base"),
+                        "issue": _string(
+                            "The issue the subagent works on, such as OMNI-12; its progress "
+                            "and result are reported there"
+                        ),
                     },
                     "repo",
                     "name",
@@ -2950,6 +2969,7 @@ class SmeToolset:
             f"`{project_id}`, owned by `{owner}`\n\n{text(arguments, 'reason')}"
         )
         comment = await self._context.tracker.comment(issue.key, note)
+        self._wake_owner(issue.key, project_id, "Routed", owner=owner)
         return render({"issue": moved, "comment": comment, "owner": owner})
 
     def _route_target(self, target: str) -> str:
@@ -3177,6 +3197,7 @@ class SmeToolset:
         )
         created = await self._context.tracker.create_issue(draft)
         await self._adopt(created.key)
+        self._wake_owner(created.key, filing.project_id, "Filed")
         return render(
             {
                 "issue": created,
@@ -3208,25 +3229,51 @@ class SmeToolset:
         created = await self._file_issue(parent, arguments, under=True, estimate=estimate)
         return render({"issue": created, "estimate": estimate})
 
+    async def _check_file_follow_up(self, arguments: Arguments) -> None:
+        """Refuse filing an unestimated follow-up, or one with no milestone where one is due.
+
+        Args:
+            arguments: `issue` and `estimate`, and optionally `project_id` and
+                `milestone_id`.
+        """
+        _issue_estimate(arguments)
+        origin = await self._issue(IssueKey(text(arguments, "issue")))
+        await self._filing_milestone(
+            await self._landing_project(origin, arguments),
+            optional_text(arguments, "milestone_id"),
+        )
+
     async def _file_follow_up(self, arguments: Arguments) -> str:
         """File a follow-up issue and relate it to the issue it came from.
 
         Args:
-            arguments: `issue`, `title`, and optionally `body`, `priority`, `project_id`,
-                `milestone_id`, `status` and `relation`.
+            arguments: `issue`, `title` and `estimate`, and optionally `body`, `priority`,
+                `project_id`, `milestone_id`, `status` and `relation`.
 
         Returns:
-            The created follow-up and how it relates to its origin.
+            The created follow-up, its estimate and milestone, and how it relates to its
+            origin.
         """
+        estimate = _issue_estimate(arguments)
         origin = await self._issue(IssueKey(text(arguments, "issue")))
         relation = (
             _link_kind(arguments, "relation")
             if "relation" in arguments
             else RelationKind.RELATES_TO
         )
-        follow_up = await self._file_issue(origin, arguments, under=False)
+        follow_up = await self._file_issue(
+            origin, arguments, under=False, estimate=estimate, placed=True
+        )
         await self._context.tracker.relate_issues(follow_up.key, origin.key, relation)
-        return render({"issue": follow_up, "relation": relation, "origin": origin.key})
+        return render(
+            {
+                "issue": follow_up,
+                "estimate": estimate,
+                "milestone_id": follow_up.milestone_id,
+                "relation": relation,
+                "origin": origin.key,
+            }
+        )
 
     async def _relate_issues(self, arguments: Arguments) -> str:
         """Relate two issues the SME may touch.
@@ -3397,6 +3444,7 @@ class SmeToolset:
         moved = await tracker.move_to_project(issue.key, project_id, milestone_id=milestone_id)
         note = self._moved_note("Filed", issue, arguments)
         comment = await tracker.comment(issue.key, note)
+        self._wake_owner(issue.key, project_id, "Filed")
         return render({"issue": moved, "milestone_id": milestone_id, "comment": comment})
 
     async def _check_decompose(self, arguments: Arguments) -> None:
@@ -3722,6 +3770,7 @@ class SmeToolset:
                 await tracker.move_to_project(issue.key, project_id, milestone_id=milestone_id)
             )
             await tracker.comment(issue.key, self._moved_note("Pulled", issue, arguments))
+            self._wake_owner(issue.key, project_id, "Pulled")
         return render({"moved": moved, "already_there": skipped})
 
     async def _check_edit(self, arguments: Arguments) -> None:
@@ -4390,8 +4439,35 @@ class SmeToolset:
         await self._watch(receipt.issue)
         return render(receipt)
 
+    async def _landing_project(self, origin: Issue, arguments: Arguments) -> str | None:
+        """Resolve the project an issue filed from an origin issue lands in.
+
+        Args:
+            origin: The issue the new one comes from.
+            arguments: Optionally `project_id`.
+
+        Returns:
+            The named project, else the origin's, or None when neither is set.
+
+        Raises:
+            ToolDeniedError: If a named project is outside the SME's tracker scope.
+        """
+        project_id = optional_text(arguments, "project_id")
+        if project_id is None:
+            return origin.project_id
+        if not await self._context.reaches_project(project_id):
+            msg = f"project {project_id} is not one of this SME's projects"
+            raise ToolDeniedError(msg)
+        return project_id
+
     async def _file_issue(
-        self, origin: Issue, arguments: Arguments, *, under: bool, estimate: str | None = None
+        self,
+        origin: Issue,
+        arguments: Arguments,
+        *,
+        under: bool,
+        estimate: str | None = None,
+        placed: bool = False,
     ) -> Issue:
         """Create an issue in an origin issue's team, and adopt it as summoned.
 
@@ -4401,20 +4477,25 @@ class SmeToolset:
                 `milestone_id` and `status`.
             under: Whether to file it as the origin's sub-issue.
             estimate: The new issue's T-shirt estimate, or None for none.
+            placed: Whether it must go into a milestone as `create_issue` places one: the
+                named one, else the project's only open one, refusing when there are
+                several to pick from.
 
         Returns:
             The created issue.
 
         Raises:
             ToolDeniedError: If a named project is outside the SME's tracker scope, or a
-                named milestone is not one of the project's.
+                named milestone is not one of the project's, or a placed issue names none
+                where the project has several open.
         """
-        project_id = optional_text(arguments, "project_id")
-        if project_id is None:
-            project_id = origin.project_id
-        elif not await self._context.reaches_project(project_id):
-            msg = f"project {project_id} is not one of this SME's projects"
-            raise ToolDeniedError(msg)
+        project_id = await self._landing_project(origin, arguments)
+        named = optional_text(arguments, "milestone_id")
+        milestone_id = (
+            await self._filing_milestone(project_id, named)
+            if placed
+            else await self._named_milestone(project_id, named)
+        )
         priority = (
             choice(arguments, "priority", IssuePriority)
             if "priority" in arguments
@@ -4428,13 +4509,12 @@ class SmeToolset:
             project_id=project_id,
             estimate=estimate,
             parent=origin.key if under else None,
-            milestone_id=await self._named_milestone(
-                project_id, optional_text(arguments, "milestone_id")
-            ),
+            milestone_id=milestone_id,
             status=optional_text(arguments, "status"),
         )
         created = await self._context.tracker.create_issue(draft)
         await self._adopt(created.key)
+        self._wake_owner(created.key, project_id, "Filed")
         return created
 
     async def _named_milestone(self, project_id: str | None, named: str | None) -> str | None:
@@ -4465,6 +4545,54 @@ class SmeToolset:
             )
             raise ToolDeniedError(msg)
         return named
+
+    def _wake_owner(
+        self, key: IssueKey, project_id: str | None, verb: str, *, owner: AgentId | None = None
+    ) -> None:
+        """Queue a wake for the SME of the project an issue was just filed or moved into.
+
+        The project's SME is the one a manifest scope names for it, unless the caller
+        knows it, as `route_issue` does for the live SMEs it routes to. Nothing is queued
+        when the project has no SME or it is this SME.
+
+        Args:
+            key: The issue.
+            project_id: The project it now sits in, or None for none.
+            verb: What put it there, such as "Filed".
+            owner: The project's SME when the caller knows it, else None to look it up.
+        """
+        if project_id is None:
+            return
+        if owner is None:
+            owners = [
+                sme_id(scope.tracker)
+                for scope in self._context.manifest.scopes
+                if scope.tracker.kind is TrackerScopeKind.PROJECT and scope.tracker.id == project_id
+            ]
+            if not owners:
+                return
+            owner = owners[0]
+        me = self._context.agent_id
+        if owner == me:
+            return
+        at = self._clock()
+        self._requests.append(
+            Event(
+                event_id=event_key(
+                    WakeReason.ISSUE_ENTERED_SCOPE, FILED_SOURCE, key, owner, at.isoformat()
+                ),
+                agent_id=owner,
+                reason=WakeReason.ISSUE_ENTERED_SCOPE,
+                occurred_at=at,
+                subject=(
+                    f"{verb} {key} into your project `{project_id}` by `{me}`. Read it and "
+                    "take it on, or route it on if it is not yours."
+                ),
+                issue=key,
+                pull_request=None,
+                source=FILED_SOURCE,
+            )
+        )
 
     async def _adopt(self, key: IssueKey) -> None:
         """Note an issue the SME created, so it may touch it now and in later turns.
@@ -6688,15 +6816,18 @@ class SmeToolset:
         """Start a subagent, gated by the checks the SME's own scopes require.
 
         Args:
-            arguments: `repo`, `name`, `task` and optionally `base`.
+            arguments: `repo`, `name`, `task`, and optionally `base` and `issue`.
 
         Returns:
             The subagent's report, with a note that it is queued and the SME is woken when
             it finishes.
 
         Raises:
-            ToolDeniedError: If the name is taken or cannot name a worktree.
+            ToolDeniedError: If the name is taken or cannot name a worktree, or the named
+                issue is outside the SME's reach.
         """
+        named = optional_text(arguments, "issue")
+        issue = None if named is None else (await self._issue(IssueKey(named))).key
         repo, pool = self._pool(arguments)
         manifest = self._context.manifest
         own = [
@@ -6712,7 +6843,7 @@ class SmeToolset:
             report = pool.spawn(spec)
         except ValueError as error:
             raise ToolDeniedError(str(error)) from error
-        self._spawned.append((repo, spec.name))
+        self._spawned.append((repo, spec.name, issue))
         fields: dict[str, object] = json.loads(render(report))
         fields["note"] = SPAWNED_NOTE
         return json.dumps(fields, ensure_ascii=False)

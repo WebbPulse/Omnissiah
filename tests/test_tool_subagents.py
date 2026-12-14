@@ -228,6 +228,37 @@ async def test_spawn_says_the_subagent_is_queued_and_the_sme_will_be_woken() -> 
     assert "woken with its result" in result["note"]
 
 
+async def test_spawn_records_the_issue_the_subagent_works_on() -> None:
+    """A named issue rides with the spawn, so the finished wake lands on that issue."""
+    world = World(Autonomy.PROPOSE)
+
+    _, error = await world.call(
+        "spawn_subagent", repo=REPO, name="omni-1", task="go", issue=str(ISSUE)
+    )
+    unnamed, unnamed_error = await world.call("spawn_subagent", repo=REPO, name="omni-2", task="go")
+    await world.pool.wait("omni-1")
+    await world.pool.wait("omni-2")
+
+    assert not error
+    assert not unnamed_error, unnamed
+    assert world.toolset.spawned == ((REPO, "omni-1", ISSUE), (REPO, "omni-2", None))
+
+
+async def test_spawn_refuses_an_issue_the_tracker_does_not_hold() -> None:
+    """Naming an issue that does not exist fails and launches nothing."""
+    world = World(Autonomy.PROPOSE)
+
+    output, error = await world.call(
+        "spawn_subagent", repo=REPO, name="omni-1", task="go", issue="WEB-9"
+    )
+    await _settle()
+
+    assert error
+    assert "WEB-9" in output
+    assert world.launcher.launched == []
+    assert world.toolset.spawned == ()
+
+
 @pytest.mark.parametrize("autonomy", [Autonomy.OBSERVE, Autonomy.SHADOW])
 async def test_spawn_needs_propose_and_shadow_only_records_it(autonomy: Autonomy) -> None:
     """Below propose the call is refused; in shadow it is recorded, not run."""

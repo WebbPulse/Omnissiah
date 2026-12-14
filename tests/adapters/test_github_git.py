@@ -217,6 +217,63 @@ async def test_base_branch_falls_back_to_the_default_branch(tmp_path: Path) -> N
     assert await workspace.base_branch() == "main"
 
 
+def _retired_staging_origin(tmp_path: Path, *, own_commit: bool) -> Path:
+    """Create an origin whose `staging` was merged into `main`, which then moved on.
+
+    Args:
+        tmp_path: The test's temporary directory.
+        own_commit: Whether `main` gets a commit of its own after the merge, rather than
+            only the merge that promotes `staging`.
+
+    Returns:
+        The bare repository's path.
+    """
+    origin = _origin(tmp_path, with_staging=True)
+    seed = tmp_path / "seed"
+    _git(seed, "switch", "--quiet", "main")
+    _git(seed, "merge", "--quiet", "--no-ff", "-m", "promote", "staging")
+    if own_commit:
+        (seed / "NOTES").write_text("main only\n")
+        _git(seed, "add", "NOTES")
+        _git(seed, "commit", "--quiet", "-m", "main only")
+    _git(seed, "push", "--quiet", "origin", "main")
+    return origin
+
+
+async def test_base_branch_skips_a_staging_main_has_moved_past(tmp_path: Path) -> None:
+    """A stale `staging` that `main` contains and has built on is not cut from."""
+    origin = _retired_staging_origin(tmp_path, own_commit=True)
+    workspace = GitWorkspace(
+        tmp_path / "clone", remote_url=str(origin), token=CountingToken(), identity=APP
+    )
+    await workspace.sync()
+    assert await workspace.base_branch() == "main"
+
+
+async def test_base_branch_keeps_a_staging_main_only_promotes(tmp_path: Path) -> None:
+    """A `staging` that `main` is ahead of only by promotion merges stays the base."""
+    origin = _retired_staging_origin(tmp_path, own_commit=False)
+    workspace = GitWorkspace(
+        tmp_path / "clone", remote_url=str(origin), token=CountingToken(), identity=APP
+    )
+    await workspace.sync()
+    assert await workspace.base_branch() == "staging"
+
+
+async def test_worktree_skips_a_retired_staging(tmp_path: Path) -> None:
+    """A new worktree starts at `origin/main` when `staging` is retired."""
+    origin = _retired_staging_origin(tmp_path, own_commit=True)
+    workspace = GitWorkspace(
+        tmp_path / "clone", remote_url=str(origin), token=CountingToken(), identity=APP
+    )
+    await workspace.sync()
+    path = tmp_path / "wt"
+
+    await workspace.create_worktree(path, "tw/omni-407-base")
+
+    assert _git(path, "rev-parse", "HEAD") == _git(origin, "rev-parse", "main")
+
+
 async def test_worktree_branches_from_base_without_tracking_it(setup: Setup) -> None:
     """A new worktree starts at `origin/staging` on a branch that tracks nothing."""
     await setup.workspace.sync()
