@@ -8,13 +8,16 @@ from typing import TYPE_CHECKING
 
 import pytest
 from claude_agent_sdk import (
+    AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     Message,
     PermissionResultAllow,
     PermissionResultDeny,
     ResultMessage,
+    TextBlock,
     ToolPermissionContext,
+    ToolUseBlock,
 )
 
 from omnissiah.core.manifest import parse_manifest
@@ -25,15 +28,18 @@ from omnissiah.core.prompt import (
     build_subagent_prompt,
     with_repo_conventions,
 )
+from omnissiah.core.stall import STALL_STOP_REASON, StallGuard, StallLimits
 from omnissiah.core.subagents import SubagentLauncher, SubagentReply, SubagentSpec
 from omnissiah.core.worktrees import Worktree
-from omnissiah.runtime.agent_sdk import DEFAULT_MAX_TURNS, log_cli_stderr
+from omnissiah.runtime.agent_sdk import log_cli_stderr
 from omnissiah.runtime.subagents import (
     AgentSdkSubagentLauncher,
     SdkSubagentSession,
+    StallWatch,
     StreamingClient,
     SubagentSessionEndedError,
     default_streaming_client,
+    worktree_fingerprint,
 )
 from tests.fakes import InMemoryAuditSink, StaticCredentialProvider
 
@@ -120,6 +126,24 @@ class FakeStreamingClient:
             )
         )
 
+    def call(self, tool: str, arguments: dict[str, object]) -> None:
+        """Queue an assistant message that makes one tool call.
+
+        Args:
+            tool: The tool's name.
+            arguments: The call's input.
+        """
+        block = ToolUseBlock(id=f"t-{self.stream.qsize()}", name=tool, input=arguments)
+        self.stream.put_nowait(AssistantMessage(content=[block], model="m"))
+
+    def push(self, message: Message) -> None:
+        """Queue any message.
+
+        Args:
+            message: The message.
+        """
+        self.stream.put_nowait(message)
+
     def end(self, failure: Exception | None = None) -> None:
         """End the stream, optionally with a failure.
 
@@ -153,12 +177,19 @@ class FakeStreamingClient:
 class Harness:
     """A launcher over stand-in clients, with the audit sink it records into."""
 
-    def __init__(self, *, answer: bool = True, environ: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        answer: bool = True,
+        environ: dict[str, str] | None = None,
+        stall: StallLimits | None = None,
+    ) -> None:
         """Build the launcher.
 
         Args:
             answer: Whether the clients answer each message at once.
             environ: The parent environment the SDK would inherit.
+            stall: The stall limits, or None for the launcher's defaults.
         """
         self.answer = answer
         self.audit = InMemoryAuditSink()
@@ -170,6 +201,7 @@ class Harness:
             manifest=MANIFEST,
             scope_id="omnissiah",
             audit=self.audit,
+            stall=StallLimits() if stall is None else stall,
             client_factory=self.client,
             environ={} if environ is None else environ,
         )
@@ -241,7 +273,7 @@ async def test_launch_pins_the_subagents_tools_to_its_worktree(tmp_path: Path) -
     assert options.allowed_tools == []
     assert options.setting_sources == []
     assert options.permission_mode == "default"
-    assert options.max_turns == DEFAULT_MAX_TURNS
+    assert options.max_turns is None
     assert options.can_use_tool is not None
     assert options.env["PATH"] == "/usr/bin"
     assert options.env["OMNI_TRACKER_TOKEN"] == ""
@@ -464,3 +496,178 @@ async def test_a_launch_whose_first_send_fails_disconnects(tmp_path: Path) -> No
         await launcher.launch(SubagentSpec(name="omni-1", prompt="go"), _worktree(tmp_path))
 
     assert failing[0].disconnects == 1
+
+
+def _failed_result(subtype: str, errors: list[str] | None, uuids: list[str]) -> ResultMessage:
+    """Build a failed result.
+
+    Args:
+        subtype: Why the turn stopped.
+        errors: What the result reports.
+        uuids: The messages it answers.
+
+    Returns:
+        The result.
+    """
+    return ResultMessage(
+        subtype=subtype,
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=True,
+        num_turns=3,
+        session_id="s1",
+        total_cost_usd=2.0,
+        result="capped",
+        errors=errors,
+        user_message_uuids=uuids,
+    )
+
+
+def _scripted_watch(limits: StallLimits, fingerprints: list[str]) -> StallWatch:
+    """Build a stall watch whose worktree fingerprints come from a list.
+
+    Args:
+        limits: When to report a stall.
+        fingerprints: The fingerprints, one per message with tool calls.
+
+    Returns:
+        The watch.
+    """
+
+    async def fingerprint() -> str:
+        """Take the next fingerprint.
+
+        Returns:
+            The fingerprint.
+        """
+        return fingerprints.pop(0)
+
+    return StallWatch(StallGuard(limits), fingerprint)
+
+
+async def test_a_failed_result_carries_its_stop_reason_and_errors() -> None:
+    """The result's subtype and errors become the reply's stop reason and errors."""
+    client = FakeStreamingClient(ClaudeAgentOptions(), answer=False)
+    session = SdkSubagentSession(client)
+    await session.send("task")
+
+    answered = [str(client.sent[0]["uuid"])]
+    client.push(_failed_result("error_max_budget_usd", ["spent $2"], answered))
+    reply = await session.wait()
+    await session.stop()
+
+    assert reply == SubagentReply(
+        text="capped",
+        failed=True,
+        cost_micro_usd=2_000_000,
+        stop_reason="error_max_budget_usd",
+        errors=("spent $2",),
+    )
+
+
+async def test_a_failed_result_without_errors_has_none() -> None:
+    """A failed result that lists no errors gives an empty tuple."""
+    client = FakeStreamingClient(ClaudeAgentOptions(), answer=False)
+    session = SdkSubagentSession(client)
+    await session.send("task")
+
+    client.push(_failed_result("error_during_execution", None, [str(client.sent[0]["uuid"])]))
+    reply = await session.wait()
+    await session.stop()
+
+    assert (reply.stop_reason, reply.errors) == ("error_during_execution", ())
+
+
+async def test_a_subagent_repeating_one_call_is_stalled(tmp_path: Path) -> None:
+    """The same call N times in a row answers the task with a stalled reply."""
+    harness = Harness(answer=False, stall=StallLimits(repeats=3, idle_calls=100))
+    session = await harness.launcher.launch(
+        SubagentSpec(name="omni-1", prompt="go"), _worktree(tmp_path)
+    )
+    client = harness.clients[0]
+
+    for _ in range(3):
+        client.call("Read", {"file_path": "a.py"})
+    reply = await session.wait()
+    await session.stop()
+
+    assert reply.failed
+    assert reply.stop_reason == STALL_STOP_REASON
+    assert reply.errors[0] == "repeated Read 3\N{MULTIPLICATION SIGN}"
+    assert reply.errors[1].startswith('last calls: Read {"file_path": "a.py"} | ')
+    assert client.disconnects == 1
+
+
+async def test_a_subagent_that_changes_nothing_is_stalled(tmp_path: Path) -> None:
+    """M different calls without a worktree change answer the task with a stalled reply."""
+    harness = Harness(answer=False, stall=StallLimits(repeats=100, idle_calls=3))
+    session = await harness.launcher.launch(
+        SubagentSpec(name="omni-1", prompt="go"), _worktree(tmp_path)
+    )
+    client = harness.clients[0]
+
+    for index in range(3):
+        client.call("Grep", {"pattern": str(index)})
+    reply = await session.wait()
+    await session.stop()
+
+    assert reply.stop_reason == STALL_STOP_REASON
+    assert reply.errors[0] == "no worktree change in 3 tool calls"
+
+
+async def test_worktree_changes_count_as_progress() -> None:
+    """Calls between which the worktree changes never stall the subagent."""
+    client = FakeStreamingClient(ClaudeAgentOptions(), answer=False)
+    watch = _scripted_watch(StallLimits(repeats=100, idle_calls=2), ["a", "b", "c"])
+    session = SdkSubagentSession(client, watch)
+    await session.send("task")
+
+    for index in range(3):
+        client.call("Edit", {"file_path": f"{index}.py"})
+    client.reply("done", [str(client.sent[0]["uuid"])])
+    reply = await session.wait()
+    await session.stop()
+
+    assert not reply.failed
+    assert reply.text == "done"
+
+
+async def test_messages_without_tool_calls_are_not_watched() -> None:
+    """Text alone never counts as a call, and a session without a watch never stalls."""
+    client = FakeStreamingClient(ClaudeAgentOptions(), answer=False)
+    watched = SdkSubagentSession(client, _scripted_watch(StallLimits(idle_calls=1), []))
+    await watched.send("task")
+    client.push(AssistantMessage(content=[TextBlock(text="thinking")], model="m"))
+    client.reply("done", [str(client.sent[0]["uuid"])])
+    reply = await watched.wait()
+    await watched.stop()
+
+    unwatched_client = FakeStreamingClient(ClaudeAgentOptions(), answer=False)
+    unwatched = SdkSubagentSession(unwatched_client)
+    await unwatched.send("task")
+    for _ in range(10):
+        unwatched_client.call("Read", {"file_path": "a.py"})
+    unwatched_client.reply("also done", [str(unwatched_client.sent[0]["uuid"])])
+    other = await unwatched.wait()
+    await unwatched.stop()
+
+    assert (reply.failed, reply.text) == (False, "done")
+    assert (other.failed, other.text) == (False, "also done")
+
+
+def test_the_fingerprint_follows_the_files_but_not_git(tmp_path: Path) -> None:
+    """Edits, new files and nested files change the fingerprint; `.git` does not."""
+    (tmp_path / ".git").write_text("gitdir: /elsewhere\n")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "a.py").write_text("a = 1\n")
+    first = worktree_fingerprint(tmp_path)
+
+    (tmp_path / ".git").write_text("gitdir: /somewhere/else/entirely\n")
+    unchanged = worktree_fingerprint(tmp_path)
+    (tmp_path / "pkg" / "a.py").write_text("a = 12345\n")
+    edited = worktree_fingerprint(tmp_path)
+    (tmp_path / "b.py").write_text("")
+    added = worktree_fingerprint(tmp_path)
+
+    assert first == unchanged
+    assert len({first, edited, added}) == 3

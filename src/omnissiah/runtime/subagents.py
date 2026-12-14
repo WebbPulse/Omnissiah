@@ -15,23 +15,37 @@ sources, so a repository's settings, hooks and permissions never reach the subag
 Every message is sent with its own uuid. The CLI lists, on each result, the uuids of
 the user messages that turn took in, whether they started it or arrived while it ran,
 so the session knows exactly when every message sent so far has been answered.
+
+A subagent runs with no cap on its agentic turns. A `StallGuard` stops it instead once it
+goes nowhere: the session feeds the guard each tool call it streams, with a fingerprint of
+the worktree's files, and a stall answers every outstanding message with a failed reply
+whose stop reason is `stalled`. A failed result carries its subtype and errors the same way.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import uuid
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    ResultMessage,
+    ToolUseBlock,
+)
 
 from omnissiah.core.prompt import build_subagent_prompt, with_repo_conventions
+from omnissiah.core.stall import STALL_STOP_REASON, StallGuard, StallLimits, ToolCall
 from omnissiah.core.subagents import SubagentReply
 from omnissiah.runtime.agent_sdk import (
-    DEFAULT_MAX_TURNS,
     MICRO_USD_PER_USD,
     guarded_options,
     log_cli_stderr,
@@ -41,17 +55,104 @@ from omnissiah.runtime.conventions import describe_conventions, read_repo_conven
 from omnissiah.tools.builtins import BuiltinGuard, subagent_policy
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 
     from claude_agent_sdk import Message
 
     from omnissiah.core.interfaces import AuditSink, CredentialProvider
     from omnissiah.core.manifest import Manifest
     from omnissiah.core.models import AgentId, RuntimeConfig
+    from omnissiah.core.stall import Stall
     from omnissiah.core.subagents import SubagentSpec
     from omnissiah.core.worktrees import Worktree
 
 logger = logging.getLogger(__name__)
+
+GIT_ENTRY = ".git"
+DEFAULT_STALL_LIMITS = StallLimits()
+
+
+def worktree_fingerprint(root: Path) -> str:
+    """Fingerprint a worktree's files by path, size and modification time.
+
+    It stands in for `git status` and `git diff` without running git in a directory the
+    subagent controls: any edit, new or deleted file changes it. The `.git` entry is
+    skipped, symlinks are not followed, and a file that vanishes mid-walk is left out.
+
+    Args:
+        root: The worktree.
+
+    Returns:
+        A hex digest.
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = sorted(set(subdirectories) - {GIT_ENTRY})
+        for name in sorted(set(files) - {GIT_ENTRY}):
+            path = Path(directory, name)
+            with contextlib.suppress(OSError):
+                stat = path.lstat()
+                entry = f"{path.relative_to(root)}\0{stat.st_size}\0{stat.st_mtime_ns}\n"
+                digest.update(entry.encode())
+    return digest.hexdigest()
+
+
+@dataclass(slots=True)
+class StallWatch:
+    """Feeds a subagent's streamed tool calls to its stall guard.
+
+    Attributes:
+        guard: The guard.
+        fingerprint: Fingerprints the subagent's worktree.
+    """
+
+    guard: StallGuard
+    fingerprint: Callable[[], Awaitable[str]]
+
+    async def check(self, message: AssistantMessage) -> Stall | None:
+        """Note the tool calls in one assistant message.
+
+        Args:
+            message: The message.
+
+        Returns:
+            The stall its calls reach, or None.
+        """
+        calls = [
+            ToolCall.of(block.name, block.input)
+            for block in message.content
+            if isinstance(block, ToolUseBlock)
+        ]
+        if not calls:
+            return None
+        fingerprint = await self.fingerprint()
+        for call in calls:
+            stall = self.guard.observe(call, fingerprint)
+            if stall is not None:
+                return stall
+        return None
+
+
+def watch_worktree(path: Path, limits: StallLimits) -> StallWatch:
+    """Build the stall watch over a subagent's worktree.
+
+    Args:
+        path: The worktree.
+        limits: When to report a stall.
+
+    Returns:
+        A watch that fingerprints the worktree off the event loop.
+    """
+
+    async def fingerprint() -> str:
+        """Fingerprint the worktree in a thread.
+
+        Returns:
+            The fingerprint.
+        """
+        return await asyncio.to_thread(worktree_fingerprint, path)
+
+    return StallWatch(StallGuard(limits), fingerprint)
 
 
 class SubagentSessionEndedError(RuntimeError):
@@ -134,13 +235,15 @@ async def _single(message: dict[str, object]) -> AsyncIterator[dict[str, object]
 class SdkSubagentSession:
     """A running subagent on a connected streaming client."""
 
-    def __init__(self, client: StreamingClient) -> None:
+    def __init__(self, client: StreamingClient, watch: StallWatch | None = None) -> None:
         """Wrap a connected client and start reading its messages.
 
         Args:
             client: The client, already connected.
+            watch: Stops the subagent when it stalls, or None to never stop it.
         """
         self._client = client
+        self._watch = watch
         self._outstanding: list[str] = []
         self._reply = SubagentReply(text="")
         self._changed = asyncio.Condition()
@@ -189,11 +292,16 @@ class SdkSubagentSession:
         await self._client.disconnect()
 
     async def _read(self) -> None:
-        """Read the stream, settling messages as their results arrive."""
+        """Read the stream, settling messages as their results arrive, until a stall."""
         try:
             async for message in self._client.receive_messages():
                 if isinstance(message, ResultMessage):
                     await self._settle(message)
+                elif isinstance(message, AssistantMessage) and self._watch is not None:
+                    stall = await self._watch.check(message)
+                    if stall is not None:
+                        await self._stalled(stall)
+                        return
         except Exception as error:  # noqa: BLE001
             self._failure = error
         finally:
@@ -221,6 +329,26 @@ class SdkSubagentSession:
                 text=result.result or "",
                 failed=result.is_error,
                 cost_micro_usd=round((result.total_cost_usd or 0.0) * MICRO_USD_PER_USD),
+                stop_reason=result.subtype if result.is_error else None,
+                errors=tuple(result.errors or ()) if result.is_error else (),
+            )
+            self._changed.notify_all()
+
+    async def _stalled(self, stall: Stall) -> None:
+        """Answer every outstanding message with a failed reply naming the stall.
+
+        Args:
+            stall: The stall the guard reported.
+        """
+        logger.warning("subagent stalled: %s", stall.reason)
+        async with self._changed:
+            self._outstanding.clear()
+            self._reply = SubagentReply(
+                text=self._reply.text,
+                failed=True,
+                cost_micro_usd=self._reply.cost_micro_usd,
+                stop_reason=STALL_STOP_REASON,
+                errors=stall.errors,
             )
             self._changed.notify_all()
 
@@ -238,7 +366,8 @@ class AgentSdkSubagentLauncher:
         scope_id: str,
         audit: AuditSink | None,
         model: str | None = None,
-        max_turns: int | None = DEFAULT_MAX_TURNS,
+        max_turns: int | None = None,
+        stall: StallLimits | None = DEFAULT_STALL_LIMITS,
         client_factory: StreamingClientFactory = default_streaming_client,
         environ: Mapping[str, str] | None = None,
     ) -> None:
@@ -252,7 +381,9 @@ class AgentSdkSubagentLauncher:
             scope_id: The SME's scope, which the subagents' system prompt describes.
             audit: Where refused tool calls are recorded, or None to record nothing.
             model: The subagents' model, or None for `config.model`.
-            max_turns: The most agentic turns per message, as a circuit breaker.
+            max_turns: The most agentic turns per message, or None, the default, for no
+                cap: the stall guard stops a subagent that goes nowhere instead.
+            stall: When the stall guard stops a subagent, or None to never stop one.
             client_factory: Creates SDK clients. Tests pass a stand-in.
             environ: The environment the SDK inherits. Defaults to `os.environ`.
 
@@ -266,6 +397,7 @@ class AgentSdkSubagentLauncher:
         self._audit = audit
         self._model = config.model if model is None else model
         self._max_turns = max_turns
+        self._stall = stall
         self._client_factory = client_factory
         self._environ = os.environ if environ is None else environ
 
@@ -303,7 +435,8 @@ class AgentSdkSubagentLauncher:
         )
         client = self._client_factory(options)
         await client.connect()
-        session = SdkSubagentSession(client)
+        watch = None if self._stall is None else watch_worktree(worktree.path, self._stall)
+        session = SdkSubagentSession(client, watch)
         try:
             await session.send(spec.prompt)
         except BaseException:
