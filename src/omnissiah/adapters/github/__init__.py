@@ -13,6 +13,7 @@ from omnissiah.adapters.github.auth import (
 )
 from omnissiah.adapters.github.forge import GitHubForge, ReviewEvent
 from omnissiah.adapters.github.git import (
+    BranchInUseError,
     GitCommandError,
     GitIdentity,
     GitWorkspace,
@@ -35,6 +36,7 @@ from omnissiah.adapters.github.poller import (
 __all__ = [
     "AppNotInstalledError",
     "AreaRouter",
+    "BranchInUseError",
     "ChangeKind",
     "FilePrivateKey",
     "GitCommandError",

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from omnissiah.adapters.github import (
+    BranchInUseError,
     GitCommandError,
     GitIdentity,
     GitWorkspace,
@@ -358,12 +359,73 @@ async def test_protected_or_invalid_branches_are_refused(setup: Setup, branch: s
         await setup.workspace.push(path, branch)
 
 
-async def test_existing_branch_raises_git_error(setup: Setup) -> None:
-    """Cutting a branch that already exists raises `GitCommandError`."""
+async def test_branch_held_by_a_live_worktree_is_refused_naming_it(setup: Setup) -> None:
+    """A branch a live worktree has checked out is refused with that worktree named."""
     await setup.workspace.sync()
-    await setup.workspace.create_worktree(setup.tmp_path / "one", "tw/dup")
-    with pytest.raises(GitCommandError):
+    one = await setup.workspace.create_worktree(setup.tmp_path / "one", "tw/dup")
+
+    with pytest.raises(BranchInUseError, match="tw/dup") as refused:
         await setup.workspace.create_worktree(setup.tmp_path / "two", "tw/dup")
+
+    assert refused.value.worktree == one.resolve()
+    assert str(one.resolve()) in str(refused.value)
+    assert not (setup.tmp_path / "two").exists()
+    assert _git(one, "branch", "--show-current") == "tw/dup"
+
+
+async def test_retry_continues_an_existing_branch_at_the_remote_head(setup: Setup) -> None:
+    """A retried subagent's leftover branch is checked out again at the remote's commit."""
+    await setup.workspace.sync()
+    backend: WorktreeBackend = setup.workspace
+    manager = WorktreeManager(
+        backend, root=(setup.tmp_path / "worktrees").resolve(), owner=AgentId("project-1")
+    )
+    first = await manager.create("omni-433b")
+    (first.path / "work.txt").write_text("first attempt\n")
+    await setup.workspace.commit(first.path, "OMNI-433: First attempt")
+    await setup.workspace.push(first.path, first.branch)
+    await manager.release("omni-433b", WorktreeOutcome.ABANDONED)
+    suggestion = _push_to_branch(setup, "suggested.txt", "s\n", first.branch)
+    await setup.workspace.sync()
+
+    retry = await manager.create("omni-433b", base=first.branch)
+
+    assert _git(retry.path, "rev-parse", "HEAD") == suggestion
+    assert _git(retry.path, "branch", "--show-current") == first.branch
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(retry.path, "rev-parse", "--abbrev-ref", "@{upstream}")
+
+
+async def test_stale_worktree_holding_the_branch_is_pruned(setup: Setup) -> None:
+    """A deleted worktree's registration is pruned and its local-only branch continued."""
+    await setup.workspace.sync()
+    gone = await setup.workspace.create_worktree(setup.tmp_path / "wt", "tw/stale")
+    (gone / "work.txt").write_text("unpushed\n")
+    sha = await setup.workspace.commit(gone, "OMNI-444: Unpushed work")
+    shutil.rmtree(gone)
+
+    retry = await setup.workspace.create_worktree(setup.tmp_path / "retry", "tw/stale")
+
+    assert _git(retry, "rev-parse", "HEAD") == sha
+    assert _git(retry, "branch", "--show-current") == "tw/stale"
+    listed = {entry.path for entry in await setup.workspace.list_worktrees()}
+    assert listed == {setup.workspace.clone_dir.resolve(), retry.resolve()}
+
+
+async def test_new_branch_based_on_its_own_remote_branch_is_cut_from_it(setup: Setup) -> None:
+    """With no local branch, the branch is cut fresh from `origin/<base>`, tracking nothing."""
+    path, sha = await _pushed_branch(setup, "fix.txt", "fix\n")
+    await setup.workspace.remove_worktree(path)
+    await setup.workspace.delete_branch("tw/repair")
+
+    fresh = await setup.workspace.create_worktree(
+        setup.tmp_path / "fresh", "tw/repair", base="tw/repair"
+    )
+
+    assert _git(fresh, "rev-parse", "HEAD") == sha
+    assert _git(fresh, "branch", "--show-current") == "tw/repair"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(fresh, "rev-parse", "--abbrev-ref", "@{upstream}")
 
 
 async def test_remove_worktree(setup: Setup) -> None:
@@ -853,24 +915,25 @@ async def test_checkout_worktree_keeps_an_existing_worktree(setup: Setup) -> Non
     assert (path / "draft.txt").read_text() == "unsaved\n"
 
 
-def _push_to_branch(setup: Setup, name: str, content: str) -> str:
-    """Push a commit to `tw/repair` from outside the App's clone, as a reviewer would.
+def _push_to_branch(setup: Setup, name: str, content: str, branch: str = "tw/repair") -> str:
+    """Push a commit to a branch from outside the App's clone, as a reviewer would.
 
     Args:
         setup: The setup.
         name: The file the commit writes.
         content: What it writes there.
+        branch: The remote branch to push to.
 
     Returns:
-        The new head of `tw/repair`.
+        The branch's new head.
     """
     seed = setup.tmp_path / "seed"
-    _git(seed, "fetch", "--quiet", "origin", "tw/repair")
+    _git(seed, "fetch", "--quiet", "origin", branch)
     _git(seed, "switch", "--quiet", "--detach", "FETCH_HEAD")
     (seed / name).write_text(content)
     _git(seed, "add", name)
     _git(seed, "commit", "--quiet", "-m", f"suggest {name}")
-    _git(seed, "push", "--quiet", "origin", "HEAD:refs/heads/tw/repair")
+    _git(seed, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
     return _git(seed, "rev-parse", "HEAD")
 
 

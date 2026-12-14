@@ -97,6 +97,29 @@ class UntrustedWorktreeError(PermissionError):
     """A worktree is not one of the clone's, or its `.git` was redirected."""
 
 
+class BranchInUseError(ValueError):
+    """A branch is checked out in a live worktree, so another cannot check it out.
+
+    Attributes:
+        branch: The branch.
+        worktree: The worktree that has it checked out.
+    """
+
+    def __init__(self, branch: str, worktree: Path) -> None:
+        """Name the branch and the worktree holding it.
+
+        Args:
+            branch: The branch.
+            worktree: The worktree that has it checked out.
+        """
+        super().__init__(
+            f"branch {branch!r} is already checked out in the worktree at {worktree}; "
+            "finish or remove that worktree first"
+        )
+        self.branch = branch
+        self.worktree = worktree
+
+
 @dataclass(frozen=True, slots=True)
 class GitIdentity:
     """The author and committer of the commits an agent makes.
@@ -286,29 +309,76 @@ class GitWorkspace:
         return bool(beyond)
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Check out a new branch in its own worktree, cut from the base branch.
+        """Check out a branch in its own worktree, cutting it from the base branch if new.
 
-        The branch tracks nothing, so a bare `git push` cannot reach the base.
+        A branch the clone already has, such as one a retried subagent's earlier run
+        left behind, is checked out again rather than cut afresh, and `base` is ignored.
+        When the remote has the branch, the local one is reset to the remote's commit,
+        so the retry continues from what was pushed; otherwise it is checked out as it
+        is. A worktree whose directory is gone is pruned so it no longer holds the
+        branch. The branch tracks nothing, so a bare `git push` cannot reach the base.
 
         Args:
             path: Where to create the worktree.
-            branch: The new branch's name.
-            base: The branch to cut from, or None for `base_branch()`.
+            branch: The branch's name.
+            base: The branch to cut a new branch from, or None for `base_branch()`.
 
         Returns:
             The worktree's path.
 
         Raises:
             ValueError: If the branch name is invalid or protected.
-            GitCommandError: If git fails, such as when the branch already exists.
+            BranchInUseError: If a live worktree has the branch checked out.
+            GitCommandError: If git fails.
         """
         await self._check_branch(branch)
-        start = base or await self.base_branch()
-        await self._run(
-            ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
-            cwd=self.clone_dir,
-        )
+        if not await self._has_ref(f"refs/heads/{branch}"):
+            start = base or await self.base_branch()
+            await self._run(
+                ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
+                cwd=self.clone_dir,
+            )
+            return path
+        await self._free_branch(branch)
+        add: tuple[str, ...]
+        if await self._has_ref(f"refs/remotes/origin/{branch}"):
+            add = ("worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{branch}")
+        else:
+            add = ("worktree", "add", str(path), branch)
+        await self._run(add, cwd=self.clone_dir)
         return path
+
+    async def _free_branch(self, branch: str) -> None:
+        """Make sure no worktree holds a branch, pruning ones whose directories are gone.
+
+        Args:
+            branch: The branch.
+
+        Raises:
+            BranchInUseError: If a live worktree still has the branch checked out.
+            GitCommandError: If git fails.
+        """
+        if await self._holder(branch) is None:
+            return
+        await self.prune_worktrees()
+        holder = await self._holder(branch)
+        if holder is not None:
+            raise BranchInUseError(branch, holder)
+
+    async def _holder(self, branch: str) -> Path | None:
+        """Find the worktree that has a branch checked out.
+
+        Args:
+            branch: The branch.
+
+        Returns:
+            The worktree's path as git lists it, or None if no worktree has it.
+
+        Raises:
+            GitCommandError: If git fails.
+        """
+        entries = await self.list_worktrees()
+        return next((entry.path for entry in entries if entry.branch == branch), None)
 
     async def remove_worktree(self, path: Path) -> None:
         """Delete a worktree and anything uncommitted in it.
