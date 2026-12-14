@@ -843,6 +843,7 @@ def completed_event(  # noqa: PLR0913
     ask_id: str,
     duration: timedelta,
     end: DelegationEnd,
+    *,
     serves: Sequence[str] = (),
 ) -> TurnEvent:
     """Build the event that a delegation completed.
@@ -917,7 +918,7 @@ async def delegate(  # noqa: PLR0913
         """
         duration = timedelta(seconds=max(delegation.clock() - started, 0.0))
         end = DelegationEnd(outcome, answer)
-        event = completed_event(caller, chosen, ask_id, duration, end, serves)
+        event = completed_event(caller, chosen, ask_id, duration, end, serves=serves)
         await emit_safely(delegation.observer, event)
 
     chain = delegation.chain.extend(caller)
