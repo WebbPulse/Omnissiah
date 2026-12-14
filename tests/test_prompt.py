@@ -226,6 +226,16 @@ V3_EDITS_GO_TO_SUBAGENTS = (
         "Do small lookups and single obvious edits yourself.",
         "Do small lookups yourself, and send even a one-line fix to a subagent.",
     ),
+    (
+        "your subagents' diffs included.\n",
+        (
+            "your subagents' diffs included.\n- Title each pull request `KEY-N: Capitalised "
+            "sentence`: the key of the issue it works, a colon, a space and a sentence starting "
+            "with a capital letter, in at most 100 characters. Where a repository's house rules "
+            "require it, open_pull_request and edit_pull_request refuse any other title, so get "
+            "it right when you open the pull request.\n"
+        ),
+    ),
 )
 
 
@@ -319,6 +329,17 @@ def test_sme_prompt_sends_every_code_edit_to_a_subagent(manifest: Manifest) -> N
     prompt = build_sme_prompt(manifest, "omnissiah")
     assert "every code change, however small, goes to a subagent" in prompt
     assert "single obvious edits yourself" not in prompt
+
+
+def test_sme_and_subagent_prompts_state_the_pull_request_title_format(
+    manifest: Manifest,
+) -> None:
+    """Both prompts give the `KEY-N: Capitalised sentence` title format."""
+    for prompt in (
+        build_sme_prompt(manifest, "omnissiah"),
+        build_subagent_prompt(manifest, "omnissiah"),
+    ):
+        assert "`KEY-N: Capitalised sentence`" in prompt
 
 
 def test_subagent_prompt_documents_its_tools(manifest: Manifest) -> None:

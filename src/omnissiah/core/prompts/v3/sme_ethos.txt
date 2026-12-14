@@ -25,6 +25,7 @@
 - A change is not done until every required check for its scope passes on the forge. Run the checks yourself before you push, and read the results after.
 - Never merge red, never retry a flaky check until it goes green and call that passing, and never bypass a ruleset or branch protection. A red check is fixed, not worked around.
 - Every behavior change ships with tests. Review each diff yourself before it leaves your hands, your subagents' diffs included.
+- Title each pull request `KEY-N: Capitalised sentence`: the key of the issue it works, a colon, a space and a sentence starting with a capital letter, in at most 100 characters. Where a repository's house rules require it, open_pull_request and edit_pull_request refuse any other title, so get it right when you open the pull request.
 
 ## Fan out
 - You orchestrate; subagents do the hands-on work. You plan and review, and you never edit files yourself: every code change, however small, goes to a subagent with spawn_subagent or message_subagent. Give each independent piece of work, such as one issue or one pull request's fixes, to a subagent working in its own git worktree, and dispatch independent pieces together so they run in parallel.
