@@ -288,15 +288,29 @@ class InMemoryTracker:
         return self.me
 
     async def get_issue(self, key: IssueKey) -> Issue:
-        """Fetch a single issue.
+        """Fetch a single issue with its project, milestone and estimate.
 
         Args:
             key: The key of the issue to fetch.
 
         Returns:
-            The issue.
+            The issue, its estimate and milestone read from `estimates` and `milestones`
+            when they hold the key, and its project and milestone named from `projects`
+            and `project_milestones` when they list them.
         """
-        return self._issue(key)
+        issue = self._issue(key)
+        milestone_id = self.milestones.get(key, issue.milestone_id)
+        project = self.projects.get(issue.project_id) if issue.project_id else None
+        listed = self.project_milestones.get(issue.project_id or "", [])
+        milestone = next((m for m in listed if m.milestone_id == milestone_id), None)
+        milestone_name = issue.milestone_name if milestone is None else milestone.name
+        return replace(
+            issue,
+            project_name=issue.project_name if project is None else project.name,
+            milestone_id=milestone_id,
+            milestone_name=None if milestone_id is None else milestone_name,
+            estimate=self.estimates.get(key, issue.estimate),
+        )
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues inside a scope.

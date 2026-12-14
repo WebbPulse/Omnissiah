@@ -1488,7 +1488,7 @@ class SmeToolset:
         return (
             _Tool(
                 "get_issue",
-                "Read an issue.",
+                "Read an issue: its status, project, milestone, estimate, labels and people.",
                 _schema({"issue": ISSUE}, "issue"),
                 observe,
                 self._get_issue,

@@ -13,7 +13,9 @@ _ISSUE_FIELDS: Final = f"""
     assignee {{ {_USER_FIELDS} }}
     delegate {{ {_USER_FIELDS} }}
     labels(first: 25) {{ nodes {{ name }} }}
-    project {{ id }}
+    project {{ id name }}
+    projectMilestone {{ id name }}
+    estimate
     parent {{ identifier }}
 """
 

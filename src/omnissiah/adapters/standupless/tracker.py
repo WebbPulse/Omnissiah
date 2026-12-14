@@ -14,7 +14,7 @@ header and never appears in a log, error or repr.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
@@ -205,6 +205,8 @@ class StanduplessTracker:
         self._statuses: dict[str, dict[str, _TeamStatus]] = {}
         self._labels: dict[str, dict[str, str]] = {}
         self._members: dict[str, str] | None = None
+        self._project_names: dict[str, str] = {}
+        self._milestone_names: dict[str, dict[str, str]] = {}
         self._sessions_available = True
 
     async def __aenter__(self) -> Self:
@@ -269,19 +271,30 @@ class StanduplessTracker:
         return self._me
 
     async def get_issue(self, key: IssueKey) -> Issue:
-        """Fetch a single issue by its key.
+        """Fetch a single issue by its key, naming its project and milestone.
 
         Args:
             key: The key of the issue to fetch.
 
         Returns:
-            The issue.
+            The issue, with the names of its project and milestone when the workspace
+            still lists them.
 
         Raises:
             KeyError: If the workspace has no such issue.
-            StanduplessAPIError: If the API refuses the request.
+            StanduplessAPIError: If the API refuses a request.
         """
-        return await self.issue_from_wire(await self._read_issue(key))
+        issue = await self.issue_from_wire(await self._read_issue(key))
+        if issue.project_id is None:
+            return issue
+        milestone_name = None
+        if issue.milestone_id is not None:
+            milestone_name = await self._milestone_name(issue.project_id, issue.milestone_id)
+        return replace(
+            issue,
+            project_name=await self._project_name(issue.project_id),
+            milestone_name=milestone_name,
+        )
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues, triage included, inside an agent's scope.
@@ -1230,6 +1243,45 @@ class StanduplessTracker:
             return None
         return identifier(parent, "key")
 
+    async def _project_name(self, project_id: str) -> str | None:
+        """Read a project's name, once per project.
+
+        Args:
+            project_id: The project's id.
+
+        Returns:
+            The project's name, or None if the workspace no longer has it.
+        """
+        if project_id not in self._project_names:
+            path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}"
+            try:
+                row = await self._http.request("GET", path, missing=project_id)
+            except KeyError:
+                return None
+            self._project_names[project_id] = string(row, "name")
+        return self._project_names[project_id]
+
+    async def _milestone_name(self, project_id: str, milestone_id: str) -> str | None:
+        """Read a project milestone's name, rereading the project's milestones on a miss.
+
+        Args:
+            project_id: The project the milestone belongs to.
+            milestone_id: The milestone's id.
+
+        Returns:
+            The milestone's name, or None if the project no longer lists it.
+        """
+        names = self._milestone_names.get(project_id)
+        if names is None or milestone_id not in names:
+            path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/milestones"
+            try:
+                rows = await self._http.pages(path, "milestones", {"limit": PAGE_LIMIT})
+            except KeyError:
+                return None
+            names = {identifier(row, "milestone_id"): string(row, "name") for row in rows}
+            self._milestone_names[project_id] = names
+        return names.get(milestone_id)
+
     async def _read_issue(self, key: IssueKey) -> JsonObject:
         """Read an issue's raw representation by key.
 
@@ -1292,6 +1344,8 @@ class StanduplessTracker:
             labels=await self._label_names(team_id, strings(raw, "label_ids")),
             project_id=optional_identifier(raw, "project_id"),
             parent=IssueKey(parent_key) if parent_key else None,
+            milestone_id=optional_identifier(raw, "project_milestone_id"),
+            estimate=optional_string(raw, "estimate"),
         )
 
     def comment_from_wire(self, key: IssueKey, raw: JsonObject) -> Comment:

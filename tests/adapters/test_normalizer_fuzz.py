@@ -278,7 +278,9 @@ LINEAR_ISSUE: Final[dict[str, Json]] = {
     "assignee": None,
     "delegate": None,
     "labels": {"nodes": [{"name": "ops"}]},
-    "project": {"id": "proj-1"},
+    "project": {"id": "proj-1", "name": "Planner"},
+    "projectMilestone": {"id": "ms-1", "name": "Beta"},
+    "estimate": 3,
     "parent": {"identifier": "ENG-0"},
 }
 LINEAR_SESSION: Final[dict[str, Json]] = {
@@ -647,6 +649,12 @@ ID_CASES: Final[
         LinearResponseError,
     ),
     "linear project": (LINEAR_ISSUE, ("project", "id"), issue_from_node, LinearResponseError),
+    "linear milestone": (
+        LINEAR_ISSUE,
+        ("projectMilestone", "id"),
+        issue_from_node,
+        LinearResponseError,
+    ),
     "linear parent issue": (
         LINEAR_ISSUE,
         ("parent", "identifier"),
