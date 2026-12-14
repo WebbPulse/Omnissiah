@@ -1379,9 +1379,7 @@ async def test_a_reply_for_several_delegations_gives_each_its_own_part(tmp_path:
         modules_wake = Wake(agent_id=MODULES, events=tuple(woken[MODULES]))
         await delegator.settle(modules_wake, await _ended(modules_wake, "both done"))
         reply = Wake(agent_id=TEAM, events=tuple((await _claim_events(queue))[TEAM]))
-        relayed = (
-            f'<reply ask="{first}">v2 shipped</reply><reply ask="{second}">docs fixed</reply>'
-        )
+        relayed = f'<reply ask="{first}">v2 shipped</reply><reply ask="{second}">docs fixed</reply>'
         passed = await delegator.settle(reply, await _ended(reply, relayed))
         assert [queued.entry.delegation_id for queued in passed] == [first, second]
         further = _by_heading((await _claim_events(queue))[ROOT])
