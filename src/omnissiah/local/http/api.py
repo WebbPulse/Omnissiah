@@ -13,7 +13,16 @@ from fastapi import APIRouter
 from omnissiah.local.chat import ChatService
 from omnissiah.local.config_service import LocalConfigService, View
 from omnissiah.local.http.problems import Problem
-from omnissiah.local.http.routes import agents, audit, budgets, chat, constraints, scopes, tree
+from omnissiah.local.http.routes import (
+    agents,
+    audit,
+    budgets,
+    chat,
+    constraints,
+    merge_halts,
+    scopes,
+    tree,
+)
 
 __all__ = ["Health", "Problem", "build_router"]
 
@@ -45,7 +54,7 @@ def build_router(service: LocalConfigService, chat_service: ChatService | None =
         """Report that the server is up."""
         return Health(status="ok")
 
-    for section in (scopes, budgets, agents, audit, constraints):
+    for section in (scopes, budgets, agents, audit, constraints, merge_halts):
         router.include_router(section.build_router(service))
     router.include_router(chat.build_router(service, chat_service))
     router.include_router(tree.build_router(service))

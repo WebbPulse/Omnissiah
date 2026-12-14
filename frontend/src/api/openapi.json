@@ -1134,6 +1134,15 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "HaltKind": {
+        "description": "Why merging in a repository stopped.",
+        "enum": [
+          "bypass",
+          "unverified"
+        ],
+        "title": "HaltKind",
+        "type": "string"
+      },
       "Health": {
         "additionalProperties": false,
         "description": "The answer to a health check.\n\nAttributes:\n    status: Always `ok` when the server answers.",
@@ -1169,6 +1178,80 @@
           "reason"
         ],
         "title": "KillSwitchView",
+        "type": "object"
+      },
+      "MergeHaltView": {
+        "additionalProperties": false,
+        "description": "One repository where merging stopped.\n\nAttributes:\n    repository: The repository as `owner/name`, in lower case.\n    kind: Why merging stopped: a merge bypassed a ruleset, or could not be checked.\n    reason: What went wrong, in one line.\n    base_ref: The branch the merge landed on.\n    pull_request: The merged pull request.\n    issue: The issue the merge was for.\n    merge_sha: The merge commit, or None if unknown.\n    clearable: Whether the halt may be cleared here, which only `unverified` may.",
+        "properties": {
+          "base_ref": {
+            "title": "Base Ref",
+            "type": "string"
+          },
+          "clearable": {
+            "title": "Clearable",
+            "type": "boolean"
+          },
+          "issue": {
+            "title": "Issue",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HaltKind"
+          },
+          "merge_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merge Sha"
+          },
+          "pull_request": {
+            "title": "Pull Request",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "repository": {
+            "title": "Repository",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "kind",
+          "reason",
+          "base_ref",
+          "pull_request",
+          "issue",
+          "merge_sha",
+          "clearable"
+        ],
+        "title": "MergeHaltView",
+        "type": "object"
+      },
+      "MergeHaltsView": {
+        "additionalProperties": false,
+        "description": "Every repository where merging stopped.\n\nAttributes:\n    halts: The halts, by repository.",
+        "properties": {
+          "halts": {
+            "items": {
+              "$ref": "#/components/schemas/MergeHaltView"
+            },
+            "title": "Halts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "halts"
+        ],
+        "title": "MergeHaltsView",
         "type": "object"
       },
       "MessageList": {
@@ -3426,6 +3509,94 @@
           }
         },
         "summary": "Get Health"
+      }
+    },
+    "/api/merge-halts": {
+      "get": {
+        "description": "Read every repository where merging stopped, without writing the ledger.",
+        "operationId": "listMergeHalts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeHaltsView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Merge Halts"
+      }
+    },
+    "/api/merge-halts/{owner}/{name}/clear": {
+      "post": {
+        "description": "Let SMEs merge in a repository again, if its merges stopped unverified.",
+        "operationId": "clearMergeHalt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "owner",
+            "required": true,
+            "schema": {
+              "title": "Owner",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeHaltView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clear Merge Halt"
       }
     },
     "/api/scopes": {

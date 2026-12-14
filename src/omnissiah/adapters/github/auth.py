@@ -333,6 +333,14 @@ class GitHubAppAuth:
             if response.status_code == HTTPStatus.NOT_FOUND:
                 self._installations.pop(repo.full_name.lower(), None)
             msg = f"GitHub refused an installation token for {repo.full_name}"
+            if permissions:
+                asked = sorted(permissions.items())
+                wanted = ", ".join(f"{name}: {level}" for name, level in asked)
+                # GitHub answers 422 when the token asks for more than the installation holds.
+                if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
+                    msg = f"{msg}: the installation lacks {wanted}"
+                else:
+                    msg = f"{msg} with {wanted}"
             raise GitHubAuthError(msg, status_code=response.status_code)
         token, expires_at = self._read_token(response)
         return InstallationToken(token=token, expires_at=expires_at, repo=repo)

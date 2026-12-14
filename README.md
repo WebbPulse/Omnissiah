@@ -301,7 +301,7 @@ A path belongs to the scope whose matching glob is most specific; ties are co-ow
 `dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: the workspace hub, the OMNI team hub and one derived SME per OMNI project, all at `propose`. The team hub and the project SMEs co-own this repository; the workspace hub owns no code. Agents may open pull requests, and review and CI gates still apply. To run it:
 
 1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above. The Standupless key must be an agent's key; the config sets `require_agent = true`, so a person's key fails `config check` and `up`.
-2. Save the GitHub App's private key to `~/.config/omnissiah/github-app.pem`, readable only by you.
+2. Save the GitHub App's private key to `~/.config/omnissiah/github-app.pem`, readable only by you. The App needs these repository permissions: `contents: write`, `pull_requests: write`, `checks: read`, `actions: read`, `administration: read` and `metadata: read`. Without `administration: read` no merge can be checked against the rulesets, so the first merge stops merging in its repository as `unverified`; clear that stop with `POST /api/merge-halts/{owner}/{name}/clear` once the permission is granted.
 3. `omnissiah config check -c dogfood/omni/config.toml` confirms the config and credentials.
 4. `omnissiah plan -c dogfood/omni/config.toml` reads the OMNI projects, shows the SME each scope attaches to and confirms the App can reach the repository. It writes nothing and starts no turn.
 5. `omnissiah up -c dogfood/omni/config.toml` starts the SMEs.

@@ -286,6 +286,37 @@ async def test_refused_mint_raises_with_status(
     with pytest.raises(GitHubAuthError) as raised:
         await auth.installation_token(REPO, permissions={"administration": "write"})
     assert raised.value.status_code == 403
+    assert str(raised.value).endswith(f"for {REPO.full_name} with administration: write")
+
+
+async def test_a_narrowed_token_the_installation_lacks_names_the_permissions(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A 422 refusal of a narrowed token says which permissions the installation lacks."""
+    _install(router, REPO)
+    router.post("/app/installations/42/access_tokens").respond(422, json={"message": "no"})
+
+    with pytest.raises(GitHubAuthError) as raised:
+        await auth.installation_token(
+            REPO, permissions={"administration": "read", "actions": "read"}
+        )
+    assert raised.value.status_code == 422
+    assert str(raised.value) == (
+        f"GitHub refused an installation token for {REPO.full_name}: "
+        "the installation lacks actions: read, administration: read"
+    )
+
+
+async def test_a_refused_broad_token_names_no_permissions(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A refusal of an unnarrowed token keeps the plain message."""
+    _install(router, REPO)
+    router.post("/app/installations/42/access_tokens").respond(422, json={"message": "no"})
+
+    with pytest.raises(GitHubAuthError) as raised:
+        await auth.installation_token(REPO)
+    assert str(raised.value) == f"GitHub refused an installation token for {REPO.full_name}"
 
 
 async def test_missing_private_key_raises(client: httpx.AsyncClient) -> None:
