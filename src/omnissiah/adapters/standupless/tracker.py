@@ -788,8 +788,12 @@ class StanduplessTracker:
     async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
         """List a project's milestones in its manual order.
 
-        A milestone counts as completed once it holds issues and none is still to do or
-        in progress. Its target date is read when it has one.
+        A Standupless milestone has no completed or archived field of its own, and its
+        issue counts are no such signal: a milestone whose issues are all closed may
+        still be the one an active project is working toward. So a milestone counts as
+        completed only when its project is no longer open, that is archived or with a
+        completed or cancelled status. The project is read only when it has milestones.
+        Each milestone's target date is read when it has one.
 
         Args:
             project_id: The project whose milestones to list.
@@ -801,21 +805,23 @@ class StanduplessTracker:
             KeyError: If the workspace has no such project.
             StanduplessAPIError: If the API refuses the request.
         """
-        path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/milestones"
-        rows = await self._http.pages(path, "milestones", {"limit": PAGE_LIMIT})
-        milestones: list[ProjectMilestone] = []
-        for row in rows:
-            counts = as_object(row.get("counts"), "a milestone's counts")
-            remaining = integer(counts, "todo") + integer(counts, "in_progress")
-            milestones.append(
-                ProjectMilestone(
-                    milestone_id=identifier(row, "milestone_id"),
-                    name=string(row, "name"),
-                    completed=integer(counts, "total") > 0 and remaining == 0,
-                    target_date=_target_date(row),
-                )
+        project_path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}"
+        rows = await self._http.pages(
+            f"{project_path}/milestones", "milestones", {"limit": PAGE_LIMIT}
+        )
+        if not rows:
+            return []
+        project = await self._http.request("GET", project_path, missing=project_id)
+        completed = _project_state(project) is not TrackerScopeState.OPEN
+        return [
+            ProjectMilestone(
+                milestone_id=identifier(row, "milestone_id"),
+                name=string(row, "name"),
+                completed=completed,
+                target_date=_target_date(row),
             )
-        return milestones
+            for row in rows
+        ]
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
         """Reuse this agent's open session on an issue, or open one.
