@@ -225,7 +225,7 @@ async def test_events_round_trip_through_storage(
     assert all(
         getattr(event, field.name) != getattr(defaults, field.name) for field in fields(Event)
     )
-    bare = Event("e-2", AgentId("a"), WakeReason.TIMED_REWAKE, event.occurred_at)
+    bare = Event("e-2", AgentId("a"), WakeReason.TIMED_REWAKE, UNIX_EPOCH)
     await queue.enqueue(Wake(AgentId("a"), (event, bare)))
     lease = await must_claim(queue)
     assert lease.wake == coalesce([event, bare])[0]
