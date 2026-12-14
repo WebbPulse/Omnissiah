@@ -264,6 +264,7 @@ from omnissiah.core.verification import (
     gate,
     plan_checks,
     render_evidence,
+    unmapped_scopes,
 )
 from omnissiah.core.watches import WATCH_SOURCE, WatchDraft, WatchKind, normalize_watch
 from omnissiah.core.worktrees import WorktreeOutcome
@@ -6497,7 +6498,7 @@ class SmeToolset:
         record = None
         if plan:
             record = await self._evidence(change, plan)
-        decision = gate(plan, record, head_sha)
+        decision = gate(plan, record, head_sha, unmapped_scopes(manifest, scopes, repo))
         detail = json.dumps(
             {
                 "action": action,

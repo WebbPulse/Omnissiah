@@ -2229,6 +2229,35 @@ async def test_a_refused_push_pushes_nothing_and_can_be_retried() -> None:
     assert [gate["allowed"] for gate in world.gates] == [False, True]
 
 
+async def test_a_push_whose_required_checks_have_no_local_command_is_refused() -> None:
+    """A scope requiring only checks the manifest cannot run locally closes the gate."""
+    unmapped = parse_manifest(
+        """
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["**"]}]
+    checks: [all-checks-passed]
+    autonomy: act
+    model: claude-opus-5-5
+"""
+    )
+    world = World(Autonomy.PROPOSE, manifest=unmapped)
+    await world.call("create_branch", repo=REPO, branch="tw/x")
+    world.workspace.edit(worktree_path(ROOT, "tw/x"), "src/a.py")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+    problem = (
+        "scope omnissiah requires `all-checks-passed` but the manifest defines no local "
+        f"command for it in {REPO}; add a `verification` entry for its checks"
+    )
+    assert error
+    assert f"- {problem}" in text
+    assert world.forge.heads == {}
+    assert world.gates[0]["problems"] == [problem]
+    assert world.gates[0]["allowed"] is False
+
+
 async def test_push_to_an_open_pull_request_posts_the_evidence_there_and_on_the_ticket() -> None:
     """A push naming its pull request and issue posts the evidence block on both."""
     world = World(Autonomy.PROPOSE)
