@@ -83,7 +83,7 @@ class LinkObserver:
         links: Each subagent name, pull request number and address heard.
     """
 
-    links: list[tuple[str, int, str]] = field(default_factory=list)
+    links: list[tuple[str, int, str]] = field(default_factory=list[tuple[str, int, str]])
 
     async def changed(self, report: SubagentReport) -> None:
         """Ignore a state change.

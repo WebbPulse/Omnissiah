@@ -108,9 +108,11 @@ test('switches the theme and keeps it across a reload', async ({ page }) => {
   await page.goto('/overview');
   const root = page.locator('html');
   await expect(root).toHaveAttribute('data-theme', 'dark');
+  await expectSection(page, 'Overview');
 
   await page.keyboard.press('ControlOrMeta+k');
   const palette = page.getByRole('dialog', { name: 'Command palette' });
+  await expect(palette).toBeVisible();
   await palette.getByRole('combobox', { name: 'Command' }).fill('switch theme');
   await palette.getByRole('option', { name: /Switch theme/ }).click();
   await expect(root).toHaveAttribute('data-theme', 'light');
