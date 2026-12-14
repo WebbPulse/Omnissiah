@@ -17,6 +17,7 @@ from omnissiah.cloud.router.routing import (
     RoutingError,
     RoutingTable,
     decode_table,
+    derived_hubs,
     encode_table,
     mentioned,
     mentions,
@@ -24,9 +25,19 @@ from omnissiah.cloud.router.routing import (
     route,
     without_opted_out,
 )
-from omnissiah.core.manifest import parse_manifest
+from omnissiah.core.manifest import (
+    Autonomy,
+    Manifest,
+    Model,
+    RepoRule,
+    TrackerScope,
+    TrackerScopeKind,
+    parse_manifest,
+)
+from omnissiah.core.manifest import Scope as ManifestScope
 from omnissiah.core.models import AgentId, IssueKey, Scope, StatusCategory, WakeReason
-from omnissiah.core.registry import ADHOC_AGENT_ID
+from omnissiah.core.pull_wakes import narrow_owners
+from omnissiah.core.registry import ADHOC_AGENT_ID, sme_id
 from tests.ingress.support import github_payload
 from tests.router.support import (
     BUILDER,
@@ -774,3 +785,168 @@ def test_a_manifest_with_every_scope_opted_in_keeps_the_table() -> None:
     manifest = parse_manifest(OPT_MANIFEST.replace("    enabled: false\n", ""))
 
     assert without_opted_out(OPT_TABLE, manifest) == OPT_TABLE
+
+
+TEAM: Final = TrackerScope(TrackerScopeKind.TEAM, "OMNI")
+PROJECT: Final = TrackerScope(TrackerScopeKind.PROJECT, "p1")
+UNRELATED: Final = TrackerScope(TrackerScopeKind.PROJECT, "WEB")
+HUB: Final = sme_id(TEAM)
+PROJECT_SME: Final = sme_id(PROJECT)
+UNRELATED_SME: Final = sme_id(UNRELATED)
+
+
+def manifest_scope(
+    scope_id: str, tracker: TrackerScope, derived_from: str | None = None
+) -> ManifestScope:
+    """Build a manifest scope owning all of the monorepo.
+
+    Args:
+        scope_id: The scope's id.
+        tracker: The tracker scope it covers.
+        derived_from: The team scope it was derived from, if any.
+
+    Returns:
+        The scope.
+    """
+    return ManifestScope(
+        id=scope_id,
+        tracker=tracker,
+        repos=(RepoRule(MONO, ("**",)),),
+        checks=(),
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+        derived_from=derived_from,
+    )
+
+
+DERIVED: Final = Manifest(
+    version=1,
+    scopes=(
+        manifest_scope("omni", TEAM),
+        manifest_scope("omni--p1", PROJECT, derived_from="omni"),
+        manifest_scope("web", UNRELATED),
+    ),
+)
+HUBS: Final = RoutingTable(
+    agents=(
+        AgentRoute(
+            HUB,
+            repos=frozenset({MONO}),
+            paths=frozenset({(MONO, "**")}),
+            handles=frozenset({(Provider.GITHUB, "omni-hub")}),
+        ),
+        AgentRoute(PROJECT_SME, repos=frozenset({MONO}), paths=frozenset({(MONO, "services/**")})),
+        AgentRoute(UNRELATED_SME, repos=frozenset({MONO}), paths=frozenset({(MONO, "web/**")})),
+    ),
+    hubs=frozenset({(PROJECT_SME, HUB)}),
+)
+
+
+def test_derived_hubs_follows_the_local_narrowing_rule() -> None:
+    """The table's derivation narrows every owner set as `narrow_owners` does."""
+    hubs = derived_hubs(DERIVED, (HUB, PROJECT_SME, UNRELATED_SME))
+    table = replace(HUBS, hubs=hubs)
+    agents = (HUB, PROJECT_SME, UNRELATED_SME)
+    owner_sets = [
+        frozenset(agent for bit, agent in enumerate(agents) if mask >> bit & 1)
+        for mask in range(1 << len(agents))
+    ]
+
+    assert hubs == HUBS.hubs
+    for owners in owner_sets:
+        assert table.narrow(owners) == narrow_owners(DERIVED, owners)
+
+
+def test_derived_hubs_leaves_out_an_agent_the_table_does_not_route() -> None:
+    """A pair naming an agent outside the table is left out."""
+    assert derived_hubs(DERIVED, (PROJECT_SME, UNRELATED_SME)) == frozenset()
+    assert derived_hubs(DERIVED, (HUB,)) == frozenset()
+
+
+def test_a_pull_request_owned_by_a_hub_and_its_project_wakes_only_the_project() -> None:
+    """A team hub is not woken alongside the project agent derived from it."""
+    assert woken(HUBS, ("services/api/main.py", "docs/index.md")) == [PROJECT_SME]
+
+
+def test_a_pull_request_only_the_hub_owns_still_wakes_the_hub() -> None:
+    """A team hub alone still owns the pull request."""
+    assert woken(HUBS, ("docs/index.md",)) == [HUB]
+
+
+def test_unrelated_owners_of_a_pull_request_all_wake() -> None:
+    """A hub beside an agent not derived from it is not narrowed away."""
+    assert set(woken(HUBS, ("docs/index.md", "web/app.tsx"))) == {HUB, UNRELATED_SME}
+    assert set(woken(HUBS, ("services/api/main.py", "web/app.tsx"))) == {
+        PROJECT_SME,
+        UNRELATED_SME,
+    }
+
+
+def test_the_fallback_owners_of_a_pull_request_are_narrowed_too() -> None:
+    """With the files unknown, every agent on the repo but the covered hub wakes."""
+    assert set(woken(HUBS, None)) == {PROJECT_SME, UNRELATED_SME}
+    assert set(woken(replace(HUBS, hubs=frozenset()), None)) == {HUB, PROJECT_SME, UNRELATED_SME}
+
+
+def test_a_hub_its_pull_request_comment_mentions_still_wakes() -> None:
+    """Narrowing never drops an agent a mention reached."""
+    routed = route(
+        github_comment("@omni-hub can you look?", repo=MONO),
+        HUBS,
+        files=("services/api/main.py", "docs/index.md"),
+    )
+
+    assert {(e.agent_id, e.reason) for e in routed.events} == {
+        (HUB, WakeReason.MENTION),
+        (PROJECT_SME, WakeReason.COMMENT),
+    }
+
+
+def test_a_table_with_hubs_survives_a_round_trip() -> None:
+    """The hubs encode as sorted lists by derived agent and decode back."""
+    body = json.loads(encode_table(HUBS))
+
+    assert body["hubs"] == {PROJECT_SME: [HUB]}
+    assert decode_table(encode_table(HUBS)) == HUBS
+
+
+def test_a_table_without_hubs_omits_the_field_and_still_decodes() -> None:
+    """A table written before hubs existed decodes with none, and none encodes as absent."""
+    assert "hubs" not in json.loads(encode_table(PATHS))
+    assert decode_table('{"version":1,"own_actor_ids":[],"agents":[]}').hubs == frozenset()
+
+
+@pytest.mark.parametrize(
+    "hubs",
+    [
+        '{"ghost":["a"]}',
+        '{"a":["ghost"]}',
+        '{"a":"b"}',
+        "[]",
+        '{"a":[""]}',
+    ],
+)
+def test_a_table_whose_hubs_are_malformed_or_unknown_is_refused(hubs: str) -> None:
+    """Hubs naming an agent the table does not route, or of the wrong shape, are refused."""
+    data = (
+        '{"version":1,"own_actor_ids":[],"agents":['
+        '{"agent_id":"a","app_user_ids":[],"repos":[]},'
+        '{"agent_id":"b","app_user_ids":[],"repos":[]}'
+        f'],"hubs":{hubs}}}'
+    )
+
+    with pytest.raises(RoutingError):
+        decode_table(data)
+
+
+def test_opting_out_drops_the_hubs_naming_the_agent() -> None:
+    """An opted-out agent leaves the hubs with its routes."""
+    manifest = Manifest(
+        version=1,
+        scopes=(replace(DERIVED.scopes[0], enabled=False), *DERIVED.scopes[1:]),
+    )
+
+    table = without_opted_out(HUBS, manifest)
+
+    assert table.hubs == frozenset()
+    assert without_opted_out(HUBS, DERIVED).hubs == HUBS.hubs

@@ -26,6 +26,7 @@ turn an unrouted `IngressChange` into per-agent `Event`s without reading upstrea
     }
   ],
   "repo_owners": {"owner/name": ["<agent ID>"]},
+  "hubs": {"<derived agent ID>": ["<hub agent ID>"]},
   "standupless_workspace_id": "<workspace ID>"
 }
 ```
@@ -44,11 +45,16 @@ touches no path any agent's globs own.
 each of its lists is optional, and at least one must name something. An agent without
 one is reached by no tracker comment, and summoned only by its app user or handle.
 
+`hubs` is optional, and maps the agent of each scope derived from a team scope to the
+team scope's agent, its hub, as `derived_hubs` finds them in the manifest by
+`omnissiah.core.pull_wakes.narrow_owners`'s rule. It names only agents the table does. A
+table without it narrows no pull request's owners.
+
 `standupless_workspace_id` is optional, and names the Standupless workspace the org's
 issues are read from. Without it, Standupless changes that need the issue stay parked.
 
 `without_opted_out` drops the agents of a manifest's opted-out scopes, so a table built
-through it routes no change to them.
+through it routes no change to them, and drops every `hubs` pair that names one.
 
 `route` decides from the change and the table alone:
 
@@ -65,7 +71,10 @@ through it routes no change to them.
   it. A pull request whose files no agent owns goes to the repository's owners, or, when
   it has none, to every agent on the repository. Without its files, which only a forge
   read gives, it goes to every agent on the repository, or to the repository's owners
-  when no agent is on it.
+  when no agent is on it. Whichever way they were found, the owners are then narrowed as
+  the local poller narrows them: a team hub agent is dropped when an agent derived from
+  it is also an owner (`RoutingTable.narrow`). An agent the change's comment mentions is
+  still woken.
 - A comment on a pull request goes to the agents with a manifest rule on its repository.
 - A comment by one of Omnissiah's own actors is dropped.
 - A comment that mentions an agent's handle on its provider wakes that agent with a
@@ -110,7 +119,7 @@ ROUTING_VERSION: Final = 1
 
 _TABLE_FIELDS: Final = frozenset({"version", "own_actor_ids", "agents"})
 _AGENT_FIELDS: Final = frozenset({"agent_id", "app_user_ids", "repos"})
-_OPTIONAL_TABLE_FIELDS: Final = frozenset({"repo_owners", "standupless_workspace_id"})
+_OPTIONAL_TABLE_FIELDS: Final = frozenset({"repo_owners", "standupless_workspace_id", "hubs"})
 _OPTIONAL_AGENT_FIELDS: Final = frozenset({"handles", "paths", "scope"})
 _SCOPE_FIELDS: Final = frozenset({"team_keys", "project_ids", "labels"})
 _CLOSED: Final = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
@@ -173,12 +182,42 @@ class RoutingTable:
             changes, as repository and agent.
         standupless_workspace_id: The Standupless workspace the org's issues are read
             from, or None when the org has none.
+        hubs: Each agent of a scope derived from a team scope, and the agent of that team
+            scope, its hub, as derived agent and hub agent.
     """
 
     agents: tuple[AgentRoute, ...] = ()
     own_actor_ids: frozenset[str] = frozenset()
     repo_owners: frozenset[tuple[str, AgentId]] = frozenset()
     standupless_workspace_id: str | None = None
+    hubs: frozenset[tuple[AgentId, AgentId]] = frozenset()
+
+    def narrow(self, owners: frozenset[AgentId]) -> frozenset[AgentId]:
+        """Drop each team hub agent whose derived project agent is also an owner.
+
+        This is `omnissiah.core.pull_wakes.narrow_owners`'s rule, over the derivation the
+        table carries in place of the manifest.
+
+        Args:
+            owners: The agents routing found for a pull request.
+
+        Returns:
+            The owners less every hub agent one of whose derived agents is among them.
+        """
+        return owners - {hub for derived, hub in self.hubs if derived in owners}
+
+    def github_handles(self) -> frozenset[str]:
+        """List the handles agents are mentioned by on GitHub, such as the App's slug.
+
+        Returns:
+            The handles, casefolded and without a bot login's `[bot]`.
+        """
+        return frozenset(
+            _fold(handle)
+            for agent in self.agents
+            for provider, handle in agent.handles
+            if provider is Provider.GITHUB
+        )
 
     def by_scope(self, issue: Issue) -> frozenset[AgentId]:
         """Find the agents whose tracker scope holds an issue while it is open.
@@ -394,7 +433,7 @@ def _targets(
         return session_owner(table, table.by_app_users(apps), issue)
     match change.kind:
         case ChangeKind.PULL_REQUEST:
-            return _pull_request_targets(change.repo, table, files)
+            return table.narrow(_pull_request_targets(change.repo, table, files))
         case ChangeKind.COMMENT if change.repo is not None:
             return table.by_repo(change.repo)
         case ChangeKind.COMMENT:
@@ -580,6 +619,39 @@ def without_opted_out(table: RoutingTable, manifest: Manifest) -> RoutingTable:
         repo_owners=frozenset(
             (repo, agent) for repo, agent in table.repo_owners if agent not in dropped
         ),
+        hubs=frozenset(
+            (derived, hub)
+            for derived, hub in table.hubs
+            if derived not in dropped and hub not in dropped
+        ),
+    )
+
+
+def derived_hubs(
+    manifest: Manifest, agents: Iterable[AgentId]
+) -> frozenset[tuple[AgentId, AgentId]]:
+    """Find each derived scope's agent and its team scope's agent, for a routing table.
+
+    The rule is `omnissiah.core.pull_wakes.narrow_owners`'s: a scope whose `derived_from`
+    names a scope of the manifest makes that scope's agent a hub of its own agent, so
+    `RoutingTable.narrow` drops the hub when both own a pull request.
+
+    Args:
+        manifest: The scope manifest, with any derived scopes.
+        agents: The agents the table routes to; a pair naming any other is left out.
+
+    Returns:
+        The pairs, as derived agent and hub agent.
+    """
+    routed = frozenset(agents)
+    teams = {scope.id: sme_id(scope.tracker) for scope in manifest.scopes}
+    pairs = {
+        (sme_id(scope.tracker), teams[scope.derived_from])
+        for scope in manifest.scopes
+        if scope.derived_from in teams
+    }
+    return frozenset(
+        (derived, hub) for derived, hub in pairs if derived in routed and hub in routed
     )
 
 
@@ -608,6 +680,7 @@ def encode_table(table: RoutingTable) -> str:
                 for agent in table.agents
             ],
             "repo_owners": _encode_pairs(table.repo_owners),
+            **({"hubs": _encode_pairs(table.hubs)} if table.hubs else {}),
             **(
                 {}
                 if table.standupless_workspace_id is None
@@ -630,7 +703,8 @@ def decode_table(data: str | bytes) -> RoutingTable:
 
     Raises:
         RoutingError: If the text is not JSON, has another version, names an agent twice,
-            or any field is missing, extra or of the wrong type.
+            its `repo_owners` or `hubs` name an agent it does not route, or any field is
+            missing, extra or of the wrong type.
     """
     try:
         raw: object = json.loads(data)
@@ -659,6 +733,13 @@ def decode_table(data: str | bytes) -> RoutingTable:
     if not {agent for _, agent in repo_owners} <= set(ids):
         msg = "routing table repo_owners names an agent the table does not"
         raise RoutingError(msg)
+    hubs = frozenset(
+        (AgentId(derived), AgentId(hub))
+        for derived, hub in _pairs(body.get("hubs", {}), "routing table.hubs")
+    )
+    if not {agent for pair in hubs for agent in pair} <= set(ids):
+        msg = "routing table hubs names an agent the table does not"
+        raise RoutingError(msg)
     workspace = body.get("standupless_workspace_id")
     if workspace is not None and (not isinstance(workspace, str) or not workspace):
         msg = "routing table standupless_workspace_id is not a non-empty string"
@@ -668,6 +749,7 @@ def decode_table(data: str | bytes) -> RoutingTable:
         own_actor_ids=_strings(body, "own_actor_ids", "table"),
         repo_owners=repo_owners,
         standupless_workspace_id=workspace,
+        hubs=hubs,
     )
 
 
