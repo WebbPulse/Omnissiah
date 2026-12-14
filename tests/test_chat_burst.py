@@ -397,7 +397,7 @@ def test_streamed_blocks_reach_only_their_ask_whatever_the_cut() -> None:
     )
     for size in (1, 3, 7, len(text)):
         router = ReplyRouter(asks)
-        seen = dict.fromkeys(asks, "")
+        seen: dict[str, str] = dict.fromkeys(asks, "")
         for start in range(0, len(text), size):
             for targets, piece in router.feed(text[start : start + size]):
                 for ask in targets:
