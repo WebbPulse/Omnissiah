@@ -790,6 +790,25 @@ def _issue_estimate(arguments: Arguments) -> str:
     return size
 
 
+def _issue_priority(arguments: Arguments) -> IssuePriority:
+    """Read the priority a new standalone issue must carry.
+
+    Args:
+        arguments: The call's arguments.
+
+    Returns:
+        The priority.
+
+    Raises:
+        ToolDeniedError: If no priority is given.
+    """
+    if "priority" not in arguments:
+        levels = ", ".join(priority.value for priority in IssuePriority)
+        msg = f"every issue needs a priority; pass priority as one of {levels}"
+        raise ToolDeniedError(msg)
+    return choice(arguments, "priority", IssuePriority)
+
+
 def _milestone_list(milestones: Iterable[ProjectMilestone]) -> str:
     """List milestones for a message.
 
@@ -811,12 +830,16 @@ class _Filing:
         team: The team key to file in.
         estimate: The T-shirt estimate.
         milestone_id: The project milestone, or None for none.
+        priority: The priority.
+        blocks: The issues the new issue blocks, as the tracker spells their keys.
     """
 
     project_id: str | None
     team: str
     estimate: str
     milestone_id: str | None
+    priority: IssuePriority
+    blocks: tuple[IssueKey, ...]
 
 
 def _link_kind(arguments: Arguments, name: str) -> RelationKind:
@@ -1622,12 +1645,15 @@ class SmeToolset:
                 "project's team unless you name another of its teams. A team hub may omit "
                 "project_id to file a team-level issue in its team with no project; "
                 "project_id is a project ID, never a team key. Every issue needs a T-shirt "
-                "estimate, XS to XL. It goes into the project's open milestone when there "
-                "is exactly one; when there are several, pass milestone_id, listed by "
-                "list_milestones. It goes to the team's default status, often Triage, "
-                "unless you name one. You may keep working it afterwards. A project "
-                "outside your scope is refused: file it in your own and move it with "
-                "propose_restructure, or ask the hub SME.",
+                "estimate, XS to XL, and a priority. It goes into the project's open "
+                "milestone when there is exactly one; when there are several, pass "
+                "milestone_id, listed by list_milestones. An issue you file skips triage: "
+                "it lands in the team's first unstarted status, such as Todo, unless you "
+                "name a status, or pass triage true for one a person must triage first. "
+                "Pass blocks to record that it blocks other issues you may touch; when it "
+                "blocks work you own, take it in the same turn. You may keep working it "
+                "afterwards. A project outside your scope is refused: file it in your own "
+                "and move it with propose_restructure, or ask the hub SME.",
                 _schema(
                     {
                         "project_id": _string(
@@ -1636,7 +1662,7 @@ class SmeToolset:
                         ),
                         "title": _string("The issue's title"),
                         "body": BODY,
-                        "priority": _enum("The issue's priority", priorities),
+                        "priority": _enum("The issue's priority; required", priorities),
                         "estimate": _enum(
                             "The issue's T-shirt estimate; required", list(ISSUE_ESTIMATES)
                         ),
@@ -1644,13 +1670,29 @@ class SmeToolset:
                             "The project milestone to put it in; needed when the project "
                             "has more than one open milestone"
                         ),
-                        "status": STATUS,
+                        "status": _string(
+                            "A status in the team's workflow to file it into, by name or "
+                            "id, such as In Progress; the team's first unstarted status, "
+                            "such as Todo, if omitted"
+                        ),
+                        "triage": {
+                            "type": "boolean",
+                            "description": "True to file it into the team's triage "
+                            "instead, for a person to triage; omit status with it",
+                        },
+                        "blocks": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Keys of issues the new issue blocks; each must "
+                            "be one you may touch, as for relate_issues",
+                        },
                         "team": _string(
                             "One of the project's team keys; needed if it has more than one"
                         ),
                     },
                     "title",
                     "estimate",
+                    "priority",
                 ),
                 propose,
                 self._create_issue,
@@ -3047,30 +3089,53 @@ class SmeToolset:
         return render({"attached": key})
 
     async def _check_create_issue(self, arguments: Arguments) -> None:
-        """Refuse filing an issue outside the SME's scope, unestimated or unplaced.
+        """Refuse an issue outside the SME's scope, unestimated, without priority or unplaced.
 
         Args:
-            arguments: `estimate`, and optionally `project_id`, `team` and
-                `milestone_id`.
+            arguments: `estimate` and `priority`, and optionally `project_id`, `team`,
+                `milestone_id`, `status`, `triage` and `blocks`.
         """
         await self._filing(arguments)
 
     async def _filing(self, arguments: Arguments) -> _Filing:
-        """Resolve where a standalone issue is filed, its estimate and its milestone.
+        """Resolve where a standalone issue is filed, its estimate, milestone and priority.
 
         Args:
-            arguments: `estimate`, and optionally `project_id`, `team` and
-                `milestone_id`.
+            arguments: `estimate` and `priority`, and optionally `project_id`, `team`,
+                `milestone_id`, `status`, `triage` and `blocks`.
 
         Returns:
             The filing.
+
+        Raises:
+            ToolDeniedError: If the call names both a status and triage.
         """
         project_id, team = await self._own_project_team(arguments)
         estimate = _issue_estimate(arguments)
+        priority = _issue_priority(arguments)
+        if "status" in arguments and flag(arguments, "triage", default=False):
+            msg = "name a status or pass triage true, not both"
+            raise ToolDeniedError(msg)
         milestone_id = await self._filing_milestone(
             project_id, optional_text(arguments, "milestone_id")
         )
-        return _Filing(project_id, team, estimate, milestone_id)
+        blocks = await self._blocked(arguments)
+        return _Filing(project_id, team, estimate, milestone_id, priority, blocks)
+
+    async def _blocked(self, arguments: Arguments) -> tuple[IssueKey, ...]:
+        """Resolve the issues a new issue blocks, under the scope rules of `relate_issues`.
+
+        Args:
+            arguments: Optionally `blocks`.
+
+        Returns:
+            Each blocked issue's key as the tracker spells it, once, in order; none when
+            `blocks` is absent or empty.
+        """
+        if not arguments.get("blocks"):
+            return ()
+        keys = [(await self._issue(IssueKey(key))).key for key in strings(arguments, "blocks")]
+        return tuple(dict.fromkeys(keys))
 
     async def _filing_milestone(self, project_id: str | None, named: str | None) -> str | None:
         """Resolve the project milestone a standalone issue goes into.
@@ -3191,37 +3256,46 @@ class SmeToolset:
     async def _create_issue(self, arguments: Arguments) -> str:
         """File a standalone issue in a project or, for a team hub, its team.
 
+        An issue with no status named lands in the team's first unstarted status, such
+        as Todo, rather than the team's default, which is often Triage; `triage` files it
+        into triage instead. Bypasses and QA findings file into triage on their own paths.
+
         Args:
-            arguments: `title` and `estimate`, and optionally `project_id`, `body`,
-                `priority`, `milestone_id`, `status` and `team`.
+            arguments: `title`, `estimate` and `priority`, and optionally `project_id`,
+                `body`, `milestone_id`, `status`, `triage`, `blocks` and `team`.
 
         Returns:
-            The created issue, with its estimate and milestone.
+            The created issue, with its estimate, milestone and the issues it blocks.
         """
         filing = await self._filing(arguments)
-        priority = (
-            choice(arguments, "priority", IssuePriority)
-            if "priority" in arguments
-            else IssuePriority.NONE
-        )
+        status = optional_text(arguments, "status")
+        triage = flag(arguments, "triage", default=False)
         draft = IssueDraft(
             team_key=filing.team,
             title=text(arguments, "title"),
             body=optional_text(arguments, "body") or "",
-            priority=priority,
+            priority=filing.priority,
+            triage=triage,
             project_id=filing.project_id,
             estimate=filing.estimate,
             milestone_id=filing.milestone_id,
-            status=optional_text(arguments, "status"),
+            status=status,
         )
-        created = await self._context.tracker.create_issue(draft)
+        tracker = self._context.tracker
+        created = await tracker.create_issue(draft)
+        todo = StatusCategory.UNSTARTED
+        if status is None and not triage and created.status.category is not todo:
+            created = await tracker.set_status(created.key, todo)
         await self._adopt(created.key)
+        for blocked in filing.blocks:
+            await tracker.relate_issues(created.key, blocked, RelationKind.BLOCKS)
         self._wake_owner(created.key, filing.project_id, "Filed")
         return render(
             {
                 "issue": created,
                 "estimate": filing.estimate,
                 "milestone_id": filing.milestone_id,
+                "blocks": list(filing.blocks),
             }
         )
 

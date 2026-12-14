@@ -64,10 +64,12 @@ async def test_a_team_hub_reads_documents_of_its_teams_projects_only() -> None:
 async def test_a_team_hub_files_in_any_project_of_its_team() -> None:
     """A team hub files in its team's projects, in its own team when a project has several."""
     world = _world()
-    _, error = await world.call("create_issue", project_id="core", title="Core work", estimate="M")
+    _, error = await world.call(
+        "create_issue", project_id="core", title="Core work", estimate="M", priority="low"
+    )
     assert not error
     _, error = await world.call(
-        "create_issue", project_id="shared", title="Shared work", estimate="M"
+        "create_issue", project_id="shared", title="Shared work", estimate="M", priority="low"
     )
     assert not error
     assert [(d.project_id, d.team_key) for d in world.tracker.drafts] == [
@@ -82,7 +84,9 @@ async def test_a_team_hub_files_in_any_project_of_its_team() -> None:
 async def test_a_team_hub_files_a_team_level_issue_with_no_project() -> None:
     """Omitting project_id files in the team hub's own team, with no project."""
     world = _world()
-    text, error = await world.call("create_issue", title="Team chore", estimate="XS")
+    text, error = await world.call(
+        "create_issue", title="Team chore", estimate="XS", priority="low"
+    )
     assert not error
     (draft,) = world.tracker.drafts
     assert draft.team_key == "OMNI"
@@ -99,7 +103,7 @@ async def test_a_team_level_issue_takes_no_milestone() -> None:
     """A milestone named for a team-level issue is refused, filing nothing."""
     world = _world()
     text, error = await world.call(
-        "create_issue", title="Team chore", estimate="S", milestone_id="ms-1"
+        "create_issue", title="Team chore", estimate="S", priority="low", milestone_id="ms-1"
     )
     assert error
     assert "a team-level issue has no project, so omit milestone_id" in text

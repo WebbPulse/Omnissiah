@@ -62,8 +62,10 @@ def test_filing_schemas_offer_status_and_milestone() -> None:
     """Both filing tools require an estimate and take a status and milestone."""
     world = World(Autonomy.ACT)
     create = _schema(world, "create_issue")
-    assert set(cast("list[str]", create["required"])) == {"title", "estimate"}
-    assert {"status", "milestone_id"} <= set(cast("dict[str, object]", create["properties"]))
+    assert set(cast("list[str]", create["required"])) == {"title", "estimate", "priority"}
+    assert {"status", "milestone_id", "triage", "blocks"} <= set(
+        cast("dict[str, object]", create["properties"])
+    )
     follow_up = _schema(world, "file_follow_up")
     assert set(cast("list[str]", follow_up["required"])) == {"issue", "title", "estimate"}
     assert {"status", "milestone_id"} <= set(cast("dict[str, object]", follow_up["properties"]))
@@ -73,30 +75,78 @@ async def test_create_issue_files_into_a_named_status() -> None:
     """A named status, in any case, takes the place of the team's default."""
     world = _world()
     _, error = await world.call(
-        "create_issue", project_id="OMNI", title="Ready", estimate="S", status="todo"
+        "create_issue",
+        project_id="OMNI",
+        title="Ready",
+        estimate="S",
+        priority="low",
+        status="in progress",
     )
     assert not error
     issue = world.tracker.issues[IssueKey("OMNI-2")]
-    assert issue.status.name == "Todo"
-    assert issue.status.category is StatusCategory.UNSTARTED
-    assert world.tracker.drafts[-1].status == "todo"
+    assert issue.status.name == "In Progress"
+    assert issue.status.category is StatusCategory.STARTED
+    assert world.tracker.drafts[-1].status == "in progress"
     assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-open"
 
 
-async def test_create_issue_without_a_status_keeps_the_default() -> None:
-    """With no status named, the draft names none and the tracker picks its default."""
+async def test_create_issue_without_a_status_lands_unstarted() -> None:
+    """With no status named, an SME-filed issue skips triage for the first unstarted status."""
     world = _world()
-    _, error = await world.call("create_issue", project_id="OMNI", title="Plain", estimate="S")
+    _, error = await world.call(
+        "create_issue", project_id="OMNI", title="Plain", estimate="S", priority="low"
+    )
     assert not error
-    assert world.tracker.drafts[-1].status is None
-    assert world.tracker.issues[IssueKey("OMNI-2")].status.name == "Backlog"
+    draft = world.tracker.drafts[-1]
+    assert draft.status is None
+    assert not draft.triage
+    assert world.tracker.issues[IssueKey("OMNI-2")].status.category is StatusCategory.UNSTARTED
+
+
+async def test_create_issue_with_triage_lands_in_triage() -> None:
+    """Passing triage files the issue into the team's triage and leaves it there."""
+    world = _world()
+    _, error = await world.call(
+        "create_issue",
+        project_id="OMNI",
+        title="Triage me",
+        estimate="S",
+        priority="low",
+        triage=True,
+    )
+    assert not error
+    assert world.tracker.drafts[-1].triage
+    assert world.tracker.issues[IssueKey("OMNI-2")].status.category is StatusCategory.TRIAGE
+
+
+async def test_create_issue_refuses_both_a_status_and_triage() -> None:
+    """A status and triage together are refused, filing nothing."""
+    world = _world()
+    result, error = await world.call(
+        "create_issue",
+        project_id="OMNI",
+        title="Both",
+        estimate="S",
+        priority="low",
+        status="Todo",
+        triage=True,
+    )
+    assert error
+    assert "not both" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("create_issue", AuditOutcome.DENIED)]
 
 
 async def test_create_issue_with_an_unknown_status_fails_listing_the_workflow() -> None:
     """A status the team lacks fails with the ones it has, and files nothing."""
     world = _world()
     result, error = await world.call(
-        "create_issue", project_id="OMNI", title="Odd", estimate="S", status="Shipping"
+        "create_issue",
+        project_id="OMNI",
+        title="Odd",
+        estimate="S",
+        priority="low",
+        status="Shipping",
     )
     assert error
     assert "team OMNI has no status 'Shipping'" in result
@@ -113,6 +163,7 @@ async def test_create_issue_may_name_a_completed_milestone() -> None:
         project_id="OMNI",
         title="Late",
         estimate="S",
+        priority="low",
         milestone_id="ms-done",
     )
     assert not error
