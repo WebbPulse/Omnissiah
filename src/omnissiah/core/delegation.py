@@ -723,6 +723,7 @@ class Delegator(Protocol):
         kind: DelegationKind,
         *,
         issue: IssueKey | None = None,
+        serves: Sequence[str] = (),
     ) -> str:
         """Queue a request as an ask from the caller for the target's next turn.
 
@@ -734,6 +735,8 @@ class Delegator(Protocol):
             kind: What it asks of the target.
             issue: The tracker issue the request is about, carried on the ask so the
                 target may read and comment on it while it answers, or None.
+            serves: The operator asks of the caller's turn the request is for, as the
+                model named them; empty when it is for all of them.
 
         Returns:
             The ask's event ID.
@@ -808,7 +811,11 @@ def _event(
 
 
 def started_event(
-    caller: AgentId, target: DelegationTarget, ask_id: str, request: str = ""
+    caller: AgentId,
+    target: DelegationTarget,
+    ask_id: str,
+    request: str = "",
+    serves: Sequence[str] = (),
 ) -> TurnEvent:
     """Build the event that a delegation started.
 
@@ -818,20 +825,25 @@ def started_event(
         ask_id: The ask's event ID, whose turn streams under the target, or an empty
             string if none was sent.
         request: What was asked, already redacted.
+        serves: The operator asks of the caller's turn the delegation is for, or empty
+            for all of them.
 
     Returns:
         A `delegation.started` event.
     """
     fields: dict[str, object] = {"ask_id": ask_id, "request": request[:MAX_EVENT_TEXT]}
+    if serves:
+        fields["serves"] = list(serves)
     return _event(TurnEventKind.DELEGATION_STARTED, caller, target, fields)
 
 
-def completed_event(
+def completed_event(  # noqa: PLR0913
     caller: AgentId,
     target: DelegationTarget,
     ask_id: str,
     duration: timedelta,
     end: DelegationEnd,
+    serves: Sequence[str] = (),
 ) -> TurnEvent:
     """Build the event that a delegation completed.
 
@@ -841,6 +853,8 @@ def completed_event(
         ask_id: The ask's event ID, or an empty string if none was sent.
         duration: How long the delegation took.
         end: How it ended, with the answer or why there is none.
+        serves: The operator asks of the caller's turn the delegation is for, or empty
+            for all of them.
 
     Returns:
         A `delegation.completed` event.
@@ -851,6 +865,8 @@ def completed_event(
         "outcome": end.outcome.value,
         "answer": end.answer[:MAX_EVENT_TEXT],
     }
+    if serves:
+        fields["serves"] = list(serves)
     return _event(TurnEventKind.DELEGATION_COMPLETED, caller, target, fields)
 
 
@@ -863,6 +879,7 @@ async def delegate(  # noqa: PLR0913
     kind: DelegationKind = DelegationKind.DELEGATE,
     wait: timedelta = timedelta(0),
     issue: IssueKey | None = None,
+    serves: Sequence[str] = (),
 ) -> DelegationResult:
     """Hand a request or a question to another SME, waiting for its answer at most briefly.
 
@@ -876,6 +893,8 @@ async def delegate(  # noqa: PLR0913
             delegation's `max_wait`. Zero sends it and returns at once.
         issue: The tracker issue the request is about, which the target may read and
             comment on while it answers, or None.
+        serves: The operator asks of the caller's turn the request is for, as the model
+            named them, so its reply reaches only their conversations; empty for all.
 
     Returns:
         The handle, with the target's answer when it completed within the wait.
@@ -897,20 +916,21 @@ async def delegate(  # noqa: PLR0913
             answer: The answer, or why there is none.
         """
         duration = timedelta(seconds=max(delegation.clock() - started, 0.0))
-        event = completed_event(caller, chosen, ask_id, duration, DelegationEnd(outcome, answer))
+        end = DelegationEnd(outcome, answer)
+        event = completed_event(caller, chosen, ask_id, duration, end, serves)
         await emit_safely(delegation.observer, event)
 
     chain = delegation.chain.extend(caller)
     sent = request if kind is DelegationKind.DELEGATE else f"{QUESTION_PREFIX}{request}"
     try:
         ask_id = await delegation.delegator.send(
-            caller, chosen.agent_id, sent, chain, kind, issue=issue
+            caller, chosen.agent_id, sent, chain, kind, issue=issue, serves=serves
         )
     except DelegationRefusedError as error:
-        await emit_safely(delegation.observer, started_event(caller, chosen, "", sent))
+        await emit_safely(delegation.observer, started_event(caller, chosen, "", sent, serves))
         await complete("", DelegationOutcome.REFUSED, str(error))
         raise
-    await emit_safely(delegation.observer, started_event(caller, chosen, ask_id, sent))
+    await emit_safely(delegation.observer, started_event(caller, chosen, ask_id, sent, serves))
     handle = DelegationHandle(ask_id, chosen.agent_id, kind, chosen.autonomy)
     waited = min(max(wait, timedelta(0)), delegation.max_wait)
     answer = None

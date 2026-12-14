@@ -15,11 +15,11 @@ import asyncio
 import json
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
-from omnissiah.core.ask import TurnEvent, TurnEventKind, ask_ids
+from omnissiah.core.ask import ReplyRouter, TurnEvent, TurnEventKind, ask_ids, served_asks
 from omnissiah.core.models import Actor, AgentId
 from omnissiah.local.sqlite_open import open_database
 
@@ -344,7 +344,12 @@ class SqliteTurnStream:
 
 
 class StreamObserver:
-    """A `TurnObserver` that appends a turn's events to the turn stream."""
+    """A `TurnObserver` that appends a turn's events to the turn stream.
+
+    A turn answering several asks streams each ask only what is for it: the text of a
+    `<reply ask="...">` block to the ask it names, and a delegation sent for some of the
+    asks to those alone. Everything else goes to every ask.
+    """
 
     def __init__(self, stream: SqliteTurnStream, agent_id: AgentId, asks: Sequence[str]) -> None:
         """Bind the observer to one turn.
@@ -357,14 +362,46 @@ class StreamObserver:
         self._stream = stream
         self._agent_id = agent_id
         self._asks = tuple(asks)
+        self._router = ReplyRouter(self._asks)
 
     async def emit(self, event: TurnEvent) -> None:
-        """Append one event.
+        """Append one event, tagged with the asks it is for.
 
         Args:
             event: The event, already redacted.
         """
-        await self._stream.append(self._agent_id, self._asks, event)
+        if event.kind is TurnEventKind.TEXT:
+            for asks, text in self._router.feed(event.text):
+                await self._stream.append(self._agent_id, asks, replace(event, text=text))
+            return
+        await self._stream.append(self._agent_id, self._served(event), event)
+
+    def _served(self, event: TurnEvent) -> tuple[str, ...]:
+        """Find the asks an event is for.
+
+        Args:
+            event: The event.
+
+        Returns:
+            The asks a delegation event names as served, or every ask of the turn when it
+            names none of them.
+        """
+        if event.kind not in {
+            TurnEventKind.DELEGATION_STARTED,
+            TurnEventKind.DELEGATION_COMPLETED,
+        }:
+            return self._asks
+        try:
+            body: object = json.loads(event.text)
+        except ValueError:
+            return self._asks
+        if not isinstance(body, dict):
+            return self._asks
+        refs: object = cast("dict[str, object]", body).get("serves")
+        if not isinstance(refs, list):
+            return self._asks
+        names = [ref for ref in cast("list[object]", refs) if isinstance(ref, str)]
+        return served_asks(names, self._asks) or self._asks
 
 
 class StreamObservers:

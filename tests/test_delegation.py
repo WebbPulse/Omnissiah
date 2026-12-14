@@ -90,6 +90,7 @@ from tests.fakes import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from omnissiah.core.models import RuntimeStatus, SessionRef
@@ -150,6 +151,7 @@ class _Delegator:
         sends: Each request sent, as caller, target, request and chain.
         kinds: The kind of each request sent.
         issues: The issue each request sent names, if any.
+        served: The asks each request sent names as served.
         waited: Each answer waited for, as target, ask ID and wait.
     """
 
@@ -162,6 +164,7 @@ class _Delegator:
     )
     kinds: list[DelegationKind] = field(default_factory=list[DelegationKind])
     issues: list[IssueKey | None] = field(default_factory=list[IssueKey | None])
+    served: list[tuple[str, ...]] = field(default_factory=list[tuple[str, ...]])
     waited: list[tuple[AgentId, str, timedelta]] = field(
         default_factory=list[tuple[AgentId, str, timedelta]]
     )
@@ -175,6 +178,7 @@ class _Delegator:
         kind: DelegationKind,
         *,
         issue: IssueKey | None = None,
+        serves: Sequence[str] = (),
     ) -> str:
         """Record a request.
 
@@ -185,6 +189,7 @@ class _Delegator:
             chain: The chain the target's turn runs under.
             kind: What it asks of the target.
             issue: The issue the request names, if any.
+            serves: The asks the request names as served.
 
         Returns:
             The ask's ID.
@@ -197,6 +202,7 @@ class _Delegator:
         self.sends.append((caller, target, request, chain))
         self.kinds.append(kind)
         self.issues.append(issue)
+        self.served.append(tuple(serves))
         return f"ask-{len(self.sends)}"
 
     async def answer(

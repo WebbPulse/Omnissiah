@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -35,7 +36,7 @@ from omnissiah.core.progress import closing_activity
 from omnissiah.observability.redaction import redact_text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from omnissiah.core.interfaces import AuditSink, Runtime
     from omnissiah.core.models import (
@@ -58,8 +59,19 @@ OPERATOR: Final = Actor(actor_id="local-operator", name="local operator", kind=A
 ASK_HEADING: Final = (
     "The operator running Omnissiah asked you directly in the events whose source is "
     f"`{ASK_SOURCE}`. Answer them in your final message, which is shown to the operator as "
-    "your reply. Act only within your normal rules and autonomy."
+    "your reply. Act only within your normal rules and autonomy. When you answer more "
+    "than one ask in a turn, including asks delivered while it runs, each ask may come "
+    "from a different conversation: write your final message as one "
+    '`<reply ask="EVENT_ID">...</reply>` block per ask, naming its `event_id`, and keep '
+    "each block about that ask alone, since each asker sees only their own block. When "
+    "you delegate or ask another SME on behalf of some of those asks only, name them in "
+    "the tool's `for_asks`, so its reply reaches only those conversations."
 )
+REPLY_OPEN: Final = re.compile(r'<reply\s+ask\s*=\s*"([^"]*)"\s*>')
+REPLY_CLOSE: Final = "</reply>"
+REPLY_BLOCK: Final = re.compile(r'<reply\s+ask\s*=\s*"([^"]*)"\s*>(.*?)</reply>', re.DOTALL)
+MIN_ASK_PREFIX: Final = 8
+MAX_OPEN_TAG: Final = 200
 EXIT_COMMAND: Final = "/exit"
 STOPPED_REPLY: Final = "The turn was stopped before it replied."
 
@@ -192,6 +204,207 @@ def ask_ids(wake: Wake) -> tuple[str, ...]:
     return tuple(event.event_id for event in wake.events if is_ask(event))
 
 
+def resolve_ask(ref: str, asks: Sequence[str]) -> str | None:
+    """Find the ask a model named in a reply block or a delegation.
+
+    Args:
+        ref: The name the model gave: an ask's event ID, its hash, or a prefix of either
+            at least `MIN_ASK_PREFIX` characters long.
+        asks: The event IDs of the asks it may name.
+
+    Returns:
+        The one ask it names, or None if it names none or more than one.
+    """
+    name = ref.strip()
+    if name in asks:
+        return name
+    if len(name) < MIN_ASK_PREFIX:
+        return None
+    matches = [
+        ask for ask in asks if ask.startswith(name) or ask.partition(":")[2].startswith(name)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def served_asks(refs: Iterable[str], asks: Sequence[str]) -> tuple[str, ...]:
+    """Resolve the asks a model named, dropping names that match none.
+
+    Args:
+        refs: The names the model gave.
+        asks: The event IDs of the asks it may name.
+
+    Returns:
+        The asks named, each once, in the order named.
+    """
+    resolved = (resolve_ask(ref, asks) for ref in refs)
+    return tuple(dict.fromkeys(ask for ask in resolved if ask is not None))
+
+
+def split_reply(text: str, asks: Sequence[str]) -> dict[str, str]:
+    """Read the `<reply ask="...">` blocks of a final message, one answer per ask.
+
+    Args:
+        text: The final message.
+        asks: The event IDs of the asks the turn answered.
+
+    Returns:
+        Each named ask's answer, its blocks joined in order; asks without a block, and
+        blocks naming no ask, are left out.
+    """
+    parts: dict[str, list[str]] = {}
+    for match in REPLY_BLOCK.finditer(text):
+        ask = resolve_ask(match.group(1), asks)
+        body = match.group(2).strip()
+        if ask is not None and body:
+            parts.setdefault(ask, []).append(body)
+    return {ask: "\n\n".join(bodies) for ask, bodies in parts.items()}
+
+
+def together_note(others: int) -> str:
+    """Say that a reply came from a turn that answered other requests too.
+
+    Args:
+        others: How many other asks the turn answered.
+
+    Returns:
+        The note.
+    """
+    noun = "request" if others == 1 else "requests"
+    return f"(Answered in one turn together with {others} other {noun}.)"
+
+
+def replies_by_ask(text: str, asks: Sequence[str]) -> dict[str, str]:
+    """Give each ask of a turn its own part of the turn's final message.
+
+    An ask with a `<reply ask="...">` block gets that block. An ask without one gets the
+    text outside every block, or the whole message when there is none or no block named
+    any ask. With more than one ask, each reply ends with a note that the turn answered
+    the others too.
+
+    Args:
+        text: The final message.
+        asks: The event IDs of the asks the turn answered.
+
+    Returns:
+        Each ask's reply, in the order of `asks`.
+    """
+    parts = split_reply(text, asks)
+    outside = REPLY_BLOCK.sub("", text).strip() if parts else ""
+    note = together_note(len(asks) - 1) if len(asks) > 1 else ""
+    replies: dict[str, str] = {}
+    for ask in asks:
+        own = parts.get(ask) or outside or text
+        replies[ask] = f"{own}\n\n{note}" if note else own
+    return replies
+
+
+class ReplyRouter:
+    """Splits a turn's streamed text between the asks its `<reply>` blocks name.
+
+    Text outside every block goes to every ask, text inside a block only to the ask it
+    names, and a block naming none of the turn's asks to nobody. The tags themselves are
+    dropped, and a piece that may be the start of one is held until the next arrives.
+    """
+
+    def __init__(self, asks: Sequence[str]) -> None:
+        """Bind the router to a turn's asks.
+
+        Args:
+            asks: The event IDs of the asks the turn answers.
+        """
+        self._asks = tuple(asks)
+        self._held = ""
+        self._inside: tuple[str, ...] | None = None
+
+    def feed(self, text: str) -> list[tuple[tuple[str, ...], str]]:
+        """Route the next piece of streamed text.
+
+        Args:
+            text: The piece.
+
+        Returns:
+            The text ready to show, as the asks it goes to and the text, in order; text
+            routed to no ask is left out.
+        """
+        pending = self._held + text
+        self._held = ""
+        routed: list[tuple[tuple[str, ...], str]] = []
+        while pending:
+            if self._inside is None:
+                pending = self._outside(pending, routed)
+            else:
+                pending = self._within(pending, self._inside, routed)
+        return [(asks, piece) for asks, piece in routed if asks and piece]
+
+    def _outside(self, pending: str, routed: list[tuple[tuple[str, ...], str]]) -> str:
+        """Route text outside every block up to the next opening tag.
+
+        Args:
+            pending: The text not routed yet.
+            routed: Where routed text is added.
+
+        Returns:
+            The text still to route.
+        """
+        start = pending.find("<reply")
+        if start == -1:
+            keep = _partial(pending, "<reply")
+            routed.append((self._asks, pending[: len(pending) - keep]))
+            self._held = pending[len(pending) - keep :]
+            return ""
+        routed.append((self._asks, pending[:start]))
+        rest = pending[start:]
+        opened = REPLY_OPEN.match(rest)
+        if opened is not None:
+            ask = resolve_ask(opened.group(1), self._asks)
+            self._inside = () if ask is None else (ask,)
+            return rest[opened.end() :]
+        if ">" not in rest and len(rest) < MAX_OPEN_TAG:
+            self._held = rest
+            return ""
+        routed.append((self._asks, rest[0]))
+        return rest[1:]
+
+    def _within(
+        self, pending: str, asks: tuple[str, ...], routed: list[tuple[tuple[str, ...], str]]
+    ) -> str:
+        """Route text inside a block up to its closing tag.
+
+        Args:
+            pending: The text not routed yet.
+            asks: The asks the block goes to.
+            routed: Where routed text is added.
+
+        Returns:
+            The text still to route.
+        """
+        end = pending.find(REPLY_CLOSE)
+        if end == -1:
+            keep = _partial(pending, REPLY_CLOSE)
+            routed.append((asks, pending[: len(pending) - keep]))
+            self._held = pending[len(pending) - keep :]
+            return ""
+        routed.append((asks, pending[:end]))
+        self._inside = None
+        return pending[end + len(REPLY_CLOSE) :]
+
+
+def _partial(text: str, tag: str) -> int:
+    """Measure how much of a text's end may be the start of a tag.
+
+    Args:
+        text: The text.
+        tag: The tag.
+
+    Returns:
+        The length of the longest end of the text that begins the tag.
+    """
+    for size in range(min(len(text), len(tag) - 1), 0, -1):
+        if tag.startswith(text[-size:]):
+            return size
+    return 0
+
+
 def reply_of(result: TurnResult | None) -> tuple[AuditOutcome, str]:
     """Turn a turn's result into the reply an operator reads.
 
@@ -274,7 +487,9 @@ class OperatorReplyRuntime:
     A turn whose wake carries an ask records the model's final message, or why the turn
     ended without one, under `REPLY_TOOL`, caused by the wake's events, so whoever asked
     can find the reply by the ask's event ID. An ask delivered into a running turn is
-    answered by that turn's reply in the same way.
+    answered by that turn's reply in the same way. A completed turn that answered several
+    asks records one reply per ask, each caused by its own ask and the wake's other
+    events and holding only that ask's part of the final message.
     """
 
     def __init__(
@@ -345,16 +560,49 @@ class OperatorReplyRuntime:
         outcome, text = reply_of(result)
         if reason is not None:
             text = reason
-        record = AuditEvent(
+        at = self._clock()
+        asks = ask_ids(wake)
+        cause = tuple(event.event_id for event in wake.events)
+        if outcome is AuditOutcome.DONE and len(asks) > 1:
+            others = tuple(event_id for event_id in cause if event_id not in asks)
+            replies = replies_by_ask(text, asks)
+            records = [
+                self._record(wake, outcome, at, replies[ask], (ask, *others)) for ask in asks
+            ]
+        else:
+            records = [self._record(wake, outcome, at, text, cause)]
+        for record in records:
+            try:
+                await self._audit.record(record)
+            except Exception:
+                logger.exception("recording the reply to an operator ask failed")
+
+    def _record(
+        self,
+        wake: Wake,
+        outcome: AuditOutcome,
+        at: datetime,
+        text: str,
+        cause: tuple[str, ...],
+    ) -> AuditEvent:
+        """Build the audit record of one reply.
+
+        Args:
+            wake: The wake the turn handled.
+            outcome: Whether the turn completed.
+            at: When the reply was given.
+            text: The reply.
+            cause: The asks it answers and the other events of the wake.
+
+        Returns:
+            A record under `REPLY_TOOL`, its text redacted.
+        """
+        return AuditEvent(
             agent_id=wake.agent_id,
             tool=REPLY_TOOL,
             outcome=outcome,
-            at=self._clock(),
+            at=at,
             target=_asker(wake).name,
             detail=redact_text(text, self._redactor),
-            cause=tuple(event.event_id for event in wake.events),
+            cause=cause,
         )
-        try:
-            await self._audit.record(record)
-        except Exception:
-            logger.exception("recording the reply to an operator ask failed")
