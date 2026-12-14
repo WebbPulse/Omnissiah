@@ -318,6 +318,7 @@ function parseSubagent(value: unknown, where: string): Subagent {
     started_at: text(entry['started_at'], `${where}.started_at`),
     updated_at: text(entry['updated_at'], `${where}.updated_at`),
     finished_at: optionalText(entry['finished_at'], `${where}.finished_at`),
+    spent_usd: amount(entry['spent_usd'], `${where}.spent_usd`),
     delegations: texts(entry['delegations'], `${where}.delegations`),
     chats: list(entry['chats'], `${where}.chats`, parseSubagentChat),
   };

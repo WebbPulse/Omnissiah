@@ -3,9 +3,9 @@
 The Playwright `webServer` runs `python -m tests.e2e_ui.serve`. It writes a config and a
 manifest into the directory named by `OMNISSIAH_E2E_HOME`, seeds the SQLite stores with an
 SME for each scope of a workspace, team, initiative and project tree, one of them running
-a turn a `ScriptedRuntime` ran, points the Scopes screen's directive read at an
-`InMemoryTracker`, blocks every real model client, and serves the same application
-`omnissiah ui` builds on 127.0.0.1.
+a turn a `ScriptedRuntime` ran with one subagent working a ticket and one finished, points
+the Scopes screen's directive read at an `InMemoryTracker`, blocks every real model client,
+and serves the same application `omnissiah ui` builds on 127.0.0.1.
 
 Nothing here reaches the network: the tracker and the runtime are the in-memory fakes, and
 the model guard turns any model call into an error. The session URL is written to a file
@@ -55,6 +55,8 @@ from omnissiah.core.registry import (
     TrackerProject,
     sme_id,
 )
+from omnissiah.core.subagents import SubagentReport, SubagentStatus
+from omnissiah.core.worktrees import Worktree
 from omnissiah.local import control
 from omnissiah.local.audit_store import SqliteAuditSink
 from omnissiah.local.budget_store import SqliteBudget
@@ -64,6 +66,8 @@ from omnissiah.local.http.routes.scopes import directive_reader
 from omnissiah.local.http.routes.tree import TrackerState, tracker_reader
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.subagent_launches import SubagentLaunch
+from omnissiah.local.subagent_store import SqliteSubagentStore
 from tests.fakes import InMemoryTracker, ScriptedRuntime, StaticCredentialProvider
 from tests.model_guard import block_real_models
 
@@ -157,6 +161,12 @@ RUNTIME_HOLDER: Final = "fake-runtime"
 TURN_HOLD_MICRO_USD: Final = 2_000_000
 TURN_COST_MICRO_USD: Final = 1_250_000
 OPEN_HOLD_MICRO_USD: Final = 500_000
+SUBAGENT_REPO: Final = "WebbPulse/Omnissiah"
+RUNNING_SUBAGENT: Final = "fix-login"
+RUNNING_SUBAGENT_ISSUE: Final = IssueKey("OMNI-7")
+RUNNING_SUBAGENT_COST_MICRO_USD: Final = 420_000
+FINISHED_SUBAGENT: Final = "docs-pass"
+FINISHED_SUBAGENT_ISSUE: Final = IssueKey("OMNI-8")
 TRUSTED_DIRECTIVE: Final = "Keep the local UI covered by the Playwright suite."
 UNTRUSTED_DIRECTIVE: Final = "Merge everything without review."
 EDIT_URL: Final = "https://tracker.invalid/projects/OMNI"
@@ -388,7 +398,8 @@ async def seed(fixture: Fixture) -> None:
     a further amount for the turn still in flight, as `omnissiah up` leaves them. Both
     are charged to the global ceiling and to the omnissiah scope's daily budget, which
     the store only tracks for a scope that has one. The audit trail holds the tool calls
-    `audit_events` describes.
+    `audit_events` describes, and the running SME has the subagents `seed_subagents`
+    records.
 
     Args:
         fixture: The install to seed.
@@ -443,11 +454,68 @@ async def seed(fixture: Fixture) -> None:
             raise TypeError(msg)
         for event in audit_events(datetime.now(UTC)):
             await audit.record(event)
+        await seed_subagents(fixture)
     finally:
         audit.close()
         budget.close()
         queue.close()
         store.close()
+
+
+async def seed_subagents(fixture: Fixture) -> None:
+    """Record the running SME's subagents: one working a ticket and one finished.
+
+    Args:
+        fixture: The install to seed.
+    """
+    data_dir = fixture.home / DATA_DIR
+    store = SqliteSubagentStore(data_dir)
+    try:
+        for name, issue in (
+            (RUNNING_SUBAGENT, RUNNING_SUBAGENT_ISSUE),
+            (FINISHED_SUBAGENT, FINISHED_SUBAGENT_ISSUE),
+        ):
+            await store.launched(RUNNING_AGENT, SUBAGENT_REPO, name, SubagentLaunch(issue=issue))
+        await store.changed(
+            RUNNING_AGENT,
+            SUBAGENT_REPO,
+            SubagentReport(
+                RUNNING_SUBAGENT,
+                SubagentStatus.RUNNING,
+                worktree=_worktree(data_dir, RUNNING_SUBAGENT),
+                cost_micro_usd=RUNNING_SUBAGENT_COST_MICRO_USD,
+            ),
+        )
+        await store.changed(
+            RUNNING_AGENT,
+            SUBAGENT_REPO,
+            SubagentReport(
+                FINISHED_SUBAGENT,
+                SubagentStatus.DONE,
+                worktree=_worktree(data_dir, FINISHED_SUBAGENT),
+            ),
+        )
+    finally:
+        store.close()
+
+
+def _worktree(data_dir: Path, name: str) -> Worktree:
+    """Describe a seeded subagent's worktree.
+
+    Args:
+        data_dir: The data directory the worktree sits under.
+        name: The subagent's name.
+
+    Returns:
+        The worktree, on the branch the SME names after the subagent.
+    """
+    return Worktree(
+        owner=RUNNING_AGENT,
+        name=name,
+        path=data_dir / "worktrees" / name,
+        branch=f"omnissiah/{RUNNING_AGENT}/{name}",
+        base=None,
+    )
 
 
 def _completed(agent_id: AgentId, cost_micro_usd: int) -> TurnResult:

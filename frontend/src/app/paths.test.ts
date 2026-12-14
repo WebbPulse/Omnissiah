@@ -27,6 +27,9 @@ describe('paths', () => {
     expect(paths.agents({ view: 'table', q: 'car' })).toBe('/agents?view=table&q=car');
     expect(paths.agent('project-CAR', 'overview')).toBe('/agents/project-CAR');
     expect(paths.agent('project-CAR', 'activity')).toBe('/agents/project-CAR?tab=activity');
+    expect(paths.subagent('project-CAR', 'WebbPulse/CarModPicker', 'fix-login')).toBe(
+      '/agents/project-CAR#subagent-WebbPulse%2FCarModPicker%2Ffix-login',
+    );
   });
 
   it('trims activity filters', () => {

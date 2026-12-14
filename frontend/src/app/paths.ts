@@ -92,6 +92,17 @@ function segment(id: string): string {
   return encodeURIComponent(id);
 }
 
+/**
+ * The element ID a subagent's row carries on its SME's page, which links to it point at.
+ *
+ * @param repo - The subagent's repository, as `owner/name`.
+ * @param name - The subagent's name.
+ * @returns The ID, percent-encoded so it can sit in a URL fragment as it is.
+ */
+export function subagentAnchor(repo: string, name: string): string {
+  return `subagent-${encodeURIComponent(`${repo}/${name}`)}`;
+}
+
 /** The path builders, one per route. */
 export const paths = {
   /**
@@ -139,6 +150,17 @@ export const paths = {
     return withQuery(`/agents/${segment(agentId)}`, {
       tab: tab === 'overview' ? undefined : tab,
     });
+  },
+  /**
+   * A subagent's row on the detail page of the SME that spawned it.
+   *
+   * @param agentId - The SME.
+   * @param repo - The subagent's repository, as `owner/name`.
+   * @param name - The subagent's name.
+   * @returns The path, with the row's anchor as its fragment.
+   */
+  subagent(agentId: string, repo: string, name: string): string {
+    return `/agents/${segment(agentId)}#${subagentAnchor(repo, name)}`;
   },
   /**
    * The activity log.

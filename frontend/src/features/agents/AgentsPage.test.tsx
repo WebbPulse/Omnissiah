@@ -32,6 +32,34 @@ const ROUTES = {
   '/audit/latest': { entries: [entry({ seq: 7, tool: 'open_pull_request' })] },
 };
 
+const SPAWNING = [
+  agent({
+    subagents: [
+      subagent(),
+      subagent({
+        name: 'queued-one',
+        status: 'queued',
+        state: 'queued',
+        branch: null,
+        issue: null,
+      }),
+      subagent({ name: 'docs', status: 'done', state: 'finished', issue: 'OMNI-8', branch: null }),
+      subagent({ name: 'broken', status: 'failed', state: 'failed', issue: null, branch: null }),
+    ],
+  }),
+  agent({
+    agent_id: 'project-OLD',
+    name: 'Old',
+    status: 'retired',
+    subagents: [subagent({ name: 'archived', status: 'done', state: 'finished', issue: null })],
+  }),
+];
+
+const SPAWNING_ROUTES = {
+  ...ROUTES,
+  '/agents': { as_of: AS_OF, kill_switch: null, agents: SPAWNING, swarm: swarmOf(SPAWNING) },
+};
+
 /**
  * Finds the table row that links to an agent.
  *
@@ -100,6 +128,71 @@ describe('AgentsPage', () => {
     const row = await rowOf('Omnissiah');
     expect(within(row).getByText('4')).toBeTruthy();
     expect(within(row).getByText('1 running, 1 queued')).toBeTruthy();
+  });
+
+  it('shows subagents as rows under their SME in the tree, finished ones folded', async () => {
+    renderWithApp('/agents', { routes: SPAWNING_ROUTES });
+
+    const sme = await screen.findByRole('treeitem', { name: 'Omnissiah' });
+    expect(sme.getAttribute('aria-expanded')).toBe('true');
+    expect(within(sme).getByLabelText('4 subagents')).toBeTruthy();
+
+    const running = screen.getByRole('treeitem', { name: 'fix-login' });
+    expect(running.getAttribute('aria-level')).toBe('2');
+    expect(within(running).getByText('Running')).toBeTruthy();
+    expect(within(running).getByText('OMNI-7')).toBeTruthy();
+    expect(within(running).getByText('$0.42')).toBeTruthy();
+    expect(within(running).getByRole('link', { name: 'fix-login' }).getAttribute('href')).toBe(
+      '/agents/project-OMNI#subagent-WebbPulse%2FOmnissiah%2Ffix-login',
+    );
+    expect(screen.getByRole('treeitem', { name: 'queued-one' })).toBeTruthy();
+
+    const done = screen.getByRole('treeitem', { name: '1 finished, 1 failed' });
+    expect(done.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('treeitem', { name: 'docs' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Expand 1 finished, 1 failed' }));
+    const docs = await screen.findByRole('treeitem', { name: 'docs' });
+    expect(docs.getAttribute('aria-level')).toBe('3');
+    expect(screen.getByRole('treeitem', { name: 'broken' })).toBeTruthy();
+  });
+
+  it('starts an SME collapsed when none of its subagents is at work', async () => {
+    renderWithApp('/agents', { routes: SPAWNING_ROUTES });
+
+    const old = await screen.findByRole('treeitem', { name: 'Old' });
+    expect(old.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('treeitem', { name: 'archived' })).toBeNull();
+  });
+
+  it('shows only running subagents, under their SME, when filtering on running', async () => {
+    renderWithApp('/agents?status=running', { routes: SPAWNING_ROUTES });
+
+    expect(await screen.findByRole('treeitem', { name: 'fix-login' })).toBeTruthy();
+    expect(screen.getByRole('treeitem', { name: 'Omnissiah' })).toBeTruthy();
+    expect(screen.queryByRole('treeitem', { name: 'queued-one' })).toBeNull();
+    expect(screen.queryByRole('treeitem', { name: 'Old' })).toBeNull();
+  });
+
+  it('lists subagents in the table with the SME that spawned them', async () => {
+    renderWithApp('/agents?view=table&kind=subagent', { routes: SPAWNING_ROUTES });
+
+    const row = await rowOf('fix-login');
+    expect(within(row).getByText('Omnissiah')).toBeTruthy();
+    expect(within(row).getByText('Subagent')).toBeTruthy();
+    expect(within(row).getByText('Running')).toBeTruthy();
+    expect(within(row).getByText('$0.42')).toBeTruthy();
+    expect(within(row).getByText('None yet')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Omnissiah' })).toBeNull();
+    expect(await rowOf('docs')).toBeTruthy();
+  });
+
+  it('finds a subagent by its issue in the search', async () => {
+    renderWithApp('/agents?view=table&q=omni-7', { routes: SPAWNING_ROUTES });
+
+    expect(await rowOf('fix-login')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'queued-one' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Omnissiah' })).toBeNull();
   });
 
   it('lists the agents flat in the tree view when the hierarchy is missing', async () => {

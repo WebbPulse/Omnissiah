@@ -347,7 +347,9 @@ async def test_agents_list_each_smes_subagents_and_count_the_swarm(tmp_path: Pat
             SubagentLaunch(issue=IssueKey("OMNI-7"), origins=("ask-1",), parents=("del-1",)),
         )
         await store.changed(
-            CORE, "WebbPulse/Omnissiah", SubagentReport("fix-login", SubagentStatus.RUNNING)
+            CORE,
+            "WebbPulse/Omnissiah",
+            SubagentReport("fix-login", SubagentStatus.RUNNING, cost_micro_usd=1_500_000),
         )
         await store.linked(CORE, "WebbPulse/Omnissiah", "fix-login", 12, "https://pr.test/12")
         clock.advance(timedelta(minutes=1))
@@ -369,6 +371,7 @@ async def test_agents_list_each_smes_subagents_and_count_the_swarm(tmp_path: Pat
     assert (fix.name, fix.state, fix.issue) == ("fix-login", SwarmState.RUNNING, "OMNI-7")
     assert (fix.pull_request, fix.pull_request_url) == (12, "https://pr.test/12")
     assert fix.started_at == NOW
+    assert (fix.spent_usd, docs.spent_usd) == (1.5, 0.0)
     assert fix.delegations == ("del-1",)
     assert fix.chats == (
         ChatLinkView(thread_id="t-1", turn_id="ask-1"),
@@ -379,6 +382,40 @@ async def test_agents_list_each_smes_subagents_and_count_the_swarm(tmp_path: Pat
     swarm = listed.swarm
     assert (swarm.smes, swarm.subagents, swarm.total) == (2, 3, 5)
     assert (swarm.queued, swarm.running, swarm.finished, swarm.failed) == (1, 1, 0, 1)
+
+
+async def test_a_subagent_store_from_before_costs_reads_as_no_spend(tmp_path: Path) -> None:
+    """A store written before costs were kept is read as is, each subagent at zero spend."""
+    service = await _installed(tmp_path)
+    path = tmp_path / "data" / "subagents.sqlite3"
+    legacy = sqlite3.connect(path, isolation_level=None)
+    try:
+        legacy.executescript(
+            """
+            CREATE TABLE subagents (
+                agent_id TEXT NOT NULL, repo_key TEXT NOT NULL, repo TEXT NOT NULL,
+                name TEXT NOT NULL, status TEXT NOT NULL, branch TEXT, issue TEXT,
+                origins TEXT NOT NULL DEFAULT '[]', parents TEXT NOT NULL DEFAULT '[]',
+                pull_request INTEGER, pull_request_url TEXT, error TEXT,
+                spawned_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+                PRIMARY KEY (agent_id, repo_key, name)
+            ) STRICT;
+            INSERT INTO subagents (agent_id, repo_key, repo, name, status, spawned_at, updated_at)
+            VALUES ('project-OMNI', 'webbpulse/omnissiah', 'WebbPulse/Omnissiah', 'old',
+                'running', 0, 0);
+            """
+        )
+    finally:
+        legacy.close()
+    listed = await StatusService(service).agents()
+    (old,) = next(agent for agent in listed.agents if agent.agent_id == CORE).subagents
+    assert (old.name, old.state, old.spent_usd) == ("old", SwarmState.RUNNING, 0.0)
+    columns = sqlite3.connect(path)
+    try:
+        names = {row[1] for row in columns.execute("PRAGMA table_info(subagents)")}
+    finally:
+        columns.close()
+    assert "cost_micro_usd" not in names
 
 
 async def test_no_subagent_store_reads_as_a_swarm_of_smes(tmp_path: Path) -> None:

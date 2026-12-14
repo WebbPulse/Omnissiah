@@ -5,7 +5,7 @@ processes. `SqliteSubagentStore`, through each pool's `SubagentRecorder`, keeps 
 SME, repository and subagent name in `<data_dir>/subagents.sqlite3`, WAL mode, with the
 subagent's status, branch, launching issue, chat asks and delegations, and the pull request
 its branch was opened as. A subagent spawned again under a finished one's name takes over
-its row.
+its row, and its session's cost so far is kept with each change.
 
 Subagents do not survive a restart, so `recover` marks what the last run left unfinished
 as failed and drops finished subagents older than `RETENTION`. Readers decode `SELECT_ALL`
@@ -57,31 +57,37 @@ CREATE TABLE IF NOT EXISTS subagents (
     spawned_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     finished_at INTEGER,
+    cost_micro_usd INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (agent_id, repo_key, name)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS subagents_spawned ON subagents (spawned_at);
 """
+COLUMNS: Final = "SELECT name FROM pragma_table_info('subagents')"
+ADD_COST: Final = "ALTER TABLE subagents ADD COLUMN cost_micro_usd INTEGER NOT NULL DEFAULT 0"
 SELECT_ALL: Final = """
 SELECT agent_id, repo, name, status, branch, issue, origins, parents, pull_request,
-    pull_request_url, error, spawned_at, updated_at, finished_at
+    pull_request_url, error, spawned_at, updated_at, finished_at, cost_micro_usd
 FROM subagents ORDER BY spawned_at, agent_id, repo_key, name
 """
+SELECT_ALL_WITHOUT_COST: Final = SELECT_ALL.replace("cost_micro_usd", "0")
 SELECT_ONE: Final = """
 SELECT finished_at FROM subagents WHERE agent_id = ? AND repo_key = ? AND name = ?
 """
 INSERT: Final = """
 INSERT INTO subagents (agent_id, repo_key, repo, name, status, branch, error, spawned_at,
-    updated_at, finished_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    updated_at, finished_at, cost_micro_usd)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 RESPAWN: Final = """
 UPDATE subagents SET repo = ?, status = ?, branch = ?, pull_request = NULL,
-    pull_request_url = NULL, error = ?, spawned_at = ?, updated_at = ?, finished_at = ?
+    pull_request_url = NULL, error = ?, spawned_at = ?, updated_at = ?, finished_at = ?,
+    cost_micro_usd = ?
 WHERE agent_id = ? AND repo_key = ? AND name = ?
 """
 UPDATE: Final = """
 UPDATE subagents SET repo = ?, status = ?, branch = COALESCE(?, branch), error = ?,
-    updated_at = ?, finished_at = COALESCE(finished_at, ?)
+    updated_at = ?, finished_at = COALESCE(finished_at, ?),
+    cost_micro_usd = MAX(cost_micro_usd, ?)
 WHERE agent_id = ? AND repo_key = ? AND name = ?
 """
 UPSERT_LAUNCH: Final = """
@@ -148,6 +154,7 @@ class StoredSubagent:
         spawned_at: When it was spawned.
         updated_at: When its row last changed.
         finished_at: When it finished, or None while it is queued or running.
+        cost_micro_usd: What its session has cost so far, in millionths of a dollar.
     """
 
     agent_id: AgentId
@@ -164,6 +171,7 @@ class StoredSubagent:
     spawned_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    cost_micro_usd: int = 0
 
     @property
     def state(self) -> SwarmState:
@@ -263,7 +271,7 @@ def _ids(value: object) -> tuple[str, ...]:
 
 
 def decode(row: Sequence[object]) -> StoredSubagent:
-    """Decode one row of `SELECT_ALL`.
+    """Decode one row of `SELECT_ALL` or `SELECT_ALL_WITHOUT_COST`.
 
     Args:
         row: The row.
@@ -287,6 +295,7 @@ def decode(row: Sequence[object]) -> StoredSubagent:
         spawned_at=_moment(row[11]),
         updated_at=_moment(row[12]),
         finished_at=None if row[13] is None else _moment(row[13]),
+        cost_micro_usd=cast("int", row[14]),
     )
 
 
@@ -306,6 +315,9 @@ class SqliteSubagentStore:
         self._lock = threading.Lock()
         self._connection = open_database(self.path)
         self._connection.executescript(SCHEMA)
+        columns = {row[0] for row in self._connection.execute(COLUMNS)}
+        if "cost_micro_usd" not in columns:
+            self._connection.execute(ADD_COST)
 
     def close(self) -> None:
         """Close the database connection."""
@@ -360,6 +372,7 @@ class SqliteSubagentStore:
         key = (agent_id, repo.casefold(), report.name)
         status = report.status.value
         error = report.error
+        cost = report.cost_micro_usd
 
         def operation(connection: sqlite3.Connection) -> None:
             """Insert, restart or update the subagent's row.
@@ -371,14 +384,28 @@ class SqliteSubagentStore:
             if row is None:
                 connection.execute(
                     INSERT,
-                    (agent_id, key[1], repo, key[2], status, branch, error, now, now, finished_at),
+                    (
+                        agent_id,
+                        key[1],
+                        repo,
+                        key[2],
+                        status,
+                        branch,
+                        error,
+                        now,
+                        now,
+                        finished_at,
+                        cost,
+                    ),
                 )
             elif row[0] is not None and not report.finished:
                 connection.execute(
-                    RESPAWN, (repo, status, branch, error, now, now, finished_at, *key)
+                    RESPAWN, (repo, status, branch, error, now, now, finished_at, cost, *key)
                 )
             else:
-                connection.execute(UPDATE, (repo, status, branch, error, now, finished_at, *key))
+                connection.execute(
+                    UPDATE, (repo, status, branch, error, now, finished_at, cost, *key)
+                )
 
         await asyncio.to_thread(self._transaction, operation)
 

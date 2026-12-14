@@ -65,6 +65,7 @@ export function subagent(overrides: Partial<Subagent> = {}): Subagent {
     started_at: '2026-12-10T11:50:00Z',
     updated_at: '2026-12-10T11:55:00Z',
     finished_at: null,
+    spent_usd: 0.42,
     delegations: [],
     chats: [],
     ...overrides,

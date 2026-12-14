@@ -37,6 +37,13 @@ const STATUS_LABELS: Readonly<Record<AgentStatus, string>> = {
   retired: 'Retired',
 };
 
+const SWARM_STATE_LABELS: Readonly<Record<SwarmState, string>> = {
+  queued: 'Queued',
+  running: 'Running',
+  finished: 'Finished',
+  failed: 'Failed',
+};
+
 const KIND_LABELS: Readonly<Record<Agent['kind'], string>> = {
   project: 'Project',
   initiative: 'Initiative',
@@ -98,6 +105,16 @@ export function formatRelative(at: string | null, now: string): string {
  */
 export function statusLabel(status: AgentStatus): string {
   return STATUS_LABELS[status];
+}
+
+/**
+ * Names a subagent's state for display.
+ *
+ * @param state - The state the swarm counts it in.
+ * @returns Its label.
+ */
+export function swarmStateLabel(state: SwarmState): string {
+  return SWARM_STATE_LABELS[state];
 }
 
 /**

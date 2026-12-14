@@ -1,5 +1,7 @@
 """Tests for the SQLite store that keeps every SME's subagents for the local UI and status."""
 
+import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -156,3 +158,52 @@ async def test_swarm_counts_fold_statuses_into_states(tmp_path: Path) -> None:
         store.close()
     assert counts == SwarmCounts(queued=1, running=2, finished=2, failed=2)
     assert counts.total == len(SubagentStatus)
+
+
+async def test_a_subagents_cost_is_kept_and_never_goes_back(tmp_path: Path) -> None:
+    """Each change records the session's cost so far, and a respawn starts it over."""
+    clock = ManualClock(NOW)
+    store = SqliteSubagentStore(tmp_path, clock=clock)
+    try:
+        running = _report("fix", SubagentStatus.RUNNING)
+        await store.changed(SME, REPO, replace(running, cost_micro_usd=250_000))
+        await store.changed(SME, REPO, replace(running, cost_micro_usd=1_250_000))
+        done = _report("fix", SubagentStatus.DONE)
+        await store.changed(SME, REPO, done)
+        (finished,) = await store.subagents()
+        clock.advance(timedelta(minutes=5))
+        await store.changed(SME, REPO, _report("fix", SubagentStatus.QUEUED))
+        (respawned,) = await store.subagents()
+    finally:
+        store.close()
+    assert finished.cost_micro_usd == 1_250_000
+    assert respawned.cost_micro_usd == 0
+
+
+async def test_a_store_from_before_costs_gains_the_column(tmp_path: Path) -> None:
+    """Opening a database written before costs were kept adds the column, reading zero."""
+    legacy = sqlite3.connect(tmp_path / "subagents.sqlite3")
+    try:
+        legacy.executescript(
+            """
+            CREATE TABLE subagents (
+                agent_id TEXT NOT NULL, repo_key TEXT NOT NULL, repo TEXT NOT NULL,
+                name TEXT NOT NULL, status TEXT NOT NULL, branch TEXT, issue TEXT,
+                origins TEXT NOT NULL DEFAULT '[]', parents TEXT NOT NULL DEFAULT '[]',
+                pull_request INTEGER, pull_request_url TEXT, error TEXT,
+                spawned_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+                PRIMARY KEY (agent_id, repo_key, name)
+            ) STRICT;
+            INSERT INTO subagents (agent_id, repo_key, repo, name, status, spawned_at, updated_at)
+            VALUES ('project-OMNI', 'webbpulse/omnissiah', 'WebbPulse/Omnissiah', 'old',
+                'running', 0, 0);
+            """
+        )
+    finally:
+        legacy.close()
+    store = SqliteSubagentStore(tmp_path, clock=ManualClock(NOW))
+    try:
+        (stored,) = await store.subagents()
+    finally:
+        store.close()
+    assert (stored.name, stored.cost_micro_usd) == ("old", 0)

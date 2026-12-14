@@ -1,23 +1,17 @@
 /**
- * The swarm on the agents screens: the subagents each SME spawned and the counts of the
- * whole swarm by state.
+ * The swarm on the agents screens: the subagents each SME spawned, their icon and count,
+ * and the counts of the whole swarm by state.
  */
 
-import type { ReactElement } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useRef, type ReactElement } from 'react';
+import { FiCpu } from 'react-icons/fi';
+import { Link, useLocation } from 'react-router-dom';
 
-import { paths } from '../../app/paths';
+import { paths, subagentAnchor } from '../../app/paths';
 import type { Agent, Subagent, SubagentChat, Swarm, SwarmState } from '../../api/agents';
-import { Mono, Panel, RelativeTime } from '../../ui';
-import { Badge, type BadgeVariant } from '../../vendor/webbpulse-ui/src';
-import { countByState, describeCounts, SWARM_STATES } from './format';
-
-const STATE_LABELS: Readonly<Record<SwarmState, string>> = {
-  queued: 'Queued',
-  running: 'Running',
-  finished: 'Finished',
-  failed: 'Failed',
-};
+import { Money, Mono, Panel, RelativeTime } from '../../ui';
+import { Badge, cn, type BadgeVariant } from '../../vendor/webbpulse-ui/src';
+import { countByState, describeCounts, SWARM_STATES, swarmStateLabel } from './format';
 
 const STATE_VARIANTS: Readonly<Record<SwarmState, BadgeVariant>> = {
   queued: 'neutral',
@@ -25,6 +19,36 @@ const STATE_VARIANTS: Readonly<Record<SwarmState, BadgeVariant>> = {
   finished: 'success',
   failed: 'destructive',
 };
+
+/**
+ * Renders the icon that marks a subagent, smaller than an SME's kind icon.
+ *
+ * @param props - Extra classes.
+ * @returns The icon.
+ */
+export function SubagentIcon({ className }: { className?: string }): ReactElement {
+  return <FiCpu aria-hidden className={cn('size-3 shrink-0 text-text-faint', className)} />;
+}
+
+/**
+ * Renders how many subagents an SME spawned, with their counts by state as the title.
+ *
+ * @param props - The subagents.
+ * @returns The badge.
+ */
+export function SubagentCount({ subagents }: { subagents: readonly Subagent[] }): ReactElement {
+  return (
+    <Badge
+      variant="outline"
+      title={describeCounts(countByState(subagents))}
+      aria-label={`${subagents.length} subagents`}
+      className="shrink-0 gap-1 tabular-nums"
+    >
+      <SubagentIcon className="text-current" />
+      {subagents.length}
+    </Badge>
+  );
+}
 
 /**
  * Renders a subagent's state as a badge, with its exact status as the title.
@@ -35,7 +59,7 @@ const STATE_VARIANTS: Readonly<Record<SwarmState, BadgeVariant>> = {
 export function SubagentStateBadge({ subagent }: { subagent: Subagent }): ReactElement {
   return (
     <Badge variant={STATE_VARIANTS[subagent.state]} title={subagent.status}>
-      {STATE_LABELS[subagent.state]}
+      {swarmStateLabel(subagent.state)}
     </Badge>
   );
 }
@@ -63,7 +87,7 @@ export function SwarmSummary({ swarm }: { swarm: Swarm }): ReactElement {
       </div>
       {SWARM_STATES.map((state) => (
         <div key={state} className="flex items-baseline gap-1">
-          <dt className="text-text-muted">{STATE_LABELS[state]}</dt>
+          <dt className="text-text-muted">{swarmStateLabel(state)}</dt>
           <dd className="text-text tabular-nums">{swarm[state]}</dd>
         </div>
       ))}
@@ -119,10 +143,28 @@ function WorkingOn({ subagent }: { subagent: Subagent }): ReactElement {
  * @returns The row.
  */
 function SubagentRow({ subagent, agent }: { subagent: Subagent; agent: Agent }): ReactElement {
+  const { hash } = useLocation();
+  const anchor = subagentAnchor(subagent.repo, subagent.name);
+  const target = hash === `#${anchor}`;
+  const item = useRef<HTMLLIElement>(null);
+
+  useEffect(() => {
+    const element = item.current;
+    if (target && element !== null && typeof element.scrollIntoView === 'function') {
+      element.scrollIntoView({ block: 'center' });
+    }
+  }, [target]);
+
   return (
     <li
+      ref={item}
+      id={anchor}
       aria-label={subagent.name}
-      className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 py-2 text-sm md:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto_auto]"
+      aria-current={target ? 'true' : undefined}
+      className={cn(
+        'grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 py-2 text-sm md:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto_auto]',
+        target && '-mx-4 bg-accent-soft px-4',
+      )}
     >
       <SubagentStateBadge subagent={subagent} />
       <span className="flex min-w-0 flex-col">
@@ -141,8 +183,11 @@ function SubagentRow({ subagent, agent }: { subagent: Subagent; agent: Agent }):
         )}
       </span>
       <WorkingOn subagent={subagent} />
-      <span className="text-text-muted">
-        Started <RelativeTime value={subagent.started_at} />
+      <span className="flex flex-col text-text-muted">
+        <span>
+          Started <RelativeTime value={subagent.started_at} />
+        </span>
+        <Money amount={subagent.spent_usd} className="text-xs" />
       </span>
       <span className="flex flex-wrap items-center gap-2">
         {subagent.pull_request !== null &&

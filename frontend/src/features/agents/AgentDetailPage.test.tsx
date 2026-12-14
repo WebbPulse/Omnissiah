@@ -150,6 +150,21 @@ describe('AgentDetailPage', () => {
     );
   });
 
+  it('highlights the subagent the link points at', async () => {
+    const spawning = [agent({ subagents: [subagent(), subagent({ name: 'docs' })] })];
+    renderDetail('/agents/project-OMNI#subagent-WebbPulse%2FOmnissiah%2Ffix-login', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: spawning, swarm: swarmOf(spawning) },
+    });
+
+    const panel = await screen.findByRole('region', { name: 'Subagents' });
+    const target = within(panel).getByRole('listitem', { name: 'fix-login' });
+    expect(target.getAttribute('aria-current')).toBe('true');
+    expect(target.id).toBe('subagent-WebbPulse%2FOmnissiah%2Ffix-login');
+    const other = within(panel).getByRole('listitem', { name: 'docs' });
+    expect(other.getAttribute('aria-current')).toBeNull();
+  });
+
   it('pauses the agent and confirms it', async () => {
     const { calls } = renderDetail('/agents/project-OMNI', {
       ...ROUTES,
