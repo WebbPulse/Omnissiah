@@ -1812,7 +1812,7 @@ async def test_request_advice_queues_an_advice_event() -> None:
 
 @pytest.mark.parametrize(
     ("scope", "reason"),
-    [("nope", "the manifest has no scope 'nope'"), ("omnissiah", "belongs to this SME")],
+    [("nope", "'nope' is not an SME"), ("omnissiah", "belongs to this SME")],
 )
 async def test_requests_to_unknown_or_own_scopes_are_denied(scope: str, reason: str) -> None:
     """Sign-off may only be asked of another scope the manifest knows."""
@@ -3858,6 +3858,115 @@ async def test_send_advice_refuses_non_smes_and_itself(agent: str, reason: str) 
     assert error
     assert reason in text
     assert world.toolset.requests == ()
+
+
+HUB_TEAM = AgentId("team-PLAT")
+FOUNDATIONS = AgentId("project-01M9A8YXD780532CDF8GHZ23FH")
+HUBBED = parse_manifest(
+    """
+version: 1
+scopes:
+  - id: omnissiah
+    tracker: {kind: project, id: OMNI}
+    repos: [{repo: WebbPulse/omnissiah, paths: ["**"]}]
+    checks: [pytest]
+    autonomy: act
+    model: claude-opus-5-5
+  - id: platform
+    tracker: {kind: team, id: PLAT}
+    repos: [{repo: WebbPulse/platform, paths: ["**"]}]
+    checks: []
+    model: claude-opus-5-5
+  - id: foundations
+    tracker: {kind: project, id: "01M9A8YXD780532CDF8GHZ23FH"}
+    repos: [{repo: WebbPulse/foundations, paths: ["**"]}]
+    checks: []
+    model: claude-opus-5-5
+verification:
+  pytest: {command: [uv, run, pytest]}
+"""
+)
+ID_FORMS = [
+    ("platform", HUB_TEAM),
+    ("team-PLAT", HUB_TEAM),
+    ("Team-plat", HUB_TEAM),
+    ("PLAT", HUB_TEAM),
+    ("foundations", FOUNDATIONS),
+    (str(FOUNDATIONS), FOUNDATIONS),
+    ("01M9A8YXD780532CDF8GHZ23FH", FOUNDATIONS),
+    ("01m9a8yxd780532cdf8ghz23fh", FOUNDATIONS),
+]
+ASKED = {"request_advice": "question", "request_signoff": "summary"}
+
+
+@pytest.mark.parametrize(("name", "agent_id"), ID_FORMS)
+async def test_send_advice_names_an_sme_by_any_of_its_ids(name: str, agent_id: AgentId) -> None:
+    """Advice reaches an SME, its team hub included, by scope id, agent ID, key or project id."""
+    world = World(Autonomy.OBSERVE, manifest=HUBBED)
+    text, error = await world.call("send_advice", agent=name, advice="Add auth.")
+    assert not error, text
+    assert json.loads(text)["wakes"] == agent_id
+    (event,) = world.toolset.requests
+    assert event.agent_id == agent_id
+
+
+@pytest.mark.parametrize("tool", list(ASKED))
+@pytest.mark.parametrize(("name", "agent_id"), ID_FORMS)
+async def test_requests_name_an_sme_by_any_of_its_ids(
+    tool: str, name: str, agent_id: AgentId
+) -> None:
+    """Advice and sign-off requests reach an SME by scope id, agent ID, key or project id."""
+    world = World(Autonomy.OBSERVE, manifest=HUBBED)
+    text, error = await world.call(tool, scope=name, issue=ISSUE, **{ASKED[tool]: "Why?"})
+    assert not error, text
+    assert json.loads(text)["wakes"] == agent_id
+    (event,) = world.toolset.requests
+    assert event.agent_id == agent_id
+    scope = "platform" if agent_id == HUB_TEAM else "foundations"
+    assert f"to scope `{scope}`" in world.tracker.comments[ISSUE][0].body
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("send_advice", {"agent": "nowhere", "advice": "x"}),
+        ("request_advice", {"scope": "nowhere", "issue": ISSUE, "question": "q"}),
+        ("request_signoff", {"scope": "nowhere", "issue": ISSUE, "summary": "s"}),
+    ],
+)
+async def test_an_unresolvable_sme_is_denied_with_the_valid_ids(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    """A name that gives no SME's ids is denied, listing every other SME's ids."""
+    world = World(Autonomy.OBSERVE, manifest=HUBBED)
+    text, error = await world.call(tool, **arguments)
+    assert error
+    assert "'nowhere' is not an SME" in text
+    assert f"- platform ({HUB_TEAM})" in text
+    assert f"- foundations ({FOUNDATIONS})" in text
+    assert "- omnissiah (" not in text
+    assert world.toolset.requests == ()
+
+
+@pytest.mark.parametrize("name", ["project-omni", "OMNI"])
+async def test_naming_itself_by_another_id_is_still_refused(name: str) -> None:
+    """An SME cannot advise or ask itself under any of its ids."""
+    world = World(Autonomy.OBSERVE, manifest=HUBBED)
+    text, error = await world.call("send_advice", agent=name, advice="x")
+    assert error
+    assert "does not advise itself" in text
+    text, error = await world.call("request_advice", scope=name, issue=ISSUE, question="q")
+    assert error
+    assert "belongs to this SME" in text
+    assert world.toolset.requests == ()
+
+
+async def test_send_advice_still_reaches_an_agent_id_outside_the_manifest() -> None:
+    """An agent ID no manifest scope gives is advised as named, as before."""
+    world = World(Autonomy.OBSERVE, manifest=HUBBED)
+    text, error = await world.call("send_advice", agent=str(DOCS), advice="x")
+    assert not error, text
+    assert json.loads(text)["wakes"] == DOCS
 
 
 def test_a_watch_consult_grants_access_to_its_issue() -> None:

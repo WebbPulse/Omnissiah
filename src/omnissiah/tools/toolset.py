@@ -160,6 +160,10 @@ caller asks to wait briefly for it. Their guardrails refuse the caller itself, a
 already upstream and a chain past the depth limit, listing valid targets with the
 caller's children first.
 
+`delegate`, `ask`, `request_signoff`, `request_advice` and `send_advice` name another SME
+the same way, as `omnissiah.core.delegation.id_rank` ranks its ids: by agent ID, manifest
+scope id, team key or project id. A name that gives none is refused with the valid ids.
+
 Re-wakes, sign-off requests and advice requests are not delivered here. They are
 collected during the turn on `rewakes` and `requests`, and the caller enqueues them after
 the turn.
@@ -189,6 +193,8 @@ from omnissiah.core.delegation import (
     DelegationRefusedError,
     delegate,
     delegating_sme,
+    resolve_scope,
+    unknown_sme,
 )
 from omnissiah.core.escalation import (
     TRACKER_CHANNEL,
@@ -593,6 +599,10 @@ BODY = _string("The text, as Markdown")
 STATUS = _string(
     "A status in the team's workflow to file it into, by name or id, such as Todo or "
     "In Progress; the team's default, often Triage, if omitted"
+)
+SME_IDS = (
+    "named by its agent ID such as team-OMNI or project-<id>, its manifest scope id, its "
+    "team key or its project id"
 )
 
 
@@ -2275,7 +2285,7 @@ class SmeToolset:
                 "request on the issue and wakes that SME.",
                 _schema(
                     {
-                        "scope": _string("The manifest scope id whose sign-off you need"),
+                        "scope": _string(f"The SME whose sign-off you need, {SME_IDS}"),
                         "issue": ISSUE,
                         "summary": _string("What changes and why it needs their sign-off"),
                         "repo": REPO,
@@ -2294,7 +2304,7 @@ class SmeToolset:
                 "question on the issue and wakes that SME.",
                 _schema(
                     {
-                        "scope": _string("The manifest scope id to ask"),
+                        "scope": _string(f"The SME to ask, {SME_IDS}"),
                         "issue": ISSUE,
                         "question": _string("The question"),
                     },
@@ -2369,7 +2379,7 @@ class SmeToolset:
                 "that SME with it.",
                 _schema(
                     {
-                        "agent": _string("The SME to advise, such as the consult names it"),
+                        "agent": _string(f"The SME to advise, {SME_IDS}"),
                         "advice": _string("Your input, as Markdown"),
                         "issue": ISSUE,
                         "repo": REPO,
@@ -2433,9 +2443,7 @@ class SmeToolset:
                 "one that can wait and belongs on an issue.",
                 _schema(
                     {
-                        "target": _string(
-                            "The SME to ask: its id, or a team or project key or name"
-                        ),
+                        "target": _string(f"The SME to ask, {SME_IDS}, or a team or project name"),
                         "request": _string("What you need done, in full"),
                         "issue": _string(
                             "The issue the work is for, such as OMNI-12, if any; you must "
@@ -2461,9 +2469,7 @@ class SmeToolset:
                 "self-contained question; it cannot ask you follow-up questions.",
                 _schema(
                     {
-                        "target": _string(
-                            "The SME to ask: its id, or a team or project key or name"
-                        ),
+                        "target": _string(f"The SME to ask, {SME_IDS}, or a team or project name"),
                         "question": _string("What you want to know, in full"),
                         "wait_seconds": _wait_seconds(),
                         "for_asks": _for_asks(),
@@ -6545,18 +6551,18 @@ class SmeToolset:
             The posted comment and the SME it wakes.
 
         Raises:
-            ToolDeniedError: If the scope is unknown or is the SME's own, or the issue is
+            ToolDeniedError: If the scope names no SME or names this SME, or the issue is
                 outside the SME's tracker scope.
         """
-        scope_id = text(arguments, "scope")
-        try:
-            scope = self._context.manifest.scope(scope_id)
-        except KeyError:
-            msg = f"the manifest has no scope {scope_id!r}"
-            raise ToolDeniedError(msg) from None
+        named = text(arguments, "scope")
+        manifest = self._context.manifest
+        scope = resolve_scope(manifest, named)
+        if scope is None:
+            raise ToolDeniedError(unknown_sme(named, manifest, self._context.agent_id))
+        scope_id = scope.id
         target = sme_id(scope.tracker)
         if target == self._context.agent_id:
-            msg = f"scope {scope_id!r} belongs to this SME"
+            msg = f"scope {named!r} belongs to this SME"
             raise ToolDeniedError(msg)
         key = await self._issue_key(arguments)
         lines = [f"**{route.heading}** from `{self._context.agent_id}` to scope `{scope_id}`"]
@@ -6614,12 +6620,14 @@ class SmeToolset:
             The posted advice, if any, and the SME it wakes.
 
         Raises:
-            ToolDeniedError: If the agent is not an SME or is this SME.
+            ToolDeniedError: If the agent names no SME or names this SME.
         """
-        target = AgentId(text(arguments, "agent"))
-        if sme_tracker(target) is None:
-            msg = f"{target!r} is not an SME"
-            raise ToolDeniedError(msg)
+        named = text(arguments, "agent")
+        manifest = self._context.manifest
+        scope = resolve_scope(manifest, named)
+        target = AgentId(named) if scope is None else sme_id(scope.tracker)
+        if scope is None and sme_tracker(target) is None:
+            raise ToolDeniedError(unknown_sme(named, manifest, self._context.agent_id))
         if target == self._context.agent_id:
             msg = "an SME does not advise itself"
             raise ToolDeniedError(msg)
