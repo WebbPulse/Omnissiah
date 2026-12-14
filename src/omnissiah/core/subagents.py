@@ -10,8 +10,14 @@ When they fail, the evidence goes back to the subagent so that it can fix its wo
 `verify_attempts` times; after that it reports unverified.
 
 A subagent that crashes, is stopped, or stays unverified has its worktree abandoned,
-which keeps its branch. A done subagent keeps its worktree until its pull request merges
-and the SME releases it. `start` sweeps the worktrees a previous run left behind.
+which keeps its branch. Before that, the pool commits whatever it left uncommitted as
+work in progress, and its error names the branch, so the SME can continue the work. A
+done subagent keeps its worktree until its pull request merges and the SME releases it.
+`start` sweeps the worktrees a previous run left behind.
+
+A failed reply carries why the subagent stopped, such as a budget cap or a stall, into
+its error. A subagent stopped by its budget cap is nudged to continue and commit what it
+has, up to `BUDGET_NUDGES` times, before it fails.
 
 Subagents have no shell, so the pool commits their work: before each verification,
 `WorktreeSnapshots` commits whatever the subagent changed in its worktree and returns the
@@ -32,6 +38,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
+from omnissiah.core.stall import STALL_STOP_REASON
 from omnissiah.core.verification import GateDecision, gate, render_evidence
 from omnissiah.core.worktrees import WorktreeOutcome, validate_name
 
@@ -49,6 +56,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_SUBAGENT_LIMIT = 4
 DEFAULT_VERIFY_ATTEMPTS = 2
 ERROR_LIMIT = 500
+BUDGET_STOP_REASON = "error_max_budget_usd"
+BUDGET_NUDGES = 2
+BUDGET_NUDGE = (
+    "Your last turn stopped at its budget cap. Continue; commit what you have: finish the "
+    "change in progress, leave your work in the worktree for the pool to commit, and reply "
+    "with what is done and what is left."
+)
+FAILED_TURN = "the subagent's last turn ended in an error"
 
 
 class SubagentStatus(StrEnum):
@@ -122,11 +137,16 @@ class SubagentReply:
         text: Its last reply.
         failed: Whether its last turn ended in an error.
         cost_micro_usd: What its session has cost so far, in millionths of a dollar.
+        stop_reason: Why a failed turn stopped, such as the result's subtype
+            `error_max_budget_usd` or `stalled` from the stall guard, or None.
+        errors: What the failed turn reported about its stop, in order.
     """
 
     text: str
     failed: bool = False
     cost_micro_usd: int = 0
+    stop_reason: str | None = None
+    errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +277,7 @@ class _Subagent:
         verification: Its latest gate evidence.
         decision: Its latest gate decision.
         error: Why it failed.
+        kept: The branch its unfinished work was committed to, once committed.
         finished: Set once it has finished.
         task: The task running it.
     """
@@ -270,6 +291,7 @@ class _Subagent:
     verification: VerificationRecord | None = None
     decision: GateDecision | None = None
     error: str | None = None
+    kept: str | None = None
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
 
@@ -307,6 +329,42 @@ def gate_feedback(record: VerificationRecord | None, decision: GateDecision) -> 
         lines.extend(["", render_evidence(record, decision)])
     lines.extend(["", "Fix the cause in your worktree and reply when done."])
     return "\n".join(lines)
+
+
+def describe_failure(reply: SubagentReply) -> str:
+    """Say why a subagent's failed turn stopped.
+
+    Args:
+        reply: The failed reply.
+
+    Returns:
+        `stalled: <reason>; last calls: ...` for a stall, `stopped: <stop reason>
+        (<errors>)` for any other stop reason, or a generic message without one, cut to
+        `ERROR_LIMIT` characters.
+    """
+    if reply.stop_reason is None:
+        return FAILED_TURN
+    detail = "; ".join(reply.errors)
+    if reply.stop_reason == STALL_STOP_REASON:
+        cause = f"stalled: {detail}" if detail else STALL_STOP_REASON
+    else:
+        cause = f"stopped: {reply.stop_reason}" + (f" ({detail})" if detail else "")
+    return cause[:ERROR_LIMIT]
+
+
+def with_branch(cause: str | None, branch: str | None) -> str | None:
+    """Add the branch a subagent's unfinished work was kept on to why it finished.
+
+    Args:
+        cause: Why it finished, or None.
+        branch: The branch its work was committed to, or None when nothing was kept.
+
+    Returns:
+        The cause, followed by the branch when there is one.
+    """
+    if branch is None:
+        return cause
+    return f"{cause}; work kept on branch {branch}" if cause else f"work kept on branch {branch}"
 
 
 class SubagentPool:
@@ -613,10 +671,12 @@ class SubagentPool:
                 await self._work(subagent)
         except asyncio.CancelledError:
             subagent.status = SubagentStatus.STOPPED
+            subagent.error = with_branch(None, subagent.kept)
             raise
         except Exception as error:  # noqa: BLE001
             subagent.status = SubagentStatus.FAILED
-            subagent.error = f"{type(error).__name__}: {error}"[:ERROR_LIMIT]
+            cause = f"{type(error).__name__}: {error}"[:ERROR_LIMIT]
+            subagent.error = with_branch(cause, subagent.kept)
         finally:
             subagent.session = None
             subagent.finished.set()
@@ -627,6 +687,9 @@ class SubagentPool:
     async def _work(self, subagent: _Subagent) -> None:
         """Lease a worktree, run the subagent in it, and settle the worktree.
 
+        Unless the subagent is done, its uncommitted work is committed to its branch
+        before the worktree is abandoned, so the branch keeps it.
+
         Args:
             subagent: The subagent's record.
         """
@@ -635,16 +698,61 @@ class SubagentPool:
         async with self._manager.lease(spec.name, base=spec.base) as worktree:
             subagent.worktree = worktree
             await self._notify(subagent)
-            session = await self._launcher.launch(spec, worktree)
-            subagent.session = session
-            logger.info("subagent %s started in %s", spec.name, worktree.path)
             try:
-                status = await self._converge(subagent, session, worktree)
-            finally:
-                await session.stop()
+                status = await self._attend(subagent, worktree)
+            except BaseException:
+                await self._keep_work(subagent, worktree, "interrupted")
+                raise
+            if status is not SubagentStatus.DONE:
+                await self._keep_work(subagent, worktree, status)
+                subagent.error = with_branch(subagent.error, subagent.kept)
         subagent.status = status
         if status is not SubagentStatus.DONE:
             await self._manager.release(spec.name, WorktreeOutcome.ABANDONED)
+
+    async def _attend(self, subagent: _Subagent, worktree: Worktree) -> SubagentStatus:
+        """Launch the subagent in its worktree and see it through to a final status.
+
+        Args:
+            subagent: The subagent's record.
+            worktree: Its worktree.
+
+        Returns:
+            DONE, UNVERIFIED or FAILED. The session is stopped either way.
+        """
+        session = await self._launcher.launch(subagent.spec, worktree)
+        subagent.session = session
+        logger.info("subagent %s started in %s", subagent.spec.name, worktree.path)
+        try:
+            return await self._converge(subagent, session, worktree)
+        finally:
+            await session.stop()
+
+    async def _keep_work(self, subagent: _Subagent, worktree: Worktree, why: str) -> None:
+        """Commit a subagent's uncommitted work to its branch before its worktree goes.
+
+        A failure to commit is logged, never raised, so it cannot hide why the subagent
+        finished.
+
+        Args:
+            subagent: The subagent's record, which notes the branch once committed.
+            worktree: Its worktree.
+            why: How it finished, for the commit message.
+        """
+        if self._snapshots is None:
+            logger.warning(
+                "subagent %s finished %s with no snapshots to keep its uncommitted work",
+                subagent.spec.name,
+                why,
+            )
+            return
+        message = f"{subagent.spec.name}: work in progress ({why})"
+        try:
+            await self._snapshots.snapshot(worktree.path, message)
+        except Exception:
+            logger.exception("cannot commit the work of subagent %s", subagent.spec.name)
+            return
+        subagent.kept = worktree.branch
 
     async def _converge(
         self, subagent: _Subagent, session: SubagentSession, worktree: Worktree
@@ -656,10 +764,14 @@ class SubagentPool:
             session: Its running session.
             worktree: Its worktree.
 
+        A turn stopped by its budget cap is answered with `BUDGET_NUDGE`, up to
+        `BUDGET_NUDGES` times; any other failed turn fails the subagent at once.
+
         Returns:
             DONE, UNVERIFIED or FAILED.
         """
         attempts = 0
+        nudges = 0
         while True:
             await self._set_status(subagent, SubagentStatus.RUNNING)
             for message in subagent.pending:
@@ -667,7 +779,11 @@ class SubagentPool:
             subagent.pending.clear()
             subagent.reply = await session.wait()
             if subagent.reply.failed:
-                subagent.error = "the subagent's last turn ended in an error"
+                if subagent.reply.stop_reason == BUDGET_STOP_REASON and nudges < BUDGET_NUDGES:
+                    nudges += 1
+                    subagent.pending.append(BUDGET_NUDGE)
+                    continue
+                subagent.error = describe_failure(subagent.reply)
                 return SubagentStatus.FAILED
             await self._set_status(subagent, SubagentStatus.VERIFYING)
             decision = await self._verify(subagent, worktree)
