@@ -19,7 +19,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
-from omnissiah.core.ask import ask_event, asked_record, reply_of, with_absorbed
+from omnissiah.core.ask import (
+    ask_event,
+    ask_ids,
+    asked_record,
+    reply_of,
+    served_asks,
+    with_absorbed,
+)
 from omnissiah.core.delegation import (
     MAX_DELEGATION_WAIT,
     Delegation,
@@ -357,7 +364,11 @@ class _TurnDelegator:
     """A `Delegator` for one turn, which ties what the turn sends to what it was handling."""
 
     def __init__(
-        self, delegator: LocalDelegator, parents: Sequence[str], cause: Sequence[str] = ()
+        self,
+        delegator: LocalDelegator,
+        parents: Sequence[str],
+        cause: Sequence[str] = (),
+        asks: Sequence[str] = (),
     ) -> None:
         """Bind the turn's delegator.
 
@@ -365,10 +376,27 @@ class _TurnDelegator:
             delegator: The process's delegator.
             parents: The delegations the turn is handling.
             cause: The IDs of the events that woke the turn.
+            asks: The operator asks among them.
         """
         self._delegator = delegator
         self._parents = tuple(parents)
         self._cause = tuple(cause)
+        self._asks = tuple(asks)
+
+    def _cause_for(self, serves: Sequence[str]) -> tuple[str, ...]:
+        """Narrow the turn's cause to the asks a request is sent for.
+
+        Args:
+            serves: The asks the model named, if any.
+
+        Returns:
+            The asks named and the turn's other events, or the whole cause when it named
+            none of the turn's asks.
+        """
+        served = served_asks(serves, self._asks)
+        if not served:
+            return self._cause
+        return (*served, *(event_id for event_id in self._cause if event_id not in self._asks))
 
     async def send(  # noqa: PLR0913
         self,
@@ -379,8 +407,9 @@ class _TurnDelegator:
         kind: DelegationKind,
         *,
         issue: IssueKey | None = None,
+        serves: Sequence[str] = (),
     ) -> str:
-        """Send a request from the turn.
+        """Send a request from the turn, recording the asks it is for as its cause.
 
         Args:
             caller: The delegating SME.
@@ -389,6 +418,8 @@ class _TurnDelegator:
             chain: The chain the target's turn runs under, the caller included.
             kind: What it asks of the target.
             issue: The tracker issue the request is about, or None.
+            serves: The operator asks of the turn it is for, as the model named them, or
+                empty for all of them.
 
         Returns:
             The delegation's ID.
@@ -401,7 +432,7 @@ class _TurnDelegator:
             kind,
             issue=issue,
             parents=self._parents,
-            cause=self._cause,
+            cause=self._cause_for(serves),
         )
 
     async def answer(
@@ -531,10 +562,12 @@ class LocalDelegations:
         chain = DelegationChain()
         parents: tuple[str, ...] = ()
         cause: tuple[str, ...] = ()
+        asks: tuple[str, ...] = ()
         if wake is not None:
             chain = await self._delegator.chain_for(wake)
             parents = await self._delegator.parents_for(wake)
             cause = tuple(event.event_id for event in wake.events)
+            asks = ask_ids(wake)
         observer = None
         if wake is not None and self._observers is not None:
             try:
@@ -542,7 +575,7 @@ class LocalDelegations:
             except Exception:
                 logger.exception("opening a turn observer for delegation failed")
         return Delegation(
-            delegator=_TurnDelegator(self._delegator, parents, cause),
+            delegator=_TurnDelegator(self._delegator, parents, cause, asks),
             directory=self._directory,
             chain=chain,
             observer=observer,

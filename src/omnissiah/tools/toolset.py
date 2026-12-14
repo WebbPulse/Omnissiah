@@ -526,6 +526,21 @@ def _wait_seconds() -> dict[str, object]:
     }
 
 
+def _for_asks() -> dict[str, object]:
+    """Describe the operator asks a delegation is sent for.
+
+    Returns:
+        The argument's schema.
+    """
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "When this turn answers several operator asks, the `event_id` of "
+        "each ask this is for, so its reply reaches only those conversations; leave it "
+        "out when it is for all of them",
+    }
+
+
 def _seconds(arguments: Arguments, name: str) -> int:
     """Read an optional count of seconds, zero when absent.
 
@@ -2427,6 +2442,7 @@ class SmeToolset:
                             "be able to read it"
                         ),
                         "wait_seconds": _wait_seconds(),
+                        "for_asks": _for_asks(),
                     },
                     "target",
                     "request",
@@ -2450,6 +2466,7 @@ class SmeToolset:
                         ),
                         "question": _string("What you want to know, in full"),
                         "wait_seconds": _wait_seconds(),
+                        "for_asks": _for_asks(),
                     },
                     "target",
                     "question",
@@ -6737,8 +6754,8 @@ class SmeToolset:
         """Send a delegation of either kind to another SME.
 
         Args:
-            arguments: `target`, the field holding what is asked, and optionally `issue`
-                and `wait_seconds`.
+            arguments: `target`, the field holding what is asked, and optionally `issue`,
+                `wait_seconds` and `for_asks`.
             field: The argument holding what is asked.
             kind: What it asks of the target.
 
@@ -6761,6 +6778,7 @@ class SmeToolset:
         issue: IssueKey | None = None
         if named is not None:
             issue = (await self._issue(IssueKey(named), read_only=True)).key
+        serves = strings(arguments, "for_asks") if arguments.get("for_asks") else ()
         try:
             result = await delegate(
                 delegation,
@@ -6770,6 +6788,7 @@ class SmeToolset:
                 kind=kind,
                 wait=wait,
                 issue=issue,
+                serves=serves,
             )
         except (DelegationRefusedError, DelegationFailedError) as error:
             raise ToolDeniedError(str(error)) from error

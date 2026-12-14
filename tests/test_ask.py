@@ -385,8 +385,8 @@ async def test_an_ask_delivered_into_a_running_turn_gets_its_reply() -> None:
     assert record.detail == "on it"
 
 
-async def test_a_turn_with_an_ask_names_absorbed_asks_in_its_reply() -> None:
-    """An ask that joined a turn already answering one shares that turn's reply."""
+async def test_a_turn_with_an_ask_replies_to_absorbed_asks_on_their_own() -> None:
+    """An ask that joined a turn already answering one gets its own reply record."""
     audit = InMemoryAuditSink()
     operator = Actor(actor_id="u-1", name="Ada")
     first = ask_event(CORE, NOW, "status?", operator)
@@ -394,8 +394,8 @@ async def test_a_turn_with_an_ask_names_absorbed_asks_in_its_reply() -> None:
     absorbed = replace(_completed("both done"), absorbed=(second,))
     runtime = OperatorReplyRuntime(_Runtime(absorbed), audit, clock=lambda: NOW)
     await runtime.run_turn(Wake(agent_id=CORE, events=(first,)), None)
-    [record] = audit.events
-    assert record.cause == (first.event_id, second.event_id)
+    assert [record.cause for record in audit.events] == [(first.event_id,), (second.event_id,)]
+    assert all(record.detail.startswith("both done") for record in audit.events)
 
 
 async def test_absorbed_events_without_an_ask_record_no_reply() -> None:
