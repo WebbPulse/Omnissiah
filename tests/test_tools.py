@@ -787,9 +787,9 @@ def _sized(tool: str) -> dict[str, object]:
         tool: The tool's name.
 
     Returns:
-        An S estimate for create_sub_issue, else no arguments.
+        An S estimate for create_sub_issue and file_follow_up, else no arguments.
     """
-    return {"estimate": "S"} if tool == "create_sub_issue" else {}
+    return {"estimate": "S"} if tool in {"create_sub_issue", "file_follow_up"} else {}
 
 
 async def test_create_sub_issue_files_under_the_issue_and_adopts_it() -> None:
@@ -837,9 +837,11 @@ async def test_create_sub_issue_stores_the_estimate_upper_cased() -> None:
 async def test_file_follow_up_relates_it_to_the_issue() -> None:
     """A follow-up relates to its origin, as relates_to unless the SME says otherwise."""
     world = World(Autonomy.PROPOSE)
-    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later")
+    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later", estimate="S")
     assert not error
-    _, error = await world.call("file_follow_up", issue=ISSUE, title="After", relation="blocked_by")
+    _, error = await world.call(
+        "file_follow_up", issue=ISSUE, title="After", estimate="M", relation="blocked_by"
+    )
     assert not error
     first, second = IssueKey("OMNI-2"), IssueKey("OMNI-3")
     assert world.tracker.issues[first].parent is None
@@ -851,6 +853,35 @@ async def test_file_follow_up_relates_it_to_the_issue() -> None:
         f"created {first}",
         f"created {second}",
     ]
+
+
+async def test_a_follow_up_filed_into_another_smes_project_wakes_that_sme() -> None:
+    """Filing into a project another scope owns wakes its SME on the new issue."""
+    world = World(
+        Autonomy.PROPOSE,
+        manifest=SPLIT,
+        agent_id=INITIATIVE,
+        tracker_scope=Scope(project_ids=frozenset({"OMNI", "DOCS"})),
+    )
+    _, error = await world.call(
+        "file_follow_up", issue=ISSUE, title="Docs", estimate="S", project_id="DOCS"
+    )
+    assert not error
+    created = IssueKey("OMNI-2")
+    (event,) = world.toolset.requests
+    assert event.agent_id == DOCS
+    assert event.reason is WakeReason.ISSUE_ENTERED_SCOPE
+    assert event.issue == created
+    assert event.occurred_at == EPOCH
+    assert event.subject.startswith(f"Filed {created} into your project `DOCS`")
+
+
+async def test_an_issue_filed_into_the_smes_own_project_wakes_nobody() -> None:
+    """A follow-up that stays in the SME's own project queues no wake."""
+    world = World(Autonomy.PROPOSE)
+    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later", estimate="S")
+    assert not error
+    assert world.toolset.requests == ()
 
 
 async def test_relate_issues_links_issues_in_reach_including_new_ones() -> None:
@@ -927,7 +958,7 @@ async def test_issue_creation_and_relations_need_propose(
     """Below propose, nothing is filed or related, and each call is refused or recorded."""
     world = World(autonomy)
     await world.call("create_sub_issue", issue=ISSUE, title="Part", estimate="S")
-    await world.call("file_follow_up", issue=ISSUE, title="Later")
+    await world.call("file_follow_up", issue=ISSUE, title="Later", estimate="S")
     await world.call("relate_issues", issue=ISSUE, target=ISSUE, kind="blocks")
     assert world.tracker.drafts == []
     assert world.tracker.relations == {}

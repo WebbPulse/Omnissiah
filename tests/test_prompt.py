@@ -207,6 +207,14 @@ V3_EDITS_GO_TO_SUBAGENTS = (
     ),
     ("your own first drafts", "your own plans"),
     (
+        "Ask for a conclusion, not a dump.",
+        (
+            "Ask for a conclusion, not a dump. Pass spawn_subagent the `issue` it works on, "
+            "and post its progress and result on that issue, never on the issue that happened "
+            "to wake you."
+        ),
+    ),
+    (
         "subagents do the hands-on work. Give each",
         (
             "subagents do the hands-on work. You plan and review, and you never edit files "

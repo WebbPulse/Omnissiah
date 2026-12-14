@@ -59,13 +59,13 @@ def test_every_required_argument_is_a_property_of_its_tool() -> None:
 
 
 def test_filing_schemas_offer_status_and_milestone() -> None:
-    """create_issue requires its title and estimate; both filing tools take the new fields."""
+    """Both filing tools require an estimate and take a status and milestone."""
     world = World(Autonomy.ACT)
     create = _schema(world, "create_issue")
     assert set(cast("list[str]", create["required"])) == {"title", "estimate"}
     assert {"status", "milestone_id"} <= set(cast("dict[str, object]", create["properties"]))
     follow_up = _schema(world, "file_follow_up")
-    assert set(cast("list[str]", follow_up["required"])) == {"issue", "title"}
+    assert set(cast("list[str]", follow_up["required"])) == {"issue", "title", "estimate"}
     assert {"status", "milestone_id"} <= set(cast("dict[str, object]", follow_up["properties"]))
 
 
@@ -126,6 +126,7 @@ async def test_file_follow_up_takes_a_milestone_and_status() -> None:
         "file_follow_up",
         issue=ISSUE,
         title="Later",
+        estimate="M",
         milestone_id="ms-open",
         status="In Progress",
     )
@@ -135,20 +136,45 @@ async def test_file_follow_up_takes_a_milestone_and_status() -> None:
     assert world.tracker.issues[created].status.category is StatusCategory.STARTED
 
 
-async def test_file_follow_up_files_without_a_milestone_unless_named() -> None:
-    """A follow-up with no milestone named goes into none, as before."""
+async def test_file_follow_up_takes_the_only_open_milestone_unless_named() -> None:
+    """A follow-up with no milestone named goes into its project's one open milestone."""
     world = _world()
-    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later")
+    _, error = await world.call("file_follow_up", issue=ISSUE, title="Later", estimate="S")
     assert not error
-    assert IssueKey("OMNI-2") not in world.tracker.milestones
+    assert world.tracker.milestones[IssueKey("OMNI-2")] == "ms-open"
+    assert world.tracker.drafts[-1].estimate == "S"
     assert world.tracker.drafts[-1].status is None
+
+
+async def test_file_follow_up_refuses_a_missing_estimate() -> None:
+    """A follow-up with no estimate is refused with the sizes to pick from, filing nothing."""
+    world = _world()
+    result, error = await world.call("file_follow_up", issue=ISSUE, title="Later")
+    assert error
+    assert "every issue needs a T-shirt estimate" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("file_follow_up", AuditOutcome.DENIED)]
+
+
+async def test_file_follow_up_needs_a_milestone_when_several_are_open() -> None:
+    """A project with several open milestones makes the follow-up name one."""
+    world = _world()
+    world.tracker.project_milestones["OMNI"].append(
+        ProjectMilestone("ms-later", "Later", target_date=date(2027, 1, 20))
+    )
+    result, error = await world.call("file_follow_up", issue=ISSUE, title="Later", estimate="S")
+    assert error
+    assert "project OMNI has several open milestones" in result
+    assert "`ms-later` (Later)" in result
+    assert world.tracker.drafts == []
+    assert world.outcomes == [("file_follow_up", AuditOutcome.DENIED)]
 
 
 async def test_file_follow_up_refuses_a_milestone_of_another_project() -> None:
     """A milestone that is not one of the landing project's is refused, filing nothing."""
     world = _world()
     result, error = await world.call(
-        "file_follow_up", issue=ISSUE, title="Later", milestone_id="ms-elsewhere"
+        "file_follow_up", issue=ISSUE, title="Later", estimate="S", milestone_id="ms-elsewhere"
     )
     assert error
     assert "milestone ms-elsewhere is not one of project OMNI's milestones" in result

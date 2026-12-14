@@ -212,19 +212,78 @@ class GitWorkspace:
     async def base_branch(self) -> str:
         """Pick the branch new work is cut from.
 
+        A preferred base the default branch has moved past is retired: it is an ancestor
+        of the default branch, which carries commits of its own beyond it, not only the
+        merges that promote it. A repository that left its staging branch behind when it
+        stopped using one cuts from its default branch instead.
+
         Returns:
-            `staging` if the remote has it, otherwise the remote's default branch.
+            `staging` if the remote has it and it is not retired, otherwise the remote's
+            default branch.
 
         Raises:
             GitCommandError: If git fails or the remote has no default branch.
         """
         for candidate in PREFERRED_BASES:
-            if await self._has_ref(f"refs/remotes/origin/{candidate}"):
+            if await self._has_ref(f"refs/remotes/origin/{candidate}") and not await self._retired(
+                candidate
+            ):
                 return candidate
+        return await self._default_branch()
+
+    async def _default_branch(self) -> str:
+        """Read the remote's default branch.
+
+        Returns:
+            The branch `origin/HEAD` points at, without the remote's prefix.
+
+        Raises:
+            GitCommandError: If git fails or the remote has no default branch.
+        """
         head = await self._run(
             ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), cwd=self.clone_dir
         )
         return head.removeprefix("origin/")
+
+    async def _retired(self, candidate: str) -> bool:
+        """Tell whether the default branch has moved past a preferred base for good.
+
+        Args:
+            candidate: The preferred base.
+
+        Returns:
+            True when the candidate is an ancestor of the default branch and the default
+            branch has a commit beyond it that is not a merge; False when it is not, or
+            the clone does not know the remote's default branch.
+
+        Raises:
+            GitCommandError: If git fails other than to answer that it is no ancestor.
+        """
+        try:
+            default = await self._default_branch()
+        except GitCommandError:
+            return False
+        if default == candidate:
+            return False
+        try:
+            await self._run(
+                ("merge-base", "--is-ancestor", f"origin/{candidate}", f"origin/{default}"),
+                cwd=self.clone_dir,
+            )
+        except GitCommandError as error:
+            if error.returncode == 1:
+                return False
+            raise
+        beyond = await self._run(
+            (
+                "rev-list",
+                "--no-merges",
+                "--max-count=1",
+                f"origin/{candidate}..origin/{default}",
+            ),
+            cwd=self.clone_dir,
+        )
+        return bool(beyond)
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
         """Check out a new branch in its own worktree, cut from the base branch.
