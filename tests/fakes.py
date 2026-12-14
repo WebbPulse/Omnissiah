@@ -41,6 +41,7 @@ from omnissiah.core import (
     check_session_update,
     merge_wakes,
     merged_not_before,
+    split_due,
     unseen_entries,
 )
 from omnissiah.core.constraints import Constraint, authorize_lift
@@ -1960,6 +1961,8 @@ class InMemoryLockQueue:
     async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
         """Lease the oldest claimable wake of an unleased agent.
 
+        Re-wakes not yet due stay pending until their due time, as `split_due` decides.
+
         Args:
             holder: Who is claiming.
             ttl: How long the lease lasts.
@@ -1978,13 +1981,18 @@ class InMemoryLockQueue:
                 ready[agent_id] = (
                     waiting.wake if current is None else merge_wakes(current, waiting.wake)
                 )
-        if not ready:
+        split = {agent_id: split_due(wake, now) for agent_id, wake in ready.items()}
+        due = [wake for wake, _ in split.values() if wake is not None]
+        if not due:
             return None
-        chosen = min(ready.values(), key=lambda wake: (wake.earliest, wake.agent_id))
+        chosen = min(due, key=lambda wake: (wake.earliest, wake.agent_id))
         for queue in (self.pending, self.deferred):
             waiting = queue.get(chosen.agent_id)
             if waiting is not None and waiting.not_before <= now:
                 del queue[chosen.agent_id]
+        early = split[chosen.agent_id][1]
+        if early is not None:
+            self._requeue(early, early.earliest)
         lease = Lease(
             agent_id=chosen.agent_id,
             wake=chosen,

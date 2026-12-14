@@ -10,7 +10,7 @@ import itertools
 import sqlite3
 import threading
 from dataclasses import fields
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import anyio
@@ -23,6 +23,7 @@ from omnissiah.core import (
     Event,
     IssueKey,
     LeaseLostError,
+    Rewake,
     Wake,
     WakeReason,
     coalesce,
@@ -363,6 +364,24 @@ async def test_absorb_leaves_deferred_events_to_their_backoff(
     await queue.complete(running)
     clock.advance(TTL)
     assert event_ids(await must_claim(queue, "w3")) == ["1"]
+    queue.close()
+
+
+async def test_absorb_leaves_a_rewake_to_its_due_time(tmp_path: Path, clock: ManualClock) -> None:
+    """A running turn absorbs a new comment but not a re-wake merged with it before it is due."""
+    queue = SqliteLockQueue(tmp_path, clock=clock)
+    await queue.enqueue(wake(clock, "a", "1"))
+    running = await must_claim(queue)
+    scheduled = Rewake(AgentId("a"), clock() + timedelta(hours=1), "check CI")
+    await queue.enqueue(scheduled.wake, not_before=scheduled.due_at)
+    await queue.enqueue(wake(clock, "a", "2"))
+    absorbed = await queue.absorb(running)
+    assert absorbed is not None
+    assert [event.event_id for event in absorbed.events] == ["2"]
+    await queue.complete(running)
+    assert await queue.claim("w2", TTL) is None
+    clock.advance(timedelta(hours=1))
+    assert event_ids(await must_claim(queue, "w2")) == [scheduled.event.event_id]
     queue.close()
 
 

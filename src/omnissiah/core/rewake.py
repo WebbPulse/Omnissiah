@@ -3,7 +3,9 @@
 An SME that ends a turn with work still open would otherwise sleep until something
 upstream changes. A re-wake is a `timed_rewake` event whose `occurred_at` is its due time,
 enqueued on the `LockQueue` with `not_before` set to that time, so it is delivered,
-deduplicated and merged like any other event.
+deduplicated and merged like any other event. Merged into a wake that is claimed sooner,
+it is still never delivered before its due time: the claim leaves it pending, as
+`omnissiah.core.scheduling.split_due` decides.
 
 The SME asks for one with `wake_me_in`. After a turn that left open work and asked for
 none, `default_rewake` schedules one anyway. Due times round up to the whole minute, so
