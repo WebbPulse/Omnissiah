@@ -11,9 +11,13 @@ The router's Lambda reads three queues:
   parked queue, though the agents it mentions are still woken. An issue the tracker
   does not have wakes only the agents mentioned. A change for an org with no routing
   table is acknowledged and logged as a warning, since retrying cannot route it until
-  the org's table is published. A message that does not decode fails its record, so
-  after the queue's receive limit the change lands in the ingress dead-letter queue,
-  whose alarm fires.
+  the org's table is published. A candidate `ci_passed`, which ingress emits for any
+  passing check run, is first confirmed against every check run on the pull request's
+  head, as the poller reads them (`confirmed_pass`): it is delivered only once every check
+  on the head finished green, and dropped otherwise, or when no GitHub session is wired,
+  since the last green run's webhook yields it again. A message that does not decode
+  fails its record, so after the queue's receive limit the change lands in the ingress
+  dead-letter queue, whose alarm fires.
 - The parked FIFO queue. Each change is routed by its issue's scope, now read from the
   tracker, to the agents it did not already reach by mention. A change that cannot be
   routed at all (a message that does not decode, an org with no routing table, a change
@@ -38,11 +42,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from opentelemetry.trace import SpanKind
 
+from omnissiah.adapters.github._payload import GitHubApiError
+from omnissiah.adapters.github.auth import RepoRef
+from omnissiah.adapters.github.normalize import CHANGE_REASONS, head_checks_change, is_app
 from omnissiah.cloud.ingress.changes import ChangeKind, MessageError, decode_change
 from omnissiah.cloud.ingress.signatures import Provider
 from omnissiah.cloud.router.files import ChangedFiles
@@ -54,6 +61,7 @@ from omnissiah.cloud.router.issues import (
 from omnissiah.cloud.router.routing import mentioned, needs_tracker, route
 from omnissiah.cloud.router.wakes import decode_due
 from omnissiah.cloud.telemetry import change_fields, record_carrier
+from omnissiah.core.models import WakeReason
 from omnissiah.observability import (
     SpanName,
     extract_context,
@@ -295,6 +303,14 @@ class RouterHandler:
                     change.kind.value,
                 )
                 return
+            if change.reason is WakeReason.CI_PASSED:
+                confirmed = await confirmed_pass(change, table, files)
+                if confirmed is None:
+                    logger.info(
+                        "change %s dropped: its head is not all green yet", record.message_id
+                    )
+                    return
+                change = confirmed
             issue, read = await _live_issue(change, table, issues)
             routed = route(change, table, files=await _files_of(change, table, files), issue=issue)
             if routed.parked and read:
@@ -421,6 +437,51 @@ async def _live_issue(
         logger.info("cannot read issue %s yet: %s", key, error)
         return None, False
     return issue, True
+
+
+async def confirmed_pass(
+    change: IngressChange, table: RoutingTable, files: ChangedFiles | None
+) -> IngressChange | None:
+    """Confirm a candidate `ci_passed` against every check run on its pull request's head.
+
+    Ingress emits the candidate for any passing check run, since one run cannot show the
+    rest passed. This lists the head's check runs and runs them through
+    `head_checks_change`, as the poller does, so a pass is delivered only once every check
+    on the head finished green.
+
+    Args:
+        change: The candidate.
+        table: The org's routing table, whose GitHub handles name the App.
+        files: This invocation's GitHub session, or None when none is wired.
+
+    Returns:
+        The candidate, with the head's subject and actor, when every check on the head
+        passed and not every one was the App's own; otherwise None.
+    """
+    if (
+        files is None
+        or change.repo is None
+        or change.pull_request is None
+        or change.head_sha is None
+    ):
+        return None
+    try:
+        repo = RepoRef.parse(change.repo)
+    except ValueError:
+        return None
+    runs = await files.check_runs(change.repo, change.head_sha)
+    if runs is None:
+        return None
+    try:
+        head = head_checks_change(repo, change.pull_request, change.head_sha, runs)
+    except GitHubApiError as error:
+        logger.warning("cannot read the check runs on %s: %s", change.head_sha, error)
+        return None
+    if head is None or CHANGE_REASONS[head.kind] is not WakeReason.CI_PASSED:
+        return None
+    if any(is_app(head.actor, handle) for handle in table.github_handles()):
+        return None
+    return replace(change, subject=head.subject, actor=head.actor)
 
 
 async def _files_of(

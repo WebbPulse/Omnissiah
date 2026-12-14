@@ -21,7 +21,7 @@ from omnissiah.cloud.router.issues import TrackerIssuesSource
 from omnissiah.cloud.router.routing import AgentRoute, RoutingTable, encode_table
 from omnissiah.cloud.router.turns import UndeployedRuntime, WakeOutcome, WakeResult
 from omnissiah.cloud.router.wakes import DueWake, SqsWakeScheduler, decode_due, encode_due
-from omnissiah.core.events import decode_event
+from omnissiah.core.events import decode_event, event_key
 from omnissiah.core.models import IssueKey, StatusCategory, WakeReason
 from omnissiah.observability.redaction import Redactor
 from tests.fakes import ManualClock
@@ -42,7 +42,7 @@ from tests.router.support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from omnissiah.cloud.ingress.changes import IngressChange
     from omnissiah.cloud.router.files import FilesSource, PullRequestFiles
@@ -113,6 +113,7 @@ class FakeFilesSource:
     Attributes:
         files: Each pull request's files, by repository and number.
         reads: Each read's repository and number, in order.
+        runs: Each commit's check runs, by repository and commit.
         sessions: How many sessions were opened.
         closed: How many sessions were closed.
     """
@@ -121,8 +122,29 @@ class FakeFilesSource:
         default_factory=dict[tuple[str, int], tuple[str, ...]]
     )
     reads: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    runs: dict[tuple[str, str], list[dict[str, object]]] = field(
+        default_factory=dict[tuple[str, str], list[dict[str, object]]]
+    )
     sessions: int = 0
     closed: int = 0
+
+    async def list_check_runs(self, repo: str, head_sha: str) -> Sequence[Mapping[str, object]]:
+        """List a commit's check runs.
+
+        Args:
+            repo: The repository.
+            head_sha: The commit.
+
+        Returns:
+            Its check runs.
+
+        Raises:
+            PullRequestFilesError: If the mapping does not hold the commit.
+        """
+        if (repo, head_sha) not in self.runs:
+            msg = f"{repo}@{head_sha} is unknown"
+            raise PullRequestFilesError(msg)
+        return self.runs[repo, head_sha]
 
     async def list_files(self, repo: str, number: int) -> Sequence[str]:
         """List a pull request's files.
@@ -331,6 +353,150 @@ def test_a_pull_request_on_a_repo_no_agent_is_on_reads_no_files() -> None:
     rig.handler.handle(sqs_event((body, INGRESS_ARN)))
 
     assert files.reads == []
+
+
+HEAD: Final = "a" * 40
+CI_SOURCE: Final = "github:acme/api"
+
+
+def ci_passed(delivery_id: str = "d1", head_sha: str = HEAD) -> str:
+    """Encode a candidate pass, as ingress emits it for one passing check run.
+
+    Args:
+        delivery_id: The webhook delivery it came in.
+        head_sha: The head commit the run checked.
+
+    Returns:
+        The message body.
+    """
+    found = change(ChangeKind.PULL_REQUEST, repo="acme/api", provider=Provider.GITHUB)
+    return encode_change(
+        replace(
+            found,
+            origin=replace(found.origin, delivery_id=delivery_id),
+            reason=WakeReason.CI_PASSED,
+            source=CI_SOURCE,
+            event_id=event_key(WakeReason.CI_PASSED, CI_SOURCE, "acme/api", 7, head_sha),
+            subject=f"check run from {delivery_id} passed",
+            issue=None,
+            head_sha=head_sha,
+        )
+    )
+
+
+def check_run(
+    run_id: int, status: str = "completed", conclusion: str | None = "success", app: str = "ci"
+) -> dict[str, object]:
+    """Build a check run object as GitHub lists it on a commit.
+
+    Args:
+        run_id: Its ID.
+        status: Its status.
+        conclusion: Its conclusion, None while it runs.
+        app: The slug of the App that ran it.
+
+    Returns:
+        The check run.
+    """
+    return {
+        "id": run_id,
+        "name": f"check-{run_id}",
+        "head_sha": HEAD,
+        "status": status,
+        "conclusion": conclusion,
+        "completed_at": "2026-12-14T12:00:00Z",
+        "app": {"id": sum(map(ord, app)), "slug": app},
+    }
+
+
+def ci_rig(*runs: dict[str, object], files: bool = True) -> Rig:
+    """Build a rig whose head commit on `acme/api` carries some check runs.
+
+    Args:
+        runs: The check runs on the head.
+        files: Whether a forge session is wired at all.
+
+    Returns:
+        The rig.
+    """
+    return Rig(files=FakeFilesSource(runs={("acme/api", HEAD): list(runs)}) if files else None)
+
+
+def test_a_candidate_pass_on_an_all_green_head_is_delivered() -> None:
+    """A candidate pass is delivered once every check run on its head finished green."""
+    rig = ci_rig(check_run(1), check_run(2, conclusion="skipped"), check_run(3))
+
+    response = rig.handler.handle(sqs_event((ci_passed(), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert rig.starter.woken == [(ORG, BUILDER), (ORG, REVIEWER)]
+    (body,) = rig.agent_bodies(BUILDER)
+    event = decode_event(body)
+    assert event.reason is WakeReason.CI_PASSED
+    assert event.event_id == event_key(WakeReason.CI_PASSED, CI_SOURCE, "acme/api", 7, HEAD)
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        (check_run(1), check_run(2, status="in_progress", conclusion=None)),
+        (check_run(1), check_run(2, status="queued", conclusion=None)),
+        (check_run(1), check_run(2, conclusion="failure")),
+        (),
+    ],
+)
+def test_a_candidate_pass_on_a_head_not_all_green_is_dropped(
+    runs: tuple[dict[str, object], ...],
+) -> None:
+    """A candidate pass is dropped while a check runs, after one failed, or with none."""
+    rig = ci_rig(*runs)
+
+    response = rig.handler.handle(sqs_event((ci_passed(), INGRESS_ARN)))
+
+    assert response == {"batchItemFailures": []}
+    assert rig.starter.woken == []
+    assert rig.sqs.sent == []
+
+
+def test_a_candidate_pass_without_a_forge_session_is_dropped() -> None:
+    """Without a GitHub session to confirm it, a candidate pass wakes no one."""
+    rig = ci_rig(check_run(1), files=False)
+
+    rig.handler.handle(sqs_event((ci_passed(), INGRESS_ARN)))
+
+    assert rig.starter.woken == []
+    assert rig.sqs.sent == []
+
+
+def test_a_candidate_pass_whose_checks_cannot_be_read_is_dropped() -> None:
+    """A head whose check runs GitHub will not list is not confirmed."""
+    rig = ci_rig(check_run(1))
+
+    rig.handler.handle(sqs_event((ci_passed(head_sha="b" * 40), INGRESS_ARN)))
+
+    assert rig.starter.woken == []
+
+
+def test_candidate_passes_for_one_head_share_one_event_id() -> None:
+    """Two passing runs on one head make two candidates that dedupe to one event."""
+    rig = ci_rig(check_run(1), check_run(2))
+
+    rig.handler.handle(sqs_event((ci_passed("d1"), INGRESS_ARN), (ci_passed("d2"), INGRESS_ARN)))
+
+    ids = {decode_event(body).event_id for body in rig.agent_bodies(BUILDER)}
+    assert ids == {event_key(WakeReason.CI_PASSED, CI_SOURCE, "acme/api", 7, HEAD)}
+
+
+def test_a_pass_only_the_apps_own_checks_decide_is_dropped() -> None:
+    """A head whose every deciding run is the App's own wakes no one, as the poller drops it."""
+    own = ci_rig(check_run(1, app="omni-builder"), check_run(2, app="omni-builder"))
+    mixed = ci_rig(check_run(1, app="omni-builder"), check_run(2))
+
+    own.handler.handle(sqs_event((ci_passed(), INGRESS_ARN)))
+    mixed.handler.handle(sqs_event((ci_passed(), INGRESS_ARN)))
+
+    assert own.starter.woken == []
+    assert mixed.starter.woken == [(ORG, BUILDER), (ORG, REVIEWER)]
 
 
 def test_a_change_needing_a_tracker_read_is_parked() -> None:

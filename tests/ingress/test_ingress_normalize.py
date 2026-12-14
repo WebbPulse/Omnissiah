@@ -226,12 +226,76 @@ def test_a_check_run_yields_one_change_per_pull_request() -> None:
     assert {change.reason for change in found} == {WakeReason.CI_FAILED}
 
 
-def test_a_passing_check_run_wakes_no_one() -> None:
-    """One green run cannot show the whole head passed, so its webhook yields no change."""
+HEAD: Final = "a" * 40
+
+
+def test_a_passing_check_run_is_a_candidate_pass_keyed_as_the_heads_pass() -> None:
+    """A green run yields a `ci_passed` per pull request, keyed as the poller keys the head."""
     payload = github_payload("check_run")
     check_run = payload["check_run"]
     assert isinstance(check_run, dict)
     check_run["conclusion"] = "success"
+    check_run["pull_requests"] = [{"number": 5, "head": {"sha": HEAD}}, {"number": 6}]
+
+    found = changes_of(Provider.GITHUB, payload, "check_run")
+
+    source = "github:WebbPulse/omnissiah"
+    assert [change.pull_request for change in found] == [5, 6]
+    assert {change.reason for change in found} == {WakeReason.CI_PASSED}
+    assert [change.event_id for change in found] == [
+        event_key(WakeReason.CI_PASSED, source, REPO.full_name, number, HEAD) for number in (5, 6)
+    ]
+    assert [change.head_sha for change in found] == [HEAD, HEAD]
+
+
+def test_a_failing_check_run_keeps_its_key_parts() -> None:
+    """A red run is still a `ci_failed` keyed by repository, pull request and head."""
+    payload = github_payload("check_run")
+
+    found = changes_of(Provider.GITHUB, payload, "check_run")
+
+    source = "github:WebbPulse/omnissiah"
+    assert {change.reason for change in found} == {WakeReason.CI_FAILED}
+    assert [change.event_id for change in found] == [
+        event_key(WakeReason.CI_FAILED, source, REPO.full_name, number, HEAD) for number in (5, 6)
+    ]
+
+
+def test_a_head_that_fails_then_passes_yields_one_of_each() -> None:
+    """A red run and a green run on one head key apart, by reason alone."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    check_run["pull_requests"] = [{"number": 5}]
+    failed = only(changes_of(Provider.GITHUB, payload, "check_run"))
+    check_run["id"] = 32
+    check_run["conclusion"] = "success"
+
+    passed = only(changes_of(Provider.GITHUB, payload, "check_run"))
+    again = only(changes_of(Provider.GITHUB, payload, "check_run"))
+
+    assert (failed.reason, passed.reason) == (WakeReason.CI_FAILED, WakeReason.CI_PASSED)
+    assert failed.event_id != passed.event_id
+    assert again.event_id == passed.event_id
+
+
+def test_a_passing_run_on_a_superseded_head_yields_nothing() -> None:
+    """A green run on a commit the pull request has moved past is no candidate."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    check_run["conclusion"] = "success"
+    check_run["pull_requests"] = [{"number": 5, "head": {"sha": "b" * 40}}]
+
+    assert changes_of(Provider.GITHUB, payload, "check_run") == []
+
+
+def test_an_unfinished_check_run_yields_nothing() -> None:
+    """A run completed without a conclusion is neither a failure nor a candidate pass."""
+    payload = github_payload("check_run")
+    check_run = payload["check_run"]
+    assert isinstance(check_run, dict)
+    check_run["conclusion"] = None
 
     assert changes_of(Provider.GITHUB, payload, "check_run") == []
 
