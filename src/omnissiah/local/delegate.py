@@ -54,7 +54,7 @@ if TYPE_CHECKING:
         Tracker,
     )
     from omnissiah.core.manifest import Manifest
-    from omnissiah.core.models import AgentId, TurnResult
+    from omnissiah.core.models import AgentId, IssueKey, TurnResult
     from omnissiah.core.registry import TrackerProject
     from omnissiah.local.delegation_store import SqliteDelegationStore
     from omnissiah.local.turn_stream import SqliteTurnStream
@@ -159,6 +159,7 @@ class LocalDelegator:
         chain: DelegationChain,
         kind: DelegationKind,
         *,
+        issue: IssueKey | None = None,
         parents: Sequence[str] = (),
         cause: Sequence[str] = (),
     ) -> str:
@@ -170,6 +171,7 @@ class LocalDelegator:
             request: What it is asked, already redacted.
             chain: The chain the target's turn runs under, the caller included.
             kind: What it asks of the target.
+            issue: The tracker issue the request is about, carried on the ask, or None.
             parents: The delegations the caller's turn was handling, whose callers hear
                 what came of this one.
             cause: The IDs of the events that woke the caller's turn.
@@ -180,7 +182,7 @@ class LocalDelegator:
         await self._check(target)
         now = self._clock()
         actor = delegator_actor(caller)
-        event = ask_event(target, now, request, actor)
+        event = ask_event(target, now, request, actor, issue)
         entry = DelegationEntry(
             delegation_id=event.event_id,
             caller=caller,
@@ -368,13 +370,15 @@ class _TurnDelegator:
         self._parents = tuple(parents)
         self._cause = tuple(cause)
 
-    async def send(
+    async def send(  # noqa: PLR0913
         self,
         caller: AgentId,
         target: AgentId,
         request: str,
         chain: DelegationChain,
         kind: DelegationKind,
+        *,
+        issue: IssueKey | None = None,
     ) -> str:
         """Send a request from the turn.
 
@@ -384,12 +388,20 @@ class _TurnDelegator:
             request: What it is asked, already redacted.
             chain: The chain the target's turn runs under, the caller included.
             kind: What it asks of the target.
+            issue: The tracker issue the request is about, or None.
 
         Returns:
             The delegation's ID.
         """
         return await self._delegator.send(
-            caller, target, request, chain, kind, parents=self._parents, cause=self._cause
+            caller,
+            target,
+            request,
+            chain,
+            kind,
+            issue=issue,
+            parents=self._parents,
+            cause=self._cause,
         )
 
     async def answer(
