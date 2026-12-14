@@ -27,6 +27,12 @@ Event-driven SME orchestrator agents on the Claude Agent SDK. Tracked in Standup
 - Lint and format: `uv run ruff check`, `uv run ruff format --check`, `uv run bandit -r src`, `actionlint`, `uvx zizmor .github`. The ruff `select` is an explicit list; the target is `ALL` with deliberate excludes.
 - CI (`ci.yml`) runs all of the above plus pyright and pytest as blocking checks.
 
+## Tracker hygiene for agents
+
+- File an issue only for a product change. Do mechanical steps yourself (fast-forwarding a branch, re-running CI, closing a duplicate PR, rebasing), or ask for them in your reply.
+- File into Todo or Backlog with a priority, an estimate and a project, never into Triage. Use Triage only when no scope owns the work or a person must decide.
+- When the issue you file blocks other work, record a `blocks` relation. If it falls in your scope, delegate it to a subagent and open the PR in the same turn; otherwise route it to the owning SME through root.
+
 ## CI safety (OMNI-9)
 
 The repo is public, so a fork PR is untrusted code.
