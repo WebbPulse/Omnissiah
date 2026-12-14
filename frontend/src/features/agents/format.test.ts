@@ -7,11 +7,14 @@ import {
   formatCountdown,
   formatRelative,
   formatUsd,
+  isDeferred,
   kindLabel,
+  runningSubagents,
   statusLabel,
   treeKind,
+  truncateMiddle,
 } from './format';
-import { subagent } from './fixtures';
+import { agent, subagent } from './fixtures';
 
 describe('formatUsd', () => {
   it('rounds to the cent', () => {
@@ -88,5 +91,47 @@ describe('countByState', () => {
 
     expect(counts).toEqual({ queued: 1, running: 2, finished: 0, failed: 1 });
     expect(describeCounts(counts)).toBe('1 queued, 2 running, 0 finished, 1 failed');
+  });
+});
+
+describe('runningSubagents', () => {
+  it('counts only the subagents running now', () => {
+    const spawned = agent({
+      subagents: [
+        subagent(),
+        subagent({ name: 'queued', status: 'queued', state: 'queued' }),
+        subagent({ name: 'done', status: 'done', state: 'finished' }),
+      ],
+    });
+
+    expect(runningSubagents(spawned)).toBe(1);
+    expect(runningSubagents(agent())).toBe(0);
+  });
+});
+
+describe('isDeferred', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+
+  it('holds a wake whose time is still ahead', () => {
+    expect(isDeferred('2026-12-10T12:05:00Z', now)).toBe(true);
+  });
+
+  it('treats a passed, missing or unreadable time as ready', () => {
+    expect(isDeferred('2026-12-10T11:55:00Z', now)).toBe(false);
+    expect(isDeferred(null, now)).toBe(false);
+    expect(isDeferred('soon', now)).toBe(false);
+  });
+});
+
+describe('truncateMiddle', () => {
+  it('keeps text that fits', () => {
+    expect(truncateMiddle('omni-7-fix-login', 20)).toBe('omni-7-fix-login');
+  });
+
+  it('cuts the middle of text that does not fit', () => {
+    const cut = truncateMiddle('.claude/worktrees/omni-434-agent-page-polish', 21);
+
+    expect(cut).toBe('.claude/wo…age-polish');
+    expect(cut).toHaveLength(21);
   });
 });

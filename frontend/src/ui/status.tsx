@@ -69,17 +69,44 @@ const STATUS_BADGES: Readonly<Record<SmeStatus, { label: string; variant: BadgeV
 export interface AgentStatusBadgeProps {
   /** The agent's status. */
   status: SmeStatus;
+  /** How many of its subagents are running now; an idle agent with any reads as busy. */
+  runningSubagents?: number;
+}
+
+/**
+ * Names an agent's status for display, counting the subagents an idle agent is running.
+ *
+ * @param status - The agent's status.
+ * @param runningSubagents - How many of its subagents are running now.
+ * @returns The label and the badge variant.
+ */
+function agentStatusDisplay(
+  status: SmeStatus,
+  runningSubagents = 0,
+): { label: string; variant: BadgeVariant } {
+  if (status === 'dormant' && runningSubagents > 0) {
+    const noun = runningSubagents === 1 ? 'subagent' : 'subagents';
+    return { label: `Idle, ${runningSubagents} ${noun} running`, variant: 'success' };
+  }
+  return STATUS_BADGES[status];
 }
 
 /**
  * Renders an agent's status as a badge.
  *
- * @param props - The status.
+ * @param props - The status and how many of its subagents are running.
  * @returns The badge.
  */
-export function AgentStatusBadge({ status }: AgentStatusBadgeProps): ReactElement {
-  const { label, variant } = STATUS_BADGES[status];
-  return <Badge variant={variant}>{label}</Badge>;
+export function AgentStatusBadge({
+  status,
+  runningSubagents = 0,
+}: AgentStatusBadgeProps): ReactElement {
+  const { label, variant } = agentStatusDisplay(status, runningSubagents);
+  return (
+    <Badge variant={variant} className="whitespace-nowrap">
+      {label}
+    </Badge>
+  );
 }
 
 const OUTCOME_BADGES: Readonly<Record<AuditOutcome, { label: string; variant: BadgeVariant }>> = {
@@ -130,7 +157,7 @@ export interface AutonomyMeterProps {
 export function AutonomyMeter({ level, showLabel = true }: AutonomyMeterProps): ReactElement {
   const rank = AUTONOMY_LEVELS.indexOf(level);
   return (
-    <span className="inline-flex items-center gap-2" title={`Autonomy: ${level}`}>
+    <span className="inline-flex shrink-0 items-center gap-2" title={`Autonomy: ${level}`}>
       <span
         role="meter"
         aria-label="Autonomy"
@@ -150,7 +177,9 @@ export function AutonomyMeter({ level, showLabel = true }: AutonomyMeterProps): 
           />
         ))}
       </span>
-      {showLabel && <span className="text-xs text-text-muted capitalize">{level}</span>}
+      {showLabel && (
+        <span className="text-xs whitespace-nowrap text-text-muted capitalize">{level}</span>
+      )}
     </span>
   );
 }

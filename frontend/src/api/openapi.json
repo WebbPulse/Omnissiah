@@ -81,7 +81,7 @@
       },
       "AgentView": {
         "additionalProperties": false,
-        "description": "One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.\n\nAttributes:\n    agent_id: The SME.\n    name: The tracker project or initiative it owns, or the ad-hoc SME's name.\n    kind: Whether it stands for a project, an initiative or the ad-hoc SME.\n    scope_ids: The manifest scopes attached to it; empty for an unlisted SME.\n    status: Dormant, running, paused or retired.\n    paused_by: Why it is paused, or None unless it is.\n    autonomy: The autonomy its turns run at, override included.\n    overridden: Whether an operator overrode its autonomy.\n    last_wake: When it last woke, or None if never.\n    pending_events: Events waiting for its next wake.\n    not_before: When its next wake may run, or None if nothing is pending.\n    lease_holder: Who is running it now, or None.\n    lease_expires_at: When the current lease lapses unless renewed, or None.\n    last_capped: When a turn of its last stopped at a per-turn limit, or None.\n    spent_today_usd: Its settled spend in today's budget day, in US dollars.\n    subagents: The subagents it spawned, oldest first, finished ones included.",
+        "description": "One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.\n\nAttributes:\n    agent_id: The SME.\n    name: The tracker project or initiative it owns, or the ad-hoc SME's name.\n    kind: Whether it stands for a project, an initiative or the ad-hoc SME.\n    scope_ids: The manifest scopes attached to it; empty for an unlisted SME.\n    scopes: The same scopes, each with its display name and team key.\n    status: Dormant, running, paused or retired.\n    paused_by: Why it is paused, or None unless it is.\n    autonomy: The autonomy its turns run at, override included.\n    overridden: Whether an operator overrode its autonomy.\n    last_wake: When it last woke, or None if never.\n    pending_events: Events waiting for its next wake.\n    not_before: When its next wake may run, or None if nothing is pending.\n    lease_holder: Who is running it now, or None.\n    lease_expires_at: When the current lease lapses unless renewed, or None.\n    last_capped: When a turn of its last stopped at a per-turn limit, or None.\n    spent_today_usd: Its settled spend in today's budget day, in US dollars.\n    subagents: The subagents it spawned, oldest first, finished ones included.",
         "properties": {
           "agent_id": {
             "title": "Agent Id",
@@ -179,6 +179,14 @@
               "type": "string"
             },
             "title": "Scope Ids",
+            "type": "array"
+          },
+          "scopes": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ScopeLabelView"
+            },
+            "title": "Scopes",
             "type": "array"
           },
           "spent_today_usd": {
@@ -1513,6 +1521,57 @@
           "changed"
         ],
         "title": "ScopeEnabled",
+        "type": "object"
+      },
+      "ScopeLabelView": {
+        "additionalProperties": false,
+        "description": "One manifest scope attached to an SME, named for display.\n\nAttributes:\n    scope_id: The scope id.\n    name: The display name of the tracker project, team or initiative it reports to,\n        or None when no SME stands for it.\n    key: The key of the tracker team it belongs to, or None when it belongs to none.\n    manifest_scope_id: The manifest scope that configures it: itself when the\n        manifest lists it, the team scope it was derived from, or None for neither.",
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
+          },
+          "manifest_scope_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Scope Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_id",
+          "name",
+          "key",
+          "manifest_scope_id"
+        ],
+        "title": "ScopeLabelView",
         "type": "object"
       },
       "ScopeList": {

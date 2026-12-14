@@ -1,6 +1,7 @@
 /**
  * Formatting for the agents screens: money, relative times, status labels, lease
- * countdowns, subagent counts and the agent named by an older link's fragment.
+ * countdowns, subagent counts, deferred wakes, middle-cut text and the agent named by an
+ * older link's fragment.
  */
 
 import type { Agent, AgentStatus, Subagent, SwarmState } from '../../api/agents';
@@ -202,4 +203,46 @@ export function countByState(subagents: readonly Subagent[]): Record<SwarmState,
  */
 export function describeCounts(counts: Readonly<Record<SwarmState, number>>): string {
   return SWARM_STATES.map((state) => `${counts[state]} ${state}`).join(', ');
+}
+
+/**
+ * Counts the subagents an SME is running now.
+ *
+ * @param agent - The SME.
+ * @returns How many of its subagents are in the running state.
+ */
+export function runningSubagents(agent: Agent): number {
+  return agent.subagents.filter((subagent) => subagent.state === 'running').length;
+}
+
+/**
+ * Whether an SME's next wake is held back until a later time.
+ *
+ * @param notBefore - When its next wake may run, or null.
+ * @param now - The current time in epoch milliseconds.
+ * @returns True when the wake may not run until after now.
+ */
+export function isDeferred(notBefore: string | null, now: number): boolean {
+  if (notBefore === null) {
+    return false;
+  }
+  const at = Date.parse(notBefore);
+  return !Number.isNaN(at) && at > now;
+}
+
+/**
+ * Shortens text to a length by cutting its middle, keeping both ends readable.
+ *
+ * @param value - The text, such as a branch name.
+ * @param max - The longest result allowed, ellipsis included.
+ * @returns The text, or its start and end joined by an ellipsis when it is too long.
+ */
+export function truncateMiddle(value: string, max: number): string {
+  if (value.length <= max || max < 3) {
+    return value;
+  }
+  const kept = max - 1;
+  const head = Math.ceil(kept / 2);
+  const tail = kept - head;
+  return `${value.slice(0, head)}…${value.slice(value.length - tail)}`;
 }
