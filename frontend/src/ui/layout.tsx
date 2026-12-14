@@ -163,12 +163,7 @@ export interface PanelRowProps {
  * @param props - The label, description, value and classes.
  * @returns The row.
  */
-export function PanelRow({
-  label,
-  description,
-  children,
-  className,
-}: PanelRowProps): ReactElement {
+export function PanelRow({ label, description, children, className }: PanelRowProps): ReactElement {
   return (
     <div
       className={cn(
