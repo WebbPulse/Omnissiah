@@ -17,6 +17,15 @@ it through the team hub. A target is named by its agent ID or scope id, or, case
 insensitively, by its tracker key, name or slug; a unique prefix or substring of a name
 also resolves, and a name matching several SMEs resolves to none and lists them. Read with
 the registry, the directory lists only the SMEs that are registered and could take a turn.
+A name given to an SME's scope whose node is opted out resolves to a node where the same
+SME takes work, if it has one.
+
+`id_rank` is the one rule for an SME's ids, shared by every tool that names another SME:
+an agent ID such as `team-OMNI` or `project-<ULID>`, a manifest scope id such as `omni` or
+`omni--<project id>`, a team key such as `OMNI` and a project id in any case. The directory
+resolves delegations with it, and `resolve_scope` resolves the manifest scope for
+`request_advice`, `request_signoff` and `send_advice`, whose refusal `unknown_sme` lists
+the valid ids.
 
 Every delegation carries its chain: the SMEs upstream it was passed down through.
 Delegating to the caller itself, to an SME already in the chain, or past
@@ -57,7 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     from omnissiah.core.ask import TurnObserver
-    from omnissiah.core.manifest import Manifest
+    from omnissiah.core.manifest import Manifest, Scope
     from omnissiah.core.models import IssueKey, Wake
     from omnissiah.core.registry import Sme
     from omnissiah.core.sme_tree import SmeNode, SmeTree
@@ -72,6 +81,8 @@ DELEGATABLE: Final = frozenset({NodeState.ACTIVE, NodeState.CONSULTANT})
 DELEGATOR_PREFIX: Final = "omnissiah-sme:"
 MAX_LISTED_TARGETS: Final = 25
 MAX_CLOSEST_TARGETS: Final = 5
+EXACT_ID: Final = 0
+FOLDED_ID: Final = 1
 TURNLESS: Final = frozenset({SmeStatus.RETIRED, SmeStatus.PAUSED})
 MAX_EVENT_TEXT: Final = 4_000
 DELEGATION_HEADING: Final = (
@@ -231,6 +242,111 @@ def slug(text: str) -> str:
     return re.sub(r"[^0-9a-z]+", "-", text.casefold()).strip("-")
 
 
+def id_forms(agent_id: str, scope_id: str, key: str) -> frozenset[str]:
+    """List an SME's ids, case folded.
+
+    Args:
+        agent_id: The SME's agent ID, such as `team-OMNI` or `project-<ULID>`.
+        scope_id: The manifest scope id, such as `omni` or `omni--<project id>`.
+        key: The tracker key: a team key such as `OMNI`, or a project's or initiative's
+            id. Empty when unknown.
+
+    Returns:
+        The non-empty ids.
+    """
+    return frozenset(name.casefold() for name in (agent_id, scope_id, key) if name)
+
+
+def id_rank(name: str, agent_id: str, scope_id: str, key: str) -> int | None:
+    """Rank how exactly a name gives one of an SME's ids.
+
+    Args:
+        name: What the caller named, stripped.
+        agent_id: The SME's agent ID.
+        scope_id: The manifest scope id.
+        key: The tracker key, or empty when unknown.
+
+    Returns:
+        `EXACT_ID` for the agent ID or scope id as given, `FOLDED_ID` for any of the ids
+        in another case, or None when the name gives none of them.
+    """
+    if not name:
+        return None
+    if name in {agent_id, scope_id}:
+        return EXACT_ID
+    if name.casefold() in id_forms(agent_id, scope_id, key):
+        return FOLDED_ID
+    return None
+
+
+def by_id[T](name: str, candidates: Iterable[tuple[T, str, str, str]]) -> list[T]:
+    """Keep the candidates whose ids a name gives most exactly.
+
+    Args:
+        name: What the caller named.
+        candidates: Each candidate with its SME's agent ID, scope id and tracker key.
+
+    Returns:
+        The candidates at the best `id_rank`, in order, or none when the name gives no
+        candidate's ids.
+    """
+    wanted = name.strip()
+    ranked = [
+        (rank, item)
+        for item, agent_id, scope_id, key in candidates
+        if (rank := id_rank(wanted, agent_id, scope_id, key)) is not None
+    ]
+    best = min((rank for rank, _ in ranked), default=None)
+    return [item for rank, item in ranked if rank == best]
+
+
+def resolve_scope(manifest: Manifest, name: str) -> Scope | None:
+    """Find the manifest scope whose SME a name gives by any of its ids.
+
+    Args:
+        manifest: The manifest.
+        name: A manifest scope id, an SME's agent ID, a team key or a project id, the
+            last three in any case.
+
+    Returns:
+        The first enabled scope among those the name gives most exactly, else the first
+        of them, or None when it gives no scope's ids.
+    """
+    named = by_id(
+        name,
+        ((scope, sme_id(scope.tracker), scope.id, scope.tracker.id) for scope in manifest.scopes),
+    )
+    return next((scope for scope in named if scope.enabled), named[0] if named else None)
+
+
+def unknown_sme(name: str, manifest: Manifest, caller: AgentId) -> str:
+    """Explain that a name gives no SME's ids, listing the valid ones.
+
+    Args:
+        name: What the caller named.
+        manifest: The manifest.
+        caller: The SME naming it, which is left out of the list.
+
+    Returns:
+        The refusal, listing each other SME's scope id and agent ID, at most
+        `MAX_LISTED_TARGETS` of them.
+    """
+    lines = [
+        f"- {scope.id} ({sme_id(scope.tracker)})"
+        for scope in manifest.scopes
+        if sme_id(scope.tracker) != caller
+    ]
+    hidden = len(lines) - MAX_LISTED_TARGETS
+    lines = lines[:MAX_LISTED_TARGETS]
+    if hidden > 0:
+        lines.append(f"- and {hidden} more")
+    listing = "\n".join(lines) if lines else "- none: there are no other SMEs"
+    return (
+        f"{name!r} is not an SME: no manifest scope has it as its scope id, agent ID, team "
+        f"key or project id. Valid ids, as scope id (agent ID):\n{listing}"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DelegationTarget:
     """An SME of the tree that a delegation may name.
@@ -271,8 +387,7 @@ class DelegationTarget:
         Returns:
             The agent ID, scope id, tracker key, name and the name's slug.
         """
-        names = {self.agent_id, self.scope_id, self.key, self.name, slug(self.name)}
-        return frozenset(name.casefold() for name in names if name)
+        return id_forms(self.agent_id, self.scope_id, self.key) | frozenset(self.loose_names())
 
     def loose_names(self) -> tuple[str, ...]:
         """List what a prefix or substring of a name may match, case folded.
@@ -327,9 +442,11 @@ class DelegationDirectory:
     def resolve(self, name: str) -> tuple[DelegationTarget, ...]:
         """Find the SMEs a name could mean, most specific match first.
 
-        An exact agent ID or scope id wins; then a case-insensitive agent ID, scope id,
-        tracker key, name or slug; then a prefix of a name or slug; then a substring of
-        one. Only SMEs that take work are matched by prefix or substring.
+        An exact agent ID or scope id wins; then a case-insensitive agent ID, scope id or
+        tracker key, as `id_rank` ranks them; then a case-insensitive name or slug; then a
+        prefix of a name or slug; then a substring of one. Only SMEs that take work are
+        matched by prefix or substring. An id or name of a node that takes no work gives
+        the node where the same SME does, if there is one.
 
         Args:
             name: What the caller named.
@@ -338,16 +455,16 @@ class DelegationDirectory:
             One target when the name resolves, several when it is ambiguous, none when
             nothing matches.
         """
-        wanted = name.strip()
-        folded = wanted.casefold()
+        folded = name.strip().casefold()
         if not folded:
             return ()
-        exact = self.find(wanted)
-        if exact is not None:
-            return (exact,)
-        named = _unique(target for target in self.targets if folded in target.exact_names())
+        identified = by_id(
+            name,
+            ((target, target.agent_id, target.scope_id, target.key) for target in self.targets),
+        )
+        named = identified or [target for target in self.targets if folded in target.loose_names()]
         if named:
-            return named
+            return _unique(self._serving(target) for target in named)
         working = [target for target in self.targets if target.state in DELEGATABLE]
         prefixed = _unique(
             target
@@ -359,6 +476,25 @@ class DelegationDirectory:
         return _unique(
             target for target in working if any(folded in loose for loose in target.loose_names())
         )
+
+    def _serving(self, target: DelegationTarget) -> DelegationTarget:
+        """Find the node where a target's SME takes work.
+
+        Args:
+            target: The node a name gave.
+
+        Returns:
+            The node itself when it takes work, else the first node of the same SME that
+            does, else the node itself.
+        """
+        if target.state in DELEGATABLE:
+            return target
+        working = (
+            other
+            for other in self.targets
+            if other.agent_id == target.agent_id and other.state in DELEGATABLE
+        )
+        return next(working, target)
 
     def valid_for(self, caller: AgentId) -> tuple[DelegationTarget, ...]:
         """List what an SME may delegate to, its own children first.

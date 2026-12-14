@@ -21,6 +21,7 @@ from omnissiah.core.delegation import (
     MAX_CLOSEST_TARGETS,
     MAX_DELEGATION_DEPTH,
     MAX_DELEGATION_WAIT,
+    MAX_LISTED_TARGETS,
     QUESTION_PREFIX,
     Delegation,
     DelegationAnswer,
@@ -41,6 +42,8 @@ from omnissiah.core.delegation import (
     is_delegation_reply,
     is_operator_asked,
     reply_event,
+    resolve_scope,
+    unknown_sme,
 )
 from omnissiah.core.manifest import (
     Autonomy,
@@ -951,6 +954,154 @@ async def test_the_tool_denies_a_refused_target_with_the_reason() -> None:
     assert error
     assert text.startswith("denied: ")
     assert "is this SME" in text
+
+
+ID_FORMS: Final = [
+    ("omni", TEAM),
+    ("team-OMNI", TEAM),
+    ("TEAM-omni", TEAM),
+    ("OMNI", TEAM),
+    ("omni--01abc", FOUNDATIONS),
+    ("project-01ABC", FOUNDATIONS),
+    ("PROJECT-01abc", FOUNDATIONS),
+    ("01ABC", FOUNDATIONS),
+    ("01abc", FOUNDATIONS),
+]
+ASKED: Final = {DELEGATE_TOOL: "request", ASK_SME_TOOL: "question"}
+
+
+def _ids_directory() -> DelegationDirectory:
+    """Build a directory of a root, a team hub and two projects under it."""
+    return _named_directory(
+        (FOUNDATIONS, "omni--01abc", "Foundations and repo setup"),
+        (FOUNDATION_DOCS, "omni--01def", "Foundations docs"),
+    )
+
+
+@pytest.mark.parametrize("tool", list(ASKED))
+@pytest.mark.parametrize(("name", "agent_id"), ID_FORMS)
+async def test_the_tools_name_a_target_by_any_of_its_ids(
+    tool: str, name: str, agent_id: AgentId
+) -> None:
+    """Delegate and ask reach the team hub or a sibling by scope id, agent ID, key or id."""
+    delegator = _Delegator()
+    toolset = _toolset(_over(_ids_directory(), delegator), FOUNDATION_DOCS)
+    text, error = await _call(toolset, tool, target=name, **{ASKED[tool]: "status?"})
+    assert not error, text
+    assert [(send[0], send[1]) for send in delegator.sends] == [(FOUNDATION_DOCS, agent_id)]
+
+
+@pytest.mark.parametrize("tool", list(ASKED))
+async def test_an_upstream_hub_stays_refused_under_any_of_its_ids(tool: str) -> None:
+    """Naming an upstream SME by another id still refuses it as a loop."""
+    delegator = _Delegator()
+    delegation = _over(_ids_directory(), delegator, DelegationChain((TEAM,)))
+    for name in ("omni", "team-OMNI", "OMNI"):
+        text, error = await _call(
+            _toolset(delegation, FOUNDATION_DOCS), tool, target=name, **{ASKED[tool]: "x"}
+        )
+        assert error
+        assert "would loop" in text
+    assert delegator.sends == []
+
+
+@pytest.mark.parametrize("tool", list(ASKED))
+async def test_an_unresolvable_target_is_refused_with_the_valid_ids(tool: str) -> None:
+    """A name that gives no SME is refused, listing the ids of the SMEs the caller may ask."""
+    delegator = _Delegator()
+    toolset = _toolset(_over(_ids_directory(), delegator), FOUNDATION_DOCS)
+    text, error = await _call(toolset, tool, target="nowhere", **{ASKED[tool]: "x"})
+    assert error
+    assert "unknown target 'nowhere'" in text
+    for line in (f"- hub ({ROOT}", f"- omni ({TEAM}", f"- omni--01abc ({FOUNDATIONS}"):
+        assert line in text
+    assert f"({FOUNDATION_DOCS}" not in text
+    assert delegator.sends == []
+
+
+def test_an_id_of_an_opted_out_node_gives_its_sme_s_working_node() -> None:
+    """A scope id whose node is opted out reaches the node where the same SME takes work."""
+    directory = DelegationDirectory(
+        (
+            DelegationTarget(
+                ROOT, "hub", "Workspace", NodeKind.ROOT, NodeState.ACTIVE, None, "acme"
+            ),
+            DelegationTarget(
+                FOUNDATIONS, "foundations", "F", NodeKind.PROJECT, NodeState.OPTED_OUT, "hub"
+            ),
+            DelegationTarget(
+                FOUNDATIONS, "omni--01abc", "F", NodeKind.PROJECT, NodeState.ACTIVE, "hub"
+            ),
+        )
+    )
+    for name in ("foundations", "Foundations", str(FOUNDATIONS)):
+        (found,) = directory.resolve(name)
+        assert (found.scope_id, found.state) == ("omni--01abc", NodeState.ACTIVE)
+
+
+def test_an_id_rank_puts_an_exact_id_before_a_folded_one() -> None:
+    """An id as given beats the same letters in another case, which beat a name."""
+    directory = DelegationDirectory(
+        (
+            DelegationTarget(TEAM, "omni", "OMNI", NodeKind.TEAM, NodeState.ACTIVE, None, "OMNI"),
+            DelegationTarget(MODULES, "Omni", "Modules", NodeKind.PROJECT, NodeState.ACTIVE, None),
+            DelegationTarget(SHOP, "shop", "omni", NodeKind.PROJECT, NodeState.ACTIVE, None),
+        )
+    )
+    assert [found.agent_id for found in directory.resolve("omni")] == [TEAM]
+    assert [found.agent_id for found in directory.resolve("Omni")] == [MODULES]
+    assert [found.agent_id for found in directory.resolve("OMNI")] == [TEAM, MODULES]
+
+
+SCOPES_TEXT: Final = "version: 1\nscopes:\n" + "".join(
+    [
+        _scope("omni", "team", "OMNI"),
+        _scope("foundations", "project", "01ABC", "    enabled: false\n"),
+        _scope("foundations-next", "project", "01ABC"),
+    ]
+)
+SOLO_TEXT: Final = "version: 1\nscopes:\n" + _scope("omni", "team", "OMNI")
+
+
+@pytest.mark.parametrize(
+    ("name", "scope_id"),
+    [
+        ("omni", "omni"),
+        ("team-OMNI", "omni"),
+        ("Team-Omni", "omni"),
+        ("omni ", "omni"),
+        ("foundations", "foundations"),
+        ("project-01ABC", "foundations-next"),
+        ("01abc", "foundations-next"),
+    ],
+)
+def test_a_manifest_scope_resolves_by_any_of_its_ids(name: str, scope_id: str) -> None:
+    """A scope id is taken as given; another id gives the first enabled scope of its SME."""
+    found = resolve_scope(parse_manifest(SCOPES_TEXT), name)
+    assert found is not None
+    assert found.id == scope_id
+
+
+@pytest.mark.parametrize("name", ["nowhere", "", "  ", "Foundations and repo setup"])
+def test_a_name_that_gives_no_ids_resolves_no_scope(name: str) -> None:
+    """Only an id resolves a manifest scope; a name or nothing gives none."""
+    assert resolve_scope(parse_manifest(SCOPES_TEXT), name) is None
+
+
+def test_an_unknown_sme_lists_every_other_sme_s_ids() -> None:
+    """The refusal lists each other scope's id and agent ID, capped, never the caller's."""
+    message = unknown_sme("nowhere", parse_manifest(SCOPES_TEXT), TEAM)
+    assert message.startswith("'nowhere' is not an SME")
+    assert "- foundations (project-01ABC)\n- foundations-next (project-01ABC)" in message
+    assert "- omni (" not in message
+    many = "version: 1\nscopes:\n" + "".join(
+        _scope(f"p{index}", "project", f"P{index}") for index in range(MAX_LISTED_TARGETS + 2)
+    )
+    capped = unknown_sme("nowhere", parse_manifest(many), TEAM).splitlines()
+    assert capped[-1] == "- and 2 more"
+    assert len([line for line in capped if line.startswith("- p")]) == MAX_LISTED_TARGETS
+    alone = unknown_sme("nowhere", parse_manifest(SOLO_TEXT), TEAM)
+    assert alone.endswith("- none: there are no other SMEs")
 
 
 async def test_waiting_turns_count_and_signal_changes() -> None:
