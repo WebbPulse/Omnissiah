@@ -13,6 +13,7 @@ MIN_AUTOCOMPACT_WINDOW_TOKENS = 100_000
 DEFAULT_AUTOCOMPACT_WINDOW_TOKENS = 218_000
 DEFAULT_RATE_LIMIT_BACKOFF = timedelta(minutes=5)
 WARNING_PAUSE_UTILIZATION = 0.9
+WARN_ONLY_WINDOWS = frozenset({"overage"})
 DEFAULT_MAX_BUDGET_USD = 5.0
 CAPPED_RESULT_SUBTYPES = frozenset({"error_max_budget_usd", "error_max_turns"})
 
@@ -1296,7 +1297,9 @@ class RateLimit:
 
         A rejected limit stops new turns. A warning stops them only once the reported
         utilization reaches `WARNING_PAUSE_UTILIZATION`, because the SDK also warns far
-        below the limit. Workers always finish the turns they hold.
+        below the limit. A warning on a window in `WARN_ONLY_WINDOWS`, such as paid
+        overage, never stops them: only its rejection does. Workers always finish the
+        turns they hold.
         """
         match self.status:
             case RateLimitStatus.ALLOWED:
@@ -1304,6 +1307,8 @@ class RateLimit:
             case RateLimitStatus.REJECTED:
                 return False
             case RateLimitStatus.ALLOWED_WARNING:
+                if self.window in WARN_ONLY_WINDOWS:
+                    return True
                 return self.utilization is None or self.utilization < WARNING_PAUSE_UTILIZATION
 
     def park_until(
