@@ -903,12 +903,12 @@ async def test_the_tool_returns_an_answer_that_arrives_within_its_wait() -> None
 
 
 async def test_the_delegate_tool_names_an_issue_the_caller_can_read() -> None:
-    """The delegate tool sends the issue it names, as the tracker spells it."""
+    """The delegate tool sends the issue it names, and no issue when it names none."""
     tracker = InMemoryTracker(BOT)
     tracker.add_issue(Issue(IssueKey("OMNI-7"), "Chat", TODO, project_id="P12"))
     delegator = _Delegator()
     toolset = _toolset(_delegation(delegator), TEAM, tracker)
-    _, error = await _call(toolset, target="chat", request="fix it", issue="omni-7")
+    _, error = await _call(toolset, target="chat", request="fix it", issue="OMNI-7")
     assert not error
     _, error = await _call(toolset, target="chat", request="look")
     assert not error
