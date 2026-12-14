@@ -1368,8 +1368,7 @@ async def test_a_reply_for_several_delegations_gives_each_its_own_part(tmp_path:
         team_turn = await LocalDelegations(delegator, _directory)(team_wake)
         await delegate(team_turn, TEAM, "modules", "ship v2, fix docs", serves=(first, second))
         blocks = (
-            f'<reply ask="{first}">v2 is underway</reply>'
-            f'<reply ask="{second}">docs too</reply>'
+            f'<reply ask="{first}">v2 is underway</reply><reply ask="{second}">docs too</reply>'
         )
         await delegator.settle(team_wake, await _ended(team_wake, blocks))
         woken = await _claim_events(queue)
