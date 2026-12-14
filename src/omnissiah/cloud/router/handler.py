@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 
     from opentelemetry.trace import Span
 
+    from omnissiah.adapters.github.normalize import GitHubChange
     from omnissiah.cloud.ingress.changes import IngressChange
     from omnissiah.cloud.router.files import FilesSource
     from omnissiah.cloud.router.issues import IssuesSource
@@ -472,16 +473,37 @@ async def confirmed_pass(
     runs = await files.check_runs(change.repo, change.head_sha)
     if runs is None:
         return None
-    try:
-        head = head_checks_change(repo, change.pull_request, change.head_sha, runs)
-    except GitHubApiError as error:
-        logger.warning("cannot read the check runs on %s: %s", change.head_sha, error)
-        return None
-    if head is None or CHANGE_REASONS[head.kind] is not WakeReason.CI_PASSED:
+    head = _head_pass(repo, change.pull_request, change.head_sha, runs)
+    if head is None:
         return None
     if any(is_app(head.actor, handle) for handle in table.github_handles()):
         return None
     return replace(change, subject=head.subject, actor=head.actor)
+
+
+def _head_pass(
+    repo: RepoRef, number: int, head_sha: str, runs: Iterable[Mapping[str, object]]
+) -> GitHubChange | None:
+    """Coalesce a pull request head's check runs and keep the result only if it is a pass.
+
+    Args:
+        repo: The repository.
+        number: The pull request's number.
+        head_sha: The head commit.
+        runs: Every check run on the head.
+
+    Returns:
+        The head's change when every check on it passed; otherwise None, including when
+        the check runs cannot be read.
+    """
+    try:
+        head = head_checks_change(repo, number, head_sha, runs)
+    except GitHubApiError as error:
+        logger.warning("cannot read the check runs on %s: %s", head_sha, error)
+        return None
+    if head is None or CHANGE_REASONS[head.kind] is not WakeReason.CI_PASSED:
+        return None
+    return head
 
 
 async def _files_of(
