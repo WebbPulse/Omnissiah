@@ -194,6 +194,7 @@ from omnissiah.local.credential_refs import LocalCredentialSource
 from omnissiah.local.delegate import LocalDelegations, LocalDelegator, TreeDirectory
 from omnissiah.local.delegation_store import SqliteDelegationStore
 from omnissiah.local.footprint_store import SqliteFootprintStore
+from omnissiah.local.freshness import warn_if_stale
 from omnissiah.local.journal_store import JournaledLockQueue, JournaledRuntime, SqliteJournal
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.merge_store import SqliteMergeLedger
@@ -3659,6 +3660,7 @@ async def run_up(  # noqa: PLR0913
     signals = ShutdownSignals()
     try:
         signals.install()
+        await asyncio.to_thread(warn_if_stale)
         await recover_after_restart(config.data_dir)
         while True:
             rebuild = await serve_until_reload(inputs, settings, watching, signals)
