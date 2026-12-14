@@ -41,7 +41,7 @@ test('shows the seeded running agent and its spend from the fake runtime', async
   await page.goto('/agents#agent-project-OMNI');
   await expect(page).toHaveURL(/\/agents\/project-OMNI$/);
   await expect(page.getByRole('heading', { level: 2, name: 'Omnissiah' })).toBeVisible();
-  const lease = page.getByRole('region', { name: 'Lease' });
+  const lease = page.getByRole('region', { name: 'State' });
   await expect(lease).toContainText('fake-runtime');
   await expect(page.getByRole('region', { name: 'Subagents' })).toBeVisible();
   await page.getByRole('tab', { name: 'Activity' }).click();

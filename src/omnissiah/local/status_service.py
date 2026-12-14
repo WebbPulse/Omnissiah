@@ -15,17 +15,18 @@ reported cost; nothing here calls a model.
 import asyncio
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 from omnissiah.core.budget import budget_day, next_budget_reset
-from omnissiah.core.manifest import Autonomy, TrackerScopeKind
+from omnissiah.core.manifest import Autonomy, Manifest, TrackerScope, TrackerScopeKind
 from omnissiah.core.models import AgentId
 from omnissiah.core.registry import KillSwitchState, PauseOrigin, Sme, SmeStatus
 from omnissiah.core.subagents import SubagentStatus
+from omnissiah.core.team_scopes import deriving_team
 from omnissiah.core.traffic import TrafficState
 from omnissiah.local import (
     budget_store,
@@ -147,6 +148,24 @@ class KillSwitchView(View):
     reason: str
 
 
+class ScopeLabelView(View):
+    """One manifest scope attached to an SME, named for display.
+
+    Attributes:
+        scope_id: The scope id.
+        name: The display name of the tracker project, team or initiative it reports to,
+            or None when no SME stands for it.
+        key: The key of the tracker team it belongs to, or None when it belongs to none.
+        manifest_scope_id: The manifest scope that configures it: itself when the
+            manifest lists it, the team scope it was derived from, or None for neither.
+    """
+
+    scope_id: str
+    name: str | None
+    key: str | None
+    manifest_scope_id: str | None
+
+
 class AgentView(View):
     """One SME as the Agents screen shows it: the `omnissiah status` row plus today's spend.
 
@@ -155,6 +174,7 @@ class AgentView(View):
         name: The tracker project or initiative it owns, or the ad-hoc SME's name.
         kind: Whether it stands for a project, an initiative or the ad-hoc SME.
         scope_ids: The manifest scopes attached to it; empty for an unlisted SME.
+        scopes: The same scopes, each with its display name and team key.
         status: Dormant, running, paused or retired.
         paused_by: Why it is paused, or None unless it is.
         autonomy: The autonomy its turns run at, override included.
@@ -185,6 +205,7 @@ class AgentView(View):
     last_capped: datetime | None
     spent_today_usd: float
     subagents: tuple[SubagentView, ...] = ()
+    scopes: tuple[ScopeLabelView, ...] = ()
 
 
 class AgentList(View):
@@ -594,6 +615,43 @@ def _swarm_view(smes: int, subagents: list[SubagentView]) -> SwarmView:
     )
 
 
+def _scope_labels(
+    sme: Sme, manifest: Manifest, names: Mapping[TrackerScope, str]
+) -> tuple[ScopeLabelView, ...]:
+    """Name each manifest scope attached to an SME.
+
+    A scope a team scope derived for a project is not in the manifest, so it takes the
+    SME's own tracker scope and the team scope's key.
+
+    Args:
+        sme: The SME.
+        manifest: The scope manifest, as written.
+        names: Each SME's display name by its tracker scope.
+
+    Returns:
+        One label per scope id, in the SME's order.
+    """
+    listed = {scope.id: scope for scope in manifest.scopes}
+    labels: list[ScopeLabelView] = []
+    for scope_id in sme.scope_ids:
+        scope = listed.get(scope_id)
+        team = deriving_team(manifest, scope_id) if scope is None else None
+        if scope is not None:
+            tracker = scope.tracker
+            key = tracker.id if tracker.kind is TrackerScopeKind.TEAM else None
+            source: str | None = scope.id
+        elif team is not None:
+            tracker, key, source = sme.tracker, team.tracker.id, team.id
+        else:
+            tracker, key, source = sme.tracker, None, None
+        labels.append(
+            ScopeLabelView(
+                scope_id=scope_id, name=names.get(tracker), key=key, manifest_scope_id=source
+            )
+        )
+    return tuple(labels)
+
+
 @dataclass(frozen=True, slots=True)
 class _Listed:
     """SMEs already read, handed to `status_rows` so the registry is read once.
@@ -666,6 +724,7 @@ class StatusService:
         registry = ReadOnlyRegistry(config.data_dir)
         listed = await registry.list_smes()
         smes = {sme.agent_id: sme for sme in listed}
+        names = {sme.tracker: sme.name for sme in listed}
         rows = await status_rows(
             _Listed(listed),
             ReadOnlyQueue(config.data_dir, lambda: now),
@@ -698,6 +757,7 @@ class StatusService:
                     last_capped=row.last_capped,
                     spent_today_usd=0.0 if spent is None else _usd(spent.spent),
                     subagents=tuple(swarm.get(row.agent_id, ())),
+                    scopes=_scope_labels(sme, manifest, names),
                 )
             )
         smes_active = sum(1 for agent in agents if agent.status is not SmeStatus.RETIRED)

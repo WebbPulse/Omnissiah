@@ -192,6 +192,14 @@ def test_agents_list_every_sme_with_its_status_and_spend(tmp_path: Path) -> None
             "last_capped": None,
             "spent_today_usd": 0.0,
             "subagents": [],
+            "scopes": [
+                {
+                    "scope_id": "omnissiah",
+                    "name": "Omnissiah",
+                    "key": None,
+                    "manifest_scope_id": "omnissiah",
+                }
+            ],
         }
     ]
     assert body["swarm"] == {

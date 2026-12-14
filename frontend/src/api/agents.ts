@@ -16,6 +16,9 @@ export type Agent = Schemas['AgentView'];
 /** The answer to `GET /agents`. */
 export type AgentList = Schemas['AgentList'];
 
+/** One manifest scope attached to an SME, named for display. */
+export type ScopeLabel = Schemas['ScopeLabelView'];
+
 /** One subagent an SME spawned. */
 export type Subagent = Schemas['SubagentView'];
 
@@ -325,6 +328,24 @@ function parseSubagent(value: unknown, where: string): Subagent {
 }
 
 /**
+ * Validates one scope label of an agent.
+ *
+ * @param value - One element of an agent's scopes array.
+ * @param where - Its position, for the error message.
+ * @returns The scope label.
+ * @throws {@link AgentsApiError} When the entry does not match.
+ */
+function parseScopeLabel(value: unknown, where: string): ScopeLabel {
+  const entry = record(value, where);
+  return {
+    scope_id: text(entry['scope_id'], `${where}.scope_id`),
+    name: optionalText(entry['name'], `${where}.name`),
+    key: optionalText(entry['key'], `${where}.key`),
+    manifest_scope_id: optionalText(entry['manifest_scope_id'], `${where}.manifest_scope_id`),
+  };
+}
+
+/**
  * Validates the swarm's counts.
  *
  * @param value - The swarm object.
@@ -356,11 +377,13 @@ function parseAgent(value: unknown, where: string): Agent {
   const entry = record(value, where);
   const pausedBy = entry['paused_by'];
   const subagents = entry['subagents'];
+  const scopes = entry['scopes'];
   return {
     agent_id: text(entry['agent_id'], `${where}.agent_id`),
     name: text(entry['name'], `${where}.name`),
     kind: oneOf(KINDS, entry['kind'], `${where}.kind`),
     scope_ids: texts(entry['scope_ids'], `${where}.scope_ids`),
+    scopes: scopes === undefined ? [] : list(scopes, `${where}.scopes`, parseScopeLabel),
     status: oneOf(STATUSES, entry['status'], `${where}.status`),
     paused_by: pausedBy === null ? null : oneOf(PAUSE_ORIGINS, pausedBy, `${where}.paused_by`),
     autonomy: oneOf(AUTONOMY_LEVELS, entry['autonomy'], `${where}.autonomy`),

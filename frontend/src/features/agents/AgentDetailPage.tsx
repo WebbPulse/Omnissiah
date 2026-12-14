@@ -1,5 +1,5 @@
 /**
- * One agent's page: its state, queue, lease, spend and scopes, its recorded activity,
+ * One agent's page: its state and lease, queue, spend and scopes, its recorded activity,
  * and pause, resume and wake from the header, the palette and the keyboard.
  */
 
@@ -17,7 +17,7 @@ import { Button, EmptyState, LoadError, Tabs } from '../../vendor/webbpulse-ui/s
 import { AuditLog } from '../audit/AuditLog';
 import { activitySearch, parseActivityQuery, patchActivity } from '../audit/format';
 import { AgentCards } from './AgentCards';
-import { kindLabel } from './format';
+import { kindLabel, runningSubagents } from './format';
 import { StaleNotice } from './StaleNotice';
 import { canPause, canWake, useAgentActions } from './useAgentActions';
 import { useAgentCommands } from './useAgentCommands';
@@ -51,7 +51,7 @@ export default function AgentDetailPage(): ReactElement {
   const busy = agent !== null && actions.busy.has(agent.agent_id);
 
   const name = agent?.name ?? agentId;
-  const crumbs = useMemo(() => [{ label: 'Agents', to: paths.agents() }, { label: name }], [name]);
+  const crumbs = useMemo(() => [{ label: name }], [name]);
   useBreadcrumbs(crumbs);
   const commandAgents = useMemo(() => (agent === null ? NO_AGENTS : [agent]), [agent]);
   useAgentCommands(commandAgents, actions, setWaking);
@@ -129,7 +129,7 @@ export default function AgentDetailPage(): ReactElement {
           <span className="inline-flex flex-wrap items-center gap-2">
             <Mono>{agent.agent_id}</Mono>
             <span>{kindLabel(agent.kind)}</span>
-            <AgentStatusBadge status={agent.status} />
+            <AgentStatusBadge status={agent.status} runningSubagents={runningSubagents(agent)} />
             <span>
               {agent.subagents.length} {agent.subagents.length === 1 ? 'subagent' : 'subagents'}
             </span>
@@ -174,7 +174,7 @@ export default function AgentDetailPage(): ReactElement {
           </>
         }
       />
-      <div className="border-b border-line px-6">
+      <div className="border-b border-line px-6 [&_.wp-tabs-list]:overflow-visible [&_.wp-tabs-list]:border-b-0">
         <Tabs
           listOnly
           label="Agent sections"

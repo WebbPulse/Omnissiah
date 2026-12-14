@@ -29,6 +29,9 @@ export function agent(overrides: Partial<Agent> = {}): Agent {
     name: 'Omnissiah',
     kind: 'project',
     scope_ids: ['omnissiah'],
+    scopes: [
+      { scope_id: 'omnissiah', name: 'Omnissiah', key: null, manifest_scope_id: 'omnissiah' },
+    ],
     status: 'dormant',
     paused_by: null,
     autonomy: 'propose',

@@ -9,9 +9,19 @@ import { Link, useLocation } from 'react-router-dom';
 
 import { paths, subagentAnchor } from '../../app/paths';
 import type { Agent, Subagent, SubagentChat, Swarm, SwarmState } from '../../api/agents';
-import { Money, Mono, Panel, RelativeTime } from '../../ui';
+import { IssueChip, Money, Mono, Panel, RelativeTime } from '../../ui';
 import { Badge, cn, type BadgeVariant } from '../../vendor/webbpulse-ui/src';
-import { countByState, describeCounts, SWARM_STATES, swarmStateLabel } from './format';
+import {
+  countByState,
+  describeCounts,
+  SWARM_STATES,
+  swarmStateLabel,
+  truncateMiddle,
+} from './format';
+
+const BRANCH_LENGTH = 40;
+
+const UNSETTLED_SPEND = 'Spend settles when each turn of the subagent ends; none has ended yet.';
 
 const STATE_VARIANTS: Readonly<Record<SwarmState, BadgeVariant>> = {
   queued: 'neutral',
@@ -114,6 +124,20 @@ function ChatLink({ chat }: { chat: SubagentChat }): ReactElement {
 }
 
 /**
+ * Renders a branch name, cut in the middle when long, with the full name as its title.
+ *
+ * @param props - The branch and extra classes.
+ * @returns The branch.
+ */
+function Branch({ branch, className }: { branch: string; className?: string }): ReactElement {
+  return (
+    <span title={branch} className={cn('min-w-0 whitespace-nowrap', className)}>
+      <Mono>{truncateMiddle(branch, BRANCH_LENGTH)}</Mono>
+    </span>
+  );
+}
+
+/**
  * Renders what a subagent works on: its issue, else its branch.
  *
  * @param props - The subagent.
@@ -122,18 +146,37 @@ function ChatLink({ chat }: { chat: SubagentChat }): ReactElement {
 function WorkingOn({ subagent }: { subagent: Subagent }): ReactElement {
   if (subagent.issue !== null) {
     return (
-      <span className="flex min-w-0 flex-col">
-        <Mono>{subagent.issue}</Mono>
+      <span className="flex min-w-0 flex-col items-start gap-1">
+        <IssueChip issueKey={subagent.issue} />
         {subagent.branch !== null && (
-          <Mono className="truncate text-text-faint">{subagent.branch}</Mono>
+          <Branch branch={subagent.branch} className="text-text-faint" />
         )}
       </span>
     );
   }
   if (subagent.branch !== null) {
-    return <Mono className="truncate">{subagent.branch}</Mono>;
+    return <Branch branch={subagent.branch} />;
   }
   return <span className="text-text-faint">No branch yet</span>;
+}
+
+/**
+ * Renders what a subagent has spent: n/a while it runs and no turn has settled, since
+ * spend lands only when a turn ends.
+ *
+ * @param props - The subagent.
+ * @returns The amount, or n/a.
+ */
+function SubagentSpend({ subagent }: { subagent: Subagent }): ReactElement {
+  const active = subagent.state === 'queued' || subagent.state === 'running';
+  if (active && subagent.spent_usd === 0) {
+    return (
+      <span className="text-xs text-text-faint" title={UNSETTLED_SPEND}>
+        n/a
+      </span>
+    );
+  }
+  return <Money amount={subagent.spent_usd} className="text-xs" />;
 }
 
 /**
@@ -187,7 +230,7 @@ function SubagentRow({ subagent, agent }: { subagent: Subagent; agent: Agent }):
         <span>
           Started <RelativeTime value={subagent.started_at} />
         </span>
-        <Money amount={subagent.spent_usd} className="text-xs" />
+        <SubagentSpend subagent={subagent} />
       </span>
       <span className="flex flex-wrap items-center gap-2">
         {subagent.pull_request !== null &&
@@ -222,7 +265,7 @@ export function SubagentsPanel({ agent }: { agent: Agent }): ReactElement {
   return (
     <Panel
       title="Subagents"
-      className="md:col-span-2 xl:col-span-3"
+      className="col-span-full"
       actions={
         <span className="text-xs text-text-muted tabular-nums">
           {agent.subagents.length} ({describeCounts(counts)})

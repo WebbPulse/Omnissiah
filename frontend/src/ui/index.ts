@@ -39,10 +39,12 @@ export {
   type StatusTone,
 } from './status';
 export {
+  IssueChip,
   Mono,
   Money,
   ProgressBar,
   RelativeTime,
+  type IssueChipProps,
   type MoneyProps,
   type MonoProps,
   type ProgressBarProps,

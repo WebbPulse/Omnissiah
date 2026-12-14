@@ -72,13 +72,93 @@ describe('AgentDetailPage', () => {
     expect(await screen.findByRole('heading', { level: 2, name: 'Omnissiah' })).toBeTruthy();
     const queue = screen.getByRole('region', { name: 'Queue' });
     expect(within(queue).getByText('2')).toBeTruthy();
-    const lease = screen.getByRole('region', { name: 'Lease' });
-    expect(within(lease).getByText('host-1')).toBeTruthy();
+    expect(within(queue).getByText('Ready')).toBeTruthy();
+    expect(within(queue).queryByText('Now')).toBeNull();
+    const state = screen.getByRole('region', { name: 'State' });
+    expect(within(state).getByText('host-1')).toBeTruthy();
+    expect(within(state).getByText('Lease expires')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Lease' })).toBeNull();
     const scopes = screen.getByRole('region', { name: 'Scopes' });
-    expect(within(scopes).getByRole('link', { name: 'omnissiah' })).toBeTruthy();
+    expect(within(scopes).getByRole('link', { name: 'Omnissiah' })).toBeTruthy();
     expect(screen.getByText('Overridden')).toBeTruthy();
     const money = await screen.findByRole('region', { name: 'Spend today' });
     expect(await within(money).findByText('$10.00')).toBeTruthy();
+  });
+
+  it('folds an unheld lease into the state card and hides an idle queue wake', async () => {
+    const idle = [agent({ pending_events: 0 })];
+    renderDetail('/agents/project-OMNI', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: idle, swarm: swarmOf(idle) },
+    });
+
+    const state = await screen.findByRole('region', { name: 'State' });
+    expect(within(state).getByText('Not held')).toBeTruthy();
+    expect(within(state).getByText('Dormant')).toBeTruthy();
+    const queue = screen.getByRole('region', { name: 'Queue' });
+    expect(within(queue).queryByText('Next wake')).toBeNull();
+  });
+
+  it('shows when a deferred wake may run', async () => {
+    const deferred = [agent({ not_before: '2099-01-01T00:00:00Z' })];
+    renderDetail('/agents/project-OMNI', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: deferred, swarm: swarmOf(deferred) },
+    });
+
+    const queue = await screen.findByRole('region', { name: 'Queue' });
+    expect(within(queue).getByText('Next wake')).toBeTruthy();
+    expect(within(queue).queryByText('Ready')).toBeNull();
+  });
+
+  it('reads an idle agent with a running subagent as busy', async () => {
+    const busy = [
+      agent({
+        subagents: [subagent(), subagent({ name: 'docs', status: 'done', state: 'finished' })],
+      }),
+    ];
+    renderDetail('/agents/project-OMNI', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: busy, swarm: swarmOf(busy) },
+    });
+
+    const state = await screen.findByRole('region', { name: 'State' });
+    expect(within(state).getByText('Idle, 1 subagent running')).toBeTruthy();
+    expect(within(state).queryByText('Dormant')).toBeNull();
+    expect(screen.getAllByText('Idle, 1 subagent running')).toHaveLength(2);
+  });
+
+  it('names each scope with its team key and links it to its configuring scope', async () => {
+    const scoped = [
+      agent({
+        agent_id: 'project-01ABC',
+        name: 'Cloud infra',
+        scope_ids: ['omni--01abc', 'gone'],
+        scopes: [
+          {
+            scope_id: 'omni--01abc',
+            name: 'Cloud infra',
+            key: 'OMNI',
+            manifest_scope_id: 'omni',
+          },
+          { scope_id: 'gone', name: null, key: null, manifest_scope_id: null },
+        ],
+      }),
+    ];
+    renderDetail('/agents/project-01ABC', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: scoped, swarm: swarmOf(scoped) },
+    });
+
+    const scopes = await screen.findByRole('region', { name: 'Scopes' });
+    const link = within(scopes).getByRole('link', { name: 'Cloud infra' });
+    expect(link.getAttribute('href')).toBe('/scopes/omni');
+    expect(within(scopes).getByText('OMNI')).toBeTruthy();
+    expect(within(scopes).queryByText('omni--01abc')).toBeNull();
+    expect(within(scopes).getByTitle('omni--01abc')).toBeTruthy();
+    const unlisted = within(scopes).getByTitle('gone');
+    expect(within(unlisted).getByText('gone')).toBeTruthy();
+    expect(within(unlisted).queryByRole('link')).toBeNull();
   });
 
   it('says when the agent has spawned no subagent', async () => {
@@ -128,6 +208,7 @@ describe('AgentDetailPage', () => {
     expect(within(running).getByText('Running')).toBeTruthy();
     expect(within(running).getByText('OMNI-7')).toBeTruthy();
     expect(within(running).getByText('omni-7-fix-login')).toBeTruthy();
+    expect(within(running).getByText('$0.42')).toBeTruthy();
     expect(within(running).getByRole('link', { name: 'Omnissiah' }).getAttribute('href')).toBe(
       '/agents/project-OMNI',
     );
@@ -148,6 +229,22 @@ describe('AgentDetailPage', () => {
     expect(within(asked).getByRole('link', { name: 'Chat' }).getAttribute('href')).toBe(
       '/chat/t-2?turn=turn-2',
     );
+  });
+
+  it('shows n/a for a running subagent with no settled spend and cuts a long branch', async () => {
+    const branch = 'omni-434-polish-the-agent-detail-page-cards-and-subagent-rows';
+    const spawning = [agent({ subagents: [subagent({ spent_usd: 0, branch })] })];
+    renderDetail('/agents/project-OMNI', {
+      ...ROUTES,
+      '/agents': { as_of: AS_OF, kill_switch: null, agents: spawning, swarm: swarmOf(spawning) },
+    });
+
+    const panel = await screen.findByRole('region', { name: 'Subagents' });
+    const running = within(panel).getByRole('listitem', { name: 'fix-login' });
+    expect(within(running).getByText('n/a')).toBeTruthy();
+    expect(within(running).queryByText('$0.00')).toBeNull();
+    expect(within(running).queryByText(branch)).toBeNull();
+    expect(within(running).getByTitle(branch).textContent).toContain('…');
   });
 
   it('highlights the subagent the link points at', async () => {

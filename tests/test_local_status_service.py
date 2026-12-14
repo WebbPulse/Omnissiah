@@ -29,7 +29,12 @@ from omnissiah.local.chat_store import SqliteChatStore
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
-from omnissiah.local.status_service import ChatLinkView, StatusService, open_read_only
+from omnissiah.local.status_service import (
+    ChatLinkView,
+    ScopeLabelView,
+    StatusService,
+    open_read_only,
+)
 from omnissiah.local.subagent_launches import SubagentLaunch
 from omnissiah.local.subagent_store import SqliteSubagentStore, SwarmState
 from omnissiah.local.traffic_store import SqliteTrafficStore
@@ -425,3 +430,56 @@ async def test_no_subagent_store_reads_as_a_swarm_of_smes(tmp_path: Path) -> Non
     assert all(agent.subagents == () for agent in listed.agents)
     assert (listed.swarm.smes, listed.swarm.subagents, listed.swarm.total) == (2, 0, 2)
     assert not (tmp_path / "data" / "subagents.sqlite3").exists()
+
+
+TEAM_MANIFEST: Final = """\
+version: 1
+scopes:
+  - id: omni
+    tracker: {kind: team, id: OMNI}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["**"]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+"""
+
+
+async def test_scopes_carry_the_tracker_name_and_team_key(tmp_path: Path) -> None:
+    """A derived scope names its project and team; an unknown one keeps only the SME's name."""
+    service = _install(tmp_path)
+    (tmp_path / "manifest.yaml").write_text(TEAM_MANIFEST)
+    hub = Sme(
+        agent_id=AgentId("team-OMNI"),
+        tracker=TrackerScope(TrackerScopeKind.TEAM, "OMNI"),
+        name="Team hub OMNI",
+        status=SmeStatus.DORMANT,
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+        scope_ids=("omni",),
+    )
+    project = Sme(
+        agent_id=AgentId("project-01ABC"),
+        tracker=TrackerScope(TrackerScopeKind.PROJECT, "01ABC"),
+        name="Cloud infra",
+        status=SmeStatus.DORMANT,
+        autonomy=Autonomy.PROPOSE,
+        model=Model.OPUS,
+        scope_ids=("gone", "omni--01abc"),
+    )
+    store = SqliteRegistryStore(tmp_path / "data")
+    try:
+        await store.apply([SmeChange(kind=ChangeKind.CREATED, after=sme) for sme in (hub, project)])
+    finally:
+        store.close()
+    listed = {agent.agent_id: agent for agent in (await StatusService(service).agents()).agents}
+    assert listed[hub.agent_id].scopes == (
+        ScopeLabelView(scope_id="omni", name="Team hub OMNI", key="OMNI", manifest_scope_id="omni"),
+    )
+    assert listed[project.agent_id].scopes == (
+        ScopeLabelView(scope_id="gone", name="Cloud infra", key=None, manifest_scope_id=None),
+        ScopeLabelView(
+            scope_id="omni--01abc", name="Cloud infra", key="OMNI", manifest_scope_id="omni"
+        ),
+    )

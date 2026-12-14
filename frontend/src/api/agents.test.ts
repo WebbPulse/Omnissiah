@@ -162,6 +162,26 @@ describe('parseAgentList', () => {
     expect(parseAgentList(body).agents[0]?.subagents).toEqual([]);
   });
 
+  it('reads an agent without scope labels as having none', () => {
+    const { scopes: _omitted, ...bare } = agent();
+    const body = { as_of: AS_OF, kill_switch: null, agents: [bare], swarm: swarmOf([]) };
+
+    expect(parseAgentList(body).agents[0]?.scopes).toEqual([]);
+  });
+
+  it('rejects a scope label without a scope id', () => {
+    const body = {
+      as_of: AS_OF,
+      kill_switch: null,
+      agents: [
+        { ...agent(), scopes: [{ name: 'Cloud infra', key: 'OMNI', manifest_scope_id: null }] },
+      ],
+      swarm: swarmOf([]),
+    };
+
+    expect(() => parseAgentList(body)).toThrow(AgentsApiError);
+  });
+
   it('reads a chat link without a delegation as a direct ask', () => {
     const agents = [agent({ subagents: [subagent()] })];
     const raw = {

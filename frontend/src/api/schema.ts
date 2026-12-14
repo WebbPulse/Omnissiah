@@ -585,6 +585,7 @@ export interface components {
          *         name: The tracker project or initiative it owns, or the ad-hoc SME's name.
          *         kind: Whether it stands for a project, an initiative or the ad-hoc SME.
          *         scope_ids: The manifest scopes attached to it; empty for an unlisted SME.
+         *         scopes: The same scopes, each with its display name and team key.
          *         status: Dormant, running, paused or retired.
          *         paused_by: Why it is paused, or None unless it is.
          *         autonomy: The autonomy its turns run at, override included.
@@ -622,6 +623,11 @@ export interface components {
             pending_events: number;
             /** Scope Ids */
             scope_ids: string[];
+            /**
+             * Scopes
+             * @default []
+             */
+            scopes: components["schemas"]["ScopeLabelView"][];
             /** Spent Today Usd */
             spent_today_usd: number;
             status: components["schemas"]["SmeStatus"];
@@ -1375,6 +1381,28 @@ export interface components {
             changed: boolean;
             /** Enabled */
             enabled: boolean;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
+         * ScopeLabelView
+         * @description One manifest scope attached to an SME, named for display.
+         *
+         *     Attributes:
+         *         scope_id: The scope id.
+         *         name: The display name of the tracker project, team or initiative it reports to,
+         *             or None when no SME stands for it.
+         *         key: The key of the tracker team it belongs to, or None when it belongs to none.
+         *         manifest_scope_id: The manifest scope that configures it: itself when the
+         *             manifest lists it, the team scope it was derived from, or None for neither.
+         */
+        ScopeLabelView: {
+            /** Key */
+            key: string | null;
+            /** Manifest Scope Id */
+            manifest_scope_id: string | null;
+            /** Name */
+            name: string | null;
             /** Scope Id */
             scope_id: string;
         };

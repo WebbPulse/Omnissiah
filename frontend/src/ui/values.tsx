@@ -1,10 +1,11 @@
 /**
- * Inline value display: monospace text, money, relative times and a progress bar.
+ * Inline value display: monospace text, issue keys, money, relative times and a
+ * progress bar.
  */
 
 import { useEffect, useState, type ReactElement, type ReactNode } from 'react';
 
-import { cn } from '../vendor/webbpulse-ui/src';
+import { Badge, cn } from '../vendor/webbpulse-ui/src';
 import { formatRelative, formatTimestamp, formatUsd } from './format';
 
 /** Props for {@link Mono}. */
@@ -23,6 +24,28 @@ export interface MonoProps {
  */
 export function Mono({ children, className }: MonoProps): ReactElement {
   return <span className={cn('font-mono text-xs tabular-nums', className)}>{children}</span>;
+}
+
+/** Props for {@link IssueChip}. */
+export interface IssueChipProps {
+  /** The tracker issue key, such as `OMNI-7`. */
+  issueKey: string;
+  /** Extra classes. */
+  className?: string;
+}
+
+/**
+ * Renders a tracker issue key as a chip.
+ *
+ * @param props - The key and classes.
+ * @returns The chip.
+ */
+export function IssueChip({ issueKey, className }: IssueChipProps): ReactElement {
+  return (
+    <Badge variant="outline" className={cn('font-mono whitespace-nowrap', className)}>
+      {issueKey}
+    </Badge>
+  );
 }
 
 /** Props for {@link Money}. */

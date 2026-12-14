@@ -18,6 +18,7 @@ const CHECKOUT_AGENT: Agent = {
   name: 'Checkout API',
   kind: 'project',
   scope_ids: ['proj-checkout'],
+  scopes: [],
   status: 'dormant',
   paused_by: null,
   autonomy: 'act',
