@@ -477,7 +477,9 @@ describe('ChatScreen', () => {
 
     expect(input().disabled).toBe(false);
     expect(screen.getByRole('status', { name: 'Running' })).toBeTruthy();
-    expect(screen.getByRole('status', { name: 'Working' }).textContent).toContain('queued');
+    expect(
+      screen.getByRole('status', { name: 'Messages you send now are queued' }).textContent,
+    ).toContain('queued');
     fireEvent.change(input(), { target: { value: 'Also this' } });
     expect(screen.getByRole('button', { name: 'Send' })).toHaveProperty('disabled', false);
 
@@ -502,7 +504,7 @@ describe('ChatScreen', () => {
     );
     expect(screen.queryByRole('group', { name: 'Running turn' })).toBeNull();
     expect(screen.getByRole('status', { name: 'Running' })).toBeTruthy();
-    expect(screen.getByRole('status', { name: 'Working' })).toBeTruthy();
+    expect(screen.getByRole('status', { name: 'Messages you send now are queued' })).toBeTruthy();
     expect(input().disabled).toBe(false);
   });
 

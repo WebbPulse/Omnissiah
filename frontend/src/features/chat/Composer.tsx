@@ -121,7 +121,7 @@ export function Composer({
       {working && !locked ? (
         <p
           role="status"
-          aria-label="Working"
+          aria-label="Messages you send now are queued"
           className="m-0 flex items-center gap-2 px-1 text-xs text-text-muted"
         >
           <Spinner size="xs" decorative />
