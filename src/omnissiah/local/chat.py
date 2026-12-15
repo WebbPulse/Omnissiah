@@ -1346,8 +1346,6 @@ class ChatService:
             running = await self._rewatch(store, thread_id)
             if running is not None or await store.queued(thread_id):
                 queued = await store.queue_message(thread_id, self._check(text))
-                # The running turn may have ended, and found the queue empty, since it was
-                # read; a turn that still runs leaves the message queued.
                 await self._dispatch_next(store, thread_id)
                 return TurnAccepted(state="queued", turn_id=None, queued_id=queued.id)
             root: AgentId | None = None
