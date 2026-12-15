@@ -1318,11 +1318,13 @@ async def test_push_with_nothing_to_commit_pushes_the_current_head() -> None:
 
 
 async def test_push_to_an_unknown_worktree_fails() -> None:
-    """Pushing a branch that has no worktree fails and pushes nothing."""
+    """Pushing a branch with no worktree, which the forge does not have either, fails."""
     world = World(Autonomy.PROPOSE)
-    _, error = await world.call("push_branch", repo=REPO, branch="tw/none", message="m")
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/none", message="m")
     assert error
+    assert "no branch 'tw/none' to attach" in text
     assert world.forge.heads == {}
+    assert world.workspace.worktrees == {}
 
 
 async def test_push_recreates_a_lost_worktree_from_its_branch() -> None:
@@ -3236,8 +3238,9 @@ async def test_rebase_branch_refuses_a_protected_head() -> None:
     world.forge.heads["staging"] = HEAD
     text, error = await world.call("rebase_branch", repo=REPO, number=1)
     assert error
-    assert "cannot check out branch 'staging'" in text
+    assert "cannot attach branch 'staging'" in text
     assert world.workspace.force_pushes == []
+    assert world.workspace.worktrees == {}
 
 
 async def test_rebase_branch_refuses_a_closed_pull_request() -> None:
