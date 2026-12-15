@@ -325,6 +325,27 @@ class BranchWorkspace(Protocol):
         """
         ...
 
+    async def attach_worktree(self, path: Path, branch: str, *, prefer: Path | None = None) -> Path:
+        """Find a branch's worktree, recreating it from the branch when it is gone.
+
+        A worktree under `path`'s parent directory that already has the branch, such
+        as a finished subagent's, is reused. Anything else in the way at `path` that is
+        not a trusted worktree is refused.
+
+        Args:
+            path: Where the branch's worktree lives, or is made.
+            branch: The branch, which the clone or the remote must have.
+            prefer: A worktree to use first, such as a subagent's, if it still exists.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected, or the branch exists
+                nowhere.
+        """
+        ...
+
     async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
         """Fetch the remote and rebase a worktree's branch onto a remote branch.
 

@@ -1447,6 +1447,7 @@ class InMemoryWorkspace:
         self.rebased: list[tuple[Path, str]] = []
         self.rebase_origins: dict[Path, str] = {}
         self.force_pushes: list[tuple[str, str, str]] = []
+        self.attached: list[Path] = []
         self._shas = itertools.count(1)
 
     def edit(self, worktree: Path, *paths: str) -> None:
@@ -1565,6 +1566,39 @@ class InMemoryWorkspace:
             return path
         self.worktrees[path] = branch
         self.commits[path] = self.forge.heads[branch]
+        return path
+
+    async def attach_worktree(self, path: Path, branch: str, *, prefer: Path | None = None) -> Path:
+        """Find a branch's recorded worktree, or record one at the forge's head for it.
+
+        Args:
+            path: Where the worktree would live.
+            branch: The branch.
+            prefer: A worktree to use first, if recorded.
+
+        Returns:
+            `prefer` or `path` if recorded, else a recorded worktree under `path`'s
+            parent with the branch, else `path`, newly recorded on the branch.
+
+        Raises:
+            ValueError: If the branch is protected, or neither a recorded worktree nor
+                the forge has it.
+        """
+        if branch in {"main", "staging"}:
+            msg = f"cannot attach branch {branch!r}"
+            raise ValueError(msg)
+        for candidate in (prefer, path):
+            if candidate is not None and candidate in self.worktrees:
+                return candidate
+        for recorded, held in self.worktrees.items():
+            if held == branch and recorded.is_relative_to(path.parent):
+                return recorded
+        if branch not in self.forge.heads:
+            msg = f"no branch {branch!r} to attach"
+            raise ValueError(msg)
+        self.worktrees[path] = branch
+        self.commits[path] = self.forge.heads[branch]
+        self.attached.append(path)
         return path
 
     async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:

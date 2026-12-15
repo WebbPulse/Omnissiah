@@ -5130,7 +5130,7 @@ class SmeToolset:
         await self._branch_within_repair_cap(access, repo, branch)
         if issue is not None:
             await self._issue(IssueKey(issue))
-        path = self._worktree(access, branch)
+        path = await self._attached(access, branch)
         try:
             sha = await access.workspace.commit(path, text(arguments, "message"))
         except ValueError:
@@ -5208,7 +5208,7 @@ class SmeToolset:
         title = conventions.normalised_title(_forge_text(arguments, "title"), issue)
         body = _forge_text(arguments, "body")
         self._meet_house_rules(repo, PullRequestDraft(title, body, head, base), issue)
-        path = self._worktree(access, head)
+        path = await self._attached(access, head)
         sha = await access.workspace.head(path)
         paths = await access.workspace.changed_paths(path, base)
         split = self._claim(repo, paths, cross_scope=flag(arguments, "cross_scope", default=False))
@@ -5453,7 +5453,7 @@ class SmeToolset:
                 self._within_repair_cap(repo, number)
 
     async def _head_worktree(self, access: RepoAccess, pull_request: PullRequest) -> Path:
-        """Find or make the worktree on a pull request's head branch.
+        """Find or make the worktree on a pull request's head branch, brought up to it.
 
         Args:
             access: The repository's access.
@@ -5462,7 +5462,7 @@ class SmeToolset:
         Returns:
             The worktree's directory.
         """
-        path = self._worktree(access, pull_request.head_ref)
+        path = await self._attached(access, pull_request.head_ref)
         return await access.workspace.checkout_worktree(path, pull_request.head_ref)
 
     @staticmethod
@@ -6908,6 +6908,26 @@ class SmeToolset:
             if worktree is not None:
                 return worktree.path
         return worktree_path(access.worktrees, branch)
+
+    async def _attached(self, access: RepoAccess, branch: str) -> Path:
+        """Find a branch's worktree, recreating it from the branch when it is gone.
+
+        A worktree the clone lost, pruned, never had for this SME, or that belonged to
+        a subagent since finished or swept on a restart is made again under the SME's
+        own worktrees, from the branch as pushed or, unpushed, as the clone has it.
+
+        Args:
+            access: The repository's access.
+            branch: The branch.
+
+        Returns:
+            The worktree's directory: a subagent's still on disk, or the SME's own.
+        """
+        own = worktree_path(access.worktrees, branch)
+        preferred = self._worktree(access, branch)
+        return await access.workspace.attach_worktree(
+            own, branch, prefer=None if preferred == own else preferred
+        )
 
     def _pool(self, arguments: Arguments) -> tuple[str, SubagentPool]:
         """Look up the subagent pool for the repository a call names.

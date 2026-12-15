@@ -377,6 +377,31 @@ async def test_push_branch_finds_a_subagents_worktree() -> None:
     [(checks, verified_path, sha)] = world.verifier.calls
     assert (checks, verified_path) == ((PYTEST,), path)
     assert json.loads(output)["sha"] == sha
+    assert world.workspace.attached == []
+
+
+async def test_a_finished_subagents_lost_worktree_is_recreated_to_push() -> None:
+    """A finished subagent's pushed branch, its worktree gone, gets one under the SME's own."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    report = await world.pool.wait("omni-1")
+    assert report.worktree is not None
+    branch = report.worktree.branch
+    world.forge.heads[branch] = "f" * 40
+    recreated = worktree_path(ROOT, branch)
+    world.workspace.changed[recreated] = {"src/a.py"}
+
+    output, error = await world.call("push_branch", repo=REPO, branch=branch, message="fix")
+    listed, list_error = await world.call("list_subagents", repo=REPO)
+
+    assert not error, output
+    assert world.workspace.attached == [recreated]
+    [(_, verified_path, sha)] = world.verifier.calls
+    assert (verified_path, sha) == (recreated, "f" * 40)
+    assert world.forge.heads[branch] == "f" * 40
+    assert not list_error
+    [listed_report] = json.loads(listed)
+    assert (listed_report["name"], listed_report["status"]) == ("omni-1", SubagentStatus.DONE)
 
 
 async def _pushed_subagent_pull_request(world: World) -> tuple[str, PullRequest]:
