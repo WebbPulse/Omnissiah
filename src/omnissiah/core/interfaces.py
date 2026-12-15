@@ -711,6 +711,22 @@ class Forge(Protocol):
         """
         ...
 
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        ...
+
 
 class SessionStore(Protocol):
     """Durable storage for Agent SDK session transcripts.

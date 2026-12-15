@@ -965,6 +965,32 @@ class GitHubForge:
             msg = f"GitHub did not merge pull request {number}"
             raise GitHubApiError(msg, status_code=response.status_code)
 
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request as GitHub reports it afterwards.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        pull_request = await self.get_pull_request(number)
+        if pull_request.is_fork:
+            msg = f"refusing to close pull request {number} from a fork"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request {number} is {pull_request.state}, not open"
+            raise ValueError(msg)
+        response = await self._request(
+            "PATCH", f"/pulls/{number}", json={"state": "closed"}, missing=f"pull request {number}"
+        )
+        return _pull_request(as_object(response.json(), "pull request"))
+
     async def _send(
         self,
         method: str,
