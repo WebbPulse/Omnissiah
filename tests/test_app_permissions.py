@@ -1,7 +1,7 @@
 """Tests that the App's permissions have one source: the README, the manifest and every token."""
 
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 import pytest
 
@@ -14,6 +14,7 @@ from omnissiah.adapters.github.git import GIT_PERMISSIONS
 from omnissiah.adapters.github.permissions import (
     APP_EVENTS,
     APP_PERMISSIONS,
+    EVENT_PERMISSIONS,
     GRANT_STEPS,
     LEVELS,
     METADATA_ONLY,
@@ -24,6 +25,9 @@ from omnissiah.adapters.github.permissions import (
 )
 from omnissiah.adapters.github.poller import READ_PERMISSIONS
 from omnissiah.cloud.router.files import CHECK_PERMISSIONS, ROUTER_PERMISSIONS
+
+if TYPE_CHECKING:
+    from omnissiah.adapters.github.auth import PermissionLevel
 
 README: Final = Path(__file__).parent.parent / "README.md"
 NARROWED: Final = (
@@ -47,14 +51,27 @@ def test_the_readme_lists_every_permission_the_app_needs() -> None:
 
 
 def test_every_narrowed_token_stays_within_the_app_permissions() -> None:
-    """No token asks a permission the App lacks, and the highest asks match the constant."""
+    """No token asks a permission the App lacks, and tokens and webhooks need the constant."""
     needed: dict[str, str] = {}
     for permissions in NARROWED:
         for name, level in permissions.items():
             assert LEVELS.index(level) <= LEVELS.index(APP_PERMISSIONS[name])
             held = needed.get(name, "read")
             needed[name] = max(held, level, key=LEVELS.index)
+    for permission in EVENT_PERMISSIONS.values():
+        needed.setdefault(permission, "read")
     assert needed == dict(APP_PERMISSIONS)
+
+
+def test_every_webhook_event_has_a_permission_the_app_requests() -> None:
+    """Each subscribed event maps to the permission it falls under, and the App requests it."""
+    assert set(EVENT_PERMISSIONS) == APP_EVENTS
+    assert EVENT_PERMISSIONS["issue_comment"] == "issues"
+    assert {
+        event: permission
+        for event, permission in EVENT_PERMISSIONS.items()
+        if permission not in APP_PERMISSIONS
+    } == {}
 
 
 def test_narrowed_refuses_a_permission_above_the_app() -> None:
@@ -62,8 +79,16 @@ def test_narrowed_refuses_a_permission_above_the_app() -> None:
     assert narrowed(contents="read") == {"contents": "read"}
     with pytest.raises(ValueError, match="administration: write"):
         narrowed(administration="write")
-    with pytest.raises(ValueError, match="issues: read"):
-        narrowed(issues="read")
+    with pytest.raises(ValueError, match="secrets: read"):
+        narrowed(secrets="read")
+
+
+def test_narrowed_refuses_an_unknown_level() -> None:
+    """A level outside `LEVELS` fails even for a permission the App requests."""
+    with pytest.raises(ValueError, match="contents: sudo is not a permission level"):
+        narrowed(contents=cast("PermissionLevel", "sudo"))
+    with pytest.raises(ValueError, match="secrets: sudo is not a permission level"):
+        narrowed(secrets=cast("PermissionLevel", "sudo"))
 
 
 def test_the_manifest_requests_the_app_permissions_and_events() -> None:

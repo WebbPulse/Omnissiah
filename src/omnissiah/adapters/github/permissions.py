@@ -3,7 +3,9 @@
 `APP_PERMISSIONS` is everything Omnissiah asks of an App installation, each at the highest
 level any call needs. Every narrowed installation token is built with `narrowed`, which
 refuses a permission the constant lacks or a level above it, and the committed App
-manifest `app_manifest.json` requests exactly the constant and `APP_EVENTS`.
+manifest `app_manifest.json` requests exactly the constant and `APP_EVENTS`. A permission no
+token is narrowed to, such as `issues: read`, is there because a webhook event in
+`EVENT_PERMISSIONS` needs it.
 
 `missing_permissions` compares what an installation grants, as GitHub's
 `GET /app/installations/{id}` reports it, with what Omnissiah needs, and says how to grant
@@ -33,6 +35,7 @@ APP_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
     "administration": "read",
     "checks": "read",
     "contents": "write",
+    "issues": "read",
     "metadata": "read",
     "pull_requests": "write",
 }
@@ -46,6 +49,14 @@ APP_EVENTS: Final = frozenset(
         "pull_request_review_comment",
     }
 )
+
+EVENT_PERMISSIONS: Final[Mapping[str, str]] = {
+    "check_run": "checks",
+    "issue_comment": "issues",
+    "pull_request": "pull_requests",
+    "pull_request_review": "pull_requests",
+    "pull_request_review_comment": "pull_requests",
+}
 
 GRANT_STEPS: Final = (
     "grant it in the GitHub App's settings under Permissions & events, then accept the "
@@ -75,9 +86,13 @@ def narrowed(**levels: PermissionLevel) -> Mapping[str, PermissionLevel]:
         The permissions.
 
     Raises:
-        ValueError: If a permission is not in `APP_PERMISSIONS`, or asks a level above it.
+        ValueError: If a level is not in `LEVELS`, a permission is not in `APP_PERMISSIONS`,
+            or a level is above what `APP_PERMISSIONS` grants.
     """
     for name, level in levels.items():
+        if level not in _RANKS:
+            msg = f"{name}: {level} is not a permission level; use one of {', '.join(LEVELS)}"
+            raise ValueError(msg)
         allowed = APP_PERMISSIONS.get(name)
         if _rank(level) > _rank(allowed):
             msg = f"{name}: {level} is above what APP_PERMISSIONS grants ({allowed or 'none'})"
