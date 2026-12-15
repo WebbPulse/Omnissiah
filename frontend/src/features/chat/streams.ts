@@ -66,6 +66,20 @@ function endsTurn(event: ChatEvent): boolean {
   return event.type === 'turn.completed' || event.type === 'turn.failed';
 }
 
+/**
+ * Reports whether a buffered event must be replayed over the loaded history.
+ *
+ * A delivery is replayed even for a turn the history holds, so the message it
+ * delivered leaves the queue instead of showing twice.
+ *
+ * @param event - The buffered event.
+ * @param known - The turn ids the history holds.
+ * @returns Whether to apply the event.
+ */
+function needsReplay(event: ChatEvent, known: ReadonlySet<string>): boolean {
+  return event.turn_id === null || event.type === 'message.delivered' || !known.has(event.turn_id);
+}
+
 /** The open streams for one chat client. */
 export class ChatStreams {
   readonly api: ChatApi;
@@ -271,16 +285,7 @@ export class ChatStreams {
       }
       entry.loaded = true;
       const known = new Set(history.turns.map((turn) => turn.turn_id));
-      // A delivery is replayed even for a turn the history holds, so the
-      // message it delivered leaves the queue instead of showing twice.
-      const replay = entry.buffered
-        .splice(0)
-        .filter(
-          (event) =>
-            event.turn_id === null ||
-            event.type === 'message.delivered' ||
-            !known.has(event.turn_id),
-        );
+      const replay = entry.buffered.splice(0).filter((event) => needsReplay(event, known));
       const now = Date.now();
       const current = entry.state.transcript;
       const waiting = new Set(history.queued.map((item) => item.id));
