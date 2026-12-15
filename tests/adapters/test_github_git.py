@@ -23,6 +23,7 @@ from omnissiah.adapters.github import (
 from omnissiah.core.manifest import VerificationCheck
 from omnissiah.core.models import AgentId, RebaseOutcome, Secret
 from omnissiah.core.subagents import SubagentPool, SubagentSpec, SubagentStatus
+from omnissiah.core.verification import CheckStatus
 from omnissiah.core.worktrees import (
     Worktree,
     WorktreeBackend,
@@ -301,12 +302,88 @@ async def test_protected_or_invalid_branches_are_refused(setup: Setup, branch: s
         await setup.workspace.push(path, branch)
 
 
-async def test_existing_branch_raises_git_error(setup: Setup) -> None:
-    """Cutting a branch that already exists raises `GitCommandError`."""
+async def test_a_branch_checked_out_elsewhere_raises_git_error(setup: Setup) -> None:
+    """A branch another live worktree has checked out raises `GitCommandError`."""
     await setup.workspace.sync()
     await setup.workspace.create_worktree(setup.tmp_path / "one", "tw/dup")
     with pytest.raises(GitCommandError):
         await setup.workspace.create_worktree(setup.tmp_path / "two", "tw/dup")
+
+
+async def test_an_existing_local_branch_is_continued_at_its_head(setup: Setup) -> None:
+    """A removed worktree's branch is checked out again at the same path, commits kept."""
+    await setup.workspace.sync()
+    path = setup.tmp_path / "wt"
+    await setup.workspace.create_worktree(path, "tw/again")
+    (path / "work.txt").write_text("first\n")
+    sha = await setup.workspace.commit(path, "unpushed work")
+    await setup.workspace.remove_worktree(path)
+
+    await setup.workspace.create_worktree(path, "tw/again", base="main")
+
+    assert _git(path, "rev-parse", "HEAD") == sha
+    assert _git(path, "branch", "--show-current") == "tw/again"
+    assert (path / "work.txt").read_text() == "first\n"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(path, "rev-parse", "--abbrev-ref", "@{upstream}")
+
+
+async def test_a_deleted_worktree_directory_does_not_hold_its_branch(setup: Setup) -> None:
+    """A worktree whose directory vanished is pruned, so its branch and path are reused."""
+    await setup.workspace.sync()
+    path = setup.tmp_path / "wt"
+    await setup.workspace.create_worktree(path, "tw/vanished")
+    (path / "work.txt").write_text("x\n")
+    sha = await setup.workspace.commit(path, "work")
+    shutil.rmtree(path)
+
+    await setup.workspace.create_worktree(path, "tw/vanished")
+
+    assert _git(path, "rev-parse", "HEAD") == sha
+
+
+async def test_an_existing_local_branch_behind_the_remote_is_fast_forwarded(
+    setup: Setup,
+) -> None:
+    """A local branch behind its remote, such as a pull request's head, starts at the remote."""
+    await setup.workspace.sync()
+    path = setup.tmp_path / "wt"
+    await setup.workspace.create_worktree(path, "tw/pr")
+    (path / "work.txt").write_text("x\n")
+    await setup.workspace.commit(path, "work")
+    await setup.workspace.push(path, "tw/pr")
+    await setup.workspace.remove_worktree(path)
+    reviewer = setup.tmp_path / "reviewer"
+    clone = ("clone", "--quiet", "--branch", "tw/pr", str(setup.origin), str(reviewer))
+    _git(setup.tmp_path, *clone)
+    (reviewer / "review.txt").write_text("fix\n")
+    _git(reviewer, "add", "review.txt")
+    _git(reviewer, "commit", "--quiet", "-m", "review fix")
+    _git(reviewer, "push", "--quiet", "origin", "tw/pr")
+    await setup.workspace.sync()
+
+    await setup.workspace.create_worktree(path, "tw/pr")
+
+    assert _git(path, "rev-parse", "HEAD") == _git(reviewer, "rev-parse", "HEAD")
+
+
+async def test_a_branch_only_the_remote_has_starts_at_the_remote_head(setup: Setup) -> None:
+    """A branch the clone has only as a remote branch is checked out at its remote commit."""
+    seed = setup.tmp_path / "seed"
+    _git(seed, "switch", "--quiet", "-c", "tw/remote-only")
+    (seed / "remote.txt").write_text("x\n")
+    _git(seed, "add", "remote.txt")
+    _git(seed, "commit", "--quiet", "-m", "remote work")
+    _git(seed, "push", "--quiet", "origin", "tw/remote-only")
+    await setup.workspace.sync()
+    path = setup.tmp_path / "wt"
+
+    await setup.workspace.create_worktree(path, "tw/remote-only")
+
+    assert _git(path, "rev-parse", "HEAD") == _git(seed, "rev-parse", "HEAD")
+    assert _git(path, "branch", "--show-current") == "tw/remote-only"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(path, "rev-parse", "--abbrev-ref", "@{upstream}")
 
 
 async def test_remove_worktree(setup: Setup) -> None:
@@ -553,6 +630,39 @@ async def test_pool_over_git_commits_and_verifies_each_subagents_work(setup: Set
     branches = _git(setup.workspace.clone_dir, "branch", "--format=%(refname:short)").split()
     assert first.branch not in branches
     assert not first.path.exists()
+
+
+async def test_pool_over_git_respawns_a_finished_name_on_its_branch(setup: Setup) -> None:
+    """A subagent spawned under an unverified one's name continues its committed branch."""
+    await setup.workspace.sync()
+    root = (setup.tmp_path / "worktrees").resolve()
+    manager = WorktreeManager(setup.workspace, root=root, owner=AgentId("project-1"))
+    verifier = ScriptedVerifier({"lint": CheckStatus.FAILED})
+    pool = SubagentPool(
+        manager,
+        WritingLauncher(setup.workspace),
+        verifier=verifier,
+        snapshots=setup.workspace,
+        verify_attempts=0,
+    )
+    check = VerificationCheck(name="lint", command=("ruff", "check"))
+    pool.spawn(SubagentSpec(name="omni-1", prompt="first", checks=(check,)))
+    first = await pool.wait("omni-1")
+    _, _, first_sha = verifier.calls[0]
+
+    verifier.statuses.clear()
+    pool.spawn(SubagentSpec(name="omni-1", prompt="second", checks=(check,)))
+    report = await pool.wait("omni-1")
+
+    assert first.status is SubagentStatus.UNVERIFIED
+    assert report.status is SubagentStatus.DONE
+    assert report.worktree is not None
+    assert first.worktree == report.worktree
+    path = report.worktree.path
+    assert _git(path, "branch", "--show-current") == report.worktree.branch
+    _git(path, "merge-base", "--is-ancestor", first_sha, "HEAD")
+    assert _git(path, "rev-parse", "HEAD") != first_sha
+    assert (path / "omni-1.txt").read_text() == "second"
 
 
 @dataclass(frozen=True, slots=True)

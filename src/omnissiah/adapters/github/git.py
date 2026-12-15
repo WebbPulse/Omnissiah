@@ -227,24 +227,39 @@ class GitWorkspace:
         return head.removeprefix("origin/")
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Check out a new branch in its own worktree, cut from the base branch.
+        """Check out a branch in its own worktree, continuing it if it already exists.
 
-        The branch tracks nothing, so a bare `git push` cannot reach the base.
+        Worktrees whose directories are gone are pruned first, so a removed worktree
+        never holds the branch or the path. A local branch is checked out as it is, then
+        fast-forwarded to the remote's commit when it is behind, so commits the remote
+        lacks are kept. A branch only the remote has is checked out at the remote's
+        commit. Otherwise a new branch is cut from the base. The branch tracks nothing,
+        so a bare `git push` cannot reach the base.
 
         Args:
             path: Where to create the worktree.
-            branch: The new branch's name.
-            base: The branch to cut from, or None for `base_branch()`.
+            branch: The branch's name.
+            base: The branch to cut a new branch from, or None for `base_branch()`.
+                Ignored when the branch already exists.
 
         Returns:
             The worktree's path.
 
         Raises:
             ValueError: If the branch name is invalid or protected.
-            GitCommandError: If git fails, such as when the branch already exists.
+            GitCommandError: If git fails, such as when another worktree has the branch
+                checked out.
         """
         await self._check_branch(branch)
-        start = base or await self.base_branch()
+        await self.prune_worktrees()
+        if await self._has_ref(f"refs/heads/{branch}"):
+            await self._run(("worktree", "add", str(path), branch), cwd=self.clone_dir)
+            await self._fast_forward(path, branch)
+            return path
+        if await self._has_ref(f"refs/remotes/origin/{branch}"):
+            start = branch
+        else:
+            start = base or await self.base_branch()
         await self._run(
             ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
             cwd=self.clone_dir,

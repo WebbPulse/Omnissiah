@@ -2254,6 +2254,7 @@ class InMemoryWorktreeBackend:
         worktrees: Each worktree's path, mapped to its branch.
         branches: The local branches, mapped to the base each was cut from.
         stale: Worktrees whose directories are gone, forgotten by the next prune.
+        continued: Each existing branch checked out again in a new worktree, in order.
     """
 
     def __init__(self, main: Path) -> None:
@@ -2266,26 +2267,30 @@ class InMemoryWorktreeBackend:
         self.worktrees: dict[Path, str] = {}
         self.branches: dict[str, str | None] = {}
         self.stale: set[Path] = set()
+        self.continued: list[str] = []
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Record a new worktree on a new branch.
+        """Record a worktree on a branch, continuing the branch if it already exists.
 
         Args:
             path: Where the worktree goes.
-            branch: The new branch.
-            base: The branch it is cut from.
+            branch: The branch.
+            base: The branch a new branch is cut from. Ignored for an existing one.
 
         Returns:
             The worktree's path.
 
         Raises:
-            ValueError: If the path or branch is already in use.
+            ValueError: If the path is in use, or another worktree has the branch.
         """
-        if path in self.worktrees or branch in self.branches:
+        if path in self.worktrees or branch in self.worktrees.values():
             msg = f"{path} or {branch} already exists"
             raise ValueError(msg)
+        if branch in self.branches:
+            self.continued.append(branch)
+        else:
+            self.branches[branch] = base
         self.worktrees[path] = branch
-        self.branches[branch] = base
         return path
 
     async def remove_worktree(self, path: Path) -> None:

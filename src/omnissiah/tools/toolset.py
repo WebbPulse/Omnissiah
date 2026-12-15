@@ -1846,7 +1846,10 @@ class SmeToolset:
                 _schema(
                     {
                         "repo": REPO,
-                        "name": _string("A short name, unique among your subagents, like omni-12"),
+                        "name": _string(
+                            "A short name, unique among your unfinished subagents, like "
+                            "omni-12. Reuse a finished subagent's name to continue its branch"
+                        ),
                         "task": _string("The whole task: the issue, what to change, and why"),
                         "base": _string("The branch to cut from, if not the default base"),
                     },
@@ -6248,7 +6251,8 @@ class SmeToolset:
             it finishes.
 
         Raises:
-            ToolDeniedError: If the name is taken or cannot name a worktree.
+            ToolDeniedError: If the name is taken by a subagent that has not finished, or
+                cannot name a worktree.
         """
         repo, pool = self._pool(arguments)
         manifest = self._context.manifest

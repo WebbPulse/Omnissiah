@@ -223,6 +223,27 @@ async def test_a_taken_or_unsafe_name_is_denied() -> None:
     assert unsafe.startswith("denied:")
 
 
+async def test_a_stopped_subagents_name_spawns_a_subagent_on_its_branch() -> None:
+    """After stop_subagent, spawning the same name continues the subagent's branch."""
+    world = World(Autonomy.PROPOSE, hold=True)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go")
+    await _settle()
+    await world.call("stop_subagent", repo=REPO, name="omni-1")
+
+    output, error = await world.call("spawn_subagent", repo=REPO, name="omni-1", task="again")
+    await _settle()
+    world.launcher.sessions["omni-1"].proceed()
+    report = await world.pool.wait("omni-1")
+
+    branch = f"omnissiah/{SME}/omni-1"
+    assert not error
+    assert json.loads(output)["status"] == SubagentStatus.QUEUED
+    assert report.status is SubagentStatus.DONE
+    assert report.worktree is not None
+    assert report.worktree.branch == branch
+    assert world.backend.continued == [branch]
+
+
 async def test_message_reaches_a_running_subagent() -> None:
     """A message to a running subagent goes straight to its session."""
     world = World(Autonomy.PROPOSE, hold=True)

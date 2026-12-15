@@ -13,6 +13,10 @@ A subagent that crashes, is stopped, or stays unverified has its worktree abando
 which keeps its branch. A done subagent keeps its worktree until its pull request merges
 and the SME releases it. `start` sweeps the worktrees a previous run left behind.
 
+A finished subagent's name can be spawned again, so a new subagent continues its branch,
+such as an open pull request's head: in the worktree a done one kept, or in a new
+worktree on the existing branch. A name whose subagent has not finished stays taken.
+
 Subagents have no shell, so the pool commits their work: before each verification,
 `WorktreeSnapshots` commits whatever the subagent changed in its worktree and returns the
 commit the gates then run against.
@@ -34,7 +38,7 @@ from omnissiah.core.verification import GateDecision, gate, render_evidence
 from omnissiah.core.worktrees import WorktreeOutcome, validate_name
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
     from pathlib import Path
 
     from omnissiah.core.interfaces import Verifier
@@ -82,7 +86,7 @@ FINISHED = frozenset(
 
 
 class SubagentExistsError(ValueError):
-    """A subagent was spawned under a name the pool already holds."""
+    """A subagent was spawned under the name of one that has not finished."""
 
 
 class UnknownSubagentError(KeyError):
@@ -388,6 +392,10 @@ class SubagentPool:
     def spawn(self, spec: SubagentSpec) -> SubagentReport:
         """Start a subagent, queued until a slot frees up.
 
+        A finished subagent's name may be reused: the new subagent replaces its record and
+        continues its branch, in the worktree a done one kept or in a new worktree that
+        checks the existing branch out again.
+
         Args:
             spec: Its task.
 
@@ -396,12 +404,14 @@ class SubagentPool:
 
         Raises:
             ValueError: If the name cannot name a worktree.
-            SubagentExistsError: If the pool already holds a subagent of that name.
+            SubagentExistsError: If a subagent of that name has not finished.
         """
         validate_name(spec.name)
-        if spec.name in self._subagents:
+        previous = self._subagents.get(spec.name)
+        if previous is not None and not previous.finished.is_set():
             msg = f"subagent {spec.name!r} already exists"
             raise SubagentExistsError(msg)
+        self._subagents.pop(spec.name, None)
         subagent = _Subagent(spec=spec)
         self._subagents[spec.name] = subagent
         subagent.task = asyncio.create_task(self._run(subagent), name=f"subagent-{spec.name}")
@@ -557,7 +567,7 @@ class SubagentPool:
         """
         spec = subagent.spec
         subagent.status = SubagentStatus.RUNNING
-        async with self._manager.lease(spec.name, base=spec.base) as worktree:
+        async with self._worktree(spec) as worktree:
             subagent.worktree = worktree
             session = await self._launcher.launch(spec, worktree)
             subagent.session = session
@@ -569,6 +579,32 @@ class SubagentPool:
         subagent.status = status
         if status is not SubagentStatus.DONE:
             await self._manager.release(spec.name, WorktreeOutcome.ABANDONED)
+
+    @contextlib.asynccontextmanager
+    async def _worktree(self, spec: SubagentSpec) -> AsyncGenerator[Worktree]:
+        """Lease a subagent's worktree, or take over the one a done predecessor kept.
+
+        A subagent spawned under a done subagent's name continues in the worktree that
+        one kept, uncommitted work included. Otherwise a new worktree is leased, which
+        checks the branch out again when it already exists. Either way the worktree is
+        abandoned if the block using it raises.
+
+        Args:
+            spec: The subagent's task.
+
+        Yields:
+            The worktree.
+        """
+        kept = next((tree for tree in self._manager.active if tree.name == spec.name), None)
+        if kept is None:
+            async with self._manager.lease(spec.name, base=spec.base) as worktree:
+                yield worktree
+            return
+        try:
+            yield kept
+        except BaseException:
+            await self._manager.release(spec.name, WorktreeOutcome.ABANDONED)
+            raise
 
     async def _converge(
         self, subagent: _Subagent, session: SubagentSession, worktree: Worktree

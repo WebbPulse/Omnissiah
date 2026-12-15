@@ -491,6 +491,109 @@ async def test_spawn_refuses_bad_and_duplicate_names() -> None:
     await pool.close()
 
 
+BRANCH = "omnissiah/project-1/omni-1"
+WORKTREE = ROOT / "project-1" / "omni-1"
+
+
+async def test_respawning_after_a_failure_continues_the_branch() -> None:
+    """A failed subagent's name spawns a new subagent on its existing branch."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher(failures={"omni-1": BoomError("no cli")})
+    pool = _pool(backend, launcher)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go", base="staging"))
+    assert (await pool.wait("omni-1")).status is SubagentStatus.FAILED
+
+    del launcher.failures["omni-1"]
+    pool.spawn(SubagentSpec(name="omni-1", prompt="again", base="main"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.DONE
+    assert report.error is None
+    assert report.worktree is not None
+    assert (report.worktree.path, report.worktree.branch) == (WORKTREE, BRANCH)
+    assert backend.continued == [BRANCH]
+    assert backend.branches == {BRANCH: "staging"}
+    assert launcher.sessions["omni-1"].messages == ["again"]
+    assert [item.name for item in pool.reports] == ["omni-1"]
+
+
+async def test_respawning_after_a_stop_continues_the_branch() -> None:
+    """A stopped subagent's name spawns a new subagent on its existing branch."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher(hold=True)
+    pool = _pool(backend, launcher)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    await _settle()
+    assert (await pool.stop("omni-1")).status is SubagentStatus.STOPPED
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="again"))
+    await _settle()
+    launcher.sessions["omni-1"].proceed()
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.DONE
+    assert backend.continued == [BRANCH]
+    assert backend.worktrees == {WORKTREE: BRANCH}
+    assert pool.find_branch(BRANCH) == "omni-1"
+
+
+async def test_respawning_after_done_continues_in_the_kept_worktree() -> None:
+    """A done subagent's name continues in the worktree it kept, at its head."""
+    backend = _backend()
+    verifier = ScriptedVerifier()
+    heads = StaticSnapshots()
+    heads.shas[WORKTREE] = "c" * 40
+    launcher = ScriptedSubagentLauncher()
+    pool = _pool(backend, launcher, verifier=verifier, snapshots=heads)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go", checks=(LINT,)))
+    first = await pool.wait("omni-1")
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="address the review", checks=(LINT,)))
+    report = await pool.wait("omni-1")
+
+    assert first.status is SubagentStatus.DONE
+    assert report.status is SubagentStatus.DONE
+    assert report.worktree == first.worktree
+    assert [worktree for _, worktree in launcher.launched] == [first.worktree] * 2
+    assert backend.continued == []
+    assert backend.worktrees == {WORKTREE: BRANCH}
+    assert [call[1:] for call in verifier.calls] == [(WORKTREE, "c" * 40)] * 2
+
+
+async def test_a_respawn_that_crashes_in_a_kept_worktree_abandons_it() -> None:
+    """A crash in a done predecessor's worktree abandons it and keeps the branch."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher()
+    pool = _pool(backend, launcher)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    await pool.wait("omni-1")
+
+    launcher.failures["omni-1"] = BoomError("no cli")
+    pool.spawn(SubagentSpec(name="omni-1", prompt="again"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.FAILED
+    assert backend.worktrees == {}
+    assert BRANCH in backend.branches
+
+
+async def test_respawning_a_running_or_queued_subagent_is_refused() -> None:
+    """A name whose subagent is running or queued stays taken."""
+    launcher = ScriptedSubagentLauncher(hold=True)
+    pool = _pool(_backend(), launcher, limit=1)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="first"))
+    pool.spawn(SubagentSpec(name="omni-2", prompt="second"))
+    await _settle()
+
+    assert pool.report("omni-1").status is SubagentStatus.RUNNING
+    assert pool.report("omni-2").status is SubagentStatus.QUEUED
+    for name in ("omni-1", "omni-2"):
+        with pytest.raises(SubagentExistsError, match=f"subagent '{name}' already exists"):
+            pool.spawn(SubagentSpec(name=name, prompt="again"))
+    assert launcher.sessions["omni-1"].messages == ["first"]
+    await pool.close()
+
+
 @pytest.mark.parametrize(
     ("limit", "attempts", "with_heads", "message"),
     [
