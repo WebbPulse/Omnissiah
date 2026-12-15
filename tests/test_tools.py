@@ -1325,6 +1325,60 @@ async def test_push_to_an_unknown_worktree_fails() -> None:
     assert world.forge.heads == {}
 
 
+async def test_push_recreates_a_lost_worktree_from_its_branch() -> None:
+    """A pushed branch whose worktree is gone gets a fresh one at its head, then pushes."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.heads["tw/x"] = HEAD
+    path = worktree_path(ROOT, "tw/x")
+
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+
+    assert not error, text
+    assert world.workspace.attached == [path]
+    assert world.workspace.worktrees == {path: "tw/x"}
+    assert world.forge.heads == {"tw/x": HEAD}
+
+
+async def test_push_reuses_an_existing_worktree_without_recreating_it() -> None:
+    """A branch whose worktree is still there is pushed from it as it is."""
+    world = World(Autonomy.PROPOSE)
+    path = world.check_out("tw/x", HEAD, "src/a.py")
+    world.workspace.edit(path, "src/a.py")
+
+    text, error = await world.call("push_branch", repo=REPO, branch="tw/x", message="m")
+
+    assert not error, text
+    assert world.workspace.attached == []
+    assert world.forge.heads["tw/x"] == world.workspace.commits[path]
+
+
+async def test_open_pull_request_from_another_smes_pushed_branch() -> None:
+    """Another SME's pushed branch gets the caller's own worktree, where the checks run."""
+    world = World(Autonomy.PROPOSE)
+    branch = "omnissiah/project-2/omni-1-adapters"
+    world.forge.heads[branch] = HEAD
+    path = worktree_path(ROOT, branch)
+    world.workspace.changed[path] = {"src/a.py"}
+
+    text, error = await world.call(
+        "open_pull_request",
+        repo=REPO,
+        issue=ISSUE,
+        title="OMNI-1: Fix it",
+        body="Fixes OMNI-1",
+        head=branch,
+        base="staging",
+    )
+
+    assert not error, text
+    assert world.workspace.attached == [path]
+    assert world.verifier is not None
+    [(_, worktree, sha)] = world.verifier.calls
+    assert (worktree, sha) == (path, HEAD)
+    (pull_request,) = world.forge.pull_requests.values()
+    assert (pull_request.head_ref, pull_request.head_sha) == (branch, HEAD)
+
+
 async def test_propose_cannot_merge() -> None:
     """Merging needs act autonomy."""
     world = World(Autonomy.PROPOSE)
@@ -3099,6 +3153,7 @@ async def test_checkout_branch_gives_a_worktree_on_its_own_head() -> None:
     world.workspace.commits[path] = "b" * 40
     await world.call("checkout_branch", repo=REPO, number=1)
     assert world.workspace.commits[path] == "b" * 40
+    assert world.workspace.attached == [path]
 
 
 async def test_rebase_branch_verifies_and_force_pushes_with_the_lease() -> None:

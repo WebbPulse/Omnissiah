@@ -1046,3 +1046,217 @@ async def test_rebase_refuses_uncommitted_changes(setup: Setup) -> None:
     (path / "fix.txt").write_text("dirty\n")
     with pytest.raises(ValueError, match="uncommitted"):
         await setup.workspace.rebase(path, "staging")
+
+
+def _home(setup: Setup) -> Path:
+    """Name the calling SME's own worktree directory.
+
+    Args:
+        setup: The setup.
+
+    Returns:
+        The directory, resolved as git lists worktrees.
+    """
+    home = setup.tmp_path / "worktrees"
+    home.mkdir(exist_ok=True)
+    return home.resolve()
+
+
+def _foreign_push(setup: Setup, branch: str, name: str) -> str:
+    """Push a new branch cut from `staging` from outside the App's clone.
+
+    Args:
+        setup: The setup.
+        branch: The branch to create on the origin.
+        name: The file its one commit writes.
+
+    Returns:
+        The branch's head.
+    """
+    seed = setup.tmp_path / "seed"
+    _git(seed, "switch", "--quiet", "--detach", "staging")
+    (seed / name).write_text(f"{name}\n")
+    _git(seed, "add", name)
+    _git(seed, "commit", "--quiet", "-m", f"add {name}")
+    _git(seed, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
+    return _git(seed, "rev-parse", "HEAD")
+
+
+async def test_attach_keeps_a_trusted_worktree_as_it_is(setup: Setup) -> None:
+    """A worktree the clone still has is used as it is, uncommitted work and all."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(_home(setup) / "tw-x", "tw/x")
+    (path / "draft.txt").write_text("unsaved\n")
+
+    attached = await setup.workspace.attach_worktree(path, "tw/x")
+
+    assert attached == path
+    assert (path / "draft.txt").read_text() == "unsaved\n"
+
+
+async def test_attach_recreates_a_missing_worktree_from_its_local_branch(setup: Setup) -> None:
+    """A deleted worktree's stale record is pruned and its unpushed branch checked out again."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(_home(setup) / "tw-x", "tw/x")
+    (path / "work.txt").write_text("unpushed\n")
+    sha = await setup.workspace.commit(path, "OMNI-445: Unpushed work")
+    shutil.rmtree(path)
+
+    attached = await setup.workspace.attach_worktree(path, "tw/x")
+
+    assert attached == path
+    assert await setup.workspace.head(path) == sha
+    assert _git(path, "branch", "--show-current") == "tw/x"
+
+
+async def test_attach_recreates_from_the_remote_when_it_is_ahead(setup: Setup) -> None:
+    """A lost worktree whose branch moved on the remote comes back at the remote's commit."""
+    old, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    await setup.workspace.remove_worktree(old)
+    suggestion = _push_to_branch(setup, "suggested.txt", "s\n")
+    path = _home(setup) / "tw-repair"
+
+    await setup.workspace.attach_worktree(path, "tw/repair")
+
+    assert await setup.workspace.head(path) == suggestion
+    assert _git(path, "branch", "--show-current") == "tw/repair"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(path, "rev-parse", "--abbrev-ref", "@{upstream}")
+
+
+async def test_attach_pushes_after_a_restart(setup: Setup) -> None:
+    """A reopened clone still trusts an earlier session's worktree, which then pushes."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(_home(setup) / "tw-x", "tw/x")
+    reopened = GitWorkspace(
+        setup.workspace.clone_dir, remote_url=str(setup.origin), token=setup.token, identity=APP
+    )
+
+    attached = await reopened.attach_worktree(path, "tw/x")
+    (attached / "f.txt").write_text("x\n")
+    sha = await reopened.commit(attached, "OMNI-445: After a restart")
+    await reopened.push(attached, "tw/x")
+
+    assert _git(setup.origin, "rev-parse", "refs/heads/tw/x") == sha
+
+
+async def test_attach_recreates_a_subagent_worktree_swept_on_restart(setup: Setup) -> None:
+    """A subagent's worktree swept when its SME restarts is remade under the SME's own."""
+    await setup.workspace.sync()
+    backend: WorktreeBackend = setup.workspace
+    home = _home(setup)
+    root = home / ".subagents"
+    first = await WorktreeManager(backend, root=root, owner=AgentId("project-1")).create("omni-1")
+    (first.path / "work.txt").write_text("done\n")
+    sha = await setup.workspace.commit(first.path, "OMNI-445: Subagent work")
+    await setup.workspace.push(first.path, first.branch)
+    await WorktreeManager(backend, root=root, owner=AgentId("project-1")).sweep_orphans()
+    path = home / "omnissiah-project-1-omni-1"
+
+    attached = await setup.workspace.attach_worktree(path, first.branch, prefer=first.path)
+    (attached / "more.txt").write_text("more\n")
+    pushed = await setup.workspace.commit(attached, "OMNI-445: More")
+    await setup.workspace.push(attached, first.branch)
+
+    assert attached == path
+    assert not first.path.exists()
+    assert _git(setup.origin, "rev-parse", f"{pushed}~1") == sha
+    assert _git(setup.origin, "rev-parse", f"refs/heads/{first.branch}") == pushed
+
+
+async def test_attach_prefers_a_finished_subagents_registered_worktree(setup: Setup) -> None:
+    """A subagent's worktree still on disk is used, whether named or found by its branch."""
+    await setup.workspace.sync()
+    backend: WorktreeBackend = setup.workspace
+    home = _home(setup)
+    manager = WorktreeManager(backend, root=home / ".subagents", owner=AgentId("project-1"))
+    subagent = await manager.create("omni-1")
+    (subagent.path / "work.txt").write_text("done\n")
+    await setup.workspace.commit(subagent.path, "OMNI-445: Subagent work")
+    path = home / "omnissiah-project-1-omni-1"
+
+    named = await setup.workspace.attach_worktree(path, subagent.branch, prefer=subagent.path)
+    found = await setup.workspace.attach_worktree(path, subagent.branch)
+    (subagent.path / "more.txt").write_text("more\n")
+    sha = await setup.workspace.commit(found, "OMNI-445: Pushed after it finished")
+    await setup.workspace.push(found, subagent.branch)
+
+    assert named == subagent.path
+    assert found == subagent.path.resolve()
+    assert not path.exists()
+    assert _git(setup.origin, "rev-parse", f"refs/heads/{subagent.branch}") == sha
+
+
+async def test_attach_gives_another_smes_pushed_branch_a_fresh_worktree(setup: Setup) -> None:
+    """A branch pushed by another SME gets a worktree of the caller's own at its head."""
+    await setup.workspace.sync()
+    branch = "omnissiah/project-2/omni-193-adapters"
+    sha = _foreign_push(setup, branch, "adapters.txt")
+    path = _home(setup) / "omnissiah-project-2-omni-193-adapters"
+
+    attached = await setup.workspace.attach_worktree(path, branch)
+
+    assert attached == path
+    assert await setup.workspace.head(path) == sha
+    assert await setup.workspace.changed_paths(path, "staging") == ("adapters.txt",)
+
+
+async def test_attach_detaches_when_another_smes_worktree_holds_the_branch(setup: Setup) -> None:
+    """A branch checked out by another SME's worktree is left there; the caller's is detached."""
+    await setup.workspace.sync()
+    branch = "omnissiah/project-2/omni-193"
+    (setup.tmp_path / "project-2").mkdir()
+    other = await setup.workspace.create_worktree(setup.tmp_path / "project-2" / "wt", branch)
+    (other / "theirs.txt").write_text("theirs\n")
+    sha = await setup.workspace.commit(other, "OMNI-193: Theirs")
+    await setup.workspace.push(other, branch)
+    path = _home(setup) / "omnissiah-project-2-omni-193"
+
+    attached = await setup.workspace.attach_worktree(path, branch)
+    (attached / "mine.txt").write_text("mine\n")
+    pushed = await setup.workspace.commit(attached, "OMNI-445: Mine")
+    await setup.workspace.push(attached, branch)
+
+    assert attached == path
+    assert _git(path, "branch", "--show-current") == ""
+    assert _git(other, "branch", "--show-current") == branch
+    assert _git(setup.origin, "rev-parse", f"{pushed}~1") == sha
+    assert _git(setup.origin, "rev-parse", f"refs/heads/{branch}") == pushed
+
+
+async def test_attach_refuses_a_foreign_directory_in_the_way(setup: Setup) -> None:
+    """A directory the clone never made a worktree of is refused, not recreated over."""
+    sha = _foreign_push(setup, "tw/x", "x.txt")
+    await setup.workspace.sync()
+    stranger = _home(setup) / "tw-x"
+    _git(setup.tmp_path, "clone", "--quiet", str(setup.origin), str(stranger))
+
+    with pytest.raises(UntrustedWorktreeError, match="in the way"):
+        await setup.workspace.attach_worktree(stranger, "tw/x")
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.head(stranger)
+    assert _git(stranger, "rev-parse", "origin/tw/x") == sha
+
+
+async def test_attach_refuses_a_redirected_worktree(setup: Setup) -> None:
+    """A worktree whose `.git` was redirected stays refused rather than recreated."""
+    await setup.workspace.sync()
+    path = await setup.workspace.create_worktree(_home(setup) / "tw-x", "tw/x")
+    _plant_git_dir(path, setup.workspace.clone_dir, fsmonitor="false", origin="/nowhere")
+
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.attach_worktree(path, "tw/x")
+    with pytest.raises(UntrustedWorktreeError):
+        await setup.workspace.push(path, "tw/x")
+
+
+async def test_attach_refuses_protected_or_missing_branches(setup: Setup) -> None:
+    """A protected branch, or one neither the clone nor the remote has, is not attached."""
+    await setup.workspace.sync()
+    home = _home(setup)
+
+    with pytest.raises(ValueError, match="protected"):
+        await setup.workspace.attach_worktree(home / "staging", "staging")
+    with pytest.raises(ValueError, match="neither the clone nor the remote"):
+        await setup.workspace.attach_worktree(home / "tw-none", "tw/none")
+    assert not (home / "tw-none").exists()
