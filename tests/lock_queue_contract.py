@@ -26,7 +26,16 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
-from omnissiah.core import AgentId, Event, Lease, LeaseLostError, Wake, WakeReason, lease_fence
+from omnissiah.core import (
+    AgentId,
+    Event,
+    Lease,
+    LeaseLostError,
+    Rewake,
+    Wake,
+    WakeReason,
+    lease_fence,
+)
 from tests.fakes import ManualClock
 
 if TYPE_CHECKING:
@@ -643,6 +652,45 @@ class LockQueueContract:
         await queue.enqueue(wake(clock, "a", "c"))
         await queue.release(lease, retry_at=clock() + timedelta(hours=1))
         assert ids(await must_claim(queue, "w2")) == ["c", "r"]
+
+    async def test_a_rewake_merged_with_an_upstream_event_waits_for_its_due_time(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """A comment wakes the agent at once, but its re-wake an hour out stays pending."""
+        scheduled = Rewake(AgentId("a"), clock() + timedelta(hours=1), "check CI")
+        await queue.enqueue(scheduled.wake, not_before=scheduled.due_at)
+        clock.advance(timedelta(minutes=1))
+        await queue.enqueue(wake(clock, "a", "c"))
+        first = await must_claim(queue)
+        assert ids(first) == ["c"]
+        await queue.complete(first)
+        clock.advance(timedelta(minutes=58))
+        assert await queue.claim("w1", TTL) is None
+        clock.advance(timedelta(minutes=1))
+        second = await must_claim(queue)
+        assert ids(second) == [scheduled.event.event_id]
+        assert all(event.occurred_at <= clock() for event in second.wake.events)
+
+    async def test_a_rewake_scheduled_during_a_lease_waits_for_its_due_time(
+        self, queue: LockQueue, clock: ManualClock
+    ) -> None:
+        """A re-wake asked for mid-turn is not delivered with the comment that follows it."""
+        await queue.enqueue(wake(clock, "a", "c1"))
+        running = await must_claim(queue)
+        scheduled = Rewake(AgentId("a"), clock() + timedelta(hours=1), "check CI")
+        await queue.enqueue(scheduled.wake, not_before=scheduled.due_at)
+        await queue.enqueue(wake(clock, "a", "c2"))
+        await queue.complete(running)
+        next_up = await must_claim(queue)
+        assert ids(next_up) == ["c2"]
+        await queue.release(next_up)
+        again = await must_claim(queue, "w2")
+        assert ids(again) == ["c2"]
+        await queue.complete(again)
+        clock.advance(timedelta(minutes=59))
+        assert await queue.claim("w1", TTL) is None
+        clock.advance(timedelta(minutes=1))
+        assert ids(await must_claim(queue)) == [scheduled.event.event_id]
 
     async def test_a_parked_agent_does_not_block_others(
         self, queue: LockQueue, clock: ManualClock

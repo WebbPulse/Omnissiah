@@ -101,6 +101,45 @@ def is_default_rewake_only(wake: Wake) -> bool:
     return is_rewake_only(wake) and wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
 
 
+def is_due(event: Event, now: datetime) -> bool:
+    """Report whether an event may be handed to a turn now.
+
+    A timed re-wake's `occurred_at` is its due time, so it is due only once that time has
+    come. Every other event is due as soon as it is claimable.
+
+    Args:
+        event: The event.
+        now: The current time.
+
+    Returns:
+        False for a `timed_rewake` whose due time is still ahead, otherwise True.
+    """
+    return event.reason is not WakeReason.TIMED_REWAKE or event.occurred_at <= now
+
+
+def split_due(wake: Wake, now: datetime) -> tuple[Wake | None, Wake | None]:
+    """Split a claimable wake into the events due now and the re-wakes not yet due.
+
+    A re-wake merged into an upstream wake must not be delivered with it before its due
+    time: a queue hands the turn the first part and keeps the second pending until its
+    earliest due time.
+
+    Args:
+        wake: The wake about to be claimed.
+        now: The current time.
+
+    Returns:
+        The wake of the events due now, or None if there are none, and the wake of the
+        re-wakes still ahead, or None if there are none.
+    """
+    due = tuple(event for event in wake.events if is_due(event, now))
+    early = tuple(event for event in wake.events if not is_due(event, now))
+    return (
+        Wake(wake.agent_id, due) if due else None,
+        Wake(wake.agent_id, early) if early else None,
+    )
+
+
 def is_human_review(event: Event) -> bool:
     """Report whether an event is a review a person submitted on a pull request.
 
@@ -159,8 +198,9 @@ def merged_not_before(
 
     A human review is answered promptly, so when either wake holds one the earlier time
     wins and everything else rides along with it. A re-wake only guarantees the agent
-    wakes by its due time, so it never holds back upstream events: merged with them, it
-    rides along early. Between wakes that carry
+    wakes by its due time, so it never holds back upstream events: merged with them, the
+    wake is claimable at their time, and the claim leaves a re-wake not yet due pending
+    until its due time, as `split_due` decides. Between wakes that carry
     upstream events the later time wins, which lets traffic shaping push a burst back.
     Between a default re-wake and one the agent asked for, the agent's request wins, so a
     default never pulls it earlier. Between two re-wakes otherwise the earlier wins, so

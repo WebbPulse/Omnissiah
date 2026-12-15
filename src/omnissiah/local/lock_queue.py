@@ -51,6 +51,7 @@ from omnissiah.core import (
     encode_event,
     is_rewake_only,
     merged_not_before,
+    split_due,
 )
 from omnissiah.core.events import PREFERENCE
 from omnissiah.local.holds import HeldWake, Hold, HoldKind
@@ -112,6 +113,16 @@ MOVE_EVENTS = """
 INSERT INTO events (agent_id, leased, dedup_key, occurred_at, preference, payload, retry_at)
 SELECT agent_id, ?, dedup_key, occurred_at, preference, payload, ? FROM events
 WHERE agent_id = ? AND leased = ? AND ((retry_at IS NULL AND ?) OR retry_at <= ?)
+ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
+    occurred_at = excluded.occurred_at,
+    preference = excluded.preference,
+    payload = excluded.payload
+WHERE excluded.preference > events.preference
+"""
+RETURN_EVENT = """
+INSERT INTO events (agent_id, leased, dedup_key, occurred_at, preference, payload, retry_at)
+SELECT agent_id, ?, dedup_key, occurred_at, preference, payload, NULL FROM events
+WHERE agent_id = ? AND leased = ? AND dedup_key = ?
 ON CONFLICT (agent_id, leased, dedup_key) DO UPDATE SET
     occurred_at = excluded.occurred_at,
     preference = excluded.preference,
@@ -437,6 +448,36 @@ class SqliteLockQueue:
         )
 
     @staticmethod
+    def _hold_back(connection: sqlite3.Connection, agent_id: str, now: int) -> frozenset[str]:
+        """Return the leased re-wakes not yet due to the pending wake.
+
+        A re-wake merged into an upstream wake becomes claimable with it, but is not
+        delivered before its due time, as `split_due` decides: it goes back to the pending
+        wake, which `merged_not_before` makes claimable by its due time.
+
+        Args:
+            connection: The connection, inside a transaction, with the claimed events
+                already moved under the lease.
+            agent_id: The leased agent.
+            now: The current time, in microseconds.
+
+        Returns:
+            The idempotency keys of the re-wakes held back.
+        """
+        leased = SqliteLockQueue._stored_wake(connection, agent_id, LEASED)
+        early = None if leased is None else split_due(leased, _from_micros(now))[1]
+        if early is None:
+            return frozenset()
+        SqliteLockQueue._merge_not_before(connection, early, _micros(early.earliest))
+        for event in early.events:
+            key = (agent_id, LEASED, event.event_id)
+            connection.execute(RETURN_EVENT, (PENDING, *key))
+            connection.execute(
+                "DELETE FROM events WHERE agent_id = ? AND leased = ? AND dedup_key = ?", key
+            )
+        return frozenset(event.event_id for event in early.events)
+
+    @staticmethod
     def _is_due(connection: sqlite3.Connection, agent_id: str, now: int) -> bool:
         """Report whether an agent's `not_before` has passed.
 
@@ -545,7 +586,8 @@ class SqliteLockQueue:
         returned to the queue first, so their wakes can be claimed straight away. An
         agent's pending events are claimable once its `not_before` passes, and events
         `defer` backed off once their own `retry_at` passes; the lease takes only those
-        claimable now, so backed-off events stay behind until their time.
+        claimable now, so backed-off events stay behind until their time. Re-wakes not yet
+        due stay pending until their due time, as `split_due` decides.
 
         Args:
             holder: Who is claiming.
@@ -568,24 +610,28 @@ class SqliteLockQueue:
                 What was claimed, or None.
             """
             self._reap_expired(connection, now)
-            row = connection.execute(CLAIMABLE_AGENT, (PENDING, now, now)).fetchone()
-            if row is None:
-                return None
-            agent_id = cast("str", row[0])
-            due = self._is_due(connection, agent_id, now)
+            while True:
+                row = connection.execute(CLAIMABLE_AGENT, (PENDING, now, now)).fetchone()
+                if row is None:
+                    return None
+                agent_id = cast("str", row[0])
+                due = self._is_due(connection, agent_id, now)
+                connection.execute(MOVE_EVENTS, (LEASED, None, agent_id, PENDING, due, now))
+                connection.execute(DELETE_DUE_EVENTS, (agent_id, PENDING, due, now))
+                self._hold_back(connection, agent_id, now)
+                payloads = connection.execute(
+                    "SELECT payload FROM events WHERE agent_id = ? AND leased = ?",
+                    (agent_id, LEASED),
+                ).fetchall()
+                if payloads:
+                    break
             fence = cast("int", connection.execute("INSERT INTO fences DEFAULT VALUES").lastrowid)
             connection.execute("DELETE FROM fences WHERE fence < ?", (fence,))
             expires_at = now + lifetime
-            connection.execute(MOVE_EVENTS, (LEASED, None, agent_id, PENDING, due, now))
-            connection.execute(DELETE_DUE_EVENTS, (agent_id, PENDING, due, now))
             connection.execute(
                 "UPDATE agents SET fence = ?, holder = ?, expires_at = ? WHERE agent_id = ?",
                 (fence, holder, expires_at, agent_id),
             )
-            payloads = connection.execute(
-                "SELECT payload FROM events WHERE agent_id = ? AND leased = ?",
-                (agent_id, LEASED),
-            ).fetchall()
             return _Claimed(
                 agent_id=AgentId(agent_id),
                 fence=fence,
@@ -673,7 +719,8 @@ class SqliteLockQueue:
         Only a pending wake whose `not_before` has passed is taken, so a deferred re-wake
         or a shaped wake keeps its time, and only backed-off events whose `retry_at` has
         passed. An event whose key the lease already holds with
-        the same or a more specific reason is merged without being handed out again.
+        the same or a more specific reason is merged without being handed out again. A
+        re-wake not yet due stays pending until its due time, as `split_due` decides.
 
         Args:
             lease: The live lease of the running turn.
@@ -703,7 +750,9 @@ class SqliteLockQueue:
             ).fetchall()
             connection.execute(MOVE_EVENTS, (LEASED, None, agent_id, PENDING, due, now))
             connection.execute(DELETE_DUE_EVENTS, (agent_id, PENDING, due, now))
-            return [cast("bytes", payload) for (payload,) in payloads]
+            held = self._hold_back(connection, agent_id, now)
+            encoded = [cast("bytes", payload) for (payload,) in payloads]
+            return [payload for payload in encoded if decode_event(payload).event_id not in held]
 
         payloads = await self._run(operation)
         wakes = coalesce(decode_event(payload) for payload in payloads)

@@ -130,10 +130,12 @@ from omnissiah.core.scheduling import (
     drop_own_events,
     event_order,
     is_default_rewake_only,
+    is_due,
     is_human_review,
     is_rewake_only,
     merge_wakes,
     merged_not_before,
+    split_due,
 )
 from omnissiah.core.sessions import (
     WORK_ROOT,
@@ -297,6 +299,7 @@ __all__ = [
     "event_order",
     "hold_until",
     "is_default_rewake_only",
+    "is_due",
     "is_human_review",
     "is_rewake_only",
     "key_family",
@@ -310,6 +313,7 @@ __all__ = [
     "rate_limited_until",
     "rewake_not_before",
     "schedule_rewake",
+    "split_due",
     "unseen_entries",
     "wake_me_in",
     "wake_session",

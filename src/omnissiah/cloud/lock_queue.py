@@ -45,6 +45,7 @@ from omnissiah.core import (
     lease_fence,
     merge_wakes,
     merged_not_before,
+    split_due,
 )
 
 if TYPE_CHECKING:
@@ -591,16 +592,19 @@ class DynamoLockQueue:
                 The lease, or None.
             """
             now = self._now()
-            ready: list[tuple[datetime, AgentId, _AgentState, Wake]] = []
+            ready: list[tuple[datetime, AgentId, _AgentState, Wake, Wake | None]] = []
             for stored in self._agents():
                 state = stored.settled(now)
                 if state.lease is None and state.pending is not None and state.not_before <= now:
-                    ready.append((state.pending.earliest, state.agent_id, state, state.pending))
+                    due, early = split_due(state.pending, _from_micros(now))
+                    if due is not None:
+                        ready.append((due.earliest, state.agent_id, state, due, early))
             if not ready:
                 return None
-            _, agent_id, state, wake = min(ready, key=lambda entry: (entry[0], entry[1]))
+            _, agent_id, state, wake, early = min(ready, key=lambda entry: (entry[0], entry[1]))
             held = _HeldLease(self._next_fence(), holder, now + ttl // MICROSECOND, wake)
-            self._write(replace(state, pending=None, lease=held), now)
+            not_before = state.not_before if early is None else _micros(early.earliest)
+            self._write(replace(state, pending=early, not_before=not_before, lease=held), now)
             return Lease(
                 agent_id=agent_id,
                 wake=wake,
@@ -674,7 +678,8 @@ class DynamoLockQueue:
         """Lease the oldest claimable wake of an unleased agent.
 
         Wakes are ordered by their earliest event, then by agent ID. An expired lease's
-        wake counts as pending again.
+        wake counts as pending again. Re-wakes not yet due stay pending until their due
+        time, as `split_due` decides.
 
         Args:
             holder: Who is claiming.

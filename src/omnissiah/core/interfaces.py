@@ -861,6 +861,9 @@ class LockQueue(Protocol):
     async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
         """Lease the oldest claimable wake whose agent is not already leased.
 
+        A timed re-wake not yet due is never leased: it stays pending until its due
+        time, as `split_due` decides.
+
         Args:
             holder: Who is claiming, such as a worker or task identifier.
             ttl: How long the lease lasts unless it is renewed.
