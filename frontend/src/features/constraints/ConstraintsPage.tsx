@@ -1,7 +1,8 @@
 /**
  * The constraints page: the hub's cross-area constraints, such as a freeze on
  * a branch, that every merge is judged against, with controls for the owner
- * and designated writers to add and lift them.
+ * and designated writers to add and lift them, and the repositories where
+ * merging stopped.
  */
 
 import { useCallback, useState, type ReactElement } from 'react';
@@ -16,6 +17,7 @@ import { Page, Panel, QueryBoundary } from '../../ui';
 import { Button, EmptyState, Tabs } from '../../vendor/webbpulse-ui/src';
 import { LiftConstraintDialog, NewConstraintDialog } from './ConstraintDialogs';
 import { ConstraintsTable } from './ConstraintsTable';
+import { MergeHaltsPanel } from './MergeHaltsPanel';
 import { CONSTRAINT_TABS, onTab, tabOf } from './rules';
 import { useConstraintCommands } from './useConstraintCommands';
 import { useConstraints } from './useConstraints';
@@ -203,6 +205,7 @@ export default function ConstraintsPage(): ReactElement {
           />
         )}
       </QueryBoundary>
+      <MergeHaltsPanel />
       <NewConstraintDialog open={creating && mayWrite} state={state} onClose={closeNew} />
       <LiftConstraintDialog
         target={lifting}

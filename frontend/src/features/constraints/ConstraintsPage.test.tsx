@@ -134,7 +134,10 @@ function view(overrides: Partial<ConstraintsView> = {}): ConstraintsView {
  * @returns The render result.
  */
 function renderPage(api: FakeConstraintsApi, path = '/constraints'): RenderGovernanceResult {
-  return renderGovernance(path, { apis: { constraints: api } });
+  return renderGovernance(path, {
+    apis: { constraints: api },
+    routes: { '/merge-halts': { halts: [] } },
+  });
 }
 
 /**

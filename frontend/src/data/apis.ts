@@ -13,6 +13,7 @@ import { createBudgetsApi, type BudgetsApi } from '../api/budgets';
 import { createChatApi, type ChatApi } from '../api/chat';
 import { createApiClient, type OmnissiahApi } from '../api/client';
 import { createConstraintsApi, type ConstraintsApi } from '../api/constraints';
+import { createMergeHaltsApi, type MergeHaltsApi } from '../api/mergeHalts';
 import { createScopesApi, type ScopesApi } from '../api/scopes';
 import { loadOmnissiahConfig, type OmnissiahConfig } from '../config';
 import { sessionFetch, type FetchLike } from './session';
@@ -31,6 +32,8 @@ export interface Apis {
   chat: ChatApi;
   /** Cross-area constraints. */
   constraints: ConstraintsApi;
+  /** Repositories where merging stopped. */
+  mergeHalts: MergeHaltsApi;
   /** Scopes and their directives. */
   scopes: ScopesApi;
 }
@@ -51,6 +54,7 @@ export function createApis(baseUrl: string, fetch: FetchLike = sessionFetch): Ap
     budgets: createBudgetsApi(options),
     chat: createChatApi(options),
     constraints: createConstraintsApi(options),
+    mergeHalts: createMergeHaltsApi(options),
     scopes: createScopesApi(options),
   };
 }

@@ -380,6 +380,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/merge-halts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Merge Halts
+         * @description Read every repository where merging stopped, without writing the ledger.
+         */
+        get: operations["listMergeHalts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/merge-halts/{owner}/{name}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear Merge Halt
+         * @description Let SMEs merge in a repository again, if its merges stopped unverified.
+         */
+        post: operations["clearMergeHalt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scopes": {
         parameters: {
             query?: never;
@@ -1143,6 +1183,12 @@ export interface components {
             detail?: components["schemas"]["ValidationError"][];
         };
         /**
+         * HaltKind
+         * @description Why merging in a repository stopped.
+         * @enum {string}
+         */
+        HaltKind: "bypass" | "unverified";
+        /**
          * Health
          * @description The answer to a health check.
          *
@@ -1172,6 +1218,48 @@ export interface components {
             engaged_at: string;
             /** Reason */
             reason: string;
+        };
+        /**
+         * MergeHaltView
+         * @description One repository where merging stopped.
+         *
+         *     Attributes:
+         *         repository: The repository as `owner/name`, in lower case.
+         *         kind: Why merging stopped: a merge bypassed a ruleset, or could not be checked.
+         *         reason: What went wrong, in one line.
+         *         base_ref: The branch the merge landed on.
+         *         pull_request: The merged pull request.
+         *         issue: The issue the merge was for.
+         *         merge_sha: The merge commit, or None if unknown.
+         *         clearable: Whether the halt may be cleared here, which only `unverified` may.
+         */
+        MergeHaltView: {
+            /** Base Ref */
+            base_ref: string;
+            /** Clearable */
+            clearable: boolean;
+            /** Issue */
+            issue: string;
+            kind: components["schemas"]["HaltKind"];
+            /** Merge Sha */
+            merge_sha: string | null;
+            /** Pull Request */
+            pull_request: number;
+            /** Reason */
+            reason: string;
+            /** Repository */
+            repository: string;
+        };
+        /**
+         * MergeHaltsView
+         * @description Every repository where merging stopped.
+         *
+         *     Attributes:
+         *         halts: The halts, by repository.
+         */
+        MergeHaltsView: {
+            /** Halts */
+            halts: components["schemas"]["MergeHaltView"][];
         };
         /**
          * MessageList
@@ -2647,6 +2735,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Health"];
+                };
+            };
+        };
+    };
+    listMergeHalts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeHaltsView"];
+                };
+            };
+        };
+    };
+    clearMergeHalt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                owner: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeHaltView"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

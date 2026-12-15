@@ -12,6 +12,7 @@ export const queryKeys = {
   budgets: ['omnissiah', 'budgets'],
   spend: ['omnissiah', 'spend'],
   constraints: ['omnissiah', 'constraints'],
+  mergeHalts: ['omnissiah', 'merge-halts'],
   threads: ['omnissiah', 'threads'],
   health: ['omnissiah', 'health'],
   latestAudit: ['omnissiah', 'audit', 'latest'],

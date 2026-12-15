@@ -18,3 +18,10 @@ test('lists the constraints read-only and switches tabs', async ({ page }, testI
 
   await screenshot(page, testInfo, 'constraints');
 });
+
+test('shows that no repository has stopped merging', async ({ page }) => {
+  await page.goto('/constraints');
+  await expect(page.getByRole('heading', { name: 'Merge halts' })).toBeVisible();
+  await expect(page.getByText('No merge halts')).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Clear / })).toHaveCount(0);
+});
