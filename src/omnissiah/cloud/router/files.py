@@ -37,6 +37,7 @@ from omnissiah.adapters.github.auth import (
     RepoRef,
 )
 from omnissiah.adapters.github.forge import GitHubForge
+from omnissiah.adapters.github.permissions import narrowed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -49,11 +50,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ROUTER_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
-    "pull_requests": "read",
-    "contents": "read",
-}
-CHECK_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {"checks": "read"}
+ROUTER_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = narrowed(
+    pull_requests="read", contents="read"
+)
+CHECK_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = narrowed(checks="read")
 HTTP_TIMEOUT_SECONDS: Final = 5.0
 
 _SHA: Final = re.compile(r"[0-9a-fA-F]{7,64}")

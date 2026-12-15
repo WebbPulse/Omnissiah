@@ -1,0 +1,25 @@
+{
+  "name": "Omnissiah",
+  "url": "https://github.com/WebbPulse/Omnissiah",
+  "description": "Event-driven SME orchestrator agents.",
+  "public": false,
+  "hook_attributes": {
+    "url": "https://example.com/omnissiah/webhooks/github",
+    "active": false
+  },
+  "default_permissions": {
+    "actions": "read",
+    "administration": "read",
+    "checks": "read",
+    "contents": "write",
+    "metadata": "read",
+    "pull_requests": "write"
+  },
+  "default_events": [
+    "check_run",
+    "issue_comment",
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment"
+  ]
+}

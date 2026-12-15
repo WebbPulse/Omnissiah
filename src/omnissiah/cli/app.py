@@ -101,7 +101,8 @@ UNATTENDED_HELP = (
 PLAN_HELP = (
     "Rehearse `up` without running anything: check the config, read the tracker's projects "
     "and initiatives, show the SME each manifest scope attaches to, and check that the "
-    "GitHub App can reach every manifest repository. Writes nothing and starts no turn."
+    "GitHub App can reach every manifest repository with every permission Omnissiah needs, "
+    "naming each one missing. Writes nothing and starts no turn."
 )
 STATUS_HELP = (
     "List every SME with its state, autonomy, queue depth, lease and last wake, then count "
