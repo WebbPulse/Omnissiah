@@ -2405,24 +2405,28 @@ class InMemoryWorktreeBackend:
         self.stale: set[Path] = set()
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Record a new worktree on a new branch.
+        """Record a worktree on a branch, continuing the branch if it already exists.
+
+        Stale worktrees are forgotten first, as git prunes them. An existing branch
+        keeps the base it was cut from.
 
         Args:
             path: Where the worktree goes.
-            branch: The new branch.
-            base: The branch it is cut from.
+            branch: The branch.
+            base: The branch a new branch is cut from.
 
         Returns:
             The worktree's path.
 
         Raises:
-            ValueError: If the path or branch is already in use.
+            ValueError: If the path is in use or a worktree has the branch checked out.
         """
-        if path in self.worktrees or branch in self.branches:
+        await self.prune_worktrees()
+        if path in self.worktrees or branch in self.worktrees.values():
             msg = f"{path} or {branch} already exists"
             raise ValueError(msg)
         self.worktrees[path] = branch
-        self.branches[branch] = base
+        self.branches.setdefault(branch, base)
         return path
 
     async def remove_worktree(self, path: Path) -> None:

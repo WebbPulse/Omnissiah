@@ -110,6 +110,33 @@ async def test_release_of_an_unknown_name_raises() -> None:
         await manager.release("nope", WorktreeOutcome.MERGED)
 
 
+async def test_create_with_reuse_takes_over_a_tracked_worktree() -> None:
+    """Reuse hands back the tracked worktree as it is, without touching git."""
+    backend = InMemoryWorktreeBackend(Path("/work/clone"))
+    manager = _manager(backend)
+    kept = await manager.create("omni-19", base="staging")
+
+    taken = await manager.create("omni-19", base="main", reuse=True)
+
+    assert taken is kept
+    assert backend.worktrees == {kept.path: kept.branch}
+    assert backend.branches == {kept.branch: "staging"}
+
+
+async def test_an_abandoned_name_continues_its_branch() -> None:
+    """A worktree created again after abandonment checks out the branch it kept."""
+    backend = InMemoryWorktreeBackend(Path("/work/clone"))
+    manager = _manager(backend)
+    first = await manager.create("omni-19", base="staging")
+    await manager.release("omni-19", WorktreeOutcome.ABANDONED)
+
+    again = await manager.create("omni-19", base="main")
+
+    assert again.branch == first.branch
+    assert backend.worktrees == {again.path: again.branch}
+    assert backend.branches == {first.branch: "staging"}
+
+
 async def test_a_released_name_can_be_reused_after_merge() -> None:
     """Once merged, the same name can be cut again."""
     manager = _manager(InMemoryWorktreeBackend(Path("/work/clone")))

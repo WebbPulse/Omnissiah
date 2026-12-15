@@ -242,12 +242,12 @@ class BranchWorkspace(Protocol):
     """Local git work for one repository, holding the push credential itself."""
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Check out a new branch in its own worktree, cut from the base branch.
+        """Check out a branch in its own worktree, cut from the base branch if it is new.
 
         Args:
             path: Where to create the worktree.
-            branch: The new branch's name.
-            base: The branch to cut from, or None for the repository's base.
+            branch: The branch's name.
+            base: The branch to cut a new branch from, or None for the repository's base.
 
         Returns:
             The worktree's path.
