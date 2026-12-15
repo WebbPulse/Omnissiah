@@ -37,6 +37,10 @@ servers. `describe_grant` rewrites the prompt's no-shell sentence to name exactl
 granted and that every other program is refused; with nothing granted the prompt is
 returned unchanged.
 
+From v3, every SME prompt, the root's included, ends its own rules with a fixed `Tracker
+hygiene` section: no issues for mechanical steps, and how to take a blocker in or out of
+the SME's scope. It is built in, so it holds whatever the repository's CLAUDE.md says.
+
 `with_repo_conventions` appends a repository's CLAUDE.md text, read outside core and capped
 at `REPO_CONVENTIONS_LIMIT` characters, as a `Repository conventions` section after
 Omnissiah's own rules, which win on any conflict. Without such text the prompt is returned
@@ -83,6 +87,8 @@ RULES_VERSIONS = frozenset({PromptVersion.V3})
 COMPLETED_VERSIONS = frozenset({PromptVersion.V3})
 TEAM_HUB_VERSIONS = frozenset({PromptVersion.V3})
 ROOT_TREE_VERSIONS = frozenset({PromptVersion.V3})
+HYGIENE_VERSIONS = frozenset({PromptVersion.V3})
+TRACKER_HYGIENE_HEADING = "# Tracker hygiene"
 RULE_LAYER_TEXT: dict[RuleLayer, tuple[str, str, str]] = {
     RuleLayer.WORKSPACE: ("Workspace operating rules", "workspace", "every SME"),
     RuleLayer.AREA: ("Area operating rules", "area", "the SMEs of your area"),
@@ -499,6 +505,20 @@ def _root_sections(
     )
 
 
+def _hygiene_sections(version: PromptVersion) -> tuple[str, ...]:
+    """Render the fixed tracker hygiene section every SME prompt carries.
+
+    Args:
+        version: The prompt version.
+
+    Returns:
+        The section, or nothing when the version has no such section.
+    """
+    if version not in HYGIENE_VERSIONS:
+        return ()
+    return (_render(version, "tracker_hygiene"),)
+
+
 def build_sme_prompt(  # noqa: PLR0913
     manifest: Manifest,
     scope_id: str,
@@ -555,6 +575,7 @@ def build_sme_prompt(  # noqa: PLR0913
         *(() if rules is None else _rule_sections(rules, version)),
         *directive_sections,
         _render(version, "sme_ethos"),
+        *_hygiene_sections(version),
     )
     return "\n\n".join(sections) + "\n"
 

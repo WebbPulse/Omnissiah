@@ -71,6 +71,16 @@ def test_filing_schemas_offer_status_and_milestone() -> None:
     assert {"status", "milestone_id"} <= set(cast("dict[str, object]", follow_up["properties"]))
 
 
+def test_create_issue_says_not_to_file_mechanical_steps() -> None:
+    """The create_issue description keeps mechanical steps out of the tracker."""
+    world = World(Autonomy.ACT)
+    (tool,) = [tool for tool in world.toolset.tools if tool.name == "create_issue"]
+    assert "Do not file issues for mechanical steps" in tool.description
+    assert "re-running CI" in tool.description
+    assert "ask for it inline in your reply to root" in tool.description
+    assert "Issues are for work that changes the product." in tool.description
+
+
 async def test_create_issue_files_into_a_named_status() -> None:
     """A named status, in any case, takes the place of the team's default."""
     world = _world()

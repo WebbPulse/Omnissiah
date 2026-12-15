@@ -1664,7 +1664,11 @@ class SmeToolset:
                 "Pass blocks to record that it blocks other issues you may touch; when it "
                 "blocks work you own, take it in the same turn. You may keep working it "
                 "afterwards. A project outside your scope is refused: file it in your own "
-                "and move it with propose_restructure, or ask the hub SME.",
+                "and move it with propose_restructure, or ask the hub SME. Do not file "
+                "issues for mechanical steps, such as fast-forwarding a branch, re-running "
+                "CI or closing a duplicate pull request: do the step yourself, or ask for "
+                "it inline in your reply to root. Issues are for work that changes the "
+                "product.",
                 _schema(
                     {
                         "project_id": _string(
