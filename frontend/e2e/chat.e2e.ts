@@ -92,7 +92,7 @@ async function mockChat(page: Page, options: MockOptions): Promise<MockState> {
       await json(route, []);
     } else if (path === '/threads/t-1/messages' && method === 'POST') {
       state.posted.push(postedText(request.postDataJSON()));
-      await json(route, { turn_id: 'turn-1' }, 202);
+      await json(route, { state: 'delivered', turn_id: 'turn-1', queued_id: null }, 202);
     } else if (path === '/threads/t-1/stop') {
       state.stops += 1;
       await route.fulfill({ status: 204 });

@@ -1,8 +1,9 @@
 /**
  * The chat's open event streams, one per conversation, kept outside any one
  * screen. A conversation's stream stays open while a view holds it or while
- * a turn in it is still running, so switching away from a running turn does
- * not lose its progress and switching back shows it without a reload.
+ * a turn in it is still running or a message still waits in its queue, so
+ * switching away from a running turn does not lose its progress and switching
+ * back shows it without a reload.
  */
 
 import { createContext, useContext } from 'react';
@@ -243,6 +244,8 @@ export class ChatStreams {
             listener(threadId);
           }
           this.sweep();
+        } else if (event.type === 'message.cancelled') {
+          this.sweep();
         }
       },
       onStatus: (next) => {
@@ -268,19 +271,30 @@ export class ChatStreams {
       }
       entry.loaded = true;
       const known = new Set(history.turns.map((turn) => turn.turn_id));
-      const replay = entry.buffered.splice(0).filter((event) => !known.has(event.turn_id));
+      // A delivery is replayed even for a turn the history holds, so the
+      // message it delivered leaves the queue instead of showing twice.
+      const replay = entry.buffered
+        .splice(0)
+        .filter(
+          (event) =>
+            event.turn_id === null ||
+            event.type === 'message.delivered' ||
+            !known.has(event.turn_id),
+        );
       const now = Date.now();
       const current = entry.state.transcript;
+      const waiting = new Set(history.queued.map((item) => item.id));
       const transcript = replay.reduce<Transcript>((next, event) => applyEvent(next, event, now), {
         turns: [...history.turns, ...current.turns.filter((turn) => !known.has(turn.turn_id))],
+        queued: [...history.queued, ...current.queued.filter((item) => !waiting.has(item.id))],
       });
       this.setState(entry, { transcript, loading: false, loadError });
     };
 
     this.api
       .listMessages(threadId)
-      .then((messages) => {
-        settle(fromHistory(messages), null);
+      .then((list) => {
+        settle(fromHistory(list.messages, list.queued), null);
       })
       .catch((failure: unknown) => {
         settle(
@@ -301,11 +315,16 @@ export class ChatStreams {
     this.publish();
   }
 
-  /** Closes streams no view or running turn still needs. */
+  /** Closes streams no view, running turn or queued message still needs. */
   private sweep(): void {
     let closed = false;
     for (const [threadId, entry] of this.entries) {
-      if (entry.holders <= 0 && activeTurn(entry.state.transcript) === undefined) {
+      const { transcript } = entry.state;
+      if (
+        entry.holders <= 0 &&
+        activeTurn(transcript) === undefined &&
+        transcript.queued.length === 0
+      ) {
         this.entries.delete(threadId);
         entry.close();
         closed = true;

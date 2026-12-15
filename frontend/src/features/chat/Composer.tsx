@@ -1,13 +1,15 @@
 /**
  * The message box: Enter sends, Shift+Enter adds a line, Esc stops a running
- * turn. It locks with an explanation when the root agent cannot take turns.
+ * turn. It stays open while a turn or delegation runs, saying that what is
+ * sent then waits in the queue, and locks with an explanation when the root
+ * agent cannot take turns.
  */
 
 import { useEffect, useRef, type KeyboardEvent, type ReactElement } from 'react';
 import { FiArrowUp, FiPauseCircle } from 'react-icons/fi';
 
 import { Shortcut } from '../../ui';
-import { Button, cn } from '../../vendor/webbpulse-ui/src';
+import { Button, cn, Spinner } from '../../vendor/webbpulse-ui/src';
 
 const MAX_HEIGHT_PX = 240;
 
@@ -36,8 +38,10 @@ export interface ComposerProps {
   onSend: (text: string) => void;
   /** Called when the person asks the running turn to stop. */
   onStop: () => void;
-  /** Whether a turn is in flight. */
+  /** Whether a turn is in flight, so Escape stops it. */
   running: boolean;
+  /** Whether a turn or delegation is under way, so a message sent now is queued. */
+  working?: boolean;
   /** Why sending is not possible, or null when it is. */
   lockedReason: string | null;
   /** The placeholder text. */
@@ -47,7 +51,7 @@ export interface ComposerProps {
 /**
  * Renders the composer.
  *
- * @param props - The draft, the callbacks and the lock state.
+ * @param props - The draft, the callbacks, the running state and the lock state.
  * @returns The composer.
  */
 export function Composer({
@@ -56,12 +60,14 @@ export function Composer({
   onSend,
   onStop,
   running,
+  working = running,
   lockedReason,
   placeholder,
 }: ComposerProps): ReactElement {
   const field = useRef<HTMLTextAreaElement>(null);
   const locked = lockedReason !== null;
-  const canSend = !locked && !running && value.trim() !== '';
+  const canSend = !locked && value.trim() !== '';
+  const hint = locked ? 'Sending is paused' : placeholder;
 
   useEffect(() => {
     const element = field.current;
@@ -112,10 +118,22 @@ export function Composer({
           <span>{lockedReason}</span>
         </p>
       ) : null}
+      {working && !locked ? (
+        <p
+          role="status"
+          aria-label="Working"
+          className="m-0 flex items-center gap-2 px-1 text-xs text-text-muted"
+        >
+          <Spinner size="xs" decorative />
+          <span>Working… messages you send now are queued and run next.</span>
+        </p>
+      ) : null}
       <div
+        data-working={working}
         className={cn(
           'flex items-end gap-2 rounded-lg border border-line bg-surface p-2 shadow-sm',
           'focus-within:border-line-strong',
+          working && !locked && 'border-accent/50',
           locked && 'opacity-60',
         )}
       >
@@ -128,7 +146,7 @@ export function Composer({
           rows={1}
           value={value}
           disabled={locked}
-          placeholder={locked ? 'Sending is paused' : placeholder}
+          placeholder={hint}
           onChange={(event) => {
             onChange(event.target.value);
           }}

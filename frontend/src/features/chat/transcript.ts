@@ -9,8 +9,10 @@ import type {
   ChatMessage,
   DelegationRecord,
   Problem,
+  QueuedMessage,
   SmeRef,
   ToolDecision,
+  TurnAccepted,
   TurnUsage,
 } from '../../api/chat';
 
@@ -60,13 +62,36 @@ export interface TurnView {
   elapsed_ms: number | null;
 }
 
+/**
+ * A message sent while the thread was busy, waiting to run as a turn of its
+ * own. It shows as `queued` until the server delivers it, `delivered` until
+ * its turn starts, and then becomes that turn's user message.
+ */
+export interface QueuedView {
+  /** The server's queued id, or a local id while `local` is true. */
+  id: string;
+  /** Whether the server has yet to name it. */
+  local: boolean;
+  text: string;
+  queued_at: string;
+  state: 'queued' | 'sending' | 'delivered';
+  /** The turn it started, once delivered. */
+  turn_id: string | null;
+  /** Whether a cancel is in flight. */
+  cancelling: boolean;
+  /** Why the last cancel failed, or null. */
+  error: string | null;
+}
+
 /** The whole conversation. */
 export interface Transcript {
   turns: readonly TurnView[];
+  /** Messages waiting behind the running turn, in the order they will run. */
+  queued: readonly QueuedView[];
 }
 
 /** A conversation with nothing in it. */
-export const EMPTY_TRANSCRIPT: Transcript = { turns: [] };
+export const EMPTY_TRANSCRIPT: Transcript = { turns: [], queued: [] };
 
 /**
  * Builds an empty turn.
@@ -308,7 +333,7 @@ function upsertTurn(
 ): Transcript {
   const index = transcript.turns.findIndex((turn) => turn.turn_id === turnId);
   if (index === -1) {
-    return { turns: [...transcript.turns, change(newTurn(turnId, 'running'))] };
+    return { ...transcript, turns: [...transcript.turns, change(newTurn(turnId, 'running'))] };
   }
   const existing = transcript.turns[index];
   if (existing === undefined) {
@@ -316,7 +341,7 @@ function upsertTurn(
   }
   const turns = [...transcript.turns];
   turns[index] = change(existing);
-  return { turns };
+  return { ...transcript, turns };
 }
 
 /**
@@ -333,12 +358,49 @@ function delegationStatus(record: DelegationRecord): DelegationView['status'] {
 }
 
 /**
- * Builds the conversation from the stored history, grouping items by turn.
+ * Builds the conversation from the stored history, grouping items by turn, with
+ * the messages still waiting after it.
  *
  * @param messages - The history, in order.
+ * @param queued - The messages still queued, in run order.
  * @returns The conversation, every turn finished.
  */
-export function fromHistory(messages: readonly ChatMessage[]): Transcript {
+export function fromHistory(
+  messages: readonly ChatMessage[],
+  queued: readonly QueuedMessage[] = [],
+): Transcript {
+  const turns = turnsFromHistory(messages);
+  const known = new Set(turns.turns.map((turn) => turn.turn_id));
+  const waiting = queued.flatMap((item): QueuedView[] => {
+    if (
+      item.state === 'cancelled' ||
+      (item.state === 'delivered' && item.turn_id !== null && known.has(item.turn_id))
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: item.id,
+        local: false,
+        text: item.text,
+        queued_at: item.queued_at,
+        state: item.state,
+        turn_id: item.turn_id,
+        cancelling: false,
+        error: null,
+      },
+    ];
+  });
+  return { ...turns, queued: waiting };
+}
+
+/**
+ * Groups the stored history into turns.
+ *
+ * @param messages - The history, in order.
+ * @returns The conversation, every turn finished and nothing queued.
+ */
+function turnsFromHistory(messages: readonly ChatMessage[]): Transcript {
   let transcript = EMPTY_TRANSCRIPT;
   for (const message of messages) {
     transcript = upsertTurn(transcript, message.turn_id, (found) => {
@@ -443,12 +505,13 @@ function settle(blocks: readonly Block[]): readonly Block[] {
 /**
  * Whether an event shows the turn itself at work, so a turn that looked ended
  * is running again. Delegation events and work inside a delegation do not: a
- * delegation outlives its turn, and its late events never reopen it.
+ * delegation outlives its turn, and its late events never reopen it. Queue
+ * events concern a message waiting for a turn, never a turn at work.
  *
  * @param event - The event.
  * @returns True when the event sets the turn running.
  */
-function revivesTurn(event: ChatEvent): boolean {
+export function revivesTurn(event: ChatEvent): boolean {
   switch (event.type) {
     case 'turn.started':
       return true;
@@ -457,11 +520,153 @@ function revivesTurn(event: ChatEvent): boolean {
     case 'tool.decision':
     case 'tool.result':
       return event.delegation_id === null;
+    case 'message.queued':
+    case 'message.delivered':
+    case 'message.cancelled':
     case 'delegation.started':
     case 'delegation.completed':
     case 'turn.completed':
     case 'turn.failed':
       return false;
+  }
+}
+
+/** An event about a message waiting for a turn. */
+type QueueEvent = Extract<
+  ChatEvent,
+  { type: 'message.queued' | 'message.delivered' | 'message.cancelled' }
+>;
+
+/** An event about a turn at work. */
+type TurnEvent = Exclude<ChatEvent, QueueEvent>;
+
+/**
+ * Builds a queued message the server has named.
+ *
+ * @param id - The queued id.
+ * @param text - What it says.
+ * @param queuedAt - When it was posted.
+ * @returns The queued message.
+ */
+function newQueued(id: string, text: string, queuedAt: string): QueuedView {
+  return {
+    id,
+    local: false,
+    text,
+    queued_at: queuedAt,
+    state: 'queued',
+    turn_id: null,
+    cancelling: false,
+    error: null,
+  };
+}
+
+/**
+ * Removes a queued message.
+ *
+ * @param transcript - The conversation.
+ * @param id - The queued message's id.
+ * @returns The new conversation; the same one when it is not there.
+ */
+function withoutQueued(transcript: Transcript, id: string): Transcript {
+  if (!transcript.queued.some((item) => item.id === id)) {
+    return transcript;
+  }
+  return { ...transcript, queued: transcript.queued.filter((item) => item.id !== id) };
+}
+
+/**
+ * Changes a queued message.
+ *
+ * @param transcript - The conversation.
+ * @param id - The queued message's id.
+ * @param change - What to do to it.
+ * @returns The new conversation; the same one when it is not there.
+ */
+function updateQueued(
+  transcript: Transcript,
+  id: string,
+  change: (item: QueuedView) => QueuedView,
+): Transcript {
+  if (!transcript.queued.some((item) => item.id === id)) {
+    return transcript;
+  }
+  return {
+    ...transcript,
+    queued: transcript.queued.map((item) => (item.id === id ? change(item) : item)),
+  };
+}
+
+/**
+ * Hands a delivered message to the turn it started, once that turn is on the
+ * page: it becomes the turn's user message and leaves the queue, so it never
+ * shows twice.
+ *
+ * @param transcript - The conversation.
+ * @param turnId - The turn.
+ * @returns The new conversation.
+ */
+function absorbDelivered(transcript: Transcript, turnId: string): Transcript {
+  const item = transcript.queued.find(
+    (entry) => entry.state === 'delivered' && entry.turn_id === turnId,
+  );
+  if (item === undefined || !transcript.turns.some((turn) => turn.turn_id === turnId)) {
+    return transcript;
+  }
+  return {
+    turns: transcript.turns.map((turn) =>
+      turn.turn_id === turnId && turn.user === null
+        ? { ...turn, user: { text: item.text, created_at: item.queued_at } }
+        : turn,
+    ),
+    queued: transcript.queued.filter((entry) => entry !== item),
+  };
+}
+
+/**
+ * Applies an event about a queued message.
+ *
+ * @param transcript - The conversation.
+ * @param event - The event.
+ * @param now - The time it arrived, in milliseconds.
+ * @returns The new conversation.
+ */
+function applyQueueEvent(transcript: Transcript, event: QueueEvent, now: number): Transcript {
+  switch (event.type) {
+    case 'message.queued': {
+      if (transcript.queued.some((item) => item.id === event.queued_id)) {
+        return transcript;
+      }
+      const local = transcript.queued.find((item) => item.local && item.text === event.text);
+      if (local !== undefined) {
+        return updateQueued(transcript, local.id, (item) => ({
+          ...item,
+          id: event.queued_id,
+          local: false,
+        }));
+      }
+      const sending = transcript.turns.find(
+        (turn) => turn.status === 'sending' && turn.user?.text === event.text,
+      );
+      const queuedAt = sending?.user?.created_at ?? new Date(now).toISOString();
+      return {
+        turns: transcript.turns.filter((turn) => turn !== sending),
+        queued: [...transcript.queued, newQueued(event.queued_id, event.text, queuedAt)],
+      };
+    }
+    case 'message.delivered':
+      return absorbDelivered(
+        updateQueued(transcript, event.queued_id, (item) => ({
+          ...item,
+          state: 'delivered',
+          turn_id: event.turn_id,
+          cancelling: false,
+          error: null,
+        })),
+        event.turn_id,
+      );
+    case 'message.cancelled':
+      return withoutQueued(transcript, event.queued_id);
   }
 }
 
@@ -474,6 +679,25 @@ function revivesTurn(event: ChatEvent): boolean {
  * @returns The new conversation.
  */
 export function applyEvent(transcript: Transcript, event: ChatEvent, now: number): Transcript {
+  switch (event.type) {
+    case 'message.queued':
+    case 'message.delivered':
+    case 'message.cancelled':
+      return applyQueueEvent(transcript, event, now);
+    default:
+      return absorbDelivered(applyTurnEvent(transcript, event, now), event.turn_id);
+  }
+}
+
+/**
+ * Applies one event about a turn at work.
+ *
+ * @param transcript - The conversation.
+ * @param event - The event.
+ * @param now - The time it arrived, in milliseconds.
+ * @returns The new conversation.
+ */
+function applyTurnEvent(transcript: Transcript, event: TurnEvent, now: number): Transcript {
   return upsertTurn(transcript, event.turn_id, (turn) => {
     const live: TurnView =
       turn.status === 'running' || !revivesTurn(event)
@@ -600,7 +824,104 @@ export function addPending(
     ...newTurn(pendingId, 'sending'),
     user: { text, created_at: createdAt },
   };
-  return { turns: [...transcript.turns, turn] };
+  return { ...transcript, turns: [...transcript.turns, turn] };
+}
+
+/**
+ * Adds the person's message to the queue, sent while the thread was busy and
+ * waiting for the server to accept it.
+ *
+ * @param transcript - The conversation.
+ * @param pendingId - A local id for the message until the server names it.
+ * @param text - What the person wrote.
+ * @param createdAt - When they sent it.
+ * @returns The new conversation.
+ */
+export function addQueuedPending(
+  transcript: Transcript,
+  pendingId: string,
+  text: string,
+  createdAt: string,
+): Transcript {
+  return {
+    ...transcript,
+    queued: [...transcript.queued, { ...newQueued(pendingId, text, createdAt), local: true }],
+  };
+}
+
+/**
+ * Starts a turn for a message, or gives an already started turn its message.
+ *
+ * @param transcript - The conversation.
+ * @param turnId - The turn.
+ * @param user - The person's message.
+ * @param now - The current time, in milliseconds.
+ * @returns The new conversation.
+ */
+function startTurn(
+  transcript: Transcript,
+  turnId: string,
+  user: NonNullable<TurnView['user']>,
+  now: number,
+): Transcript {
+  if (transcript.turns.some((turn) => turn.turn_id === turnId)) {
+    return {
+      ...transcript,
+      turns: transcript.turns.map((turn) =>
+        turn.turn_id === turnId ? { ...turn, user: turn.user ?? user } : turn,
+      ),
+    };
+  }
+  return {
+    ...transcript,
+    turns: [...transcript.turns, { ...newTurn(turnId, 'running'), user, started_at: now }],
+  };
+}
+
+/**
+ * Applies the server's answer to a sent message: a pending turn or pending
+ * queued message becomes the turn it started, or the message it queued.
+ *
+ * @param transcript - The conversation.
+ * @param pendingId - The local id.
+ * @param accepted - The server's answer.
+ * @param now - The current time, in milliseconds.
+ * @returns The new conversation.
+ */
+export function acceptPending(
+  transcript: Transcript,
+  pendingId: string,
+  accepted: TurnAccepted,
+  now: number,
+): Transcript {
+  const entry = transcript.queued.find((item) => item.id === pendingId);
+  const turn = transcript.turns.find((item) => item.turn_id === pendingId);
+  if (accepted.state === 'delivered') {
+    if (entry === undefined) {
+      return bindPending(transcript, pendingId, accepted.turn_id, now);
+    }
+    return startTurn(
+      withoutQueued(transcript, pendingId),
+      accepted.turn_id,
+      { text: entry.text, created_at: entry.queued_at },
+      now,
+    );
+  }
+  const user = entry === undefined ? turn?.user : { text: entry.text, created_at: entry.queued_at };
+  if (user === undefined || user === null) {
+    return transcript;
+  }
+  const rest: Transcript = {
+    turns: transcript.turns.filter((item) => item.turn_id !== pendingId),
+    queued: transcript.queued.filter((item) => item.id !== pendingId),
+  };
+  if (rest.queued.some((item) => item.id === accepted.queued_id)) {
+    return rest;
+  }
+  return {
+    ...rest,
+    queued: [...rest.queued, newQueued(accepted.queued_id, user.text, user.created_at)],
+  };
 }
 
 /**
@@ -626,6 +947,7 @@ export function bindPending(
   const started = transcript.turns.find((turn) => turn.turn_id === turnId);
   if (started !== undefined) {
     return {
+      ...transcript,
       turns: transcript.turns
         .filter((turn) => turn.turn_id !== pendingId)
         .map((turn) =>
@@ -634,6 +956,7 @@ export function bindPending(
     };
   }
   return {
+    ...transcript,
     turns: transcript.turns.map((turn) =>
       turn.turn_id === pendingId
         ? { ...turn, turn_id: turnId, status: 'running', started_at: now }
@@ -643,14 +966,63 @@ export function bindPending(
 }
 
 /**
- * Drops a pending turn the server refused.
+ * Drops a pending turn or pending queued message the server refused.
  *
  * @param transcript - The conversation.
  * @param pendingId - The local id.
  * @returns The new conversation.
  */
 export function dropPending(transcript: Transcript, pendingId: string): Transcript {
-  return { turns: transcript.turns.filter((turn) => turn.turn_id !== pendingId) };
+  return {
+    turns: transcript.turns.filter((turn) => turn.turn_id !== pendingId),
+    queued: transcript.queued.filter((item) => item.id !== pendingId),
+  };
+}
+
+/**
+ * Marks a queued message as being cancelled.
+ *
+ * @param transcript - The conversation.
+ * @param queuedId - The queued message.
+ * @returns The new conversation.
+ */
+export function startCancel(transcript: Transcript, queuedId: string): Transcript {
+  return updateQueued(transcript, queuedId, (item) => ({ ...item, cancelling: true, error: null }));
+}
+
+/**
+ * Removes a queued message the server cancelled.
+ *
+ * @param transcript - The conversation.
+ * @param queuedId - The queued message.
+ * @returns The new conversation.
+ */
+export function finishCancel(transcript: Transcript, queuedId: string): Transcript {
+  return withoutQueued(transcript, queuedId);
+}
+
+/**
+ * Keeps a queued message the server would not cancel, with the reason shown
+ * beside it until its delivery arrives.
+ *
+ * @param transcript - The conversation.
+ * @param queuedId - The queued message.
+ * @param error - Why the cancel failed.
+ * @param tooLate - Whether the server said it is already on its way, so it can no longer be cancelled.
+ * @returns The new conversation.
+ */
+export function failCancel(
+  transcript: Transcript,
+  queuedId: string,
+  error: string,
+  tooLate = false,
+): Transcript {
+  return updateQueued(transcript, queuedId, (item) => ({
+    ...item,
+    state: tooLate && item.state === 'queued' ? 'sending' : item.state,
+    cancelling: false,
+    error,
+  }));
 }
 
 /**
@@ -661,6 +1033,7 @@ export function dropPending(transcript: Transcript, pendingId: string): Transcri
  */
 export function requestStop(transcript: Transcript): Transcript {
   return {
+    ...transcript,
     turns: transcript.turns.map((turn) =>
       turn.status === 'running' ? { ...turn, stop_requested: true } : turn,
     ),
@@ -675,6 +1048,44 @@ export function requestStop(transcript: Transcript): Transcript {
  */
 export function activeTurn(transcript: Transcript): TurnView | undefined {
   return transcript.turns.find((turn) => turn.status === 'running' || turn.status === 'sending');
+}
+
+/**
+ * Whether a delegation is still at work anywhere in a tree.
+ *
+ * @param blocks - The blocks.
+ * @returns True when one is running.
+ */
+function hasRunningDelegation(blocks: readonly Block[]): boolean {
+  return blocks.some(
+    (block) =>
+      block.kind === 'delegation' &&
+      (block.delegation.status === 'running' || hasRunningDelegation(block.delegation.blocks)),
+  );
+}
+
+/**
+ * Whether the thread is at work: a turn in flight or a delegation still running.
+ *
+ * @param transcript - The conversation.
+ * @returns True while either is under way.
+ */
+export function isWorking(transcript: Transcript): boolean {
+  return (
+    activeTurn(transcript) !== undefined ||
+    transcript.turns.some((turn) => hasRunningDelegation(turn.blocks))
+  );
+}
+
+/**
+ * Whether a message sent now waits in the queue: a turn is in flight, or
+ * messages are already waiting ahead of it.
+ *
+ * @param transcript - The conversation.
+ * @returns True when a new message would be queued.
+ */
+export function sendsQueue(transcript: Transcript): boolean {
+  return activeTurn(transcript) !== undefined || transcript.queued.length > 0;
 }
 
 /** What a run of sibling delegations adds up to, for its one-line summary. */

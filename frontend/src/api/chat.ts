@@ -98,13 +98,40 @@ export interface ChatMessage {
   cost_usd: number | null;
 }
 
-/** The answer to `POST /chat/threads/{id}/messages`. */
-export interface TurnAccepted {
-  turn_id: string;
+/**
+ * The answer to `POST /chat/threads/{id}/messages`: a turn started at once, or
+ * a message queued behind the thread's running turn.
+ */
+export type TurnAccepted =
+  | { state: 'delivered'; turn_id: string; queued_id: string | null }
+  | { state: 'queued'; turn_id: string | null; queued_id: string };
+
+/** Where a queued message stands. */
+export type QueueState = 'queued' | 'sending' | 'delivered' | 'cancelled';
+
+/** A message posted while a turn ran, waiting to run as a later turn of its own. */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  queued_at: string;
+  state: QueueState;
+  /** The turn it started, once delivered. */
+  turn_id: string | null;
+}
+
+/** The body of `GET /chat/threads/{id}/messages`. */
+export interface MessageList {
+  /** The history, oldest first. */
+  messages: readonly ChatMessage[];
+  /** The messages still waiting, in the order they will run. */
+  queued: readonly QueuedMessage[];
 }
 
 /** One event of `GET /chat/threads/{id}/events`. */
 export type ChatEvent =
+  | { type: 'message.queued'; turn_id: null; queued_id: string; text: string }
+  | { type: 'message.delivered'; turn_id: string; queued_id: string }
+  | { type: 'message.cancelled'; turn_id: null; queued_id: string }
   | { type: 'turn.started'; turn_id: string }
   | { type: 'message.delta'; turn_id: string; delegation_id: string | null; text: string }
   | {
@@ -151,6 +178,9 @@ export type ChatEvent =
 
 /** The name of every event the stream sends, keepalives aside. */
 export const CHAT_EVENT_NAMES = [
+  'message.queued',
+  'message.delivered',
+  'message.cancelled',
   'turn.started',
   'message.delta',
   'tool.call',
@@ -216,10 +246,12 @@ export interface ChatApi {
   createThread: (title?: string) => Promise<ChatThread>;
   /** Sends `PATCH /chat/threads/{id}`. */
   renameThread: (threadId: string, title: string) => Promise<ChatThread>;
-  /** Reads `GET /chat/threads/{id}/messages`. */
-  listMessages: (threadId: string) => Promise<readonly ChatMessage[]>;
-  /** Posts `POST /chat/threads/{id}/messages`. */
+  /** Reads `GET /chat/threads/{id}/messages`: the history and the messages still queued. */
+  listMessages: (threadId: string) => Promise<MessageList>;
+  /** Posts `POST /chat/threads/{id}/messages`, which starts a turn or queues the message. */
   sendMessage: (threadId: string, text: string) => Promise<TurnAccepted>;
+  /** Sends `DELETE /chat/threads/{id}/queue/{queued_id}`. */
+  cancelQueued: (threadId: string, queuedId: string) => Promise<QueuedMessage>;
   /** Posts `POST /chat/threads/{id}/stop`. */
   stopTurn: (threadId: string) => Promise<void>;
   /** Subscribes to `GET /chat/threads/{id}/events`. */
@@ -269,6 +301,13 @@ const ROLES = [
   'system',
   'delegation',
 ] as const satisfies readonly ChatRole[];
+const QUEUE_STATES = [
+  'queued',
+  'sending',
+  'delivered',
+  'cancelled',
+] as const satisfies readonly QueueState[];
+const ACCEPTED_STATES = ['delivered', 'queued'] as const satisfies readonly TurnAccepted['state'][];
 
 const EVENT_SOURCE_CLOSED = 2;
 const RECONNECT_BASE_MS = 500;
@@ -577,6 +616,84 @@ export function parseMessage(value: unknown, where = 'message'): ChatMessage {
 }
 
 /**
+ * Validates one queued message.
+ *
+ * @param value - The decoded value.
+ * @param where - Where it sits, for the error message.
+ * @returns The queued message.
+ */
+export function parseQueuedMessage(value: unknown, where = 'queued'): QueuedMessage {
+  const body = record(value, where);
+  return {
+    id: text(body['id'], `${where}.id`),
+    text: text(body['text'], `${where}.text`),
+    queued_at: text(body['queued_at'], `${where}.queued_at`),
+    state: oneOf(QUEUE_STATES, body['state'], `${where}.state`),
+    turn_id: optionalText(body['turn_id'], `${where}.turn_id`),
+  };
+}
+
+/**
+ * Validates a `GET /chat/threads/{id}/messages` body. A bare array is the
+ * history alone, with nothing queued.
+ *
+ * @param value - The decoded body.
+ * @returns The history and the queued messages.
+ * @throws {@link ChatApiError} When `queued` is present and not a list.
+ */
+export function parseMessageList(value: unknown): MessageList {
+  const messages = listOf(value, 'messages').map((entry, index) =>
+    parseMessage(entry, `messages[${index}]`),
+  );
+  const waiting = isRecord(value) ? value['queued'] : undefined;
+  const queued: readonly unknown[] =
+    waiting === undefined || waiting === null ? [] : listOf(waiting, 'queued');
+  return {
+    messages,
+    queued: queued.map((entry, index) => parseQueuedMessage(entry, `queued[${index}]`)),
+  };
+}
+
+/**
+ * Validates a `POST /chat/threads/{id}/messages` answer.
+ *
+ * @param value - The decoded body.
+ * @returns The accepted turn or queued message.
+ * @throws {@link ChatApiError} When the state is unknown or the id it needs is missing.
+ */
+export function parseTurnAccepted(value: unknown): TurnAccepted {
+  const body = record(value, 'turn');
+  const state = oneOf(ACCEPTED_STATES, body['state'], 'turn.state');
+  if (state === 'delivered') {
+    return {
+      state,
+      turn_id: text(body['turn_id'], 'turn.turn_id'),
+      queued_id: optionalText(body['queued_id'], 'turn.queued_id'),
+    };
+  }
+  return {
+    state,
+    turn_id: optionalText(body['turn_id'], 'turn.turn_id'),
+    queued_id: text(body['queued_id'], 'turn.queued_id'),
+  };
+}
+
+/**
+ * Reads the turn id of an event that belongs to no turn yet, which must be null.
+ *
+ * @param value - The value to check.
+ * @param where - The field, for the error message.
+ * @returns Null.
+ * @throws {@link ChatApiError} When it names a turn.
+ */
+function noTurn(value: unknown, where: string): null {
+  if (value !== undefined && value !== null) {
+    throw new ChatApiError(`${where}: expected null`);
+  }
+  return null;
+}
+
+/**
  * Validates one stream event from its name and data line.
  *
  * @param name - The SSE event name.
@@ -592,9 +709,26 @@ export function parseChatEvent(name: string, data: string): ChatEvent {
     throw new ChatApiError(`${name}: the data is not JSON`);
   }
   const body = record(decoded, name);
+  if (name === 'message.queued') {
+    return {
+      type: name,
+      turn_id: noTurn(body['turn_id'], `${name}.turn_id`),
+      queued_id: text(body['queued_id'], `${name}.queued_id`),
+      text: text(body['text'], `${name}.text`),
+    };
+  }
+  if (name === 'message.cancelled') {
+    return {
+      type: name,
+      turn_id: noTurn(body['turn_id'], `${name}.turn_id`),
+      queued_id: text(body['queued_id'], `${name}.queued_id`),
+    };
+  }
   const turn_id = text(body['turn_id'], `${name}.turn_id`);
   const delegation_id = optionalText(body['delegation_id'], `${name}.delegation_id`);
   switch (name) {
+    case 'message.delivered':
+      return { type: name, turn_id, queued_id: text(body['queued_id'], `${name}.queued_id`) };
     case 'turn.started':
       return { type: name, turn_id };
     case 'message.delta':
@@ -820,16 +954,15 @@ export function createChatApi(options: ChatApiOptions): ChatApi {
     renameThread: async (threadId, title) =>
       parseThread(await request('PATCH', threadPath(threadId), { title })),
     listMessages: async (threadId) =>
-      listOf(await request('GET', `${threadPath(threadId)}/messages`), 'messages').map(
-        (entry, index) => parseMessage(entry, `messages[${index}]`),
-      ),
-    sendMessage: async (threadId, message) => {
-      const body = record(
+      parseMessageList(await request('GET', `${threadPath(threadId)}/messages`)),
+    sendMessage: async (threadId, message) =>
+      parseTurnAccepted(
         await request('POST', `${threadPath(threadId)}/messages`, { text: message }),
-        'turn',
-      );
-      return { turn_id: text(body['turn_id'], 'turn.turn_id') };
-    },
+      ),
+    cancelQueued: async (threadId, queuedId) =>
+      parseQueuedMessage(
+        await request('DELETE', `${threadPath(threadId)}/queue/${encodeURIComponent(queuedId)}`),
+      ),
     stopTurn: async (threadId) => {
       await request('POST', `${threadPath(threadId)}/stop`);
     },

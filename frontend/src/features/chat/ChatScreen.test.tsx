@@ -3,7 +3,7 @@ import { useState, type ReactElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { ChatApiError, type ChatEvent } from '../../api/chat';
+import { ChatApiError, type ChatEvent, type QueuedMessage } from '../../api/chat';
 import { createApis, defaultAppConfig } from '../../data/apis';
 import { ApiProvider } from '../../data/ApiProvider';
 import { ShellSlotsContext, type ShellSlotsValue } from '../../shell/shellSlots';
@@ -108,6 +108,10 @@ async function openThread(id: string): Promise<void> {
   act(() => {
     api.status(id, 'open');
   });
+}
+
+function waiting(id: string, text: string): QueuedMessage {
+  return { id, text, queued_at: '2026-12-01T10:01:00Z', state: 'queued', turn_id: null };
 }
 
 async function sendAndStart(threadId: string, text: string): Promise<void> {
@@ -464,6 +468,119 @@ describe('ChatScreen', () => {
 
     expect(screen.getByRole('heading', { name: 'Old name' })).toBeTruthy();
     expect(api.callsTo('renameThread')).toEqual([]);
+  });
+
+  it('keeps the composer open while a turn runs and shows that it is running', async () => {
+    await openThread('t1');
+    expect(screen.queryByRole('status', { name: 'Running' })).toBeNull();
+    await sendAndStart('t1', 'Long job');
+
+    expect(input().disabled).toBe(false);
+    expect(screen.getByRole('status', { name: 'Running' })).toBeTruthy();
+    expect(screen.getByRole('status', { name: 'Working' }).textContent).toContain('queued');
+    fireEvent.change(input(), { target: { value: 'Also this' } });
+    expect(screen.getByRole('button', { name: 'Send' })).toHaveProperty('disabled', false);
+
+    emit('t1', { type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null });
+    expect(screen.queryByRole('status', { name: 'Running' })).toBeNull();
+  });
+
+  it('keeps showing the running indicator while a delegation outlives its turn', async () => {
+    await openThread('t1');
+    await sendAndStart('t1', 'Ask payments');
+    emit(
+      't1',
+      {
+        type: 'delegation.started',
+        turn_id: 'turn-1',
+        delegation_id: 'del-1',
+        parent_delegation_id: null,
+        sme: PAYMENTS,
+        task: 'Check refunds',
+      },
+      { type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null },
+    );
+    expect(screen.queryByRole('group', { name: 'Running turn' })).toBeNull();
+    expect(screen.getByRole('status', { name: 'Running' })).toBeTruthy();
+    expect(screen.getByRole('status', { name: 'Working' })).toBeTruthy();
+    expect(input().disabled).toBe(false);
+  });
+
+  it('queues a message sent while a turn runs, then delivers it as its own turn', async () => {
+    await openThread('t1');
+    await sendAndStart('t1', 'First job');
+    api.queueSends = true;
+    type('Second job');
+
+    const queued = await screen.findByRole('group', { name: 'Queued message' });
+    expect(within(queued).getByText('Second job')).toBeTruthy();
+    expect(within(queued).getByText('Queued')).toBeTruthy();
+    await waitFor(() => {
+      expect(api.callsTo('sendMessage')).toHaveLength(2);
+    });
+    emit(
+      't1',
+      { type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'Second job' },
+      { type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null },
+      { type: 'message.delivered', turn_id: 'turn-2', queued_id: 'q-1' },
+    );
+
+    const delivered = screen.getByRole('group', { name: 'Delivered message' });
+    expect(within(delivered).getByText('Delivered')).toBeTruthy();
+    expect(screen.queryByRole('group', { name: 'Queued message' })).toBeNull();
+    expect(screen.getAllByText('Second job')).toHaveLength(1);
+
+    emit('t1', { type: 'turn.started', turn_id: 'turn-2' });
+    expect(screen.queryByRole('group', { name: 'Delivered message' })).toBeNull();
+    expect(screen.getAllByText('Second job')).toHaveLength(1);
+    expect(screen.getByRole('status', { name: 'Running' })).toBeTruthy();
+  });
+
+  it('shows the queued messages the history lists after a reload', async () => {
+    api.queued.set('t1', [waiting('q-1', 'Check the logs')]);
+    await openThread('t1');
+    const queued = await screen.findByRole('group', { name: 'Queued message' });
+    expect(within(queued).getByText('Check the logs')).toBeTruthy();
+    expect(within(queued).getByText('Queued')).toBeTruthy();
+    expect(screen.queryByText('What should we work on?')).toBeNull();
+  });
+
+  it('cancels a queued message', async () => {
+    api.queued.set('t1', [waiting('q-1', 'Never mind')]);
+    await openThread('t1');
+    const queued = await screen.findByRole('group', { name: 'Queued message' });
+    fireEvent.click(within(queued).getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('group', { name: 'Queued message' })).toBeNull();
+    });
+    expect(api.callsTo('cancelQueued')).toEqual([['t1', 'q-1']]);
+    expect(screen.queryByText('Never mind')).toBeNull();
+  });
+
+  it('keeps a queued message too late to cancel until it is delivered', async () => {
+    api.queued.set('t1', [waiting('q-1', 'Ship it')]);
+    api.cancelFailure = new ChatApiError('Already sending.', 409, {
+      type: null,
+      title: 'Conflict',
+      status: 409,
+      detail: 'Already sending.',
+    });
+    await openThread('t1');
+    const queued = await screen.findByRole('group', { name: 'Queued message' });
+    fireEvent.click(within(queued).getByRole('button', { name: 'Cancel' }));
+
+    const sending = await screen.findByRole('group', { name: 'Sending message' });
+    expect(within(sending).getByRole('alert').textContent).toMatch(/Too late to cancel/);
+    expect(within(sending).getByText('Ship it')).toBeTruthy();
+    expect(within(sending).queryByRole('button', { name: 'Cancel' })).toBeNull();
+
+    emit('t1', { type: 'message.delivered', turn_id: 'turn-2', queued_id: 'q-1' });
+    const delivered = screen.getByRole('group', { name: 'Delivered message' });
+    expect(within(delivered).queryByRole('alert')).toBeNull();
+    emit('t1', { type: 'turn.started', turn_id: 'turn-2' });
+    expect(screen.queryByRole('group', { name: 'Delivered message' })).toBeNull();
+    expect(screen.getAllByText('Ship it')).toHaveLength(1);
   });
 
   it('opens a new thread with Alt+N', async () => {
