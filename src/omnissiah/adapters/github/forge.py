@@ -17,8 +17,8 @@ call, as a `PermissionError`, and every other call goes on as before.
 
 Every request carries an installation token scoped to the forge's one repository, minted by
 `GitHubAppAuth`, so the forge acts as the App and can touch nothing else. A pull request
-whose head lives in another repository, or in a deleted one, is a fork, and `merge` refuses
-it. `merge` also passes the reviewed head commit to GitHub, which rejects the merge if the
+whose head lives in another repository, or in a deleted one, is a fork, and `merge` and
+`close_pull_request` refuse it. `merge` also passes the reviewed head commit to GitHub, which rejects the merge if the
 branch moved after review.
 """
 
@@ -964,6 +964,32 @@ class GitHubForge:
         if not get_bool(as_object(response.json(), "merge result"), "merged", default=False):
             msg = f"GitHub did not merge pull request {number}"
             raise GitHubApiError(msg, status_code=response.status_code)
+
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it, keeping its branch.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request as GitHub reports it afterwards.
+
+        Raises:
+            KeyError: If the repository has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        pull_request = await self.get_pull_request(number)
+        if pull_request.is_fork:
+            msg = f"refusing to close pull request {number} from a fork"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = f"pull request {number} is {pull_request.state}, not open"
+            raise ValueError(msg)
+        response = await self._request(
+            "PATCH", f"/pulls/{number}", json={"state": "closed"}, missing=f"pull request {number}"
+        )
+        return _pull_request(as_object(response.json(), "pull request"))
 
     async def _send(
         self,

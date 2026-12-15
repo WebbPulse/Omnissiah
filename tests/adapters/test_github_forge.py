@@ -468,6 +468,53 @@ async def test_merge_refuses_a_fork(forge: GitHubForge, router: respx.MockRouter
     assert not route.called
 
 
+async def test_close_pull_request_patches_its_state_to_closed(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Closing sends only `state=closed` and returns the pull request GitHub reports."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull())
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull(state="closed"))
+
+    closed = await forge.close_pull_request(5)
+
+    assert _body(route) == {"state": "closed"}
+    assert closed.state is PullRequestState.CLOSED
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        (_pull(head_repo_id=999), PermissionError),
+        (_pull(head_repo_id=None), PermissionError),
+        (_pull(state="closed"), ValueError),
+    ],
+    ids=["fork", "deleted-head-repo", "closed"],
+)
+async def test_close_pull_request_refuses_a_fork_or_one_not_open(
+    forge: GitHubForge,
+    router: respx.MockRouter,
+    payload: dict[str, object],
+    error: type[Exception],
+) -> None:
+    """A fork pull request, or one already closed, is never patched."""
+    router.get(f"{PULLS}/5").respond(200, json=payload)
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull(state="closed"))
+
+    with pytest.raises(error, match="pull request 5"):
+        await forge.close_pull_request(5)
+    assert not route.called
+
+
+async def test_close_pull_request_of_a_missing_pull_request(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A 404 names the missing pull request."""
+    router.get(f"{PULLS}/9").respond(404, json={})
+
+    with pytest.raises(KeyError, match="pull request 9"):
+        await forge.close_pull_request(9)
+
+
 @pytest.mark.parametrize(
     "payload",
     [_pull(head_sha=MOVED), _pull(state="closed")],

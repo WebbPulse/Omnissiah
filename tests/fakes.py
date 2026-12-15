@@ -906,8 +906,8 @@ class InMemoryForge:
 
     Attributes:
         readied: The numbers of the pull requests taken out of draft, in order.
-        actions: The writes that change branches, in order, such as `merge 2`,
-            `retarget 3 onto main` and `delete feature`.
+        actions: The writes that change branches or pull requests, in order, such as
+            `merge 2`, `close 4`, `retarget 3 onto main` and `delete feature`.
         review_threads: How many unresolved review threads each pull request has.
         suites: The rule suites each branch reports, newest first.
         suites_hidden: Whether reading rule suites is refused, as for an installation
@@ -1190,6 +1190,31 @@ class InMemoryForge:
         self.broken |= self.break_on_merge
         self.merges.append((number, method))
         self.actions.append(f"merge {number}")
+
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        pull_request = self._pull_request(number)
+        if pull_request.is_fork:
+            msg = "refusing to close a fork pull request"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = "pull request is not open"
+            raise ValueError(msg)
+        closed = replace(pull_request, state=PullRequestState.CLOSED)
+        self.pull_requests[number] = closed
+        self.actions.append(f"close {number}")
+        return closed
 
     async def list_pull_requests(
         self, *, base_ref: str | None = None, head_ref: str | None = None

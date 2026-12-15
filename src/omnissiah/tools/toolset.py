@@ -22,7 +22,9 @@ it has merged, the pull requests its description or issue says must merge first 
 after #N"), its unresolved review threads and the repository's merge conventions.
 `defer_merge` records why it waits and on which pull requests, on the pull request and the
 issue and in `ToolContext.merges`; when one of those merges, the waiting SME is woken
-with `pr_mergeable`. `decline_merge` records why it will not merge at all.
+with `pr_mergeable`. `decline_merge` records why it will not merge at all; given the
+open pull request that supersedes it, it also links that one and closes it, but only when
+Omnissiah opened it and it is not from a fork. The close is noted in the call's audit event.
 
 An initiative SME coordinates its project SMEs rather than writing code. It gets
 `route_issue`, which moves an issue between its child projects so the child project's SME
@@ -2041,13 +2043,23 @@ class SmeToolset:
                 "decline_merge",
                 "Decide not to merge your own pull request, and say why on the pull request "
                 "and the issue, such as when it is superseded or the change is no longer "
-                "wanted.",
+                "wanted. Name the open pull request that replaces it in superseded_by to "
+                "also link the replacement on it and close it; only a pull request "
+                "Omnissiah opened, not one from a fork, is closed. Its branch is kept.",
                 _schema(
                     {
                         "repo": REPO,
                         "number": NUMBER,
                         "reason": _string("Why it will not merge, as Markdown"),
                         "issue": _string("The issue the pull request works on, if any"),
+                        "superseded_by": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": (
+                                "The open pull request in the same repository that "
+                                "replaces it, to close it in favour of"
+                            ),
+                        },
                     },
                     "repo",
                     "number",
@@ -5675,14 +5687,19 @@ class SmeToolset:
     async def _decline_merge(self, arguments: Arguments) -> str:
         """Decide not to merge the SME's own pull request, and record why.
 
+        With `superseded_by`, the pull request is also linked to its replacement and
+        closed. Every check runs before anything is written.
+
         Args:
-            arguments: `repo`, `number`, `reason`, and optionally `issue`.
+            arguments: `repo`, `number`, `reason`, and optionally `issue` and
+                `superseded_by`.
 
         Returns:
-            The declined pull request.
+            The declined pull request, and the replacement it was closed for, if any.
         """
         access, pull_request = await self._fetch_own_open(arguments)
         reason = _forge_text(arguments, "reason")
+        replacement = await self._replacement(access, pull_request, arguments)
         named = optional_text(arguments, "issue")
         issue = None if named is None else await self._issue_key({"issue": named})
         await access.forge.comment_on_pull_request(
@@ -5692,7 +5709,49 @@ class SmeToolset:
             await self._context.tracker.comment(
                 issue, f"**Merge declined** for {pull_request.url}: {reason}"
             )
-        return render({"declined": pull_request.number})
+        if replacement is None:
+            return render({"declined": pull_request.number})
+        await access.forge.comment_on_pull_request(
+            pull_request.number,
+            f"Superseded by #{replacement.number} ({replacement.url}); closing this one.",
+        )
+        await access.forge.close_pull_request(pull_request.number)
+        self._notes.append(f"closed #{pull_request.number}, superseded by #{replacement.number}")
+        return render({"declined": pull_request.number, "closed_for": replacement.number})
+
+    async def _replacement(
+        self, access: RepoAccess, pull_request: PullRequest, arguments: Arguments
+    ) -> PullRequest | None:
+        """Find the open pull request that supersedes one the SME is closing, if named.
+
+        Args:
+            access: The repository's access.
+            pull_request: The pull request to close.
+            arguments: The call's arguments, optionally with `superseded_by`.
+
+        Returns:
+            The replacement, or None when `superseded_by` is not given.
+
+        Raises:
+            ToolDeniedError: If the pull request to close is not Omnissiah's own and open,
+                or comes from a fork, or the replacement is itself, missing or not open.
+        """
+        if arguments.get("superseded_by") is None:
+            return None
+        number = integer(arguments, "superseded_by")
+        self._own_open(access, pull_request, "be closed")
+        if number == pull_request.number:
+            msg = f"pull request #{number} cannot supersede itself"
+            raise ToolDeniedError(msg)
+        try:
+            replacement = await access.forge.get_pull_request(number)
+        except KeyError:
+            msg = f"{text(arguments, 'repo')} has no pull request #{number} to supersede it"
+            raise ToolDeniedError(msg) from None
+        if replacement.state is not PullRequestState.OPEN:
+            msg = f"replacement #{number} is {replacement.state}; name an open pull request"
+            raise ToolDeniedError(msg)
+        return replacement
 
     async def _release_merged_subagent(self, access: RepoAccess, branch: str) -> str | None:
         """Release the worktree of the finished subagent whose branch just merged.
