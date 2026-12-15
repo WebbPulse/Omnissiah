@@ -1290,6 +1290,32 @@ class InMemoryForge:
         self.merges.append((number, method))
         self.actions.append(f"merge {number}")
 
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The closed pull request.
+
+        Raises:
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        self._fail_if_broken("close_pull_request")
+        pull_request = self._pull_request(number)
+        if pull_request.is_fork:
+            msg = "refusing to close a fork pull request"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = "pull request is not open"
+            raise ValueError(msg)
+        closed = replace(pull_request, state=PullRequestState.CLOSED)
+        self.pull_requests[number] = closed
+        self.actions.append(f"close {number}")
+        return closed
+
     async def list_pull_requests(
         self, *, base_ref: str | None = None, head_ref: str | None = None
     ) -> Sequence[PullRequest]:

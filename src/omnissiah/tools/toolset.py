@@ -2313,13 +2313,19 @@ class SmeToolset:
                 "decline_merge",
                 "Decide not to merge your own pull request, and say why on the pull request "
                 "and the issue, such as when it is superseded or the change is no longer "
-                "wanted.",
+                "wanted. Name superseded_by to also close it with a link to the open pull "
+                "request that replaces it.",
                 _schema(
                     {
                         "repo": REPO,
                         "number": NUMBER,
                         "reason": _string("Why it will not merge, as Markdown"),
                         "issue": _string("The issue the pull request works on, if any"),
+                        "superseded_by": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "The open pull request that replaces it, if any",
+                        },
                     },
                     "repo",
                     "number",
@@ -6324,16 +6330,23 @@ class SmeToolset:
     async def _decline_merge(self, arguments: Arguments) -> str:
         """Decide not to merge the SME's own pull request, and record why.
 
+        With `superseded_by`, it also closes the pull request with a comment linking the
+        open pull request that replaces it.
+
         Args:
-            arguments: `repo`, `number`, `reason`, and optionally `issue`.
+            arguments: `repo`, `number`, `reason`, and optionally `issue` and
+                `superseded_by`.
 
         Returns:
-            The declined pull request.
+            The declined pull request, and the replacement it was closed for, if any.
         """
         access, pull_request = await self._fetch_own_open(arguments)
         reason = _forge_text(arguments, "reason")
         named = optional_text(arguments, "issue")
         issue = None if named is None else await self._issue_key({"issue": named})
+        replacement = None
+        if arguments.get("superseded_by") is not None:
+            replacement = await self._replacement(access, pull_request, arguments)
         await access.forge.comment_on_pull_request(
             pull_request.number, f"**Merge declined**: {reason}"
         )
@@ -6341,7 +6354,46 @@ class SmeToolset:
             await self._context.tracker.comment(
                 issue, f"**Merge declined** for {pull_request.url}: {reason}"
             )
-        return render({"declined": pull_request.number})
+        if replacement is None:
+            return render({"declined": pull_request.number})
+        await access.forge.comment_on_pull_request(
+            pull_request.number,
+            f"Superseded by #{replacement.number} ({replacement.url}); closing this one.",
+        )
+        await access.forge.close_pull_request(pull_request.number)
+        return render({"declined": pull_request.number, "closed_for": replacement.number})
+
+    async def _replacement(
+        self, access: RepoAccess, pull_request: PullRequest, arguments: Arguments
+    ) -> PullRequest:
+        """Check that a declined pull request may be closed for the one that supersedes it.
+
+        Args:
+            access: The repository's access.
+            pull_request: The declined pull request.
+            arguments: The call's arguments, with `superseded_by`.
+
+        Returns:
+            The open pull request that replaces it.
+
+        Raises:
+            ToolDeniedError: If the declined pull request is not the SME's own, open and
+                not from a fork, or the replacement is itself, missing or not open.
+        """
+        self._own_open(access, pull_request, "be closed")
+        number = integer(arguments, "superseded_by")
+        if number == pull_request.number:
+            msg = f"pull request #{number} cannot supersede itself"
+            raise ToolDeniedError(msg)
+        try:
+            replacement = await access.forge.get_pull_request(number)
+        except KeyError:
+            msg = f"{text(arguments, 'repo')} has no pull request #{number}"
+            raise ToolDeniedError(msg) from None
+        if replacement.state is not PullRequestState.OPEN:
+            msg = f"#{number} is {replacement.state}; only an open pull request supersedes"
+            raise ToolDeniedError(msg)
+        return replacement
 
     async def _release_merged_subagent(self, access: RepoAccess, branch: str) -> str | None:
         """Release the worktree of the finished subagent whose branch just merged.

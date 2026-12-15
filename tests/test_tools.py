@@ -3572,6 +3572,83 @@ async def test_declining_a_merge_records_the_reason() -> None:
     (comment,) = world.tracker.comments[ISSUE]
     assert comment.body == "**Merge declined** for https://forge.invalid/pull/1: Superseded by #4."
     assert world.forge.merges == []
+    assert world.forge.pull_requests[1].state is PullRequestState.OPEN
+
+
+async def test_declining_a_superseded_merge_closes_it_with_a_link_to_its_replacement() -> None:
+    """Naming the replacement closes the old pull request and links the new one."""
+    world = World(Autonomy.PROPOSE)
+    _clean_pull_request(world, 1, head_ref="tw/old")
+    _clean_pull_request(world, 2, head_ref="tw/new")
+    result, error = await world.call(
+        "decline_merge", repo=REPO, number=1, reason="Rebuilt on main.", superseded_by=2
+    )
+    assert not error, result
+    assert json.loads(result) == {"declined": 1, "closed_for": 2}
+    assert world.forge.comments[1] == [
+        "**Merge declined**: Rebuilt on main.",
+        "Superseded by #2 (https://forge.invalid/pull/2); closing this one.",
+    ]
+    assert world.forge.pull_requests[1].state is PullRequestState.CLOSED
+    assert world.forge.pull_requests[2].state is PullRequestState.OPEN
+    assert world.forge.merges == []
+
+
+@pytest.mark.parametrize(
+    ("superseded_by", "replacement_state", "refusal"),
+    [
+        (1, PullRequestState.OPEN, "cannot supersede itself"),
+        (9, PullRequestState.OPEN, "has no pull request #9"),
+        (2, PullRequestState.MERGED, "only an open pull request supersedes"),
+        (2, PullRequestState.CLOSED, "only an open pull request supersedes"),
+    ],
+)
+async def test_a_supersession_whose_replacement_is_not_another_open_pull_request_is_refused(
+    superseded_by: int, replacement_state: PullRequestState, refusal: str
+) -> None:
+    """The replacement must exist, be open and differ from the declined pull request."""
+    world = World(Autonomy.PROPOSE)
+    _clean_pull_request(world, 1, head_ref="tw/old")
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world, 2, head_ref="tw/new"), state=replacement_state)
+    )
+    text, error = await world.call(
+        "decline_merge", repo=REPO, number=1, reason="r", superseded_by=superseded_by
+    )
+    assert error
+    assert refusal in text
+    assert 1 not in world.forge.comments
+    assert world.forge.pull_requests[1].state is PullRequestState.OPEN
+
+
+async def test_a_superseded_fork_pull_request_is_not_closed() -> None:
+    """A pull request from a fork is not the SME's to close, even if its author matches."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world, 1, head_ref="tw/old"), head_repo_id=None)
+    )
+    _clean_pull_request(world, 2, head_ref="tw/new")
+    text, error = await world.call(
+        "decline_merge", repo=REPO, number=1, reason="r", superseded_by=2
+    )
+    assert error
+    assert "may be closed" in text
+    assert world.forge.pull_requests[1].state is PullRequestState.OPEN
+
+
+async def test_someone_elses_superseded_pull_request_is_not_closed() -> None:
+    """Another author's pull request is not the SME's to decline or close."""
+    world = World(Autonomy.PROPOSE)
+    world.forge.add_pull_request(
+        replace(_clean_pull_request(world, 1, head_ref="tw/old"), author=HUMAN)
+    )
+    _clean_pull_request(world, 2, head_ref="tw/new")
+    text, error = await world.call(
+        "decline_merge", repo=REPO, number=1, reason="r", superseded_by=2
+    )
+    assert error
+    assert "yours to decide" in text
+    assert world.forge.pull_requests[1].state is PullRequestState.OPEN
 
 
 async def test_a_deferred_pull_request_wakes_when_its_blocker_merges() -> None:
