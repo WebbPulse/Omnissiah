@@ -31,7 +31,7 @@ mock_provider "aws" {
 }
 
 variables {
-  environment = "staging"
+  environment = "production"
 }
 
 run "the_status_page_is_named_for_the_account_and_the_deploy_role_can_update_it" {
@@ -43,7 +43,7 @@ run "the_status_page_is_named_for_the_account_and_the_deploy_role_can_update_it"
   }
 
   assert {
-    condition     = startswith(module.status_page.function_name, "${var.name_prefix}-")
+    condition     = startswith(module.status_page[0].function_name, "${var.name_prefix}-")
     error_message = "The deploy role may only update functions named <name_prefix>-*, so the generator must match."
   }
 }
@@ -71,16 +71,74 @@ run "the_generator_starts_from_a_placeholder_at_the_shared_handler_path" {
   }
 }
 
-run "the_page_costs_nothing_at_rest_on_staging" {
+run "the_page_costs_nothing_at_rest" {
   command = plan
 
   assert {
-    condition     = module.status_page.generator_alarm_names == [] && module.status_page.refresh_rule_name == "omnissiah-status-123456789012-refresh"
+    condition     = module.status_page[0].generator_alarm_names == [] && module.status_page[0].refresh_rule_name == "omnissiah-status-123456789012-refresh"
     error_message = "No billed generator alarms; the hourly refresh stays in the Lambda free tier."
   }
 
   assert {
-    condition     = module.status_page.handler_environment.STATUS_PAGE_INVALIDATE_ON_CHANGE == "false"
+    condition     = module.status_page[0].handler_environment.STATUS_PAGE_INVALIDATE_ON_CHANGE == "false"
     error_message = "Invalidations past the free tier are billed, so the page relies on its cache max-age instead."
   }
+}
+
+run "production_publishes_the_status_page_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(module.status_page) == 1
+    error_message = "Production keeps publishing the status page."
+  }
+
+  assert {
+    condition     = output.status_page_generator_function_name == "omnissiah-status-123456789012-generator"
+    error_message = "The deploy workflow finds the generator by this name on production."
+  }
+}
+
+run "staging_does_not_publish_the_status_page_by_default" {
+  command = plan
+
+  variables {
+    environment = "staging"
+  }
+
+  assert {
+    condition     = length(module.status_page) == 0
+    error_message = "Staging must not publish the status page on an ungated CloudFront host (OMNI-482)."
+  }
+
+  assert {
+    condition     = output.status_page_url == null && output.status_page_generator_function_name == null && output.status_page_operator_endpoint_url == null && output.status_page_operator_policy_json == null
+    error_message = "Every status page output is null where the page is not published."
+  }
+}
+
+run "production_can_turn_the_status_page_off" {
+  command = plan
+
+  variables {
+    status_page_enabled = false
+  }
+
+  assert {
+    condition     = length(module.status_page) == 0 && output.status_page_url == null
+    error_message = "status_page_enabled = false removes the status page on production too."
+  }
+}
+
+run "staging_cannot_turn_the_status_page_on" {
+  command = plan
+
+  variables {
+    environment         = "staging"
+    status_page_enabled = true
+  }
+
+  expect_failures = [
+    var.status_page_enabled,
+  ]
 }

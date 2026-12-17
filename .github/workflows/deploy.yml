@@ -360,6 +360,7 @@ jobs:
         if: github.ref == 'refs/heads/staging' && steps.ingress.outputs.present == 'true'
         run: uv run --frozen --no-dev python -m scripts.cloud_smoke --function "${INGRESS_FUNCTION}"
       - name: Fetch the status page generator
+        if: github.ref == 'refs/heads/main'
         env:
           RELEASE_URL: https://github.com/WebbPulse/webbpulse-python/releases/download
         run: |
@@ -370,6 +371,7 @@ jobs:
           echo "${STATUS_PAGE_GENERATOR_SHA256}  build/status_page_generator.zip" | sha256sum -c -
       - name: Wait for the status page generator to exist
         id: status_page
+        if: github.ref == 'refs/heads/main'
         env:
           WAIT_SECONDS: "480"
           ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
