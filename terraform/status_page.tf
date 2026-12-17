@@ -1,4 +1,6 @@
 locals {
+  status_page_enabled = var.status_page_enabled != null ? var.status_page_enabled : var.environment == "production"
+
   status_page_name = "${var.name_prefix}-status-${local.account_id}"
 
   status_page_bootstrap_handler = <<-PYTHON
@@ -56,6 +58,8 @@ data "archive_file" "status_page_bootstrap" {
 module "status_page" {
   source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/status-page?ref=de62738019fb49c94f54d0a4b6b87fe509e86048"
 
+  count = local.status_page_enabled ? 1 : 0
+
   name       = local.status_page_name
   title      = "Hosted Omnissiah status"
   components = local.status_page_components
@@ -70,22 +74,27 @@ module "status_page" {
   incidents_deletion_protection = var.environment == "production"
 }
 
+moved {
+  from = module.status_page
+  to   = module.status_page[0]
+}
+
 output "status_page_url" {
-  description = "Public URL of the Hosted Omnissiah status page."
-  value       = module.status_page.page_url
+  description = "Public URL of the Hosted Omnissiah status page, or null where the page is not published."
+  value       = one(module.status_page[*].page_url)
 }
 
 output "status_page_generator_function_name" {
-  description = "Name of the status page generator Lambda, which the deploy workflow updates with the real generator code."
-  value       = module.status_page.function_name
+  description = "Name of the status page generator Lambda, which the deploy workflow updates with the real generator code, or null where the page is not published."
+  value       = one(module.status_page[*].function_name)
 }
 
 output "status_page_operator_endpoint_url" {
-  description = "IAM-authenticated Function URL operators post incident notes to, signed with SigV4 by a principal holding status_page_operator_policy_json."
-  value       = module.status_page.operator_endpoint_url
+  description = "IAM-authenticated Function URL operators post incident notes to, signed with SigV4 by a principal holding status_page_operator_policy_json, or null where the page is not published."
+  value       = one(module.status_page[*].operator_endpoint_url)
 }
 
 output "status_page_operator_policy_json" {
-  description = "IAM policy to attach to an operator role that posts incident notes to the status page."
-  value       = module.status_page.operator_policy_json
+  description = "IAM policy to attach to an operator role that posts incident notes to the status page, or null where the page is not published."
+  value       = one(module.status_page[*].operator_policy_json)
 }

@@ -260,3 +260,14 @@ variable "stripe_sme_monthly_unit_amount" {
     error_message = "stripe_sme_monthly_unit_amount must be a positive whole number of cents, or null."
   }
 }
+
+variable "status_page_enabled" {
+  description = "Whether this environment publishes the Hosted Omnissiah status page: its S3 bucket, CloudFront distribution, generator Lambda and incidents table. Null follows the environment, publishing on production only. Staging may not publish it, because its page would sit on a bare CloudFront host that the staging access gate cannot cover until Omnissiah has a domain (OMNI-482)."
+  type        = bool
+  default     = null
+
+  validation {
+    condition     = var.status_page_enabled != true || var.environment == "production"
+    error_message = "status_page_enabled may be true only on production: the staging status page cannot be gated until Omnissiah has a domain (OMNI-482)."
+  }
+}
