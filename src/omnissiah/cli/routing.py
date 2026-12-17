@@ -4,6 +4,9 @@ The command reads the org's scope manifest from a file, its registry from the Dy
 registry table, and its tracker apps' identities from their installs, through the SSM
 parameters the router reads tracker credentials from. AWS access comes from the
 environment or a named profile; no secret is printed.
+
+A dry run only reads, so it runs as `Omnissiah-<Env>/AgentToolkit`. Publishing writes to
+the config bucket, so it runs as `Omnissiah-<Env>/AdministratorAccess`.
 """
 
 from __future__ import annotations
@@ -39,7 +42,9 @@ if TYPE_CHECKING:
 
 ROUTING_TABLE_HELP = (
     "Build an org's routing table from its manifest, registry and tracker apps, and publish "
-    "it to the config bucket at orgs/<org>/routing.json, where the router reads it."
+    "it to the config bucket at orgs/<org>/routing.json, where the router reads it. "
+    "A --dry-run only reads: run it as --profile Omnissiah-<Env>/AgentToolkit. Publishing "
+    "writes: run it as --profile Omnissiah-<Env>/AdministratorAccess."
 )
 _FAILURES = (
     StoreError,
@@ -116,7 +121,12 @@ def routing_table_command(  # noqa: PLR0913
         str, typer.Option("--registry-table", help="The registry table.")
     ] = "omnissiah-registry",
     profile: Annotated[
-        str | None, typer.Option("--profile", help="The AWS profile, if not the environment's.")
+        str | None,
+        typer.Option(
+            "--profile",
+            help="The AWS profile, if not the environment's: Omnissiah-<Env>/AgentToolkit for "
+            "--dry-run, Omnissiah-<Env>/AdministratorAccess to publish.",
+        ),
     ] = None,
     linear_parameter: Annotated[
         str,
@@ -153,6 +163,10 @@ def routing_table_command(  # noqa: PLR0913
 ) -> None:
     """Build an org's routing table and publish it.
 
+    A dry run reads the registry table and the tracker credentials and writes nothing, so
+    it needs only the `Omnissiah-<Env>/AgentToolkit` profile. Publishing puts the table in
+    the config bucket and needs `Omnissiah-<Env>/AdministratorAccess`.
+
     Args:
         org: The org.
         manifest: The org's scope manifest file.
@@ -160,6 +174,8 @@ def routing_table_command(  # noqa: PLR0913
         region: The deployment's AWS region.
         registry_table: The registry table.
         profile: The AWS profile, or None for the environment's credentials.
+            `Omnissiah-<Env>/AgentToolkit` for a dry run,
+            `Omnissiah-<Env>/AdministratorAccess` to publish.
         linear_parameter: The Linear credential's SSM parameter, or empty for none.
         standupless_parameter: The Standupless key's SSM parameter, or empty for none.
         standupless_workspace: The org's Standupless workspace, or None.
