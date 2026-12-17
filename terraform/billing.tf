@@ -22,20 +22,10 @@ locals {
       recurring    = { interval = "month" }
     }
   }
-
-  stripe_webhook_events = [
-    "checkout.session.completed",
-    "customer.subscription.created",
-    "customer.subscription.updated",
-    "customer.subscription.deleted",
-    "customer.subscription.trial_will_end",
-    "invoice.paid",
-    "invoice.payment_failed",
-  ]
 }
 
 module "tenant_foundation" {
-  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/tenant-foundation?ref=de62738019fb49c94f54d0a4b6b87fe509e86048"
+  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/tenant-foundation?ref=04f2983fb6c17a2926112e762693f6cc8a427e18"
   count  = local.stripe_enabled ? 1 : 0
 
   product      = var.name_prefix
@@ -44,17 +34,13 @@ module "tenant_foundation" {
 }
 
 module "stripe_billing" {
-  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/stripe-billing?ref=de62738019fb49c94f54d0a4b6b87fe509e86048"
+  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/stripe-billing?ref=04f2983fb6c17a2926112e762693f6cc8a427e18"
   count  = local.stripe_enabled ? 1 : 0
 
   product           = var.name_prefix
   environment       = var.environment
   stripe_account_id = local.stripe_account_id
   live_mode         = local.stripe_live_mode
-
-  stripe_webhook_url                   = module.tenant_foundation[0].stripe_webhook_url
-  stripe_webhook_secret_parameter_name = module.tenant_foundation[0].stripe_webhook_secret_parameter_name
-  webhook_events                       = local.stripe_webhook_events
 
   products = local.stripe_products
   prices   = local.stripe_prices
