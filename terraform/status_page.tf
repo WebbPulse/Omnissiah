@@ -56,7 +56,7 @@ data "archive_file" "status_page_bootstrap" {
 }
 
 module "status_page" {
-  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/status-page?ref=de62738019fb49c94f54d0a4b6b87fe509e86048"
+  source = "git::https://github.com/WebbPulse/terraform-aws-platform-modules.git//modules/status-page?ref=04f2983fb6c17a2926112e762693f6cc8a427e18"
 
   count = local.status_page_enabled ? 1 : 0
 
