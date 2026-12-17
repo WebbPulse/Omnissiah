@@ -10,6 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from omnissiah.adapters.github import AppNotInstalledError, GitHubApiError, RepoRef
+from omnissiah.adapters.github.permissions import APP_PERMISSIONS, GRANT_STEPS
 from omnissiah.adapters.linear.client import LinearError
 from omnissiah.adapters.standupless import StanduplessAPIError
 from omnissiah.cli import app
@@ -120,16 +121,35 @@ def _tracker() -> InMemoryTracker:
 class FakeApp:
     """A GitHub App installed on some repositories, failing on others."""
 
-    def __init__(self, installed: set[str], broken: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        installed: set[str],
+        broken: set[str] | None = None,
+        granted: Mapping[str, str] = APP_PERMISSIONS,
+    ) -> None:
         """Create the App.
 
         Args:
             installed: The repositories it is installed on, as `owner/name`.
             broken: The repositories GitHub refuses to mint a token for.
+            granted: The permissions its installation grants.
         """
         self.installed = installed
         self.broken = broken or set()
+        self.granted = granted
         self.requests: list[tuple[str, dict[str, PermissionLevel] | None]] = []
+
+    async def installation_permissions(self, repo: RepoRef) -> Mapping[str, str]:
+        """Report what the installation grants.
+
+        Args:
+            repo: The repository.
+
+        Returns:
+            The granted permissions.
+        """
+        assert repo.full_name in self.installed
+        return self.granted
 
     async def installation_token(
         self,
@@ -284,6 +304,19 @@ async def test_check_repos_reports_reach_with_metadata_only_tokens() -> None:
     assert results[1].problem == "the GitHub App is not installed on it"
     assert results[2].problem.startswith("the GitHub App cannot mint a token")
     assert {permissions == {"metadata": "read"} for _, permissions in fake.requests} == {True}
+
+
+async def test_check_repos_names_each_permission_the_installation_lacks() -> None:
+    """A reachable repository whose installation lacks permissions names each, and how to grant."""
+    granted = {**APP_PERMISSIONS, "contents": "read"}
+    del granted["administration"]
+    fake = FakeApp({"WebbPulse/Omnissiah"}, granted=granted)
+    (result,) = await check_repos(["WebbPulse/Omnissiah"], fake)
+    assert "`administration: read` (not granted)" in result.problem
+    assert "`contents: write` (granted only `read`)" in result.problem
+    assert result.problem.count(GRANT_STEPS) == 2
+    plan = UpPlan(scopes=(), unlisted=0, repos=(result,))
+    assert plan.problems == [f"repo WebbPulse/Omnissiah: {result.problem}"]
 
 
 def test_plan_problems_cover_orphans_and_unreachable_repos() -> None:

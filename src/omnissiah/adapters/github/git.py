@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Self
 from urllib.parse import urlsplit
 
+from omnissiah.adapters.github.permissions import narrowed
 from omnissiah.core.models import RebaseOutcome
 from omnissiah.core.worktrees import WorktreeEntry
 
@@ -51,7 +52,7 @@ type TokenSource = Callable[[], Awaitable[Secret]]
 
 PREFERRED_BASES = ("staging",)
 PROTECTED_BRANCHES = frozenset({"main", "master", "staging"})
-GIT_PERMISSIONS: Mapping[str, PermissionLevel] = {"contents": "write"}
+GIT_PERMISSIONS: Mapping[str, PermissionLevel] = narrowed(contents="write")
 
 _SCRUBBED_VARIABLES = frozenset(
     {

@@ -36,8 +36,10 @@ from omnissiah.adapters.github._payload import (
     as_object,
     get_datetime,
     get_int,
+    get_object,
     get_str,
 )
+from omnissiah.adapters.github.permissions import METADATA_ONLY
 from omnissiah.core.models import Secret
 from omnissiah.observability.redaction import Redactor
 
@@ -306,6 +308,31 @@ class GitHubAppAuth:
         """
         return _InstallationAuth(self, repo, permissions)
 
+    async def installation_permissions(self, repo: RepoRef) -> dict[str, str]:
+        """Read what the App's installation on a repository grants.
+
+        Args:
+            repo: A repository the App is installed on.
+
+        Returns:
+            Each permission the installation grants, name to level.
+
+        Raises:
+            AppNotInstalledError: If the App is not installed on the repository.
+            GitHubAuthError: If GitHub refuses the lookup.
+            GitHubApiError: If GitHub answers with a malformed installation.
+        """
+        installation_id = await self._installation_id(repo)
+        response = await self._client.get(
+            f"{self._api_url}/app/installations/{installation_id}",
+            headers=await self._app_headers(),
+        )
+        if response.status_code != HTTPStatus.OK:
+            msg = f"GitHub refused to read the installation on {repo.full_name}"
+            raise GitHubAuthError(msg, status_code=response.status_code)
+        granted = get_object(as_object(response.json(), "installation"), "permissions")
+        return {name: level for name, level in granted.items() if isinstance(level, str)}
+
     async def _mint(
         self, repo: RepoRef, permissions: Mapping[str, PermissionLevel] | None
     ) -> InstallationToken:
@@ -420,7 +447,7 @@ class GitHubAppAuth:
         response = await self._client.post(
             f"{self._api_url}/app/installations/{installation_id}/access_tokens",
             headers=await self._app_headers(),
-            json={"permissions": {"metadata": "read"}},
+            json={"permissions": dict(METADATA_ONLY)},
         )
         if response.status_code != HTTPStatus.CREATED:
             msg = f"GitHub refused a listing token for installation {installation_id}"
