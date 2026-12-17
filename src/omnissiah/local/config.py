@@ -45,7 +45,9 @@ such a token, or in `app` mode. `tracker.require_agent = true` refuses a tracker
 that acts as a person rather than an app or agent, since a person's key sees that person's
 own delegations and assignments as self-authored and never wakes an SME. An optional
 `[github]` table with `app_id`, `app_slug` and `private_key_file` turns on the GitHub pull
-request poller for the manifest's repositories. An optional `daily_budget_usd` is the
+request poller for the manifest's repositories. Only comments and reviews by a repository's
+owner, members and collaborators wake an SME; `github.trusted_logins`, a comma-separated
+list of GitHub logins, trusts others as well. An optional `daily_budget_usd` is the
 global daily ceiling on what every SME together may spend in one UTC day; once it is used
 up no turn starts anywhere, ad-hoc summons included, until midnight UTC. Without it there
 is no ceiling. Each manifest scope may also set its own `daily_budget_usd` beneath it.
@@ -144,6 +146,7 @@ KNOWN_KEYS = frozenset(
         "github.app_slug",
         "github.private_key_file",
         "github.workspace_dir",
+        "github.trusted_logins",
     }
 )
 NUMERIC_KEYS = frozenset({"daily_budget_usd", "audit_retention_days", "repair_max_attempts"})
@@ -470,12 +473,15 @@ class GitHubConfig:
             owner.
         workspace_dir: Where repository clones and SME worktrees live. It lies outside
             the data directory, which verification checks may not read.
+        trusted_logins: GitHub logins whose comments and reviews wake an SME beside the
+            repository's owner, members and collaborators.
     """
 
     app_id: str
     app_slug: str
     private_key_file: Path
     workspace_dir: Path
+    trusted_logins: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -958,7 +964,22 @@ def _github_config(
         app_slug=app_slug,
         private_key_file=key_file,
         workspace_dir=path_of("github.workspace_dir") or default_workspace,
+        trusted_logins=_logins(value_of("github.trusted_logins")),
     )
+
+
+def _logins(raw: str | None) -> frozenset[str]:
+    """Split a comma-separated list of GitHub logins.
+
+    Args:
+        raw: The setting, or None when unset.
+
+    Returns:
+        The non-empty logins, stripped.
+    """
+    if raw is None:
+        return frozenset()
+    return frozenset(login for part in raw.split(",") if (login := part.strip()))
 
 
 def resolve_credentials(

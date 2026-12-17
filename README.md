@@ -164,6 +164,7 @@ Defined in `src/omnissiah/local/config.py`. The file holds no secrets, and a key
 | `auth.keychain_service`, `auth.keychain_account` | Where the Claude token lives; `omnissiah` and `claude-oauth-token` by default. |
 | `github.app_id`, `github.app_slug`, `github.private_key_file` | The GitHub App the SMEs act as. Together they turn on the pull request poller. |
 | `github.workspace_dir` | Where clones and worktrees go. |
+| `github.trusted_logins` | Comma-separated GitHub logins whose pull request comments and reviews wake an SME. The repository's owner, members and collaborators always do; nobody else does unless listed here. |
 
 ### Credentials
 

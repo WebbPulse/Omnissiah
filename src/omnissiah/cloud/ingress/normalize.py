@@ -80,7 +80,11 @@ class PayloadError(ValueError):
 
 
 def normalize(
-    delivery: VerifiedDelivery, org_id: str, received_at: datetime
+    delivery: VerifiedDelivery,
+    org_id: str,
+    received_at: datetime,
+    *,
+    trusted_logins: frozenset[str] = frozenset(),
 ) -> list[IngressChange]:
     """Turn a verified delivery into the changes it carries.
 
@@ -88,6 +92,8 @@ def normalize(
         delivery: The verified delivery.
         org_id: The org whose webhook received it.
         received_at: When the ingress accepted it.
+        trusted_logins: GitHub logins whose comments and reviews are changes beside the
+            repository's owner, members and collaborators.
 
     Returns:
         The changes, empty for an event Omnissiah does not act on.
@@ -102,17 +108,28 @@ def normalize(
         delivery_id=delivery.delivery_id,
     )
     try:
+        if delivery.provider is Provider.GITHUB:
+            return github_changes(delivery, origin, trusted_logins=trusted_logins)
         return _NORMALIZERS[delivery.provider](delivery, origin)
     except GitHubApiError as error:
         raise PayloadError(str(error)) from None
 
 
-def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressChange]:
+def github_changes(
+    delivery: VerifiedDelivery,
+    origin: Origin,
+    *,
+    trusted_logins: frozenset[str] = frozenset(),
+) -> list[IngressChange]:
     """Normalize a GitHub delivery by its `X-GitHub-Event`.
+
+    A comment, review or review comment by an author `trusted_author` refuses carries no
+    change, so an outsider on a public repository wakes no one.
 
     Args:
         delivery: The verified delivery.
         origin: Where and when the delivery was received.
+        trusted_logins: GitHub logins trusted whatever their `author_association`.
 
     Returns:
         The pull request changes it carries.
@@ -133,18 +150,39 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
         case "pull_request_review", "submitted":
             review = _obj(payload, "review")
             body = _opt_str(review, "body") or ""
-            found.append((review_change(repo, _pull_number(payload), review), head))
+            found.append(
+                (
+                    review_change(
+                        repo, _pull_number(payload), review, trusted_logins=trusted_logins
+                    ),
+                    head,
+                )
+            )
         case "pull_request_review_comment", "created":
             comment = _obj(payload, "comment")
             body = _opt_str(comment, "body") or ""
-            found.append((review_comment_change(repo, _pull_number(payload), comment), head))
+            found.append(
+                (
+                    review_comment_change(
+                        repo, _pull_number(payload), comment, trusted_logins=trusted_logins
+                    ),
+                    head,
+                )
+            )
         case "issue_comment", "created":
             issue = _obj(payload, "issue")
             if issue.get("pull_request") is None:
                 return []
             comment = _obj(payload, "comment")
             body = _opt_str(comment, "body") or ""
-            found.append((issue_comment_change(repo, _int(issue, "number"), comment), None))
+            found.append(
+                (
+                    issue_comment_change(
+                        repo, _int(issue, "number"), comment, trusted_logins=trusted_logins
+                    ),
+                    None,
+                )
+            )
         case "check_run", "completed":
             check_run = _obj(payload, "check_run")
             found.extend(
