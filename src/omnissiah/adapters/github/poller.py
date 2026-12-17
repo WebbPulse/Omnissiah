@@ -235,7 +235,7 @@ def area_router(
 
 @dataclass(frozen=True, slots=True)
 class PollPolicy:
-    """How the poller paces itself against GitHub's rate limits.
+    """How the poller paces itself against GitHub's rate limits, and whose words it heeds.
 
     Attributes:
         min_remaining: Pause once fewer requests than this remain in the window, until
@@ -243,11 +243,15 @@ class PollPolicy:
         base_backoff: The first wait after GitHub fails or limits without saying how
             long; doubled on each failure in a row.
         max_backoff: The longest such wait.
+        trusted_logins: Logins whose comments and reviews may wake an agent whatever
+            their `author_association`, beside the repository's owner, members and
+            collaborators.
     """
 
     min_remaining: int = 100
     base_backoff: timedelta = timedelta(minutes=1)
     max_backoff: timedelta = timedelta(minutes=15)
+    trusted_logins: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -650,12 +654,18 @@ class GitHubPoller:
             review_id = get_int(review, "id")
             if review_id <= state.review_mark:
                 continue
-            change = review_change(
-                repo, number, review, app_slug=self._app_slug, aliases=self._aliases
-            )
-            if change is None:
+            if get_str(review, "state") == "PENDING":
                 continue
-            self._emit(change, owners, events)
+            change = review_change(
+                repo,
+                number,
+                review,
+                app_slug=self._app_slug,
+                aliases=self._aliases,
+                trusted_logins=self._policy.trusted_logins,
+            )
+            if change is not None:
+                self._emit(change, owners, events)
             state.review_mark = review_id
         _set_etag(state, "reviews", fetched.etag)
 
@@ -687,9 +697,15 @@ class GitHubPoller:
             if comment_id <= state.comment_mark:
                 continue
             change = issue_comment_change(
-                repo, number, comment, app_slug=self._app_slug, aliases=self._aliases
+                repo,
+                number,
+                comment,
+                app_slug=self._app_slug,
+                aliases=self._aliases,
+                trusted_logins=self._policy.trusted_logins,
             )
-            self._emit(change, owners, events)
+            if change is not None:
+                self._emit(change, owners, events)
             state.comment_mark = comment_id
         _set_etag(state, "comments", fetched.etag)
 

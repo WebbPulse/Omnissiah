@@ -220,6 +220,7 @@ GITHUB_CASES: Final[
         {
             "id": 11,
             "user": HUMAN_USER,
+            "author_association": "MEMBER",
             "state": "CHANGES_REQUESTED",
             "body": "Please fix",
             "submitted_at": "2026-01-01T00:01:00Z",
@@ -232,13 +233,20 @@ GITHUB_CASES: Final[
             "id": 900,
             "pull_request_review_id": 11,
             "user": HUMAN_USER,
+            "author_association": "MEMBER",
             "body": "nit",
             "created_at": "2026-01-01T00:01:00Z",
         },
         lambda payload: review_comment_change(REPO, 5, payload),
     ),
     "issue_comment": (
-        {"id": 21, "user": HUMAN_USER, "body": "hi", "created_at": "2026-01-01T00:04:00Z"},
+        {
+            "id": 21,
+            "user": HUMAN_USER,
+            "author_association": "MEMBER",
+            "body": "hi",
+            "created_at": "2026-01-01T00:04:00Z",
+        },
         lambda payload: issue_comment_change(REPO, 5, payload),
     ),
     "check_run": (
