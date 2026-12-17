@@ -55,6 +55,10 @@ LABEL_QUARANTINE: Final = (
     "STUP-938: a Standupless workspace key acts as a team member, and creating a team "
     "label needs team admin; remove this quarantine once it ships"
 )
+TEAM_INITIATIVES_SKIP: Final = (
+    "OMNI-480: the Linear e2e workspace lacks the teamInitiatives feature, so an initiative "
+    "cannot have a lead team; remove this skip once the workspace has it"
+)
 
 
 class TestStanduplessTrackerContract(TrackerContract):
@@ -288,3 +292,8 @@ class TestLinearTrackerContract(TrackerContract):
             )
         finally:
             await client.aclose()
+
+    @pytest.mark.skip(reason=TEAM_INITIATIVES_SKIP)
+    async def test_initiative_lead_team_is_set_and_cleared(self, backend: TrackerBackend) -> None:
+        """An initiative made led by a team reads back so, and can be made workspace level."""
+        await super().test_initiative_lead_team_is_set_and_cleared(backend)
