@@ -314,10 +314,10 @@ resource "aws_lambda_function" "router" {
       OMNISSIAH_MODEL_INVOCATION_ENABLED = tostring(var.model_invocation_enabled)
 
       GITHUB_APP_ID                    = var.github_app_id
-      GITHUB_APP_PRIVATE_KEY_PARAMETER = aws_ssm_parameter.github_app_private_key.name
+      GITHUB_APP_PRIVATE_KEY_PARAMETER = local.github_app_private_key_parameter_name
 
-      STANDUPLESS_PARAMETER = aws_ssm_parameter.tracker_credentials["standupless"].name
-      LINEAR_PARAMETER      = aws_ssm_parameter.tracker_credentials["linear"].name
+      STANDUPLESS_PARAMETER = local.tracker_credential_parameter_names["standupless"]
+      LINEAR_PARAMETER      = local.tracker_credential_parameter_names["linear"]
     }
   }
 

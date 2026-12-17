@@ -66,31 +66,6 @@ override_resource {
   }
 }
 
-
-override_resource {
-  target          = aws_ssm_parameter.github_app_private_key
-  override_during = plan
-  values = {
-    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key"
-  }
-}
-
-override_resource {
-  target          = aws_ssm_parameter.tracker_credentials["standupless"]
-  override_during = plan
-  values = {
-    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless"
-  }
-}
-
-override_resource {
-  target          = aws_ssm_parameter.tracker_credentials["linear"]
-  override_during = plan
-  values = {
-    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear"
-  }
-}
-
 override_resource {
   target          = aws_iam_role.turn_model
   override_during = plan
