@@ -4,7 +4,10 @@ import {
   ChatApiError,
   createChatApi,
   parseChatEvent,
+  parseMessageList,
+  parseQueuedMessage,
   parseTree,
+  parseTurnAccepted,
   type ChatEvent,
   type EventSourceLike,
   type FetchLike,
@@ -109,13 +112,108 @@ describe('createChatApi requests', () => {
     await expect(wrapped.listThreads()).resolves.toHaveLength(1);
   });
 
-  it('posts a message as JSON and returns the turn id', async () => {
-    const { fetch, calls } = fakeFetch({ turn_id: 'turn-7' }, 202);
+  it('posts a message as JSON and returns the turn it started', async () => {
+    const accepted = { state: 'delivered', turn_id: 'turn-7', queued_id: null };
+    const { fetch, calls } = fakeFetch(accepted, 202);
     const api = createChatApi({ baseUrl: '/api', fetch });
-    await expect(api.sendMessage('t 1', 'Hello')).resolves.toEqual({ turn_id: 'turn-7' });
+    await expect(api.sendMessage('t 1', 'Hello')).resolves.toEqual(accepted);
     expect(calls[0]?.input).toBe('/api/chat/threads/t%201/messages');
     expect(calls[0]?.init.method).toBe('POST');
     expect(calls[0]?.init.body).toBe(JSON.stringify({ text: 'Hello' }));
+  });
+
+  it('returns the queued id of a message queued behind a running turn', async () => {
+    const accepted = { state: 'queued', turn_id: null, queued_id: 'q-1' };
+    const api = createChatApi({ baseUrl: '/api', fetch: fakeFetch(accepted, 202).fetch });
+    await expect(api.sendMessage('t1', 'Also this')).resolves.toEqual(accepted);
+  });
+
+  it.each([
+    { state: 'running', turn_id: 'turn-1', queued_id: null },
+    { state: 'queued', turn_id: null, queued_id: null },
+    { state: 'delivered', turn_id: null, queued_id: 'q-1' },
+    { turn_id: 'turn-1' },
+  ])('rejects an accepted answer outside the contract: %o', (body) => {
+    expect(() => parseTurnAccepted(body)).toThrow(ChatApiError);
+  });
+
+  it('reads the history with the messages still queued', async () => {
+    const body = {
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          text: 'Hi',
+          created_at: '2026-12-01T10:00:00Z',
+          turn_id: 'turn-1',
+        },
+      ],
+      queued: [
+        { id: 'q-1', text: 'Next', queued_at: '2026-12-01T10:01:00Z', state: 'queued' },
+        {
+          id: 'q-2',
+          text: 'After',
+          queued_at: '2026-12-01T10:02:00Z',
+          state: 'sending',
+          turn_id: null,
+        },
+      ],
+    };
+    const { fetch, calls } = fakeFetch(body);
+    const list = await createChatApi({ baseUrl: '/api', fetch }).listMessages('t1');
+    expect(calls[0]?.input).toBe('/api/chat/threads/t1/messages');
+    expect(list.messages.map((message) => message.id)).toEqual(['m1']);
+    expect(list.queued).toEqual([
+      {
+        id: 'q-1',
+        text: 'Next',
+        queued_at: '2026-12-01T10:01:00Z',
+        state: 'queued',
+        turn_id: null,
+      },
+      {
+        id: 'q-2',
+        text: 'After',
+        queued_at: '2026-12-01T10:02:00Z',
+        state: 'sending',
+        turn_id: null,
+      },
+    ]);
+    expect(parseMessageList([]).queued).toEqual([]);
+    expect(parseMessageList({ messages: [] }).queued).toEqual([]);
+  });
+
+  it('rejects a queued message outside the contract', () => {
+    const item = { id: 'q-1', text: 'Next', queued_at: '2026-12-01T10:01:00Z', state: 'waiting' };
+    expect(() => parseMessageList({ messages: [], queued: [item] })).toThrow(ChatApiError);
+    expect(() => parseMessageList({ messages: [], queued: 'q-1' })).toThrow(ChatApiError);
+    expect(() => parseQueuedMessage({ id: 'q-1', state: 'queued' })).toThrow(ChatApiError);
+  });
+
+  it('cancels a queued message with DELETE', async () => {
+    const cancelled = {
+      id: 'q 1',
+      text: 'Next',
+      queued_at: '2026-12-01T10:01:00Z',
+      state: 'cancelled',
+      turn_id: null,
+    };
+    const { fetch, calls } = fakeFetch(cancelled);
+    const api = createChatApi({ baseUrl: '/api', fetch });
+    await expect(api.cancelQueued('t1', 'q 1')).resolves.toEqual(cancelled);
+    expect(calls[0]?.input).toBe('/api/chat/threads/t1/queue/q%201');
+    expect(calls[0]?.init.method).toBe('DELETE');
+  });
+
+  it('raises a 409 when a queued message is too late to cancel', async () => {
+    const problem = { type: null, title: 'Conflict', status: 409, detail: 'Already sending.' };
+    const api = createChatApi({
+      baseUrl: '/api',
+      fetch: fakeFetch(problem, 409, 'application/problem+json').fetch,
+    });
+    const error: unknown = await api.cancelQueued('t1', 'q-1').catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ChatApiError);
+    expect(error).toMatchObject({ status: 409 });
   });
 
   it('renames with PATCH and stops with an empty POST', async () => {
@@ -189,6 +287,32 @@ describe('parseChatEvent', () => {
   it('rejects unknown names and bad data', () => {
     expect(() => parseChatEvent('ping', '{"turn_id":"t"}')).toThrow(ChatApiError);
     expect(() => parseChatEvent('turn.started', 'not json')).toThrow(ChatApiError);
+  });
+
+  it('parses the queue events', () => {
+    expect(
+      parseChatEvent(
+        'message.queued',
+        JSON.stringify({ turn_id: null, queued_id: 'q-1', text: 'Next' }),
+      ),
+    ).toEqual({ type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'Next' });
+    expect(
+      parseChatEvent('message.delivered', JSON.stringify({ turn_id: 'turn-2', queued_id: 'q-1' })),
+    ).toEqual({ type: 'message.delivered', turn_id: 'turn-2', queued_id: 'q-1' });
+    expect(
+      parseChatEvent('message.cancelled', JSON.stringify({ turn_id: null, queued_id: 'q-1' })),
+    ).toEqual({ type: 'message.cancelled', turn_id: null, queued_id: 'q-1' });
+  });
+
+  it.each([
+    ['message.queued', { turn_id: 'turn-1', queued_id: 'q-1', text: 'Next' }],
+    ['message.queued', { turn_id: null, queued_id: 'q-1' }],
+    ['message.delivered', { turn_id: null, queued_id: 'q-1' }],
+    ['message.delivered', { turn_id: 'turn-2' }],
+    ['message.cancelled', { turn_id: 'turn-1', queued_id: 'q-1' }],
+    ['message.cancelled', { turn_id: null }],
+  ])('rejects a %s event outside the contract: %o', (name, body) => {
+    expect(() => parseChatEvent(name, JSON.stringify(body))).toThrow(ChatApiError);
   });
 });
 

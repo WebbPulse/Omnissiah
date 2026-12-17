@@ -15,15 +15,21 @@ import {
 import { FiArrowDown } from 'react-icons/fi';
 
 import { turnElementId } from './anchors';
-import type { TurnView } from './transcript';
+import { QueuedItem } from './QueuedItem';
+import type { QueuedView, TurnView } from './transcript';
 import { TurnItem } from './TurnItem';
 
 const STICK_THRESHOLD_PX = 80;
+const NOTHING_QUEUED: readonly QueuedView[] = [];
 
 /** Props for {@link Conversation}. */
 export interface ConversationProps {
   /** The turns, oldest first. */
   turns: readonly TurnView[];
+  /** The messages waiting behind the running turn, in run order. */
+  queued?: readonly QueuedView[];
+  /** Cancels a queued message. */
+  onCancelQueued?: (queuedId: string) => void;
   /** The name the assistant speaks under. */
   assistantName: string;
   /** The open thread, so switching threads scrolls to its end. */
@@ -33,13 +39,15 @@ export interface ConversationProps {
 }
 
 /**
- * Renders the conversation.
+ * Renders the conversation, with the queued messages after its last turn.
  *
- * @param props - The turns, the assistant's name, the thread and a linked turn.
+ * @param props - The turns, the queue, the assistant's name, the thread and a linked turn.
  * @returns The scrolling log.
  */
 export function Conversation({
   turns,
+  queued = NOTHING_QUEUED,
+  onCancelQueued = () => undefined,
   assistantName,
   threadId,
   focusTurnId = null,
@@ -84,7 +92,7 @@ export function Conversation({
     if (stuck.current) {
       toBottom(false);
     }
-  }, [turns, hasFocusTurn, focusTurnId, toBottom]);
+  }, [turns, queued, hasFocusTurn, focusTurnId, toBottom]);
 
   const onScroll = (): void => {
     const element = scroller.current;
@@ -116,6 +124,9 @@ export function Conversation({
               assistantName={assistantName}
               highlighted={turn.turn_id === focusTurnId}
             />
+          ))}
+          {queued.map((item) => (
+            <QueuedItem key={item.id} item={item} onCancel={onCancelQueued} />
           ))}
         </div>
       </div>

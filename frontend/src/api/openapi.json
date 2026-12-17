@@ -1256,13 +1256,21 @@
       },
       "MessageList": {
         "additionalProperties": false,
-        "description": "A thread's history, oldest first.\n\nAttributes:\n    messages: The messages.",
+        "description": "A thread's history, oldest first.\n\nAttributes:\n    messages: The messages.\n    queued: The messages waiting behind the running turn, in the order they will run.",
         "properties": {
           "messages": {
             "items": {
               "$ref": "#/components/schemas/ChatMessage"
             },
             "title": "Messages",
+            "type": "array"
+          },
+          "queued": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/QueuedMessage"
+            },
+            "title": "Queued",
             "type": "array"
           }
         },
@@ -1441,6 +1449,56 @@
           "detail"
         ],
         "title": "Problem",
+        "type": "object"
+      },
+      "QueueState": {
+        "enum": [
+          "queued",
+          "sending",
+          "delivered",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "QueuedMessage": {
+        "additionalProperties": false,
+        "description": "A message posted while a turn ran on its thread, sent as a later turn of its own.\n\nAttributes:\n    id: The queued message's ID, which a cancel and `message.delivered` name.\n    text: What it says.\n    queued_at: When it was posted.\n    state: `queued` while it waits, `sending` while it is being sent, `delivered` once\n        it started its turn, and `cancelled` once cancelled before that.\n    turn_id: The turn it started, once delivered.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "queued_at": {
+            "format": "date-time",
+            "title": "Queued At",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueueState"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "queued_at",
+          "state"
+        ],
+        "title": "QueuedMessage",
         "type": "object"
       },
       "ScopeBudget": {
@@ -2279,15 +2337,43 @@
       },
       "TurnAccepted": {
         "additionalProperties": false,
-        "description": "The turn a message started.\n\nAttributes:\n    turn_id: The turn, named by every event it streams.",
+        "description": "What a posted message became: a turn started at once, or a message queued behind one.\n\nAttributes:\n    state: `delivered` when the message started its turn at once, `queued` when it\n        waits behind the thread's running turn.\n    turn_id: The turn it started, named by every event it streams; None while queued.\n    queued_id: The queued message, which `message.delivered` and a cancel name; None\n        when it was delivered at once.",
         "properties": {
-          "turn_id": {
-            "title": "Turn Id",
+          "queued_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queued Id"
+          },
+          "state": {
+            "enum": [
+              "delivered",
+              "queued"
+            ],
+            "title": "State",
             "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
           }
         },
         "required": [
-          "turn_id"
+          "state",
+          "turn_id",
+          "queued_id"
         ],
         "title": "TurnAccepted",
         "type": "object"
@@ -3143,7 +3229,7 @@
         "summary": "List Messages"
       },
       "post": {
-        "description": "Send a message to the root SME, starting a turn whose events the stream carries.",
+        "description": "Send a message to the root SME, or queue it to run next while a turn runs.",
         "operationId": "postChatMessage",
         "parameters": [
           {
@@ -3187,16 +3273,6 @@
             },
             "description": "Not Found"
           },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ChatProblem"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
           "422": {
             "content": {
               "application/json": {
@@ -3229,6 +3305,75 @@
           }
         },
         "summary": "Post Message"
+      }
+    },
+    "/api/chat/threads/{thread_id}/queue/{queued_id}": {
+      "delete": {
+        "description": "Cancel a queued message before it is sent; 409 once it was sent or cancelled.",
+        "operationId": "cancelQueuedChatMessage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "queued_id",
+            "required": true,
+            "schema": {
+              "title": "Queued Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuedMessage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProblem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Queued"
       }
     },
     "/api/chat/threads/{thread_id}/stop": {

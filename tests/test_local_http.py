@@ -606,6 +606,7 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/chat/threads/{thread_id}",
         "/api/chat/threads/{thread_id}/events",
         "/api/chat/threads/{thread_id}/messages",
+        "/api/chat/threads/{thread_id}/queue/{queued_id}",
         "/api/chat/threads/{thread_id}/stop",
         "/api/chat/tree",
     }

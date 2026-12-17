@@ -8,6 +8,8 @@ import type {
   ChatEvent,
   ChatMessage,
   ChatThread,
+  MessageList,
+  QueuedMessage,
   SmeNode,
   StreamListener,
   StreamStatus,
@@ -81,13 +83,19 @@ export class FakeChatApi implements ChatApi {
   tree: SmeNode = TREE;
   threads: ChatThread[] = [];
   history = new Map<string, ChatMessage[]>();
+  /** The messages each thread's history lists as still queued. */
+  queued = new Map<string, QueuedMessage[]>();
   listeners = new Map<string, StreamListener>();
   subscribeOptions: { threadId: string; lastEventId: string | null }[] = [];
   sendFailure: Error | null = null;
   createFailure: Error | null = null;
+  /** When true, a sent message is queued instead of starting a turn. */
+  queueSends = false;
   nextTurn = 1;
+  nextQueued = 1;
   nextThread = 1;
   stopFailure: Error | null = null;
+  cancelFailure: Error | null = null;
 
   getTree = (): Promise<SmeNode> => {
     this.calls.push({ method: 'getTree', args: [] });
@@ -118,9 +126,12 @@ export class FakeChatApi implements ChatApi {
     return Promise.resolve(renamed);
   };
 
-  listMessages = (threadId: string): Promise<readonly ChatMessage[]> => {
+  listMessages = (threadId: string): Promise<MessageList> => {
     this.calls.push({ method: 'listMessages', args: [threadId] });
-    return Promise.resolve(this.history.get(threadId) ?? []);
+    return Promise.resolve({
+      messages: this.history.get(threadId) ?? [],
+      queued: this.queued.get(threadId) ?? [],
+    });
   };
 
   sendMessage = (threadId: string, text: string): Promise<TurnAccepted> => {
@@ -128,9 +139,28 @@ export class FakeChatApi implements ChatApi {
     if (this.sendFailure !== null) {
       return Promise.reject(this.sendFailure);
     }
+    if (this.queueSends) {
+      const queuedId = `q-${this.nextQueued}`;
+      this.nextQueued += 1;
+      return Promise.resolve({ state: 'queued', turn_id: null, queued_id: queuedId });
+    }
     const turnId = `turn-${this.nextTurn}`;
     this.nextTurn += 1;
-    return Promise.resolve({ turn_id: turnId });
+    return Promise.resolve({ state: 'delivered', turn_id: turnId, queued_id: null });
+  };
+
+  cancelQueued = (threadId: string, queuedId: string): Promise<QueuedMessage> => {
+    this.calls.push({ method: 'cancelQueued', args: [threadId, queuedId] });
+    if (this.cancelFailure !== null) {
+      return Promise.reject(this.cancelFailure);
+    }
+    return Promise.resolve({
+      id: queuedId,
+      text: '',
+      queued_at: '2026-12-01T10:00:00Z',
+      state: 'cancelled',
+      turn_id: null,
+    });
   };
 
   stopTurn = (threadId: string): Promise<void> => {
