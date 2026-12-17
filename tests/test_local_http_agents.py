@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
@@ -11,15 +12,23 @@ from typer.testing import CliRunner
 
 from omnissiah.cli.app import app as cli_app
 from omnissiah.core.manifest import Autonomy, Model, TrackerScope, TrackerScopeKind
-from omnissiah.core.models import AgentId
+from omnissiah.core.models import AgentId, IssueKey
 from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus
+from omnissiah.core.subagents import SubagentReport, SubagentStatus
+from omnissiah.core.worktrees import Worktree
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.http import create_app, new_token
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.subagent_launches import SubagentLaunch
+from omnissiah.local.subagent_store import SqliteSubagentStore
+from tests.fakes import ManualClock
 
 pytestmark = pytest.mark.component
 
+SPAWNED: Final = datetime(2026, 12, 14, 9, tzinfo=UTC)
+REPO: Final = "WebbPulse/Omnissiah"
+BRANCH: Final = "omnissiah/project-OMNI/fix-login"
 PORT: Final = 8766
 TOKEN: Final = new_token()
 ORIGIN: Final = f"http://127.0.0.1:{PORT}"
@@ -64,6 +73,30 @@ async def _register(data_dir: Path) -> None:
     )
     try:
         await store.apply([SmeChange(kind=ChangeKind.CREATED, after=sme)])
+    finally:
+        store.close()
+
+
+async def _spawn(data_dir: Path) -> None:
+    """Record a running subagent of the core SME, with its issue, branch, pull request and cost.
+
+    Args:
+        data_dir: The data directory.
+    """
+    store = SqliteSubagentStore(data_dir, clock=ManualClock(SPAWNED))
+    worktree = Worktree(
+        owner=CORE, name="fix-login", path=data_dir / "fix-login", branch=BRANCH, base=None
+    )
+    try:
+        await store.launched(CORE, REPO, "fix-login", SubagentLaunch(issue=IssueKey("OMNI-7")))
+        await store.changed(
+            CORE,
+            REPO,
+            SubagentReport(
+                "fix-login", SubagentStatus.RUNNING, worktree=worktree, cost_micro_usd=420_000
+            ),
+        )
+        await store.linked(CORE, REPO, "fix-login", 12, "https://pr.test/12")
     finally:
         store.close()
 
@@ -158,8 +191,54 @@ def test_agents_list_every_sme_with_its_status_and_spend(tmp_path: Path) -> None
             "lease_expires_at": None,
             "last_capped": None,
             "spent_today_usd": 0.0,
+            "subagents": [],
+            "scopes": [
+                {
+                    "scope_id": "omnissiah",
+                    "name": "Omnissiah",
+                    "key": None,
+                    "manifest_scope_id": "omnissiah",
+                }
+            ],
         }
     ]
+    assert body["swarm"] == {
+        "smes": 1,
+        "subagents": 0,
+        "queued": 0,
+        "running": 0,
+        "finished": 0,
+        "failed": 0,
+        "total": 1,
+    }
+
+
+def test_agents_list_each_subagent_with_what_its_tree_row_shows(tmp_path: Path) -> None:
+    """A subagent carries its state, issue, repository, branch, pull request, spend and start."""
+    config = _install(tmp_path)
+    asyncio.run(_spawn(tmp_path / "data"))
+    body = _client(config).get("/api/agents").json()
+    (agent,) = body["agents"]
+    assert agent["subagents"] == [
+        {
+            "name": "fix-login",
+            "repo": REPO,
+            "status": "running",
+            "state": "running",
+            "branch": BRANCH,
+            "issue": "OMNI-7",
+            "pull_request": 12,
+            "pull_request_url": "https://pr.test/12",
+            "error": None,
+            "started_at": "2026-12-14T09:00:00Z",
+            "updated_at": "2026-12-14T09:00:00Z",
+            "finished_at": None,
+            "spent_usd": 0.42,
+            "delegations": [],
+            "chats": [],
+        }
+    ]
+    assert (body["swarm"]["subagents"], body["swarm"]["running"]) == (1, 1)
 
 
 def test_spend_reports_today_against_the_global_cap(tmp_path: Path) -> None:

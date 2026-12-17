@@ -1,0 +1,4 @@
+# Tracker hygiene
+- Do not file issues for mechanical steps, such as fast-forwarding a branch, re-running CI or closing a duplicate pull request. Do the step yourself, or ask for it inline in your reply to root. Issues are for work that changes the product.
+- When a blocker falls in your scope, pick it up and open the pull request in the same turn: delegate it to a subagent and open the pull request yourself.
+- When a blocker falls outside your scope, route it through root to the SME that owns it.

@@ -63,6 +63,7 @@ from omnissiah.local.config import (
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.reload import ReloadState, read_reload_state
+from omnissiah.local.subagent_store import SqliteSubagentStore
 from omnissiah.local.traffic_store import SqliteTrafficStore
 
 if TYPE_CHECKING:
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from omnissiah.core.models import AgentId, Event
     from omnissiah.core.registry import KillSwitchState, Sme
     from omnissiah.local.config import LocalConfig
+    from omnissiah.local.subagent_store import StoredSubagent
 
 DAILY_BUDGET_KEY = "daily_budget_usd"
 DAILY_BUDGET_PROBLEM = f"{DAILY_BUDGET_KEY}: must be a positive number of US dollars"
@@ -278,11 +280,13 @@ class StatusView:
         kill_switch: The kill switch's state if it is engaged, or None.
         reload: What the running `omnissiah up` last did with config edits, or None
             when it is not running.
+        subagents: Every subagent the SMEs spawned, finished ones included, oldest first.
     """
 
     rows: tuple[control.SmeRow, ...]
     kill_switch: KillSwitchState | None
     reload: ReloadState | None = None
+    subagents: tuple[StoredSubagent, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,7 +384,8 @@ class LocalConfigService:
         """Describe every SME and the kill switch.
 
         Returns:
-            The SMEs with their effective autonomy, queue, lease and caps, and the switch.
+            The SMEs with their effective autonomy, queue, lease and caps, the switch, and
+            the subagents they spawned.
 
         Raises:
             ConfigError: If the config is invalid.
@@ -393,15 +398,23 @@ class LocalConfigService:
         store = SqliteRegistryStore(config.data_dir)
         queue = SqliteLockQueue(config.data_dir)
         traffic = SqliteTrafficStore(config.data_dir)
+        swarm = SqliteSubagentStore(config.data_dir)
         try:
-            rows = await control.status_rows(store, queue, manifest, levels, traffic)
+            rows = await control.status_rows(
+                store, queue, manifest, levels, traffic=traffic, holds=queue
+            )
             killed = await store.kill_switch()
+            subagents = await swarm.subagents()
         finally:
+            swarm.close()
             traffic.close()
             queue.close()
             store.close()
         return StatusView(
-            rows=tuple(rows), kill_switch=killed, reload=read_reload_state(config.data_dir)
+            rows=tuple(rows),
+            kill_switch=killed,
+            reload=read_reload_state(config.data_dir),
+            subagents=tuple(subagents),
         )
 
     def reload_state(self) -> ReloadState | None:
@@ -539,12 +552,13 @@ class LocalConfigService:
             store.close()
         return PauseChange(paused=paused, changed=tuple(sme.agent_id for sme in changed))
 
-    async def wake(self, agent_id: AgentId, note: str = "") -> Event:
+    async def wake(self, agent_id: AgentId, note: str = "", *, now: bool = False) -> Event:
         """Queue a manual wake for an SME, claimable at once.
 
         Args:
             agent_id: The SME to wake.
             note: Why, which the SME sees as the event's subject.
+            now: Clear any hold on the SME's pending wake so it is claimable at once.
 
         Returns:
             The event queued.
@@ -558,7 +572,7 @@ class LocalConfigService:
         store = SqliteRegistryStore(config.data_dir)
         queue = SqliteLockQueue(config.data_dir)
         try:
-            return await control.wake(store, queue, agent_id, note=note, clock=self._clock)
+            return await control.wake(store, queue, agent_id, note=note, now=now, clock=self._clock)
         finally:
             queue.close()
             store.close()

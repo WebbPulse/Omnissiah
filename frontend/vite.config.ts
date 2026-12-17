@@ -5,6 +5,7 @@
 
 import { fileURLToPath } from 'node:url';
 
+import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vitest/config';
 
@@ -13,12 +14,13 @@ const bundleDirectory = fileURLToPath(new URL('../src/omnissiah/local/ui_static'
 const NODE_TESTS = ['src/dependencies.test.ts', 'src/vendor/**/*.test.ts'];
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   build: {
     outDir: bundleDirectory,
     emptyOutDir: true,
   },
   test: {
+    globals: true,
     projects: [
       {
         extends: true,

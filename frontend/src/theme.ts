@@ -1,5 +1,6 @@
 /**
- * The application's theme store: dark by default, toggled between dark and light.
+ * The application's theme store: dark by default, with light and the system
+ * setting as the other choices.
  */
 
 import { createThemeStore } from './vendor/webbpulse-app-shell/src/theme';
@@ -8,5 +9,5 @@ import { createThemeStore } from './vendor/webbpulse-app-shell/src/theme';
 export const themeStore = createThemeStore({
   storageKey: 'omnissiah-theme',
   defaultPreference: 'dark',
-  modes: ['dark', 'light'],
+  modes: ['dark', 'light', 'system'],
 });

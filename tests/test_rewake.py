@@ -23,9 +23,11 @@ from omnissiah.core import (
     due_time,
     event_key,
     is_default_rewake_only,
+    is_due,
     is_rewake_only,
     merged_not_before,
     schedule_rewake,
+    split_due,
     wake_me_in,
 )
 from tests.fakes import InMemoryLockQueue, ManualClock
@@ -171,6 +173,93 @@ async def test_scheduling_the_same_rewake_twice_delivers_it_once() -> None:
     lease = await queue.claim("worker", TTL)
     assert lease is not None
     assert lease.wake.events == (rewake.event,)
+
+
+@pytest.mark.anyio
+async def test_an_hour_rewake_is_not_delivered_with_an_event_a_minute_later() -> None:
+    """Another event waking the agent at +1 min leaves its 1h re-wake pending until due."""
+    clock = ManualClock()
+    queue = InMemoryLockQueue(clock)
+    rewake = wake_me_in(AGENT, timedelta(hours=1), "check CI", now=clock())
+    await schedule_rewake(queue, rewake)
+    clock.advance(timedelta(minutes=1))
+    await queue.enqueue(_comment(clock()))
+    lease = await queue.claim("worker", TTL)
+    assert lease is not None
+    assert rewake.event not in lease.wake.events
+    assert [event.reason for event in lease.wake.events] == [WakeReason.COMMENT]
+    assert all(event.occurred_at <= clock() for event in lease.wake.events)
+    await queue.complete(lease)
+    assert await queue.claim("worker", TTL) is None
+    assert queue.pending[AGENT].wake == rewake.wake
+    assert queue.pending[AGENT].not_before == rewake.due_at
+
+
+@pytest.mark.anyio
+async def test_an_hour_rewake_is_delivered_at_its_due_time() -> None:
+    """The held re-wake fires at +1h, stamped no later than the clock."""
+    clock = ManualClock()
+    queue = InMemoryLockQueue(clock)
+    rewake = wake_me_in(AGENT, timedelta(hours=1), "check CI", now=clock())
+    await schedule_rewake(queue, rewake)
+    clock.advance(timedelta(minutes=1))
+    await queue.enqueue(_comment(clock()))
+    first = await queue.claim("worker", TTL)
+    assert first is not None
+    await queue.complete(first)
+    while clock() < rewake.due_at:
+        assert await queue.claim("worker", TTL) is None
+        clock.advance(timedelta(minutes=1))
+    lease = await queue.claim("worker", TTL)
+    assert lease is not None
+    assert lease.wake == rewake.wake
+    assert all(event.occurred_at <= clock() for event in lease.wake.events)
+
+
+@pytest.mark.anyio
+async def test_a_rewake_queued_behind_a_running_turn_waits_for_its_due_time() -> None:
+    """A re-wake asked for mid-turn does not ride along with the next upstream event."""
+    clock = ManualClock()
+    queue = InMemoryLockQueue(clock)
+    await queue.enqueue(_comment(clock()))
+    running = await queue.claim("worker", TTL)
+    assert running is not None
+    rewake = wake_me_in(AGENT, timedelta(hours=1), "check CI", now=clock())
+    await schedule_rewake(queue, rewake)
+    clock.advance(timedelta(minutes=1))
+    await queue.enqueue(_comment(clock(), "c2"))
+    await queue.complete(running)
+    lease = await queue.claim("worker", TTL)
+    assert lease is not None
+    assert [event.event_id for event in lease.wake.events] == ["c2"]
+    await queue.complete(lease)
+    clock.now = rewake.due_at
+    due = await queue.claim("worker", TTL)
+    assert due is not None
+    assert due.wake == rewake.wake
+
+
+@given(now=times, delay=delays, offset=st.integers(min_value=-(10**9), max_value=10**9))
+def test_split_due_never_hands_out_a_future_rewake(
+    now: datetime, delay: timedelta, offset: int
+) -> None:
+    """Whatever the clock, the due part holds no re-wake stamped after it."""
+    rewake = wake_me_in(AGENT, delay, "check CI", now=now)
+    comment = _comment(now)
+    merged = coalesce((*rewake.wake.events, *comment.events))[0]
+    clock = now + timedelta(microseconds=offset)
+    due, early = split_due(merged, clock)
+    assert due is not None
+    assert all(is_due(event, clock) for event in due.events)
+    assert all(
+        event.occurred_at <= clock
+        for event in due.events
+        if event.reason is WakeReason.TIMED_REWAKE
+    )
+    held = () if early is None else early.events
+    assert (rewake.event in held) == (rewake.due_at > clock)
+    kept = sorted(event.event_id for event in (*due.events, *held))
+    assert kept == sorted(event.event_id for event in merged.events)
 
 
 def test_is_rewake_only() -> None:

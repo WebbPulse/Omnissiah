@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from omnissiah.adapters.github.auth import GitHubAuthError
 from omnissiah.cloud.router.entrypoint import github_files
 from omnissiah.cloud.router.files import (
+    CHECK_PERMISSIONS,
     ROUTER_PERMISSIONS,
     ChangedFiles,
     GitHubFilesSource,
@@ -26,7 +27,7 @@ from omnissiah.observability.redaction import Redactor
 from tests.ingress.support import FakeSsm
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
 
@@ -35,6 +36,8 @@ APP_ID: Final = "6113810"
 KEY_NAME: Final = "/omnissiah/github-app-private-key"
 MINTED: Final = "ghs_routerreadonlytoken0001"
 FILES: Final = "/repos/Acme/mono/pulls/7/files"
+HEAD: Final = "a" * 40
+CHECK_RUNS: Final = f"/repos/Acme/mono/commits/{HEAD}/check-runs"
 
 
 @pytest.fixture(scope="module")
@@ -73,12 +76,37 @@ class FakeFiles:
     Attributes:
         files: Each pull request's files, by repository and number.
         reads: Each read's repository and number, in order.
+        runs: Each commit's check runs, by repository and commit.
+        run_reads: Each check runs read's repository and commit, in order.
     """
 
     files: dict[tuple[str, int], tuple[str, ...]] = field(
         default_factory=dict[tuple[str, int], tuple[str, ...]]
     )
     reads: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
+    runs: dict[tuple[str, str], list[dict[str, object]]] = field(
+        default_factory=dict[tuple[str, str], list[dict[str, object]]]
+    )
+    run_reads: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+
+    async def list_check_runs(self, repo: str, head_sha: str) -> Sequence[Mapping[str, object]]:
+        """List a commit's check runs.
+
+        Args:
+            repo: The repository.
+            head_sha: The commit.
+
+        Returns:
+            Its check runs.
+
+        Raises:
+            PullRequestFilesError: If the mapping does not hold the commit.
+        """
+        self.run_reads.append((repo, head_sha))
+        if (repo, head_sha) not in self.runs:
+            msg = f"{repo}@{head_sha} is unknown"
+            raise PullRequestFilesError(msg)
+        return self.runs[repo, head_sha]
 
     async def list_files(self, repo: str, number: int) -> Sequence[str]:
         """List a pull request's files.
@@ -179,6 +207,110 @@ async def test_a_failed_read_is_none_and_is_not_retried() -> None:
     assert await files.of("acme/mono", 8, None) is None
 
     assert fake.reads == [("acme/mono", 8)]
+
+
+async def test_check_runs_are_read_afresh_on_every_call() -> None:
+    """A head's check runs are never cached, and an unreadable head is None."""
+    fake = FakeFiles(runs={("acme/mono", HEAD): [{"id": 1}]})
+    files = ChangedFiles(fake)
+
+    assert await files.check_runs("acme/mono", HEAD) == ({"id": 1},)
+    fake.runs["acme/mono", HEAD].append({"id": 2})
+    assert await files.check_runs("acme/mono", HEAD) == ({"id": 1}, {"id": 2})
+    assert await files.check_runs("acme/mono", "b" * 40) is None
+
+    assert fake.run_reads == [("acme/mono", HEAD), ("acme/mono", HEAD), ("acme/mono", "b" * 40)]
+
+
+def runs_page(start: int, count: int, next_url: str | None) -> httpx.Response:
+    """Build one page of a commit's check runs.
+
+    Args:
+        start: The first run's ID.
+        count: How many runs the page holds.
+        next_url: The next page's URL, or None on the last page.
+
+    Returns:
+        The response.
+    """
+    headers = {} if next_url is None else {"Link": f'<{next_url}>; rel="next"'}
+    return httpx.Response(
+        200,
+        json={
+            "total_count": 150,
+            "check_runs": [{"id": i} for i in range(start, start + count)],
+        },
+        headers=headers,
+    )
+
+
+async def test_a_heads_check_runs_are_read_across_every_page(
+    router: respx.MockRouter, private_pem: str
+) -> None:
+    """A head's check runs are read page by page, with a token narrowed to reading checks."""
+    mint = install(router)
+    second = f"{API}{CHECK_RUNS}?per_page=100&page=2"
+    pages = iter([runs_page(0, 100, second), runs_page(100, 50, None)])
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Serve the next page, recording the request.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The next page.
+        """
+        requests.append(request)
+        return next(pages)
+
+    router.get(CHECK_RUNS).mock(side_effect=respond)
+
+    async with source(private_pem).session() as session:
+        runs = await session.list_check_runs("Acme/mono", HEAD)
+
+    assert [run["id"] for run in runs] == list(range(150))
+    assert [request.url.params.get("page") for request in requests] == [None, "2"]
+    assert {request.headers["Authorization"] for request in requests} == {f"Bearer {MINTED}"}
+    assert json.loads(mint.calls.last.request.content)["permissions"] == dict(CHECK_PERMISSIONS)
+
+
+async def test_a_check_runs_page_link_outside_the_api_is_refused(
+    router: respx.MockRouter, private_pem: str
+) -> None:
+    """A `next` link leaving the GitHub API is never followed."""
+    install(router)
+    router.get(CHECK_RUNS).mock(return_value=runs_page(0, 1, "https://evil.example/runs"))
+
+    async with source(private_pem).session() as session:
+        with pytest.raises(PullRequestFilesError, match="leaves the GitHub API"):
+            await session.list_check_runs("Acme/mono", HEAD)
+
+
+@pytest.mark.parametrize(
+    ("repo", "head_sha"),
+    [("Acme/mono", "../../pulls"), ("Acme/mono", ""), ("not-a-repo", "a" * 40)],
+)
+async def test_a_malformed_check_runs_read_is_a_files_error(
+    private_pem: str, repo: str, head_sha: str
+) -> None:
+    """A commit that is not a SHA, or a repository that is not `owner/name`, is refused."""
+    async with source(private_pem).session() as session:
+        with pytest.raises(PullRequestFilesError):
+            await session.list_check_runs(repo, head_sha)
+
+
+async def test_a_malformed_check_runs_page_is_a_files_error(
+    router: respx.MockRouter, private_pem: str
+) -> None:
+    """A page without a list of check run objects is a `PullRequestFilesError`."""
+    install(router)
+    router.get(CHECK_RUNS).respond(200, json={"check_runs": [1]})
+
+    async with source(private_pem).session() as session:
+        with pytest.raises(PullRequestFilesError):
+            await session.list_check_runs("Acme/mono", HEAD)
 
 
 async def test_a_large_pull_requests_files_are_read_across_every_page(

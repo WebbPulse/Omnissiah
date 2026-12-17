@@ -21,7 +21,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, cast
@@ -98,6 +98,20 @@ FROM audit_events
 WHERE seq IN (SELECT MAX(seq) FROM audit_events GROUP BY agent_id)
 ORDER BY agent_id
 """
+
+SEARCH: Final = """
+SELECT seq, at, agent_id, tool, outcome, target, detail, writes, shadow, issue, cause, turn
+FROM audit_events
+WHERE (:since IS NULL OR at >= :since)
+    AND (:agent IS NULL OR agent_id = :agent)
+    AND (:issue IS NULL OR issue = :issue)
+    AND (:outcome IS NULL OR outcome = :outcome)
+    AND (:causes IS NULL OR EXISTS (
+        SELECT 1 FROM json_each(cause) WHERE value IN (SELECT value FROM json_each(:causes))
+    ))
+ORDER BY seq ASC LIMIT :limit
+"""
+SEARCH_LIMIT: Final = 10_000
 
 
 def _micros(moment: datetime) -> int:
@@ -446,3 +460,35 @@ class AuditReader:
         """
         rows = await asyncio.to_thread(_select, self.path, LATEST_BY_AGENT, {})
         return AuditLatest(entries=tuple(rows))
+
+    async def search(  # noqa: PLR0913
+        self,
+        *,
+        since: datetime | None = None,
+        agent: str | None = None,
+        issue: str | None = None,
+        outcome: AuditOutcome | None = None,
+        causes: Iterable[str] | None = None,
+        limit: int = SEARCH_LIMIT,
+    ) -> tuple[AuditEntry, ...]:
+        """Read the actions that match every filter given, oldest first.
+
+        Args:
+            since: Keep only actions attempted at or after this time.
+            agent: Keep only this SME's actions.
+            issue: Keep only actions naming this issue.
+            outcome: Keep only actions that ended this way.
+            causes: Keep only actions caused by at least one of these event IDs.
+            limit: The most actions to return, the oldest ones.
+
+        Returns:
+            The actions, oldest first.
+        """
+        parameters: dict[str, object] = {
+            **_filters(agent, issue, None),
+            "since": None if since is None else _micros(since),
+            "outcome": None if outcome is None else outcome.value,
+            "causes": None if causes is None else json.dumps(list(causes)),
+            "limit": max(limit, 1),
+        }
+        return tuple(await asyncio.to_thread(_select, self.path, SEARCH, parameters))

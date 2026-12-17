@@ -10,9 +10,12 @@ import pytest
 from omnissiah.core import AgentId
 from omnissiah.core.manifest import VerificationCheck
 from omnissiah.core.subagents import (
+    BUDGET_NUDGE,
+    FAILED_TURN,
     SubagentExistsError,
     SubagentFinishedError,
     SubagentLauncher,
+    SubagentObserver,
     SubagentPool,
     SubagentReply,
     SubagentReport,
@@ -20,6 +23,8 @@ from omnissiah.core.subagents import (
     SubagentStatus,
     UnknownSubagentError,
     WorktreeSnapshots,
+    describe_failure,
+    with_branch,
 )
 from omnissiah.core.verification import CheckStatus
 from omnissiah.core.worktrees import WorktreeManager, WorktreeOutcome
@@ -41,6 +46,48 @@ TESTS = VerificationCheck(name="tests", command=("pytest",))
 
 class BoomError(Exception):
     """Raised by a test to stand in for a crashing subagent."""
+
+
+class RecordingObserver:
+    """A `SubagentObserver` that keeps what it hears."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        """Start with nothing heard.
+
+        Args:
+            fail: Whether each call raises after recording.
+        """
+        self.reports: list[SubagentReport] = []
+        self.links: list[tuple[str, int, str]] = []
+        self._fail = fail
+
+    async def changed(self, report: SubagentReport) -> None:
+        """Keep a report.
+
+        Args:
+            report: The report.
+
+        Raises:
+            BoomError: When told to fail.
+        """
+        self.reports.append(report)
+        if self._fail:
+            raise BoomError
+
+    async def linked(self, name: str, number: int, url: str) -> None:
+        """Keep a pull request link.
+
+        Args:
+            name: The subagent's name.
+            number: The pull request's number.
+            url: Its web address.
+
+        Raises:
+            BoomError: When told to fail.
+        """
+        self.links.append((name, number, url))
+        if self._fail:
+            raise BoomError
 
 
 async def _settle() -> None:
@@ -100,8 +147,10 @@ def test_fakes_satisfy_the_protocols() -> None:
     """Pyright checks the fakes against the subagent Protocols through these annotations."""
     launcher: SubagentLauncher = ScriptedSubagentLauncher()
     heads: WorktreeSnapshots = StaticSnapshots()
+    observer: SubagentObserver = RecordingObserver()
     assert launcher is not None
     assert heads is not None
+    assert observer is not None
 
 
 async def test_each_subagent_works_in_its_own_worktree_and_branch() -> None:
@@ -296,6 +345,7 @@ async def test_a_subagent_whose_turn_errs_fails() -> None:
 
     assert report.status is SubagentStatus.FAILED
     assert report.reply == "rate limited"
+    assert report.error == FAILED_TURN
     assert backend.worktrees == {}
 
 
@@ -512,3 +562,241 @@ def test_the_pool_refuses_a_bad_configuration(
             limit=limit,
             verify_attempts=attempts,
         )
+
+
+async def test_the_observer_hears_each_change_and_pull_request() -> None:
+    """The observer hears a subagent queue, start in its worktree, finish and open a PR."""
+    observer = RecordingObserver()
+    manager = WorktreeManager(_backend(), root=ROOT, owner=SME)
+    pool = SubagentPool(manager, ScriptedSubagentLauncher(), observer=observer)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="work"))
+    report = await pool.wait("omni-1")
+    assert report.worktree is not None
+    linked = await pool.link_pull_request(report.worktree.branch, 9, "https://example.test/9")
+    missing = await pool.link_pull_request("no-such-branch", 10, "https://example.test/10")
+
+    statuses = [heard.status for heard in observer.reports]
+    assert statuses[0] is SubagentStatus.QUEUED
+    assert observer.reports[0].worktree is None
+    assert any(
+        heard.status is SubagentStatus.RUNNING and heard.worktree is not None
+        for heard in observer.reports
+    )
+    assert statuses[-1] is SubagentStatus.DONE
+    assert (linked, missing) == ("omni-1", None)
+    assert observer.links == [("omni-1", 9, "https://example.test/9")]
+
+
+async def test_a_failing_observer_never_stops_a_subagent() -> None:
+    """What the observer raises is logged, and the subagent still finishes."""
+    observer = RecordingObserver(fail=True)
+    manager = WorktreeManager(_backend(), root=ROOT, owner=SME)
+    pool = SubagentPool(manager, ScriptedSubagentLauncher(), observer=observer)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="work"))
+    report = await pool.wait("omni-1")
+    assert report.status is SubagentStatus.DONE
+    assert report.worktree is not None
+    assert await pool.link_pull_request(report.worktree.branch, 9, "u") == "omni-1"
+    assert observer.reports
+
+
+BRANCH = "omnissiah/project-1/omni-1"
+WORKTREE = ROOT / "project-1" / "omni-1"
+STALLED = SubagentReply(
+    "looking",
+    failed=True,
+    stop_reason="stalled",
+    errors=("repeated Read 5\N{MULTIPLICATION SIGN}", 'last calls: Read {"file_path": "a.py"}'),
+)
+
+
+def _capped(errors: tuple[str, ...] = ("spent $2.00",)) -> SubagentReply:
+    """Build a reply whose turn stopped at its budget cap.
+
+    Args:
+        errors: What the result reported.
+
+    Returns:
+        The reply.
+    """
+    return SubagentReply("capped", failed=True, stop_reason="error_max_budget_usd", errors=errors)
+
+
+class FailingSnapshots(StaticSnapshots):
+    """Snapshots whose every commit fails."""
+
+    async def snapshot(self, worktree: Path, message: str) -> str:
+        """Fail to commit.
+
+        Args:
+            worktree: The worktree.
+            message: The commit message.
+
+        Raises:
+            BoomError: Always.
+        """
+        self.messages.append((worktree, message))
+        raise BoomError
+
+
+async def test_a_budget_capped_subagent_is_nudged_then_done() -> None:
+    """A budget cap is answered with a nudge to continue, and the subagent then finishes."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher({"omni-1": [_capped()]})
+    pool = _pool(backend, launcher, verifier=ScriptedVerifier(), snapshots=StaticSnapshots())
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.DONE
+    assert launcher.sessions["omni-1"].messages == ["go", BUDGET_NUDGE]
+    assert report.error is None
+    assert WORKTREE in backend.worktrees
+
+
+async def test_the_budget_nudge_gives_up_after_two() -> None:
+    """A third budget cap fails the subagent, keeping its work on its branch."""
+    backend = _backend()
+    heads = StaticSnapshots()
+    launcher = ScriptedSubagentLauncher({"omni-1": [_capped(), _capped(), _capped()]})
+    pool = _pool(backend, launcher, verifier=ScriptedVerifier(), snapshots=heads)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.FAILED
+    assert launcher.sessions["omni-1"].messages == ["go", BUDGET_NUDGE, BUDGET_NUDGE]
+    expected = f"stopped: error_max_budget_usd (spent $2.00); work kept on branch {BRANCH}"
+    assert report.error == expected
+    assert heads.messages == [(WORKTREE, "omni-1: work in progress (failed)")]
+    assert backend.worktrees == {}
+    assert BRANCH in backend.branches
+
+
+async def test_a_stalled_subagent_keeps_its_branch_and_reports_the_stall() -> None:
+    """A stall fails the subagent at once, commits its work and names the stall and branch."""
+    backend = _backend()
+    heads = StaticSnapshots()
+    launcher = ScriptedSubagentLauncher({"omni-1": [STALLED]})
+    pool = _pool(backend, launcher, verifier=ScriptedVerifier(), snapshots=heads)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.FAILED
+    assert launcher.sessions["omni-1"].messages == ["go"]
+    assert report.error == (
+        "stalled: repeated Read 5\N{MULTIPLICATION SIGN}; "
+        'last calls: Read {"file_path": "a.py"}; '
+        f"work kept on branch {BRANCH}"
+    )
+    assert heads.messages == [(WORKTREE, "omni-1: work in progress (failed)")]
+    assert backend.worktrees == {}
+    assert BRANCH in backend.branches
+
+
+async def test_a_crashed_subagent_has_its_work_committed() -> None:
+    """A crash mid-run commits the work before the worktree goes, and names the branch."""
+    backend = _backend()
+    heads = StaticSnapshots()
+    launcher = ScriptedSubagentLauncher({"omni-1": [BoomError("lost the cli")]})
+    pool = _pool(backend, launcher, verifier=ScriptedVerifier(), snapshots=heads)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.FAILED
+    assert report.error == f"BoomError: lost the cli; work kept on branch {BRANCH}"
+    assert heads.messages == [(WORKTREE, "omni-1: work in progress (interrupted)")]
+    assert backend.worktrees == {}
+    assert BRANCH in backend.branches
+
+
+async def test_a_stopped_subagent_has_its_work_committed() -> None:
+    """Stopping a subagent commits its work and names the branch it was kept on."""
+    backend = _backend()
+    heads = StaticSnapshots()
+    launcher = ScriptedSubagentLauncher(hold=True)
+    pool = _pool(backend, launcher, verifier=ScriptedVerifier(), snapshots=heads)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    await _settle()
+
+    report = await pool.stop("omni-1")
+
+    assert report.status is SubagentStatus.STOPPED
+    assert report.error == f"work kept on branch {BRANCH}"
+    assert heads.messages == [(WORKTREE, "omni-1: work in progress (interrupted)")]
+    assert BRANCH in backend.branches
+
+
+async def test_an_unverified_subagent_has_its_work_committed() -> None:
+    """An unverified subagent's last work is committed and its branch named."""
+    heads = StaticSnapshots()
+    verifier = ScriptedVerifier({"lint": CheckStatus.FAILED})
+    pool = _pool(_backend(), ScriptedSubagentLauncher(), verifier=verifier, snapshots=heads)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go", checks=(LINT,)))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.UNVERIFIED
+    assert report.error == f"work kept on branch {BRANCH}"
+    assert heads.messages[-1] == (WORKTREE, "omni-1: work in progress (unverified)")
+
+
+async def test_a_failed_commit_never_hides_why_the_subagent_failed() -> None:
+    """When the work cannot be committed, the error names the cause and no branch."""
+    heads = FailingSnapshots()
+    launcher = ScriptedSubagentLauncher({"omni-1": [STALLED]})
+    pool = _pool(_backend(), launcher, verifier=ScriptedVerifier(), snapshots=heads)
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.FAILED
+    assert report.error is not None
+    assert report.error.startswith("stalled: repeated Read")
+    assert "work kept" not in report.error
+    assert len(heads.messages) == 1
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "errors", "expected"),
+    [
+        (None, (), FAILED_TURN),
+        ("error_max_turns", (), "stopped: error_max_turns"),
+        ("error_during_execution", ("a", "b"), "stopped: error_during_execution (a; b)"),
+        ("stalled", (), "stalled"),
+    ],
+)
+def test_describe_failure_names_the_stop_reason(
+    stop_reason: str | None, errors: tuple[str, ...], expected: str
+) -> None:
+    """Each kind of stop is described from its reason and errors."""
+    reply = SubagentReply("", failed=True, stop_reason=stop_reason, errors=errors)
+
+    assert describe_failure(reply) == expected
+
+
+def test_describe_failure_is_bounded() -> None:
+    """A long list of errors is cut to the error limit."""
+    reply = SubagentReply("", failed=True, stop_reason="stalled", errors=("x" * 2000,))
+
+    assert len(describe_failure(reply)) == 500
+
+
+@pytest.mark.parametrize(
+    ("cause", "branch", "expected"),
+    [
+        ("boom", None, "boom"),
+        (None, None, None),
+        ("boom", "b", "boom; work kept on branch b"),
+        (None, "b", "work kept on branch b"),
+    ],
+)
+def test_with_branch_names_the_kept_branch(
+    cause: str | None, branch: str | None, expected: str | None
+) -> None:
+    """The branch follows the cause, or stands alone without one."""
+    assert with_branch(cause, branch) == expected

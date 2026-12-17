@@ -14,7 +14,8 @@ header and never appears in a log, error or repr.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Self
 from urllib.parse import quote
@@ -55,6 +56,7 @@ from omnissiah.core.models import (
     Issue,
     IssueKey,
     IssueSummary,
+    ProjectMilestone,
     ProjectStatus,
     RelationKind,
     Status,
@@ -203,6 +205,8 @@ class StanduplessTracker:
         self._statuses: dict[str, dict[str, _TeamStatus]] = {}
         self._labels: dict[str, dict[str, str]] = {}
         self._members: dict[str, str] | None = None
+        self._project_names: dict[str, str] = {}
+        self._milestone_names: dict[str, dict[str, str]] = {}
         self._sessions_available = True
 
     async def __aenter__(self) -> Self:
@@ -267,19 +271,30 @@ class StanduplessTracker:
         return self._me
 
     async def get_issue(self, key: IssueKey) -> Issue:
-        """Fetch a single issue by its key.
+        """Fetch a single issue by its key, naming its project and milestone.
 
         Args:
             key: The key of the issue to fetch.
 
         Returns:
-            The issue.
+            The issue, with the names of its project and milestone when the workspace
+            still lists them.
 
         Raises:
             KeyError: If the workspace has no such issue.
-            StanduplessAPIError: If the API refuses the request.
+            StanduplessAPIError: If the API refuses a request.
         """
-        return await self.issue_from_wire(await self._read_issue(key))
+        issue = await self.issue_from_wire(await self._read_issue(key))
+        if issue.project_id is None:
+            return issue
+        milestone_name = None
+        if issue.milestone_id is not None:
+            milestone_name = await self._milestone_name(issue.project_id, issue.milestone_id)
+        return replace(
+            issue,
+            project_name=await self._project_name(issue.project_id),
+            milestone_name=milestone_name,
+        )
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues, triage included, inside an agent's scope.
@@ -585,7 +600,9 @@ class StanduplessTracker:
         """Create an issue, creating any label the team lacks first.
 
         A triage draft goes to the team's triage queue, and a draft with a parent is
-        filed as that issue's sub-issue.
+        filed as that issue's sub-issue. The estimate is sent in the team's scale. A
+        named status is sent as its identifier, and the name Triage files into the
+        triage queue.
 
         Args:
             draft: What to create, and where.
@@ -596,6 +613,7 @@ class StanduplessTracker:
         Raises:
             KeyError: If the workspace has no team with the draft's key prefix, or no
                 issue with the draft's parent key.
+            ValueError: If the team has no status the draft's status names.
             StanduplessAPIError: If the API refuses a request.
         """
         team_id = await self._team_id(draft.team_key)
@@ -610,8 +628,18 @@ class StanduplessTracker:
             "label_ids": list(await self._label_ids(team_id, draft.labels)),
             "triage": draft.triage,
         }
+        if draft.status is not None:
+            status_id = await self._named_status_id(team_id, draft.team_key, draft.status)
+            if status_id is None:
+                payload["triage"] = True
+            else:
+                payload["status_id"] = status_id
         if draft.project_id is not None:
             payload["project_id"] = draft.project_id
+        if draft.milestone_id is not None:
+            payload["project_milestone_id"] = draft.milestone_id
+        if draft.estimate is not None:
+            payload["estimate"] = draft.estimate
         if parent_id is not None:
             payload["parent_id"] = parent_id
         created = await self._http.request(
@@ -756,6 +784,95 @@ class StanduplessTracker:
                 )
             )
         return documents
+
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a project or initiative, or rewrite one of its documents.
+
+        The scope is tried as a project, then as an initiative, as `list_documents`
+        does. A rewrite first checks that the scope lists the document, so an id from
+        another scope is refused. Standupless has no team documents.
+
+        Args:
+            scope_id: The project or initiative id.
+            title: The document's title.
+            content: The document's Markdown.
+            document_id: The scope's document to rewrite, or None to create one.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If the workspace has no such project, initiative or team, or the
+                scope does not list the document.
+            ValueError: If the id names a team, which cannot hold documents.
+            StanduplessAPIError: If the API refuses a request.
+        """
+        try:
+            path, listing = await self._document_scope(scope_id)
+        except KeyError:
+            if await self._is_team(scope_id):
+                msg = (
+                    f"Standupless has no team documents: {scope_id} is a team, so keep the "
+                    "document on one of its projects or initiatives instead"
+                )
+                raise ValueError(msg) from None
+            raise
+        payload: JsonObject = {"title": title, "body": content}
+        if document_id is None:
+            saved = await self._http.request("POST", path, json=payload, missing=scope_id)
+        else:
+            listed = {identifier(row, "document_id") for row in objects(listing, "documents")}
+            if document_id not in listed:
+                raise KeyError(document_id)
+            document_path = f"{self._workspace_path}/documents/{quote(document_id, safe='')}"
+            saved = await self._http.request(
+                "PATCH", document_path, json=payload, missing=document_id
+            )
+        return Document(
+            document_id=identifier(saved, "document_id"),
+            title=optional_string(saved, "title") or title,
+            content=optional_string(saved, "body") or content,
+        )
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones in its manual order.
+
+        A Standupless milestone has no completed or archived field of its own, and its
+        issue counts are no such signal: a milestone whose issues are all closed may
+        still be the one an active project is working toward. So a milestone counts as
+        completed only when its project is no longer open, that is archived or with a
+        completed or cancelled status. The project is read only when it has milestones.
+        Each milestone's target date is read when it has one.
+
+        Args:
+            project_id: The project whose milestones to list.
+
+        Returns:
+            The milestones.
+
+        Raises:
+            KeyError: If the workspace has no such project.
+            StanduplessAPIError: If the API refuses the request.
+        """
+        project_path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}"
+        rows = await self._http.pages(
+            f"{project_path}/milestones", "milestones", {"limit": PAGE_LIMIT}
+        )
+        if not rows:
+            return []
+        project = await self._http.request("GET", project_path, missing=project_id)
+        completed = _project_state(project) is not TrackerScopeState.OPEN
+        return [
+            ProjectMilestone(
+                milestone_id=identifier(row, "milestone_id"),
+                name=string(row, "name"),
+                completed=completed,
+                target_date=_target_date(row),
+            )
+            for row in rows
+        ]
 
     async def open_agent_session(self, key: IssueKey) -> AgentSessionRef:
         """Reuse this agent's open session on an issue, or open one.
@@ -1183,6 +1300,45 @@ class StanduplessTracker:
             return None
         return identifier(parent, "key")
 
+    async def _project_name(self, project_id: str) -> str | None:
+        """Read a project's name, once per project.
+
+        Args:
+            project_id: The project's id.
+
+        Returns:
+            The project's name, or None if the workspace no longer has it.
+        """
+        if project_id not in self._project_names:
+            path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}"
+            try:
+                row = await self._http.request("GET", path, missing=project_id)
+            except KeyError:
+                return None
+            self._project_names[project_id] = string(row, "name")
+        return self._project_names[project_id]
+
+    async def _milestone_name(self, project_id: str, milestone_id: str) -> str | None:
+        """Read a project milestone's name, rereading the project's milestones on a miss.
+
+        Args:
+            project_id: The project the milestone belongs to.
+            milestone_id: The milestone's id.
+
+        Returns:
+            The milestone's name, or None if the project no longer lists it.
+        """
+        names = self._milestone_names.get(project_id)
+        if names is None or milestone_id not in names:
+            path = f"{self._workspace_path}/projects/{quote(project_id, safe='')}/milestones"
+            try:
+                rows = await self._http.pages(path, "milestones", {"limit": PAGE_LIMIT})
+            except KeyError:
+                return None
+            names = {identifier(row, "milestone_id"): string(row, "name") for row in rows}
+            self._milestone_names[project_id] = names
+        return names.get(milestone_id)
+
     async def _read_issue(self, key: IssueKey) -> JsonObject:
         """Read an issue's raw representation by key.
 
@@ -1210,17 +1366,47 @@ class StanduplessTracker:
         Raises:
             KeyError: If neither a project nor an initiative has the id.
         """
-        encoded = quote(project_id, safe="")
+        return (await self._document_scope(project_id))[1]
+
+    async def _document_scope(self, scope_id: str) -> tuple[str, JsonObject]:
+        """Find whether an id is a project or an initiative, reading its document listing.
+
+        Args:
+            scope_id: The project or initiative id.
+
+        Returns:
+            The scope's documents path, such as `.../projects/<id>/documents`, and its
+            listing as the API returns it.
+
+        Raises:
+            KeyError: If neither a project nor an initiative has the id.
+        """
+        encoded = quote(scope_id, safe="")
+        project = f"{self._workspace_path}/projects/{encoded}/documents"
         try:
-            return await self._http.request(
-                "GET", f"{self._workspace_path}/projects/{encoded}/documents", missing=project_id
-            )
+            return project, await self._http.request("GET", project, missing=scope_id)
         except KeyError:
-            return await self._http.request(
-                "GET",
-                f"{self._workspace_path}/initiatives/{encoded}/documents",
-                missing=project_id,
-            )
+            initiative = f"{self._workspace_path}/initiatives/{encoded}/documents"
+            return initiative, await self._http.request("GET", initiative, missing=scope_id)
+
+    async def _is_team(self, scope_id: str) -> bool:
+        """Tell whether an id names one of the workspace's teams, by key or by id.
+
+        Args:
+            scope_id: The candidate team key, such as "OMNI", or team id.
+
+        Returns:
+            True if a team has that key, in any case, or that id, re-reading the teams
+            once if none matches.
+        """
+        wanted = scope_id.casefold()
+        for refresh in (False, True):
+            if refresh:
+                self._team_ids_by_key = None
+            teams = await self._team_ids_by_key_map()
+            if any(wanted == key.casefold() or scope_id == ident for key, ident in teams.items()):
+                return True
+        return False
 
     async def issue_from_wire(self, raw: JsonObject) -> Issue:
         """Convert the API's issue into the domain model.
@@ -1245,6 +1431,8 @@ class StanduplessTracker:
             labels=await self._label_names(team_id, strings(raw, "label_ids")),
             project_id=optional_identifier(raw, "project_id"),
             parent=IssueKey(parent_key) if parent_key else None,
+            milestone_id=optional_identifier(raw, "project_milestone_id"),
+            estimate=optional_string(raw, "estimate"),
         )
 
     def comment_from_wire(self, key: IssueKey, raw: JsonObject) -> Comment:
@@ -1320,6 +1508,37 @@ class StanduplessTracker:
             msg = f"team {team_id} has no visible {category.value} status"
             raise ValueError(msg)
         return min(candidates, key=lambda entry: entry.position).status_id
+
+    async def _named_status_id(self, team_id: str, team_key: str, named: str) -> str | None:
+        """Resolve a status a draft names, by identifier or by name in any case.
+
+        Args:
+            team_id: The team whose workflow to use.
+            team_key: The team's key, for the error.
+            named: The status's identifier or name.
+
+        Returns:
+            The status's identifier, or None when it names the triage queue.
+
+        Raises:
+            ValueError: If the team has no such status, listing the visible ones.
+        """
+        wanted = named.strip()
+        if wanted.casefold() in {TRIAGE_STATUS_ID, TRIAGE_STATUS_NAME.casefold()}:
+            return None
+        statuses = await self._team_statuses(team_id, refresh=True)
+        if wanted in statuses:
+            return wanted
+        for entry in sorted(statuses.values(), key=lambda entry: entry.position):
+            if entry.status.name.casefold() == wanted.casefold():
+                return entry.status_id
+        names = ", ".join(
+            entry.status.name
+            for entry in sorted(statuses.values(), key=lambda entry: entry.position)
+            if not entry.hidden
+        )
+        msg = f"team {team_key} has no status {named!r}; name one of {names}"
+        raise ValueError(msg)
 
     async def _team_statuses(
         self, team_id: str, *, refresh: bool = False
@@ -1507,6 +1726,28 @@ def _project_state(row: JsonObject) -> TrackerScopeState:
     if string(row, "status") in CLOSED_PROJECT_STATUSES:
         return TrackerScopeState.CLOSED
     return TrackerScopeState.OPEN
+
+
+def _target_date(row: JsonObject) -> date | None:
+    """Read a milestone's target date.
+
+    Args:
+        row: The milestone as the API lists it.
+
+    Returns:
+        The day it is due, or None when it has none.
+
+    Raises:
+        StanduplessProtocolError: If the target date is not an ISO 8601 date.
+    """
+    raw = optional_string(row, "target_date")
+    if raw is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as error:
+        msg = f"expected 'target_date' to be an ISO 8601 date, not {raw!r}"
+        raise StanduplessProtocolError(msg) from error
 
 
 def _category(raw: str) -> StatusCategory:

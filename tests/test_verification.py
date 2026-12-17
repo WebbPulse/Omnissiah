@@ -19,6 +19,7 @@ from omnissiah.core.verification import (
     gate,
     plan_checks,
     render_evidence,
+    unmapped_scopes,
 )
 from tests.fakes import ScriptedVerifier
 
@@ -126,6 +127,35 @@ def test_plan_dedupes_and_keeps_conflicting_definitions() -> None:
     scopes = manifest.owners(REPO, ["packages/ui/button.tsx", "app/main.py"])
     assert plan_checks(manifest, scopes, REPO) == (UI_TEST, LINT, TEST)
     assert plan_checks(manifest, [], REPO) == ()
+
+
+def test_unmapped_scopes_names_scopes_with_no_local_command() -> None:
+    """A scope whose required checks all lack a definition is named with its checks."""
+    paths = ["packages/ui/button.tsx", "app/main.py"]
+    partial = parse_manifest(WITHOUT_DEFINITIONS + "verification:\n  lint: {command: [ruff]}\n")
+    assert unmapped_scopes(partial, partial.owners(REPO, paths), REPO) == ()
+    bare = parse_manifest(WITHOUT_DEFINITIONS)
+    assert unmapped_scopes(bare, bare.owners(REPO, paths), REPO) == (
+        (
+            "scope web requires `lint`, `test`, `ci-only` but the manifest defines no local "
+            f"command for any of them in {REPO}; add a `verification` entry for its checks"
+        ),
+    )
+
+
+def test_unmapped_scopes_skips_scopes_requiring_nothing() -> None:
+    """A scope with no required checks is never reported."""
+    manifest = parse_manifest(WITHOUT_DEFINITIONS.replace("[lint, test, ci-only]", "[]"))
+    assert unmapped_scopes(manifest, manifest.owners(REPO, ["app/main.py"]), REPO) == ()
+
+
+def test_gate_closes_on_an_unmapped_scope() -> None:
+    """An unmapped scope closes the gate even with nothing planned or passing evidence."""
+    problem = "scope web requires `ci-only` but the manifest defines no local command for it"
+    assert gate((), None, SHA, (problem,)) == GateDecision(allowed=False, problems=(problem,))
+    record = VerificationRecord(SHA, (_evidence(LINT),))
+    assert gate((LINT,), record, SHA, (problem,)).problems == (problem,)
+    assert gate((LINT, TEST), record, SHA, (problem,)).problems == (problem, "test: no evidence")
 
 
 def test_gate_opens_when_every_check_passes_on_the_head() -> None:

@@ -22,6 +22,8 @@ describe('Button', () => {
     ['outline', 'wp-button--outline'],
     ['ghost', 'wp-button--ghost'],
     ['destructive', 'wp-button--destructive'],
+    ['destructive-outline', 'wp-button--destructive-outline'],
+    ['inverse', 'wp-button--inverse'],
     ['link', 'wp-button--link'],
   ] as const)('applies the %s variant class', (variant, expected) => {
     render(<Button variant={variant}>Go</Button>);
@@ -104,6 +106,25 @@ describe('Button', () => {
     expect(spinner?.getAttribute('aria-hidden')).toBe('true');
     await user.click(button);
     expect(onClick).not.toHaveBeenCalled();
+  });
+
+  it('announces the spinner as a labelled status while loading with a busyLabel', () => {
+    render(
+      <Button loading busyLabel="Saving">
+        Save
+      </Button>
+    );
+    const status = screen.getByRole('status', { name: 'Saving' });
+    const button = screen.getByRole('button', { name: 'Saving Save' });
+    expect(button.contains(status)).toBe(true);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(status.querySelector('.wp-spinner--sm')).not.toBeNull();
+  });
+
+  it('shows no status for a busyLabel when not loading', () => {
+    render(<Button busyLabel="Saving">Save</Button>);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDefined();
   });
 
   it('is neither busy nor disabled when not loading', () => {

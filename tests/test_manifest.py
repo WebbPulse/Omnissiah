@@ -1,6 +1,7 @@
 """Tests for the scope manifest: loading, validation, the schema and owner resolution."""
 
 import json
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -32,7 +33,7 @@ from omnissiah.core.manifest import (
     specificity,
     validate,
 )
-from omnissiah.core.merging import MergeConventions
+from omnissiah.core.merging import TITLE_PATTERN, MergeConventions
 from omnissiah.core.models import (
     Actor,
     ActorKind,
@@ -589,6 +590,7 @@ OK_BODY = "Fixes it.\n\nRule-Check: x"
         ("Release 2026-12-11: Ship it", OK_BODY, "staging", 0),
         ("Release 2026-12-11: Ship it", OK_BODY, "tw/x", 1),
         ("OMNI-1: fix the retry", OK_BODY, "tw/x", 1),
+        ("OMNI-1: Élan", OK_BODY, "tw/x", 1),
         ("OMNI-2: Fix the retry", OK_BODY, "tw/x", 1),
         ("Fix the retry", "Fixes it.", "tw/x", 2),
         ("OMNI-1: " + "A" * 100, OK_BODY, "tw/x", 1),
@@ -599,6 +601,39 @@ def test_house_rules_read_the_title_and_body(title: str, body: str, head: str, b
     """A title needs the issue key and a capital, and the body every required line."""
     draft = PullRequestDraft(title, body, head, "main")
     assert len(HOUSE_RULES.house_rule_problems(draft, IssueKey("OMNI-1"))) == broken
+
+
+@pytest.mark.parametrize(
+    ("conventions", "title", "expected"),
+    [
+        (HOUSE_RULES, "OMNI-1: continue the branch", "OMNI-1: Continue the branch"),
+        (HOUSE_RULES, "OMNI-1: Continue the branch", "OMNI-1: Continue the branch"),
+        (HOUSE_RULES, "OMNI-1: x", "OMNI-1: X"),
+        (HOUSE_RULES, "OMNI-1: éclair", "OMNI-1: éclair"),
+        (HOUSE_RULES, "OMNI-1: 2fa login", "OMNI-1: 2fa login"),
+        (HOUSE_RULES, "OMNI-1: ", "OMNI-1: "),
+        (HOUSE_RULES, "omni-1: continue", "omni-1: continue"),
+        (HOUSE_RULES, "continue the branch", "continue the branch"),
+        (MergeConventions(), "OMNI-1: continue the branch", "OMNI-1: continue the branch"),
+    ],
+)
+def test_normalised_title_capitalises_only_the_first_word(
+    conventions: MergeConventions, title: str, expected: str
+) -> None:
+    """Only a lowercase ASCII first letter after the key is capitalised, and only when keyed."""
+    assert conventions.normalised_title(title, IssueKey("OMNI-1")) == expected
+
+
+def test_title_pattern_matches_the_ci_standards_check() -> None:
+    """`TITLE_PATTERN` is the pattern the vendored CI Standards check compiles."""
+    standards = (
+        Path(__file__).resolve().parents[1]
+        / ".github/vendor/webbpulse-github/actions/standards/standards.py"
+    )
+    source = standards.read_text("utf-8")
+    found = re.search(r'^TITLE = re\.compile\(r"(.+)"\)$', source, re.MULTILINE)
+    assert found is not None
+    assert found.group(1) == TITLE_PATTERN
 
 
 @pytest.mark.parametrize(

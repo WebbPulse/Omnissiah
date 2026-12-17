@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
@@ -37,6 +37,7 @@ from omnissiah.core import (
     PlanStep,
     PlanStepStatus,
     ProjectDraft,
+    ProjectMilestone,
     ProjectStatus,
     RelationKind,
     Scope,
@@ -301,7 +302,7 @@ async def test_a_missing_credential_is_refused_before_any_request(
 async def test_get_issue_maps_every_field(
     api: respx.MockRouter, tracker: StanduplessTracker
 ) -> None:
-    """An issue arrives with its status, labels, assignee, parent and web URL."""
+    """An issue arrives with its status, labels, assignee, parent, plan and web URL."""
     api.get(f"{BASE}/issues/by-key/OMNI-7").respond(
         json=issue_json(
             "OMNI-7",
@@ -309,9 +310,15 @@ async def test_get_issue_maps_every_field(
             label_ids=["lb-bug", "lb-gone"],
             assignee_id="u-ada",
             project_id="pr-1",
+            project_milestone_id="ms-1",
+            estimate="M",
             parent_key="OMNI-1",
             body=None,
         )
+    )
+    api.get(f"{BASE}/projects/pr-1").respond(json={"project_id": "pr-1", "name": "Planner"})
+    api.get(f"{BASE}/projects/pr-1/milestones").respond(
+        json={"milestones": [{"milestone_id": "ms-1", "name": "Beta"}], "next_cursor": None}
     )
 
     issue = await tracker.get_issue(IssueKey("OMNI-7"))
@@ -322,8 +329,95 @@ async def test_get_issue_maps_every_field(
     assert issue.assignee == Actor("u-ada", "ada")
     assert issue.parent == "OMNI-1"
     assert issue.project_id == "pr-1"
+    assert issue.project_name == "Planner"
+    assert issue.milestone_id == "ms-1"
+    assert issue.milestone_name == "Beta"
+    assert issue.estimate == "M"
     assert issue.body == ""
     assert issue.url == f"{WEB}/w/acme/issues/OMNI-7"
+
+
+async def test_get_issue_without_a_project_reads_no_plan(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An issue outside any project has no project, milestone or estimate to name."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(json=issue_json())
+    projects = api.get(path__regex=rf"{BASE}/projects/.*")
+
+    issue = await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert (issue.project_id, issue.project_name) == (None, None)
+    assert (issue.milestone_id, issue.milestone_name) == (None, None)
+    assert issue.estimate is None
+    assert not projects.called
+
+
+async def test_get_issue_reads_project_and_milestone_names_once(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Project and milestone names are cached across reads of issues in the project."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(
+        json=issue_json(project_id="pr-1", project_milestone_id="ms-1")
+    )
+    project = api.get(f"{BASE}/projects/pr-1").respond(json={"name": "Planner"})
+    milestones = api.get(f"{BASE}/projects/pr-1/milestones").respond(
+        json={"milestones": [{"milestone_id": "ms-1", "name": "Beta"}], "next_cursor": None}
+    )
+
+    first = await tracker.get_issue(IssueKey("OMNI-1"))
+    second = await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert first == second
+    assert second.milestone_name == "Beta"
+    assert project.call_count == 1
+    assert milestones.call_count == 1
+
+
+async def test_get_issue_rereads_milestones_for_an_unknown_milestone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A milestone added since the last read is found by reading the milestones again."""
+    issue_route = api.get(f"{BASE}/issues/by-key/OMNI-1")
+    issue_route.respond(json=issue_json(project_id="pr-1", project_milestone_id="ms-1"))
+    api.get(f"{BASE}/projects/pr-1").respond(json={"name": "Planner"})
+    milestones = api.get(f"{BASE}/projects/pr-1/milestones").mock(
+        side_effect=[
+            httpx.Response(200, json={"milestones": [{"milestone_id": "ms-1", "name": "Beta"}]}),
+            httpx.Response(
+                200,
+                json={
+                    "milestones": [
+                        {"milestone_id": "ms-1", "name": "Beta"},
+                        {"milestone_id": "ms-2", "name": "GA"},
+                    ]
+                },
+            ),
+        ]
+    )
+    await tracker.get_issue(IssueKey("OMNI-1"))
+    issue_route.respond(json=issue_json(project_id="pr-1", project_milestone_id="ms-2"))
+
+    issue = await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert (issue.milestone_id, issue.milestone_name) == ("ms-2", "GA")
+    assert milestones.call_count == 2
+
+
+async def test_get_issue_leaves_a_vanished_project_unnamed(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A project or milestone the workspace no longer has keeps its id but no name."""
+    api.get(f"{BASE}/issues/by-key/OMNI-1").respond(
+        json=issue_json(project_id="pr-gone", project_milestone_id="ms-gone", estimate="S")
+    )
+    api.get(f"{BASE}/projects/pr-gone").respond(404, json={"detail": "not found"})
+    api.get(f"{BASE}/projects/pr-gone/milestones").respond(404, json={"detail": "not found"})
+
+    issue = await tracker.get_issue(IssueKey("OMNI-1"))
+
+    assert (issue.project_id, issue.project_name) == ("pr-gone", None)
+    assert (issue.milestone_id, issue.milestone_name) == ("ms-gone", None)
+    assert issue.estimate == "S"
 
 
 async def test_get_issue_names_an_unlisted_assignee_by_id(
@@ -735,6 +829,93 @@ async def test_list_documents_rejects_a_listing_that_is_not_an_array(
 
     with pytest.raises(StanduplessProtocolError):
         await tracker.list_documents("pr-1")
+
+
+@pytest.mark.parametrize("collection", ["projects", "initiatives"])
+async def test_save_document_creates_on_a_project_or_initiative(
+    api: respx.MockRouter, tracker: StanduplessTracker, collection: str
+) -> None:
+    """A new document is posted to the scope's documents, tried as a project first."""
+    if collection == "initiatives":
+        api.get(f"{BASE}/projects/sc-1/documents").respond(404)
+    api.get(f"{BASE}/{collection}/sc-1/documents").respond(json={"documents": []})
+    route = api.post(f"{BASE}/{collection}/sc-1/documents").respond(
+        201, json={"document_id": "d9", "title": "Memory", "body": "# Notes"}
+    )
+
+    saved = await tracker.save_document("sc-1", "Memory", "# Notes")
+
+    assert saved == Document("d9", "Memory", "# Notes")
+    assert json.loads(route.calls.last.request.content) == {"title": "Memory", "body": "# Notes"}
+
+
+async def test_save_document_keeps_what_it_sent_when_the_reply_omits_it(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A reply carrying only the new id still returns the saved title and content."""
+    api.get(f"{BASE}/projects/pr-1/documents").respond(json={"documents": []})
+    api.post(f"{BASE}/projects/pr-1/documents").respond(201, json={"document_id": "d9"})
+
+    assert await tracker.save_document("pr-1", "Memory", "x") == Document("d9", "Memory", "x")
+
+
+@pytest.mark.parametrize("collection", ["projects", "initiatives"])
+async def test_save_document_updates_a_scopes_document(
+    api: respx.MockRouter, tracker: StanduplessTracker, collection: str
+) -> None:
+    """A listed document is patched with the new title and body."""
+    if collection == "initiatives":
+        api.get(f"{BASE}/projects/sc-1/documents").respond(404)
+    api.get(f"{BASE}/{collection}/sc-1/documents").respond(
+        json={"documents": [{"document_id": "d1", "title": "Old"}]}
+    )
+    route = api.patch(f"{BASE}/documents/d1").respond(
+        json={"document_id": "d1", "title": "New", "body": "new"}
+    )
+
+    saved = await tracker.save_document("sc-1", "New", "new", document_id="d1")
+
+    assert saved == Document("d1", "New", "new")
+    assert json.loads(route.calls.last.request.content) == {"title": "New", "body": "new"}
+
+
+async def test_save_document_refuses_a_document_the_scope_does_not_list(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A document id from another scope is a KeyError, and nothing is patched."""
+    api.get(f"{BASE}/projects/pr-1/documents").respond(json={"documents": []})
+    route = api.patch(f"{BASE}/documents/d2")
+
+    with pytest.raises(KeyError):
+        await tracker.save_document("pr-1", "Mine", "x", document_id="d2")
+
+    assert not route.called
+
+
+@pytest.mark.parametrize("team", ["OMNI", "omni", "team-omni"])
+async def test_save_document_refuses_a_team_clearly(
+    api: respx.MockRouter, tracker: StanduplessTracker, team: str
+) -> None:
+    """A team key or id is a ValueError, since Standupless has no team documents."""
+    api.get(f"{BASE}/projects/{team}/documents").respond(404)
+    api.get(f"{BASE}/initiatives/{team}/documents").respond(404)
+
+    with pytest.raises(ValueError, match="no team documents"):
+        await tracker.save_document(team, "Memory", "x")
+
+
+async def test_save_document_raises_key_error_for_an_unknown_scope(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An id that is no project, initiative or team is a KeyError, and nothing is posted."""
+    api.get(f"{BASE}/projects/x/documents").respond(404)
+    api.get(f"{BASE}/initiatives/x/documents").respond(404)
+    posts = [api.post(f"{BASE}/{kind}/x/documents") for kind in ("projects", "initiatives")]
+
+    with pytest.raises(KeyError):
+        await tracker.save_document("x", "Memory", "y")
+
+    assert not any(post.called for post in posts)
 
 
 def session_json(session_id: str = "ses-1", **overrides: object) -> Json:
@@ -1264,6 +1445,291 @@ async def test_create_issue_files_into_triage_with_existing_labels(
     assert issue.labels == ("bug",)
     assert issue.status.category is StatusCategory.TRIAGE
     assert issue.project_id == "p1"
+
+
+async def test_create_issue_sends_the_estimate_and_the_milestone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A draft's estimate and milestone go out with the issue."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    await tracker.create_issue(
+        IssueDraft("OMNI", "Crash", project_id="p1", estimate="M", milestone_id="ms-1")
+    )
+
+    sent = json.loads(create.calls.last.request.content)
+    assert sent["estimate"] == "M"
+    assert sent["project_milestone_id"] == "ms-1"
+
+
+@pytest.mark.parametrize("named", ["in progress", "st-progress"])
+async def test_create_issue_sends_a_named_status_as_its_id(
+    api: respx.MockRouter, tracker: StanduplessTracker, named: str
+) -> None:
+    """A status named by its name in any case, or by its id, goes out as its id."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    await tracker.create_issue(IssueDraft("OMNI", "Crash", status=named))
+
+    sent = json.loads(create.calls.last.request.content)
+    assert sent["status_id"] == "st-progress"
+    assert sent["triage"] is False
+
+
+async def test_create_issue_files_a_status_named_triage_into_triage(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """The name Triage sends the issue to the triage queue rather than a status id."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    await tracker.create_issue(IssueDraft("OMNI", "Crash", status="triage"))
+
+    sent = json.loads(create.calls.last.request.content)
+    assert "status_id" not in sent
+    assert sent["triage"] is True
+
+
+async def test_create_issue_refuses_a_status_the_team_lacks(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An unknown status fails listing the visible statuses, creating nothing."""
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    with pytest.raises(ValueError, match="team OMNI has no status 'Shipping'") as raised:
+        await tracker.create_issue(IssueDraft("OMNI", "Crash", status="Shipping"))
+
+    assert "Backlog, Todo, In Progress, In Review, Done" in str(raised.value)
+    assert not create.called
+
+
+async def test_list_milestones_reads_the_target_date(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A milestone's ISO 8601 target date is read, and a missing one is None."""
+    counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    project_route(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {
+                    "milestone_id": "ms-1",
+                    "name": "Alpha",
+                    "target_date": "2026-12-10",
+                    "counts": counts,
+                },
+                {"milestone_id": "ms-2", "name": "Beta", "target_date": None, "counts": counts},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha", target_date=date(2026, 12, 10)),
+        ProjectMilestone("ms-2", "Beta"),
+    ]
+
+
+async def test_list_milestones_refuses_a_malformed_target_date(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A target date that is not an ISO 8601 date is a protocol error."""
+    counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    project_route(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {"milestone_id": "ms-1", "name": "Alpha", "target_date": "soon", "counts": counts}
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    with pytest.raises(StanduplessProtocolError, match="target_date"):
+        await tracker.list_milestones("p1")
+
+
+def milestone_counts(todo: int, in_progress: int, done: int) -> dict[str, int]:
+    """Build a milestone's issue counts as the Standupless API returns them.
+
+    Args:
+        todo: Issues still to do.
+        in_progress: Issues in progress.
+        done: Issues done.
+
+    Returns:
+        The counts.
+    """
+    return {
+        "todo": todo,
+        "in_progress": in_progress,
+        "done": done,
+        "cancelled": 0,
+        "total": todo + in_progress + done,
+    }
+
+
+def project_route(api: respx.MockRouter, fields: Json | None = None) -> respx.Route:
+    """Mock reading project p1, in progress unless the fields say otherwise.
+
+    Args:
+        api: The mocked API.
+        fields: Fields to replace in the project's body, if any.
+
+    Returns:
+        The project's route.
+    """
+    body: Json = {"project_id": "p1", "name": "Dogfood", "status": "in_progress", **(fields or {})}
+    return api.get(f"{BASE}/projects/p1").respond(json=body)
+
+
+async def test_list_milestones_keeps_a_milestone_with_nothing_left_open(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A milestone whose issues are all closed is not completed while its project is open."""
+    project_route(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {"milestone_id": "ms-1", "name": "Alpha", "counts": milestone_counts(0, 0, 3)},
+                {"milestone_id": "ms-2", "name": "Beta", "counts": milestone_counts(1, 1, 0)},
+                {"milestone_id": "ms-3", "name": "Gamma", "counts": milestone_counts(0, 0, 0)},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha"),
+        ProjectMilestone("ms-2", "Beta"),
+        ProjectMilestone("ms-3", "Gamma"),
+    ]
+
+
+async def test_create_issue_files_into_an_open_projects_only_milestone(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """An open project's only milestone, all its issues closed, still takes new issues."""
+    project_route(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {
+                    "milestone_id": "ms-dogfood",
+                    "name": "Dogfood-ready",
+                    "counts": milestone_counts(0, 0, 5),
+                }
+            ],
+            "next_cursor": None,
+        }
+    )
+    create = api.post(f"{BASE}/issues").mock(side_effect=created_issue)
+
+    open_milestones = [m for m in await tracker.list_milestones("p1") if not m.completed]
+    assert [m.milestone_id for m in open_milestones] == ["ms-dogfood"]
+    await tracker.create_issue(
+        IssueDraft("OMNI", "Crash", project_id="p1", milestone_id=open_milestones[0].milestone_id)
+    )
+
+    sent = json.loads(create.calls.last.request.content)
+    assert sent["project_milestone_id"] == "ms-dogfood"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": "completed"},
+        {"status": "canceled"},
+        {"status": "in_progress", "archived_at": "2026-01-01T00:00:00+00:00"},
+    ],
+    ids=["completed", "canceled", "archived"],
+)
+async def test_list_milestones_marks_a_closed_projects_milestones_completed(
+    api: respx.MockRouter, tracker: StanduplessTracker, fields: Json
+) -> None:
+    """A completed, canceled or archived project's milestones are all completed."""
+    project_route(api, fields)
+    api.get(f"{BASE}/projects/p1/milestones").respond(
+        json={
+            "milestones": [
+                {"milestone_id": "ms-1", "name": "Alpha", "counts": milestone_counts(1, 0, 0)},
+                {"milestone_id": "ms-2", "name": "Beta", "counts": milestone_counts(0, 0, 2)},
+            ],
+            "next_cursor": None,
+        }
+    )
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha", completed=True),
+        ProjectMilestone("ms-2", "Beta", completed=True),
+    ]
+
+
+async def test_list_milestones_does_not_read_a_project_without_milestones(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A project with no milestones lists none and is not itself read."""
+    project = project_route(api)
+    api.get(f"{BASE}/projects/p1/milestones").respond(json={"milestones": [], "next_cursor": None})
+
+    assert await tracker.list_milestones("p1") == []
+    assert not project.called
+
+
+async def test_list_milestones_follows_the_next_cursor(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """Milestones on a later page join the first page's, in order."""
+    counts = {"todo": 1, "in_progress": 0, "done": 0, "cancelled": 0, "total": 1}
+    pages = [
+        httpx.Response(
+            200,
+            json={
+                "milestones": [{"milestone_id": "ms-1", "name": "Alpha", "counts": counts}],
+                "next_cursor": "c2",
+            },
+        ),
+        httpx.Response(
+            200,
+            json={
+                "milestones": [{"milestone_id": "ms-2", "name": "Beta", "counts": counts}],
+                "next_cursor": None,
+            },
+        ),
+    ]
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        """Record the request and answer with the next page.
+
+        Args:
+            request: The request the tracker sent.
+
+        Returns:
+            The next page.
+        """
+        seen.append(request)
+        return pages[len(seen) - 1]
+
+    project_route(api)
+    api.get(f"{BASE}/projects/p1/milestones").mock(side_effect=answer)
+
+    assert await tracker.list_milestones("p1") == [
+        ProjectMilestone("ms-1", "Alpha"),
+        ProjectMilestone("ms-2", "Beta"),
+    ]
+    first, second = (request.url.params for request in seen)
+    assert "cursor" not in first
+    assert second["cursor"] == "c2"
+
+
+async def test_list_milestones_raises_key_error_for_an_unknown_project(
+    api: respx.MockRouter, tracker: StanduplessTracker
+) -> None:
+    """A project the workspace lacks is a KeyError."""
+    api.get(f"{BASE}/projects/nope/milestones").respond(404)
+
+    with pytest.raises(KeyError):
+        await tracker.list_milestones("nope")
 
 
 async def test_create_issue_creates_a_label_the_team_lacks(

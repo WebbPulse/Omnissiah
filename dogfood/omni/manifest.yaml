@@ -20,5 +20,5 @@ scopes:
       - repo: WebbPulse/Omnissiah
         paths: ["**"]
     checks: [all-checks-passed]
-    autonomy: propose
+    autonomy: act
     model: claude-opus-5-5

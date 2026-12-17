@@ -485,6 +485,43 @@ async def test_merge_refuses_a_moved_or_closed_pull_request(
     assert not route.called
 
 
+async def test_close_pull_request_patches_its_state_closed(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """Closing sends only the closed state and returns the pull request afterwards."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull())
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull(state="closed"))
+
+    closed = await forge.close_pull_request(5)
+
+    assert _body(route) == {"state": "closed"}
+    assert closed.state is PullRequestState.CLOSED
+
+
+async def test_close_pull_request_refuses_a_fork(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A fork pull request is never closed."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull(head_repo_id=999))
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull(state="closed"))
+
+    with pytest.raises(PermissionError):
+        await forge.close_pull_request(5)
+    assert not route.called
+
+
+async def test_close_pull_request_refuses_one_not_open(
+    forge: GitHubForge, router: respx.MockRouter
+) -> None:
+    """A pull request that is not open is not closed again."""
+    router.get(f"{PULLS}/5").respond(200, json=_pull(state="closed"))
+    route = router.patch(f"{PULLS}/5").respond(200, json=_pull(state="closed"))
+
+    with pytest.raises(ValueError, match="pull request 5"):
+        await forge.close_pull_request(5)
+    assert not route.called
+
+
 @pytest.mark.parametrize("state", ["blocked", "behind", "dirty", "draft", "unknown", "new"])
 async def test_merge_defers_to_githubs_mergeability(
     forge: GitHubForge, router: respx.MockRouter, state: str

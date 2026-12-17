@@ -10,9 +10,11 @@ import { cn } from './cn';
 export const spinnerVariants = cva('wp-spinner', {
   variants: {
     size: {
+      xs: 'wp-spinner--xs',
       sm: 'wp-spinner--sm',
       md: 'wp-spinner--md',
       lg: 'wp-spinner--lg',
+      xl: 'wp-spinner--xl',
     },
   },
   defaultVariants: {
@@ -36,24 +38,43 @@ export interface SpinnerProps extends Omit<
   label?: string;
   /** Show the label next to the ring instead of hiding it visually. */
   showLabel?: boolean;
+  /**
+   * Render the ring alone, hidden from assistive technology with no status
+   * role or label, for a spinner beside text that already says what is loading.
+   */
+  decorative?: boolean;
   /** A ref to the status element. */
   ref?: React.Ref<HTMLSpanElement>;
 }
 
 /**
- * A loading indicator announced as a polite live status with its label.
+ * A loading indicator announced as a polite live status with its label. The
+ * ring's moving arc takes the `--wp-spinner-indicator` colour, which defaults
+ * to the current text colour. With `decorative` it is the ring alone, hidden
+ * from assistive technology.
  *
- * @param props - The spinner's size, label and span attributes.
+ * @param props - The spinner's size, label, decorative mode and span attributes.
  * @returns The status element with its ring and label.
  */
 export function Spinner({
   size,
   label = 'Loading',
   showLabel = false,
+  decorative = false,
   className,
   ref,
   ...props
 }: SpinnerProps): React.JSX.Element {
+  if (decorative) {
+    return (
+      <span
+        ref={ref}
+        aria-hidden="true"
+        className={cn(spinnerVariants({ size }), className)}
+        {...props}
+      />
+    );
+  }
   return (
     <span
       ref={ref}

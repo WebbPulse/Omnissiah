@@ -16,7 +16,9 @@ The ad-hoc SME, when the registry holds it and it is not retired, gets a route l
 the tracker apps' user IDs and handles and no repository or scope, so a summons on an
 issue outside every scope goes to it. It has no GitHub handle, so a GitHub mention, which
 no scope picks, does not reach it. Retired SMEs and SMEs the manifest paused get no route.
-The table then
+The table carries, as `hubs`, each routed agent of a scope the manifest derived from a
+team scope and the team scope's routed agent (`derived_hubs`), so the router narrows a
+pull request's owners as the local poller does. The table then
 goes through `without_opted_out`, so an opted-out scope's SME gets no route either, even
 when a stale registry still lists it. The tracker apps' user IDs are also the table's own
 actor IDs, so Omnissiah's own comments wake no one.
@@ -43,6 +45,7 @@ from omnissiah.cloud.router.issues import HTTP_TIMEOUT_SECONDS
 from omnissiah.cloud.router.routing import (
     AgentRoute,
     RoutingTable,
+    derived_hubs,
     encode_table,
     without_opted_out,
 )
@@ -156,6 +159,7 @@ def build_table(manifest: Manifest, smes: Sequence[Sme], identity: OrgIdentity) 
         agents=agents,
         own_actor_ids=app_users,
         standupless_workspace_id=identity.standupless_workspace_id,
+        hubs=derived_hubs(manifest, (agent.agent_id for agent in agents)),
     )
     return without_opted_out(table, manifest)
 

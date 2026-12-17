@@ -1,19 +1,25 @@
-"""The files a pull request changes, read through the GitHub App for path routing.
+"""What the router reads of a pull request through the GitHub App: its files and checks.
 
 The router reads a pull request's files to route it by the paths it touches. It acts as
 the GitHub App, whose private key the router reads from SSM Parameter Store, and mints its
 tokens with `GitHubAppAuth`, narrowed to reading pull requests and contents of the one
 repository. The files are read with `GitHubForge.list_files`, which follows every page.
 
+The router also lists the check runs on a pull request's head, every page of them, with a
+token narrowed to reading checks, to confirm that every check on the head passed before it
+delivers a `ci_passed` (`omnissiah.adapters.github.normalize.head_checks_change`).
+
 A `FilesSource` opens one `PullRequestFiles` per invocation, since an HTTP client cannot
 outlive the event loop it was made on, and `ChangedFiles` caches each pull request's files
 by head commit for that invocation, so a batch of changes to one pull request reads its
-files once.
+files once. Check runs are never cached: a later change in the batch may be the run that
+turned the head green.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Protocol
@@ -21,9 +27,11 @@ from typing import TYPE_CHECKING, Final, Protocol
 import httpx
 
 from omnissiah.adapters.aws.parameter_store import ParameterStoreError, ParameterStoreReader
-from omnissiah.adapters.github._payload import GitHubApiError
+from omnissiah.adapters.github._payload import GitHubApiError, as_list, as_object
 from omnissiah.adapters.github.auth import (
     GITHUB_API_URL,
+    GITHUB_API_VERSION,
+    PAGE_SIZE,
     GitHubAppAuth,
     GitHubAuthError,
     RepoRef,
@@ -45,15 +53,33 @@ ROUTER_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {
     "pull_requests": "read",
     "contents": "read",
 }
+CHECK_PERMISSIONS: Final[Mapping[str, PermissionLevel]] = {"checks": "read"}
 HTTP_TIMEOUT_SECONDS: Final = 5.0
+
+_SHA: Final = re.compile(r"[0-9a-fA-F]{7,64}")
 
 
 class PullRequestFilesError(Exception):
-    """A pull request's files could not be read."""
+    """A pull request's files or checks could not be read."""
 
 
 class PullRequestFiles(Protocol):
-    """Lists the files a pull request changes."""
+    """Lists the files a pull request changes and the check runs on a commit."""
+
+    async def list_check_runs(self, repo: str, head_sha: str) -> Sequence[Mapping[str, object]]:
+        """List every check run on a commit, as GitHub's REST API returns them.
+
+        Args:
+            repo: The repository, as `owner/name`.
+            head_sha: The commit.
+
+        Returns:
+            The check run objects, every page of them.
+
+        Raises:
+            PullRequestFilesError: If the check runs cannot be read.
+        """
+        ...
 
     async def list_files(self, repo: str, number: int) -> Sequence[str]:
         """List the files a pull request changes.
@@ -84,6 +110,7 @@ class FilesSource(Protocol):
 
 
 type _CacheKey = tuple[str, int, str | None]
+type _CheckRuns = tuple[Mapping[str, object], ...]
 
 
 @dataclass(slots=True)
@@ -124,6 +151,22 @@ class ChangedFiles:
             files = None
         self._cache[key] = files
         return files
+
+    async def check_runs(self, repo: str, head_sha: str) -> _CheckRuns | None:
+        """Read every check run on a commit, afresh on each call.
+
+        Args:
+            repo: The repository, as `owner/name`.
+            head_sha: The commit.
+
+        Returns:
+            The check run objects, or None when they cannot be read.
+        """
+        try:
+            return tuple(await self.source.list_check_runs(repo, head_sha))
+        except PullRequestFilesError as error:
+            logger.warning("cannot read the check runs on %s@%s: %s", repo, head_sha, error)
+            return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +239,77 @@ class GitHubPullRequestFiles:
         except (ValueError, GitHubApiError, httpx.HTTPError) as error:
             msg = f"{type(error).__name__}: {error}"
             raise PullRequestFilesError(msg) from None
+
+    async def list_check_runs(self, repo: str, head_sha: str) -> Sequence[Mapping[str, object]]:
+        """List every check run on a commit, following each page's `next` link.
+
+        Args:
+            repo: The repository, as `owner/name`.
+            head_sha: The commit.
+
+        Returns:
+            The check run objects, every page of them.
+
+        Raises:
+            PullRequestFilesError: If the repository name or commit is malformed, the App
+                is not installed on the repository, a page link leaves the API, or GitHub
+                fails or answers with a malformed page.
+        """
+        if _SHA.fullmatch(head_sha) is None:
+            msg = "the head commit is not a SHA"
+            raise PullRequestFilesError(msg)
+        try:
+            ref = RepoRef.parse(repo)
+        except ValueError as error:
+            raise PullRequestFilesError(str(error)) from None
+        url: str | None = (
+            f"{self.api_url}/repos/{ref.owner}/{ref.name}/commits/{head_sha}/check-runs"
+        )
+        params: Mapping[str, str] | None = {"per_page": str(PAGE_SIZE)}
+        runs: list[Mapping[str, object]] = []
+        while url is not None:
+            if not url.startswith(f"{self.api_url}/"):
+                msg = "a check runs page link leaves the GitHub API"
+                raise PullRequestFilesError(msg)
+            items, url = await self._check_runs_page(ref, url, params)
+            runs.extend(items)
+            params = None
+        return tuple(runs)
+
+    async def _check_runs_page(
+        self, repo: RepoRef, url: str, params: Mapping[str, str] | None
+    ) -> tuple[list[Mapping[str, object]], str | None]:
+        """Read one page of a commit's check runs, with a token narrowed to reading checks.
+
+        Args:
+            repo: The repository.
+            url: The page's URL, inside the API.
+            params: The query parameters, for the first page only.
+
+        Returns:
+            The page's check run objects, and the next page's URL, or None on the last.
+
+        Raises:
+            PullRequestFilesError: If the App is not installed on the repository, or
+                GitHub fails or answers with a malformed page.
+        """
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        }
+        auth = self.app.httpx_auth(repo, permissions=CHECK_PERMISSIONS)
+        try:
+            response = await self.client.get(url, params=params, headers=headers, auth=auth)
+            response.raise_for_status()
+            page = as_object(response.json(), "check runs page")
+            items = [
+                as_object(item, "check run")
+                for item in as_list(page.get("check_runs"), "check_runs")
+            ]
+        except (ValueError, GitHubApiError, httpx.HTTPError) as error:
+            msg = f"{type(error).__name__}: {error}"
+            raise PullRequestFilesError(msg) from None
+        return items, response.links.get("next", {}).get("url")
 
 
 @dataclass(frozen=True, slots=True)

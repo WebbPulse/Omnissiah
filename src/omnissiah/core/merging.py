@@ -23,7 +23,9 @@ in the manifest.
 `MergeConventions` also hold a repository's house rules for pull request text: a title
 that starts with the issue key, a colon and a capitalised sentence, and exact lines every
 body must carry. `house_rule_problems` reads a title and body against them, so a pull
-request is opened, and edited, only once its text follows them. By default there are none.
+request is opened, and edited, only once its text follows them. `TITLE_PATTERN` is the
+CI Standards check's own title pattern, and `normalised_title` capitalises a keyed title
+whose first word is all that breaks it. By default there are none.
 """
 
 from __future__ import annotations
@@ -53,6 +55,8 @@ MAX_DELAY_SECONDS: Final = 8.0
 RULE_SUITE_DELAYS_SECONDS: Final = (2.0, 4.0, 8.0, 16.0)
 DEFAULT_RELEASE_HEADS: Final = frozenset({"staging"})
 TITLE_LIMIT: Final = 100
+TITLE_PATTERN: Final = r"[A-Z][A-Z0-9]+-\d+: [A-Z]"
+_TITLE = re.compile(TITLE_PATTERN)
 _RELEASE_TITLE = re.compile(r"Release \d{4}-\d{2}-\d{2}: \S")
 
 _DEPENDENCY = re.compile(
@@ -101,9 +105,9 @@ class MergeConventions:
         problems: list[str] = []
         title = draft.title
         if self.title_issue_key:
-            rest = title.removeprefix(f"{issue}: ")
+            keyed = title.startswith(f"{issue}: ") and bool(_TITLE.match(title))
             release = draft.head_ref in self.release_heads and bool(_RELEASE_TITLE.match(title))
-            if not release and (rest == title or not rest[:1].isupper()):
+            if not (keyed or release):
                 problems.append(
                     f"the title {title!r} must be `{issue}: Capitalised sentence`, starting "
                     "with the issue key, a colon, a space and a capital letter"
@@ -117,6 +121,26 @@ class MergeConventions:
             if line.strip() not in lines
         )
         return tuple(problems)
+
+    def normalised_title(self, title: str, issue: IssueKey) -> str:
+        """Capitalise a keyed title's first word when that is all that keeps it off the rule.
+
+        Args:
+            title: The pull request title.
+            issue: The issue it works.
+
+        Returns:
+            The title with only its first character after `KEY-N: ` upper-cased, when
+            `title_issue_key` is set and that character is a lowercase ASCII letter;
+            otherwise the title unchanged.
+        """
+        prefix = f"{issue}: "
+        first = title[len(prefix) : len(prefix) + 1]
+        if not (self.title_issue_key and title.startswith(prefix)):
+            return title
+        if not (first.isascii() and first.islower()):
+            return title
+        return f"{prefix}{first.upper()}{title[len(prefix) + 1 :]}"
 
     def method_for(self, pull_request: PullRequest) -> MergeMethod:
         """Choose how to merge a pull request.

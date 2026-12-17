@@ -17,7 +17,7 @@ them and its pollers keep watching them after the turn that answered the summons
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
@@ -189,19 +189,23 @@ class Reroutes:
     """Remembers summonses routed away from their issue's scope SMEs, such as to the hub.
 
     A summons that routing sends to an SME outside the issue's scope holders, as the hub
-    SME gets a cross-area @mention, wakes that SME alone: a poller's copies of the same
+    SME gets a cross-area @mention, wakes that SME alone. A poller's copies of the same
     change, such as the comment the @mention is in, keyed alike, wake no other SME. The
-    newest `limit` reroutes are kept, so a copy read on a later poll is still dropped.
+    agent session the summons opened belongs to that SME too: an event in the session,
+    such as a prompt keyed by its own activity rather than by the summoning comment, goes
+    to that SME instead of the issue's scope SMEs. The newest `limit` reroutes are kept,
+    so a copy or a prompt read on a later poll is still routed alike.
     """
 
     def __init__(self, limit: int = 1024) -> None:
         """Create an empty memory.
 
         Args:
-            limit: How many rerouted changes to remember.
+            limit: How many rerouted changes, and how many of their sessions, to remember.
         """
         self._limit = limit
         self._owners: dict[str, AgentId] = {}
+        self._sessions: dict[str, AgentId] = {}
 
     def note(self, event: Event, holders: Collection[AgentId]) -> None:
         """Remember a routed summons if it went outside its issue's scope holders.
@@ -212,25 +216,60 @@ class Reroutes:
         """
         if event.agent_id in holders:
             return
-        self._owners.pop(event.event_id, None)
-        self._owners[event.event_id] = event.agent_id
-        while len(self._owners) > self._limit:
-            del self._owners[next(iter(self._owners))]
+        self._remember(self._owners, event.event_id, event.agent_id)
+        if event.agent_session_id is not None:
+            self._remember(self._sessions, event.agent_session_id, event.agent_id)
+
+    def note_session(self, session_id: str, event: Event, holders: Collection[AgentId]) -> None:
+        """Remember an agent session another summons of the same change already answered.
+
+        Args:
+            session_id: The session, opened by the change the summons was routed for.
+            event: The event the summons router built for that change.
+            holders: The SMEs whose scope holds the summoned issue.
+        """
+        if event.agent_id not in holders:
+            self._remember(self._sessions, session_id, event.agent_id)
 
     def keep(self, events: Iterable[Event]) -> tuple[Event, ...]:
-        """Drop the copies of a rerouted change that would wake an SME other than its own.
+        """Drop or redirect the events a rerouted summons' SME owns.
+
+        A copy of a rerouted change is dropped for any other SME. An event in a rerouted
+        summons' agent session goes to that summons' SME alone, once.
 
         Args:
             events: The events, in order.
 
         Returns:
-            The other events, in the same order.
+            The events kept, each for the SME it now wakes, in the same order.
         """
-        return tuple(
-            event
-            for event in events
-            if self._owners.get(event.event_id, event.agent_id) == event.agent_id
-        )
+        kept: list[Event] = []
+        seen: set[tuple[str, AgentId]] = set()
+        for event in events:
+            owner = self._owners.get(event.event_id)
+            if owner is not None and owner != event.agent_id:
+                continue
+            session = event.agent_session_id
+            redirect = None if session is None else self._sessions.get(session)
+            target = event if redirect is None else replace(event, agent_id=redirect)
+            if (target.event_id, target.agent_id) in seen:
+                continue
+            seen.add((target.event_id, target.agent_id))
+            kept.append(target)
+        return tuple(kept)
+
+    def _remember(self, memory: dict[str, AgentId], key: str, agent_id: AgentId) -> None:
+        """Remember one owner, newest last, forgetting the oldest past the limit.
+
+        Args:
+            memory: The memory to write.
+            key: The event ID or session ID.
+            agent_id: The SME that owns it.
+        """
+        memory.pop(key, None)
+        memory[key] = agent_id
+        while len(memory) > self._limit:
+            del memory[next(iter(memory))]
 
 
 class SummonsLedger(Protocol):

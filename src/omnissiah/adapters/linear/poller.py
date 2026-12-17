@@ -12,9 +12,11 @@ comment that @mentions it. Each summons goes to the summons router, which picks 
 SME whose scope holds the issue or the ad-hoc SME, and remembers the issue. A summons
 routed away from the issue's scope SMEs, as a cross-area @mention goes to the hub SME,
 wakes that SME alone: the comment it came in wakes no scope SME, on this poll or a later
-one (`omnissiah.core.summons.Reroutes`). An issue entering a scope wakes nothing. An issue
-newly delegated to the app is recognized by the issue stream; one whose agent session this
-poll also read is left to the session, so a delegation wakes once.
+one, and every prompt in the agent session it opened, keyed by its own activity, wakes
+that SME instead of the issue's scope SMEs (`omnissiah.core.summons.Reroutes`). An issue
+entering a scope wakes nothing. An issue newly delegated to the app is recognized by the
+issue stream; one whose agent session this poll also read is left to the session, so a
+delegation wakes once.
 
 The routing scopes are read again on every poll, so an SME that is resumed or newly
 registered is routed from the next poll without a restart. A follow-up prompt in one of

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         MergeMethod,
         PlanStep,
         ProjectDraft,
+        ProjectMilestone,
         ProjectStatus,
         PullRequest,
         PullRequestDraft,
@@ -307,6 +308,9 @@ class Tracker(Protocol):
         Labels the team lacks are created on the team first. A tracker or team without
         a triage queue files a triage draft into the team's default status. A draft with
         a parent is filed as that issue's sub-issue, and reads back with it as `parent`.
+        The draft's estimate and milestone are set when it names them, and a draft that
+        names a status starts in that status of the team's workflow, matched by
+        identifier or by name in any case.
 
         Args:
             draft: What to create, and where.
@@ -317,6 +321,8 @@ class Tracker(Protocol):
         Raises:
             KeyError: If the tracker has no team with the draft's team key, or no issue
                 with the draft's parent key.
+            ValueError: If the estimate is not one the tracker can store, or the team has
+                no status the draft's status names, listing the ones it has.
         """
         ...
 
@@ -364,6 +370,45 @@ class Tracker(Protocol):
 
         Raises:
             KeyError: If the tracker has no such project or initiative.
+        """
+        ...
+
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a scope, or rewrite one of its documents.
+
+        This is how an SME keeps its scope's document as durable memory.
+
+        Args:
+            scope_id: The initiative, project or team the document belongs to. A team is
+                named by its key, such as "OMNI".
+            title: The document's title.
+            content: The document's text, as Markdown.
+            document_id: The scope's document to replace the title and content of, or
+                None to create a new document on the scope.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If the tracker has no such scope, or `document_id` names no
+                document of the scope.
+            ValueError: If the tracker cannot keep documents on that kind of scope.
+        """
+        ...
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones, completed ones included, with their target dates.
+
+        Args:
+            project_id: The project whose milestones to list.
+
+        Returns:
+            The milestones, in the project's order.
+
+        Raises:
+            KeyError: If the tracker has no such project.
         """
         ...
 
@@ -666,6 +711,22 @@ class Forge(Protocol):
         """
         ...
 
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The pull request afterwards.
+
+        Raises:
+            KeyError: If the forge has no such pull request.
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        ...
+
 
 class SessionStore(Protocol):
     """Durable storage for Agent SDK session transcripts.
@@ -816,6 +877,9 @@ class LockQueue(Protocol):
     async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
         """Lease the oldest claimable wake whose agent is not already leased.
 
+        A timed re-wake not yet due is never leased: it stays pending until its due
+        time, as `split_due` decides.
+
         Args:
             holder: Who is claiming, such as a worker or task identifier.
             ttl: How long the lease lasts unless it is renewed.
@@ -862,6 +926,24 @@ class LockQueue(Protocol):
         Args:
             lease: The lease to end.
             retry_at: The earliest time the wake may be claimed again, or None for now.
+
+        Raises:
+            LeaseLostError: If the lease expired or was reclaimed.
+        """
+        ...
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off only its own events.
+
+        This is how a worker retries a failed turn: unlike `release`, the backoff holds
+        back the lease's events alone, so events enqueued for the agent before or after
+        stay claimable on their own time and a new request is not kept waiting behind a
+        failing one. A backend that cannot park events one by one may park the agent's
+        whole pending wake instead, as `release` does.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
 
         Raises:
             LeaseLostError: If the lease expired or was reclaimed.

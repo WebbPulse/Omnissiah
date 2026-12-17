@@ -5,6 +5,9 @@ The function reads its wiring from the environment:
 - `WEBHOOK_SECRET_PREFIX`: the SSM path the signing secrets live under.
 - `REPLAY_TABLE`: the DynamoDB replay table.
 - `INGRESS_QUEUE_URL`: the FIFO queue the router reads.
+- `OMNISSIAH_GITHUB_TRUSTED_LOGINS`, optional: a comma-separated list of GitHub logins
+  whose comments and reviews wake an agent beside each repository's owner, members and
+  collaborators. Unset, only those roles do.
 - `LOG_LEVEL` and `OMNISSIAH_TRACES_EXPORTER`, optional: see
   `omnissiah.cloud.telemetry.start_telemetry`.
 
@@ -42,6 +45,7 @@ if TYPE_CHECKING:
     from omnissiah.observability import Redactor
 
 SERVICE_NAME: Final = "omnissiah-ingress"
+TRUSTED_LOGINS_VARIABLE: Final = "OMNISSIAH_GITHUB_TRUSTED_LOGINS"
 
 
 def build(
@@ -83,7 +87,21 @@ def build(
         replay=DynamoReplayGuard(client=dynamodb, table=environ["REPLAY_TABLE"]),
         sink=ChangeQueue(client=sqs, queue_url=environ["INGRESS_QUEUE_URL"]),
         clock=now,
+        trusted_logins=trusted_logins(environ),
     )
+
+
+def trusted_logins(environ: Mapping[str, str]) -> frozenset[str]:
+    """Read the GitHub logins trusted beside each repository's owner, members and collaborators.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        The non-empty logins in `OMNISSIAH_GITHUB_TRUSTED_LOGINS`, stripped, or none.
+    """
+    raw = environ.get(TRUSTED_LOGINS_VARIABLE, "")
+    return frozenset(login for part in raw.split(",") if (login := part.strip()))
 
 
 @cache

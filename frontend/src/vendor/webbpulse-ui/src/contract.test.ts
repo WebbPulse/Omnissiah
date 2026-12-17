@@ -3,7 +3,12 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { badgeVariants, buttonVariants, spinnerVariants } from './index';
+import {
+  badgeVariants,
+  buttonVariants,
+  inputVariants,
+  spinnerVariants,
+} from './index';
 
 /** The fields of the package manifest this contract reads. */
 interface Manifest {
@@ -65,6 +70,18 @@ function themeBlocks(css: string): Set<string>[] {
   );
 }
 
+/**
+ * Lists the component source files next to this test, leaving out the tests.
+ *
+ * @returns The file names.
+ */
+function sourceFiles(): string[] {
+  const directory = fileURLToPath(new URL('.', import.meta.url));
+  return readdirSync(directory).filter(
+    (name) => /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name)
+  );
+}
+
 describe('vendoring contract', () => {
   const manifest = asManifest(JSON.parse(readLocal('../package.json')));
 
@@ -84,11 +101,7 @@ describe('vendoring contract', () => {
   });
 
   it('imports nothing from the source but React, Radix, class-variance-authority and itself', () => {
-    const directory = fileURLToPath(new URL('.', import.meta.url));
-    const sources = readdirSync(directory).filter(
-      (name) => /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name)
-    );
-    const specifiers = sources.flatMap((name) =>
+    const specifiers = sourceFiles().flatMap((name) =>
       Array.from(
         readLocal(name).matchAll(/from '([^']+)'/g),
         (match) => match[1] ?? ''
@@ -133,13 +146,18 @@ describe('theme', () => {
           'outline',
           'ghost',
           'destructive',
+          'destructive-outline',
+          'inverse',
           'link',
         ] as const
       ).map((variant) => buttonVariants({ variant })),
       ...(['sm', 'md', 'lg', 'icon'] as const).map((size) =>
         buttonVariants({ size })
       ),
-      ...(['sm', 'md', 'lg'] as const).map((size) => spinnerVariants({ size })),
+      ...(['xs', 'sm', 'md', 'lg', 'xl'] as const).map((size) =>
+        spinnerVariants({ size })
+      ),
+      inputVariants({ multiline: true }),
       ...(
         [
           'neutral',
@@ -157,5 +175,21 @@ describe('theme', () => {
     expect([...new Set(emitted)].filter((name) => !styled.has(name))).toEqual(
       []
     );
+  });
+
+  it('styles every wp- class the source names', () => {
+    const named = new Set(
+      sourceFiles().flatMap((name) =>
+        Array.from(
+          readLocal(name).matchAll(
+            /(?<![\w-])wp-[a-z0-9]+(?:-{1,2}[a-z0-9]+)*/g
+          ),
+          (match) => match[0]
+        )
+      )
+    );
+    const styled = properties(styles, /\.(wp-[\w-]+)/g);
+    expect(named.size).toBeGreaterThan(0);
+    expect([...named].filter((name) => !styled.has(name))).toEqual([]);
   });
 });

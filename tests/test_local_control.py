@@ -24,13 +24,16 @@ from omnissiah.core.registry import (
     SmeChange,
     SmeStatus,
 )
+from omnissiah.core.subagents import SubagentStatus
 from omnissiah.core.traffic import TrafficState
 from omnissiah.local import control
 from omnissiah.local.app import local_workdir
 from omnissiah.local.autonomy import FileAutonomyOverrides, overrides_path
+from omnissiah.local.holds import Hold, HoldKind
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
 from omnissiah.local.session_store import LocalSessionStore
+from omnissiah.local.subagent_store import StoredSubagent
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from tests.fakes import ManualClock
 
@@ -240,7 +243,8 @@ async def test_status_shows_when_an_smes_turn_was_last_capped(
     traffic = SqliteTrafficStore(tmp_path / "traffic")
     await traffic.save(CORE, TrafficState(last_capped_at=NOW - timedelta(minutes=3)))
     rows = {
-        row.agent_id: row for row in await control.status_rows(store, queue, manifest, {}, traffic)
+        row.agent_id: row
+        for row in await control.status_rows(store, queue, manifest, {}, traffic=traffic)
     }
     assert rows[CORE].last_capped == NOW - timedelta(minutes=3)
     assert rows[WEB].last_capped is None
@@ -307,3 +311,100 @@ def test_kill_switch_line_names_when_and_why() -> None:
     assert line.startswith("KILL SWITCH ON since 3m ago: runaway.")
     assert "no reason given" in control.kill_switch_line(KillSwitchState(NOW, ""), NOW)
     assert control.kill_switch_line(None, NOW) == "kill switch: off"
+
+
+async def test_status_shows_why_a_wake_is_held(
+    store: SqliteRegistryStore, queue: SqliteLockQueue, manifest: Manifest
+) -> None:
+    """A held wake's recorded reason shows in the status table's hold column."""
+    until = NOW + timedelta(minutes=4)
+    await queue.enqueue(
+        Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW, "a"),)), not_before=until
+    )
+    await queue.record_hold(CORE, until, Hold(HoldKind.FAILURE_BACKOFF, attempt=2))
+    rows = {
+        row.agent_id: row
+        for row in await control.status_rows(store, queue, manifest, {}, holds=queue)
+    }
+    assert rows[CORE].hold == Hold(HoldKind.FAILURE_BACKOFF, attempt=2)
+    assert rows[WEB].hold is None
+    table = control.format_rows(list(rows.values()), NOW)
+    assert "HOLD" in table[0]
+    assert any(CORE in line and "failure backoff (attempt 2), in 4m" in line for line in table)
+    without = await control.status_rows(store, queue, manifest, {})
+    assert all(row.hold is None for row in without)
+
+
+async def test_wake_now_clears_a_hold(
+    store: SqliteRegistryStore, queue: SqliteLockQueue, clock: ManualClock
+) -> None:
+    """A plain wake keeps a held wake held; a wake with `now` makes it claimable."""
+    until = NOW + timedelta(hours=1)
+    await queue.enqueue(
+        Wake(agent_id=CORE, events=(control.manual_event(CORE, NOW, "a"),)), not_before=until
+    )
+    await queue.record_hold(CORE, until, Hold(HoldKind.RATE_LIMIT))
+    await control.wake(store, queue, CORE, clock=clock)
+    assert await queue.claim("test", timedelta(minutes=1)) is None
+    await control.wake(store, queue, CORE, now=True, clock=clock)
+    assert await queue.held() == []
+    lease = await queue.claim("test", timedelta(minutes=1))
+    assert lease is not None
+    assert lease.agent_id == CORE
+
+
+def _subagent(agent_id: AgentId, name: str, status: SubagentStatus) -> StoredSubagent:
+    """Build a stored subagent.
+
+    Args:
+        agent_id: The SME that spawned it.
+        name: Its name.
+        status: Its status.
+
+    Returns:
+        The subagent.
+    """
+    return StoredSubagent(
+        agent_id=agent_id,
+        repo="WebbPulse/Omnissiah",
+        name=name,
+        status=status,
+        branch=None,
+        issue=None,
+        origins=(),
+        parents=(),
+        pull_request=None,
+        pull_request_url=None,
+        error=None,
+        spawned_at=NOW,
+        updated_at=NOW,
+        finished_at=None,
+    )
+
+
+async def test_swarm_lines_count_smes_and_their_subagents(
+    store: SqliteRegistryStore, queue: SqliteLockQueue, manifest: Manifest
+) -> None:
+    """The swarm line counts live SMEs plus subagents, then each spawning SME's own."""
+    rows = await control.status_rows(store, queue, manifest, {})
+    subagents = [
+        _subagent(CORE, "a", SubagentStatus.QUEUED),
+        _subagent(CORE, "b", SubagentStatus.VERIFYING),
+        _subagent(CORE, "c", SubagentStatus.DONE),
+        _subagent(WEB, "d", SubagentStatus.UNVERIFIED),
+    ]
+    assert control.swarm_lines(rows, subagents) == [
+        "Swarm: 6 agents, 2 SMEs and 4 subagents (1 queued, 1 running, 1 finished, 1 failed)",
+        "  project-OMNI: 3 subagents (1 queued, 1 running, 1 finished, 0 failed)",
+        "  project-WEB: 1 subagents (0 queued, 0 running, 0 finished, 1 failed)",
+    ]
+
+
+async def test_swarm_lines_without_subagents_count_only_smes(
+    store: SqliteRegistryStore, queue: SqliteLockQueue, manifest: Manifest
+) -> None:
+    """With no subagent spawned, the swarm is the live SMEs alone."""
+    rows = await control.status_rows(store, queue, manifest, {})
+    assert control.swarm_lines(rows, []) == [
+        "Swarm: 2 agents, 2 SMEs and 0 subagents (0 queued, 0 running, 0 finished, 0 failed)"
+    ]

@@ -13,11 +13,15 @@ test('shows a CLI edit after a reload', async ({ page }) => {
   await expect(page.getByRole('row', { name: /omnissiah/ })).toContainText('$3.00');
 
   cli('autonomy', 'site', 'shadow');
-  await page.goto('/scopes');
-  await expect(page.getByLabel('Autonomy for site')).toHaveValue('shadow');
+  await page.goto('/scopes/site');
+  const autonomy = page.getByRole('group', { name: 'Autonomy for site' });
+  await expect(autonomy.getByRole('button', { name: 'Shadow' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
 
   cli('autonomy', 'site', 'manifest');
   cli('scope', 'budget', 'omnissiah', '5');
   await page.reload();
-  await expect(page.getByLabel('Autonomy for site')).toHaveValue('manifest');
+  await expect(page.getByText('Set by the manifest.')).toBeVisible();
 });

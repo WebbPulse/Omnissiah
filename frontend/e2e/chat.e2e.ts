@@ -1,6 +1,7 @@
 /**
- * The Chat screen against a mocked chat API: the routes it calls are not served by the
- * fixture, so each test answers them, including the event stream, from the page.
+ * The Chat screen. Sending needs a model, which the fixture never calls, so those tests
+ * answer the threads and the event stream from the page; the expert tree, from the
+ * workspace hub down to the projects, comes from the fixture itself.
  */
 
 import type { Page, Route } from '@playwright/test';
@@ -16,7 +17,6 @@ interface Frame {
 }
 
 interface MockOptions {
-  rootState?: 'active' | 'paused';
   frames: Frame[];
 }
 
@@ -69,29 +69,13 @@ function postedText(body: unknown): string {
  * once a message is posted, then records where each reconnect resumes from.
  *
  * @param page - The page.
- * @param options - The root's state and the frames to stream.
+ * @param options - The frames to stream.
  * @returns What the page sent, filled in as it runs.
  */
 async function mockChat(page: Page, options: MockOptions): Promise<MockState> {
   const state: MockState = { posted: [], stops: 0, resumedFrom: [] };
   let served = false;
   const created = { id: 't-1', title: 'Refunds', created_at: NOW, updated_at: NOW };
-  const tree = {
-    id: 'root',
-    name: 'Omnissiah',
-    kind: 'root',
-    state: options.rootState ?? 'active',
-    state_reason: options.rootState === 'paused' ? 'Budget reached' : null,
-    children: [
-      {
-        id: 'team-pay',
-        name: 'Payments',
-        kind: 'team',
-        state: 'active',
-        children: [{ id: 'proj-checkout', name: 'Checkout API', kind: 'project', state: 'active' }],
-      },
-    ],
-  };
 
   await page.route('**/api/chat/**', async (route) => {
     const request = route.request();
@@ -99,7 +83,7 @@ async function mockChat(page: Page, options: MockOptions): Promise<MockState> {
     const path = url.pathname.replace(/^\/api\/chat/, '');
     const method = request.method();
     if (path === '/tree') {
-      await json(route, tree);
+      await route.fallback();
     } else if (path === '/threads' && method === 'GET') {
       await json(route, state.posted.length === 0 ? [] : [created]);
     } else if (path === '/threads' && method === 'POST') {
@@ -245,23 +229,31 @@ test('stops a running turn', async ({ page }) => {
   await composer.press('Enter');
 
   await expect(page.getByRole('button', { name: /Asking Checkout API/ })).toBeVisible();
-  await page.getByRole('button', { name: 'Stop' }).click();
+  const bar = page.getByRole('group', { name: 'Running turn' });
+  await bar.getByRole('button', { name: 'Stop' }).click();
   await expect.poll(() => mock.stops).toBe(1);
 });
 
-test('locks the composer while paused and reveals the experts on request', async ({ page }) => {
-  await mockChat(page, { rootState: 'paused', frames: [] });
-  await page.goto('/');
-
-  await expect(page.getByRole('status').filter({ hasText: 'is paused' })).toContainText(
-    'Reason: Budget reached',
-  );
-  await expect(page.getByLabel('Message', { exact: true })).toBeDisabled();
+test('shows the experts from the workspace hub down to the projects', async ({ page }) => {
+  await page.goto('/chat');
+  await expect(page.getByLabel('Message', { exact: true })).toBeEnabled();
 
   await expect(page.getByRole('tree')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Show experts' }).click();
-  const panel = page.getByRole('complementary', { name: 'Who Omnissiah can consult' });
-  await expect(panel.getByRole('treeitem', { name: 'Payments' })).toBeVisible();
-  await panel.getByRole('button', { name: 'Hide experts' }).click();
+  await page.getByRole('button', { name: 'Show inspector' }).click();
+  const tree = page.getByRole('tree', { name: 'Experts' });
+  const team = tree.getByRole('treeitem', { name: 'OMNI', exact: true });
+  await expect(team).toBeVisible();
+  await expect(tree.getByRole('treeitem', { name: 'Website', exact: true })).toBeVisible();
+
+  const initiative = team.getByRole('treeitem', { name: 'Platform', exact: true });
+  await expect(initiative).toHaveAttribute('aria-expanded', 'false');
+  await initiative.getByRole('button', { name: 'Expand Platform' }).click();
+  await expect(initiative.getByRole('treeitem', { name: 'Omnissiah', exact: true })).toBeVisible();
+  await expect(initiative.getByRole('link', { name: 'Omnissiah', exact: true })).toHaveAttribute(
+    'href',
+    '/agents/project-OMNI',
+  );
+
+  await page.getByRole('button', { name: 'Hide inspector' }).first().click();
   await expect(page.getByRole('tree')).toHaveCount(0);
 });

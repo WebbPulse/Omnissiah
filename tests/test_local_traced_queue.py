@@ -115,6 +115,22 @@ async def test_a_merged_wake_keeps_the_first_trace_and_a_release_restores_it(
     assert await queue.claim("w1", TTL) is None
 
 
+async def test_a_wake_after_a_deferred_lease_carries_its_own_trace(
+    spans: InMemorySpanExporter,
+) -> None:
+    """A failed turn's trace is not handed to the next wake claimed for the agent."""
+    del spans
+    clock = ManualClock()
+    queue = TracedLockQueue(InMemoryLockQueue(clock))
+    first = await enqueue_in_trace(queue, clock, "e1")
+    lease = await must_claim(queue)
+    await queue.defer(lease, retry_at=clock() + TTL)
+    second = await enqueue_in_trace(queue, clock, "e2")
+    fresh = await must_claim(queue)
+    assert trace_of(fresh) == second
+    assert second != first
+
+
 async def test_without_tracing_leases_carry_no_headers() -> None:
     """With tracing off nothing is propagated and leases pass through untouched."""
     clock = ManualClock()

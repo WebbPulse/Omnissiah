@@ -7,7 +7,9 @@ streams is also appended to the thread's event log, whose sequence numbers are t
 Server-Sent Events IDs a reconnecting client resumes after. A turn row records each ask
 the chat sent, so a restarted UI server can pick up watching a turn still running. A
 follow-up row ties a re-wake an SME asked for to the chat asks its turn answered, so what
-the re-woken turn finds is posted back into their threads.
+the re-woken turn finds is posted back into their threads. A watch row is the lease one
+process holds while it relays a running turn, so the UI server and `omnissiah chat` never
+relay the same turn twice.
 """
 
 import asyncio
@@ -25,7 +27,7 @@ from typing import Annotated, Final, Literal
 from pydantic import Field, TypeAdapter
 
 from omnissiah.local.config_service import View
-from omnissiah.local.sqlite_open import open_database
+from omnissiah.local.sqlite_open import open_database, open_reader
 
 DATABASE_NAME: Final = "chat.sqlite3"
 EVENT_RETENTION: Final = timedelta(days=7)
@@ -77,6 +79,11 @@ CREATE INDEX IF NOT EXISTS events_thread ON events (thread_id, seq);
 CREATE TABLE IF NOT EXISTS follow_ups (
     event_id TEXT PRIMARY KEY,
     origins TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS watches (
+    turn_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
 ) STRICT;
 """
 
@@ -131,6 +138,7 @@ def clip(text: str, length: int) -> str:
 type SmeKind = Literal["root", "team", "initiative", "project", "area"]
 type Decision = Literal["allowed", "denied"]
 type ChatRole = Literal["user", "assistant", "tool", "system", "delegation"]
+type DelegationStatus = Literal["open", "answered"]
 
 
 class TurnState(StrEnum):
@@ -253,6 +261,8 @@ class DelegationRecord(View):
         task: What was asked of it.
         result_summary: What it answered, shortened, or None while it runs.
         is_error: Whether it ended in an error.
+        status: `open` while its reply is still to come, `answered` once it arrived, or
+            None for a delegation that was refused before it was sent.
     """
 
     delegation_id: str
@@ -261,6 +271,7 @@ class DelegationRecord(View):
     task: str
     result_summary: str | None = None
     is_error: bool = False
+    status: DelegationStatus | None = None
 
 
 class ChatMessage(View):
@@ -275,6 +286,8 @@ class ChatMessage(View):
         delegation_id: The delegation it happened inside, or None for the root's own.
         created_at: When it was added.
         turn_id: The turn it belongs to.
+        agent_id: The SME whose turn wrote it, on a reply or a turn's failure; None for
+            the person's own messages and for messages recorded before it was kept.
         usage: The turn's token counts, on a final assistant message, where known.
         cost_usd: The turn's cost, on a final assistant message, where known.
     """
@@ -287,6 +300,7 @@ class ChatMessage(View):
     delegation_id: str | None = None
     created_at: datetime
     turn_id: str
+    agent_id: str | None = None
     usage: TurnUsage | None = None
     cost_usd: float | None = None
 
@@ -572,6 +586,7 @@ class SqliteChatStore:
         *,
         retention: timedelta = EVENT_RETENTION,
         clock: Callable[[], datetime] = _now,
+        read_only: bool = False,
     ) -> None:
         """Open or create the database and drop logged events past the retention window.
 
@@ -579,11 +594,18 @@ class SqliteChatStore:
             data_dir: The local-mode data directory. It is created if it does not exist.
             retention: How long a logged event is kept for resuming streams.
             clock: Returns the current time.
+            read_only: Open the database read-only instead, creating, migrating and pruning
+                nothing; every write then raises `sqlite3.OperationalError`, and a database
+                that does not exist yet reads as empty.
         """
-        data_dir.mkdir(parents=True, exist_ok=True)
         self.path = data_dir / DATABASE_NAME
         self._clock = clock
         self._lock = threading.Lock()
+        if read_only:
+            self._connection = open_reader(self.path, SCHEMA)
+            self._connection.row_factory = sqlite3.Row
+            return
+        data_dir.mkdir(parents=True, exist_ok=True)
         self._connection = open_database(self.path)
         self._connection.row_factory = sqlite3.Row
         self._connection.executescript(SCHEMA)
@@ -859,6 +881,72 @@ class SqliteChatStore:
             self._transact, lambda connection: self._upsert_delegation(connection, key, change)
         )
 
+    async def answer_delegation(
+        self, delegation_id: str, summary: str, *, is_error: bool
+    ) -> tuple[str, ...]:
+        """Record the reply that came back to an open delegation after its turn ended.
+
+        Each thread's delegation message is marked answered and a `delegation.completed`
+        event is logged to the thread.
+
+        Args:
+            delegation_id: The delegation.
+            summary: Its reply, shortened.
+            is_error: Whether its turn ended without a reply.
+
+        Returns:
+            The threads the delegation was recorded in, each once.
+        """
+
+        def operation(connection: sqlite3.Connection) -> tuple[str, ...]:
+            """Mark the delegation answered in every thread that recorded it.
+
+            Args:
+                connection: The connection, inside a transaction.
+
+            Returns:
+                The threads' IDs.
+            """
+            rows = connection.execute(
+                "SELECT message_id, thread_id, turn_id, body FROM messages WHERE call_id = ?",
+                (f"delegation:{delegation_id}",),
+            ).fetchall()
+            threads: list[str] = []
+            for row in rows:
+                before = ChatMessage.model_validate_json(row["body"])
+                record = before.delegation
+                if record is None or record.status == "answered":
+                    continue
+                answered = record.model_copy(
+                    update={"result_summary": summary, "is_error": is_error, "status": "answered"}
+                )
+                after = before.model_copy(update={"delegation": answered})
+                connection.execute(
+                    "UPDATE messages SET body = ? WHERE message_id = ?",
+                    (after.model_dump_json(), row["message_id"]),
+                )
+                event = DelegationCompleted(
+                    turn_id=row["turn_id"],
+                    delegation_id=delegation_id,
+                    result_summary=summary,
+                    is_error=is_error,
+                )
+                connection.execute(
+                    "INSERT INTO events (thread_id, turn_id, name, data, at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        row["thread_id"],
+                        row["turn_id"],
+                        event.type,
+                        event.model_dump_json(),
+                        _micros(self._clock()),
+                    ),
+                )
+                threads.append(row["thread_id"])
+            return tuple(dict.fromkeys(threads))
+
+        return await asyncio.to_thread(self._transact, operation)
+
     async def link_follow_ups(self, event_ids: Iterable[str], origins: Iterable[str]) -> None:
         """Tie re-wake events to the chat asks they follow up on.
 
@@ -915,6 +1003,37 @@ class SqliteChatStore:
             (asks, asks),
         )
         return tuple(row["thread_id"] for row in rows)
+
+    async def turns_of(self, thread_id: str) -> tuple[ChatTurn, ...]:
+        """Read every ask sent on a thread, running or ended.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The turns, oldest first.
+        """
+        rows = await asyncio.to_thread(
+            self._rows, "SELECT * FROM turns WHERE thread_id = ? ORDER BY asked_at", (thread_id,)
+        )
+        return tuple(_turn(row) for row in rows)
+
+    async def follow_ups_of(self, origins: Iterable[str]) -> tuple[str, ...]:
+        """Find the re-wake events tied to some chat asks, the reverse of `follow_up_origins`.
+
+        Args:
+            origins: The asks' event IDs.
+
+        Returns:
+            The re-wake events' IDs, in the order they were linked.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT event_id FROM follow_ups WHERE EXISTS (SELECT 1 FROM json_each(origins)"
+            " WHERE value IN (SELECT value FROM json_each(?))) ORDER BY rowid",
+            (json.dumps(list(origins)),),
+        )
+        return tuple(row["event_id"] for row in rows)
 
     async def append_event(self, thread_id: str, event: ChatEvent) -> int:
         """Append an event to a thread's log.
@@ -1056,6 +1175,46 @@ class SqliteChatStore:
             lambda connection: connection.execute(
                 "UPDATE turns SET stream_seq = MAX(stream_seq, ?) WHERE turn_id = ?",
                 (stream_seq, turn_id),
+            ),
+        )
+
+    async def claim_watch(
+        self, turn_id: str, owner: str, *, now: datetime, until: datetime
+    ) -> bool:
+        """Take or renew the lease to relay a running turn.
+
+        Args:
+            turn_id: The turn.
+            owner: Who is relaying it.
+            now: The current time; a lease that ended by then is free to take.
+            until: When the lease ends unless renewed.
+
+        Returns:
+            Whether `owner` holds the lease now.
+        """
+
+        def operation(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                "INSERT INTO watches VALUES (?, ?, ?) ON CONFLICT (turn_id) DO UPDATE "
+                "SET owner = excluded.owner, expires_at = excluded.expires_at "
+                "WHERE watches.owner = excluded.owner OR watches.expires_at <= ?",
+                (turn_id, owner, _micros(until), _micros(now)),
+            )
+            return cursor.rowcount > 0
+
+        return await asyncio.to_thread(self._transact, operation)
+
+    async def release_watch(self, turn_id: str, owner: str) -> None:
+        """Give up the lease to relay a turn, if `owner` holds it.
+
+        Args:
+            turn_id: The turn.
+            owner: Who was relaying it.
+        """
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "DELETE FROM watches WHERE turn_id = ? AND owner = ?", (turn_id, owner)
             ),
         )
 

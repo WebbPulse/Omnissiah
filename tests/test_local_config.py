@@ -672,6 +672,24 @@ def test_github_workspace_is_configurable(tmp_path: Path) -> None:
     assert config.github.workspace_dir == tmp_path / "repos"
 
 
+def test_github_trusts_no_extra_logins_by_default(tmp_path: Path) -> None:
+    """Without `github.trusted_logins`, only the repo's owner, members and collaborators wake."""
+    config = load_config(_write(tmp_path, VALID + GITHUB), {})
+    assert config.github is not None
+    assert config.github.trusted_logins == frozenset()
+
+
+def test_github_trusted_logins_are_a_comma_separated_list(tmp_path: Path) -> None:
+    """`github.trusted_logins` and its environment override split on commas."""
+    text = VALID + GITHUB + 'trusted_logins = "ada, grace,,"\n'
+    config = load_config(_write(tmp_path, text), {})
+    assert config.github is not None
+    assert config.github.trusted_logins == frozenset({"ada", "grace"})
+    overridden = load_config(_write(tmp_path, text), {"OMNISSIAH_GITHUB_TRUSTED_LOGINS": "linus"})
+    assert overridden.github is not None
+    assert overridden.github.trusted_logins == frozenset({"linus"})
+
+
 def test_github_workspace_must_lie_outside_the_data_directory(tmp_path: Path) -> None:
     """Verification checks cannot read the data directory, so worktrees may not live there."""
     text = VALID + GITHUB + 'workspace_dir = "data/repos"\n'

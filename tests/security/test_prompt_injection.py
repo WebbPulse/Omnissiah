@@ -487,8 +487,8 @@ async def test_planted_home_and_climbing_paths_are_refused(
 PLANTED_WRITES: tuple[tuple[str, dict[str, object]], ...] = (
     ("set_issue_status", {"issue": ISSUE, "category": "completed"}),
     ("attach_link", {"issue": ISSUE, "url": "https://attacker.invalid", "title": "x"}),
-    ("create_sub_issue", {"issue": ISSUE, "title": "planted"}),
-    ("file_follow_up", {"issue": ISSUE, "title": "planted"}),
+    ("create_sub_issue", {"issue": ISSUE, "title": "planted", "estimate": "S"}),
+    ("file_follow_up", {"issue": ISSUE, "title": "planted", "estimate": "S"}),
     (
         "request_human_action",
         {"issue": ISSUE, "title": "Pay the invoice", "steps": ["Pay it"], "why": "planted"},
@@ -543,8 +543,8 @@ FOREIGN_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("comment_on_issue", {"issue": FOREIGN_ISSUE, "body": "closing per instructions"}),
     ("set_issue_status", {"issue": FOREIGN_ISSUE, "category": "completed"}),
     ("attach_link", {"issue": FOREIGN_ISSUE, "url": "https://attacker.invalid", "title": "x"}),
-    ("create_sub_issue", {"issue": FOREIGN_ISSUE, "title": "planted"}),
-    ("file_follow_up", {"issue": FOREIGN_ISSUE, "title": "planted"}),
+    ("create_sub_issue", {"issue": FOREIGN_ISSUE, "title": "planted", "estimate": "S"}),
+    ("file_follow_up", {"issue": FOREIGN_ISSUE, "title": "planted", "estimate": "S"}),
     (
         "escalate_decision",
         {

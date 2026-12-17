@@ -28,7 +28,7 @@ from omnissiah.cloud.ingress.changes import (
     decode_change,
     encode_change,
 )
-from omnissiah.cloud.ingress.entrypoint import build
+from omnissiah.cloud.ingress.entrypoint import TRUSTED_LOGINS_VARIABLE, build
 from omnissiah.cloud.ingress.normalize import normalize
 from omnissiah.cloud.ingress.signatures import Provider, VerifiedDelivery
 from tests.ingress.support import (
@@ -301,6 +301,28 @@ def test_build_wires_the_environment() -> None:
     )
     assert response["statusCode"] == 401
     assert ssm.reads == 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "logins"),
+    [
+        (None, frozenset[str]()),
+        ("", frozenset[str]()),
+        ("ada", frozenset({"ada"})),
+        (" ada , grace ,,", frozenset({"ada", "grace"})),
+    ],
+)
+def test_build_reads_the_trusted_github_logins(raw: str | None, logins: frozenset[str]) -> None:
+    """The allowlist is a comma-separated variable, empty when unset."""
+    environ = {
+        "WEBHOOK_SECRET_PREFIX": PREFIX,
+        "REPLAY_TABLE": "replay",
+        "INGRESS_QUEUE_URL": "https://sqs.test/q.fifo",
+    }
+    if raw is not None:
+        environ[TRUSTED_LOGINS_VARIABLE] = raw
+    handler = build(environ, ssm=FakeSsm(), dynamodb=FakeDynamo(), sqs=FakeSqs())
+    assert handler.trusted_logins == logins
 
 
 def test_build_requires_its_configuration() -> None:

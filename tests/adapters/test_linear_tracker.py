@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -26,12 +26,14 @@ from omnissiah.core.models import (
     ActorKind,
     AgentActivity,
     AgentSessionRef,
+    Document,
     FileUpload,
     IssueDraft,
     IssueKey,
     IssuePriority,
     PlanStep,
     PlanStepStatus,
+    ProjectMilestone,
     RelationKind,
     Scope,
     Secret,
@@ -110,6 +112,7 @@ class FakeLinear:
     projects: list[Json] = field(default_factory=list[Json])
     initiatives: list[Json] = field(default_factory=list[Json])
     documents: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
+    milestones: dict[str, list[Json]] = field(default_factory=dict[str, list[Json]])
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
     operations: list[str] = field(default_factory=list[str])
     variables: list[Mapping[str, object]] = field(default_factory=list["Mapping[str, object]"])
@@ -151,6 +154,8 @@ class FakeLinear:
             "delegate": None,
             "labels": {"nodes": []},
             "project": None,
+            "projectMilestone": None,
+            "estimate": None,
             "parent": None,
             "updatedAt": self.stamp(),
             "team_key": key.rpartition("-")[0],
@@ -360,9 +365,9 @@ class FakeLinear:
     def add_team(self, key: str, *, triage: bool = True) -> Json:
         """Store a team whose workflow has a triage, a backlog and a todo state."""
         states: list[Json] = [
-            {"id": f"{key}-backlog", "type": "backlog", "position": 0.0},
-            {"id": f"{key}-triage", "type": "triage", "position": 0.0},
-            {"id": f"{key}-todo", "type": "unstarted", "position": 1.0},
+            {"id": f"{key}-backlog", "name": "Backlog", "type": "backlog", "position": 0.0},
+            {"id": f"{key}-triage", "name": "Triage", "type": "triage", "position": 0.0},
+            {"id": f"{key}-todo", "name": "Todo", "type": "unstarted", "position": 1.0},
         ]
         team: Json = {
             "id": f"team-{key}",
@@ -402,7 +407,13 @@ class FakeLinear:
         team = next(team for team in self.teams if team["id"] == issue_input["teamId"])
         key = f"{team['key']}-{len(self.issues) + 1}"
         state_id = issue_input.get("stateId", f"{team['key']}-backlog")
-        state_type = str(state_id).rpartition("-")[2]
+        states = field_object(team, "states")["nodes"]
+        assert isinstance(states, list)
+        state = next(
+            (node for node in cast("list[Json]", states) if node["id"] == state_id),
+            {"type": str(state_id).rpartition("-")[2]},
+        )
+        state_type = str(state["type"])
         label_ids = issue_input["labelIds"]
         assert isinstance(label_ids, list)
         names = [{"name": label["name"]} for label in self.labels if label["id"] in label_ids]
@@ -458,9 +469,52 @@ class FakeLinear:
         """Answer `project { documents }`."""
         return self._documents("project", variables)
 
+    def _op_ProjectMilestones(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `project { projectMilestones }`."""
+        project_id = field_str(variables, "id")
+        if not any(project["id"] == project_id for project in self.projects):
+            return _not_found("Project")
+        page = _page(self.milestones.get(project_id, []), variables.get("after"))
+        return {"data": {"project": {"projectMilestones": page}}}
+
     def _op_InitiativeDocuments(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `initiative { documents }`."""
         return self._documents("initiative", variables)
+
+    def _op_TeamsByKey(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `teams(filter: key in)`, matching keys exactly."""
+        keys = variables["keys"]
+        assert isinstance(keys, list)
+        nodes = [
+            {"id": team["id"], "key": team["key"]} for team in self.teams if team["key"] in keys
+        ]
+        return {"data": {"teams": {"nodes": nodes}}}
+
+    def _op_DocumentCreate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `documentCreate`, filing the document under its one scope field."""
+        document_input = field_object(variables, "input")
+        scopes = [
+            field_str(document_input, name)
+            for name in ("projectId", "initiativeId", "teamId")
+            if name in document_input
+        ]
+        assert len(scopes) == 1
+        document: Json = {
+            "id": f"doc-{sum(len(nodes) for nodes in self.documents.values()) + 1}",
+            "title": field_str(document_input, "title"),
+            "content": field_str(document_input, "content"),
+        }
+        self.documents.setdefault(scopes[0], []).append(document)
+        return {"data": {"documentCreate": {"success": True, "document": document}}}
+
+    def _op_DocumentUpdate(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
+        """Answer `documentUpdate`, rewriting a stored document's title and content."""
+        document_id = field_str(variables, "id")
+        for document in (node for nodes in self.documents.values() for node in nodes):
+            if document["id"] == document_id:
+                document.update(field_object(variables, "input"))
+                return {"data": {"documentUpdate": {"success": True, "document": document}}}
+        return _not_found("Document")
 
     def _op_Projects(self, variables: Mapping[str, object]) -> Json:  # noqa: N802
         """Answer `projects`."""
@@ -586,7 +640,7 @@ async def test_api_keys_are_sent_bare(linear: FakeLinear) -> None:
 
 
 async def test_get_issue_maps_linear_fields(linear: FakeLinear, tracker: LinearTracker) -> None:
-    """An issue's state, people, labels, project and parent are mapped."""
+    """An issue's state, people, labels, project, milestone, estimate and parent are mapped."""
     linear.add_issue(
         "ENG-1",
         description="Body",
@@ -594,17 +648,50 @@ async def test_get_issue_maps_linear_fields(linear: FakeLinear, tracker: LinearT
         assignee=_user("u1", "Tyler"),
         delegate=_user(APP_ID, "Omnissiah", app=True),
         labels={"nodes": [{"name": "Bug"}]},
-        project={"id": "proj-1"},
+        project={"id": "proj-1", "name": "Planner"},
+        projectMilestone={"id": "ms-1", "name": "Beta"},
+        estimate=3.0,
         parent={"identifier": "ENG-0"},
     )
     issue = await tracker.get_issue(IssueKey("ENG-1"))
+    assert issue.status.name == "Doing"
     assert issue.status.category is StatusCategory.STARTED
     assert issue.body == "Body"
     assert issue.assignee == Actor("u1", "Tyler", ActorKind.HUMAN)
     assert issue.delegate == Actor(APP_ID, "Omnissiah", ActorKind.APP)
     assert issue.labels == ("Bug",)
     assert issue.project_id == "proj-1"
+    assert issue.project_name == "Planner"
+    assert issue.milestone_id == "ms-1"
+    assert issue.milestone_name == "Beta"
+    assert issue.estimate == "3"
     assert issue.parent == IssueKey("ENG-0")
+
+
+async def test_get_issue_selects_the_planning_fields(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """The issue query asks Linear for the project and milestone names and the estimate."""
+    linear.add_issue("ENG-1")
+    await tracker.get_issue(IssueKey("ENG-1"))
+    body = as_object(json.loads(linear.requests[-1].content), "body")
+    query = " ".join(field_str(body, "query").split())
+    assert "project { id name }" in query
+    assert "projectMilestone { id name }" in query
+    assert "estimate" in query
+
+
+@pytest.mark.parametrize(("points", "estimate"), [(None, None), (0.5, "0.5"), (8, "8")])
+async def test_get_issue_reads_the_estimate_as_text(
+    linear: FakeLinear, tracker: LinearTracker, points: float | None, estimate: str | None
+) -> None:
+    """Whole points read without a decimal point, fractions keep theirs, and none is None."""
+    linear.add_issue("ENG-1", estimate=points)
+    issue = await tracker.get_issue(IssueKey("ENG-1"))
+    assert issue.estimate == estimate
+    assert issue.milestone_id is None
+    assert issue.milestone_name is None
+    assert issue.project_name is None
 
 
 async def test_get_issue_raises_key_error_for_a_missing_issue(
@@ -888,6 +975,151 @@ async def test_list_documents_reads_projects_then_initiatives(
     ]
     with pytest.raises(KeyError):
         await tracker.list_documents("nothing")
+
+
+async def test_save_document_creates_on_a_project(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A project id creates the document with `projectId`, and it lists back."""
+    linear.projects = [{"id": "proj-1"}]
+
+    saved = await tracker.save_document("proj-1", "Memory", "# Notes")
+
+    assert linear.variables[-1] == {
+        "input": {"title": "Memory", "content": "# Notes", "projectId": "proj-1"}
+    }
+    assert await tracker.list_documents("proj-1") == [saved]
+    assert (saved.title, saved.content) == ("Memory", "# Notes")
+
+
+async def test_save_document_creates_on_an_initiative(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An id that is no project is tried as an initiative and created with `initiativeId`."""
+    linear.initiatives = [{"id": "init-1"}]
+
+    saved = await tracker.save_document("init-1", "Memory", "x")
+
+    assert linear.operations == ["ProjectDocuments", "InitiativeDocuments", "DocumentCreate"]
+    assert linear.variables[-1] == {
+        "input": {"title": "Memory", "content": "x", "initiativeId": "init-1"}
+    }
+    assert await tracker.list_documents("init-1") == [saved]
+
+
+async def test_save_document_creates_on_a_team_by_key(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A team key, in any case, creates the document with the team's `teamId`."""
+    linear.add_team("ENG")
+
+    saved = await tracker.save_document("eng", "Memory", "x")
+
+    assert linear.variables[-1] == {
+        "input": {"title": "Memory", "content": "x", "teamId": "team-ENG"}
+    }
+    stored = {"id": saved.document_id, "title": "Memory", "content": "x"}
+    assert linear.documents["team-ENG"] == [stored]
+
+
+async def test_save_document_updates_a_scopes_document(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A document id rewrites that document's title and content with `documentUpdate`."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.documents = {"proj-1": [{"id": "d1", "title": "Old", "content": "old"}]}
+
+    saved = await tracker.save_document("proj-1", "New", "new", document_id="d1")
+
+    assert linear.variables[-1] == {"id": "d1", "input": {"title": "New", "content": "new"}}
+    assert saved == Document("d1", "New", "new")
+    assert await tracker.list_documents("proj-1") == [saved]
+
+
+async def test_save_document_updates_a_teams_document(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A team's document is rewritten by id, and a missing one is a KeyError."""
+    linear.add_team("ENG")
+    linear.documents = {"team-ENG": [{"id": "d1", "title": "Old", "content": "old"}]}
+
+    saved = await tracker.save_document("ENG", "New", "new", document_id="d1")
+
+    assert saved == Document("d1", "New", "new")
+    with pytest.raises(KeyError):
+        await tracker.save_document("ENG", "New", "new", document_id="d404")
+
+
+async def test_save_document_refuses_a_document_of_another_scope(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A document the scope does not list is a KeyError, and nothing is written."""
+    linear.projects = [{"id": "proj-1"}, {"id": "proj-2"}]
+    linear.documents = {"proj-2": [{"id": "d2", "title": "Theirs", "content": "x"}]}
+
+    with pytest.raises(KeyError):
+        await tracker.save_document("proj-1", "Mine", "y", document_id="d2")
+
+    assert "DocumentUpdate" not in linear.operations
+    assert linear.documents["proj-2"][0]["title"] == "Theirs"
+
+
+async def test_save_document_raises_key_error_for_an_unknown_scope(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An id that is no project, initiative or team key is a KeyError, and nothing is created."""
+    with pytest.raises(KeyError):
+        await tracker.save_document("nothing", "Memory", "x")
+
+    assert "DocumentCreate" not in linear.operations
+
+
+async def test_list_milestones_orders_them_and_marks_full_progress_completed(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """Milestones come back in sort order, completed only at full progress."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.milestones = {
+        "proj-1": [
+            {"id": "m2", "name": "Beta", "sortOrder": 2.0, "progress": 0.5},
+            {"id": "m1", "name": "Alpha", "sortOrder": 1.0, "progress": 1},
+            {"id": "m3", "name": "GA", "sortOrder": 3.0, "progress": 0},
+        ]
+    }
+
+    milestones = await tracker.list_milestones("proj-1")
+
+    assert milestones == [
+        ProjectMilestone("m1", "Alpha", completed=True),
+        ProjectMilestone("m2", "Beta"),
+        ProjectMilestone("m3", "GA"),
+    ]
+    with pytest.raises(KeyError):
+        await tracker.list_milestones("nothing")
+
+
+async def test_list_milestones_reads_the_target_date(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A milestone's target date is read, and a missing one is None."""
+    linear.projects = [{"id": "proj-1"}]
+    linear.milestones = {
+        "proj-1": [
+            {
+                "id": "m1",
+                "name": "Alpha",
+                "sortOrder": 1.0,
+                "progress": 0,
+                "targetDate": "2026-12-10",
+            },
+            {"id": "m2", "name": "Beta", "sortOrder": 2.0, "progress": 0, "targetDate": None},
+        ]
+    }
+
+    assert await tracker.list_milestones("proj-1") == [
+        ProjectMilestone("m1", "Alpha", target_date=date(2026, 12, 10)),
+        ProjectMilestone("m2", "Beta"),
+    ]
 
 
 async def test_list_projects_maps_open_closed_and_archived(
@@ -1285,6 +1517,59 @@ async def test_create_issue_files_into_triage_and_creates_missing_labels(
     assert issue.status.category is StatusCategory.TRIAGE
     assert issue.labels == ("bug", "qa-exploratory")
     assert issue.project_id == "proj-1"
+
+
+async def test_create_issue_sends_the_estimate_as_points_and_the_milestone(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """A T-shirt estimate goes as its points on Linear's scale, with the milestone."""
+    linear.add_team("ENG")
+
+    await tracker.create_issue(
+        IssueDraft("ENG", "Plan", project_id="proj-1", estimate="L", milestone_id="m1")
+    )
+
+    sent = field_object(linear.variables[-1], "input")
+    assert sent["estimate"] == 5
+    assert sent["projectMilestoneId"] == "m1"
+
+
+@pytest.mark.parametrize("named", ["todo", "ENG-todo"])
+async def test_create_issue_files_into_a_named_state(
+    linear: FakeLinear, tracker: LinearTracker, named: str
+) -> None:
+    """A status named by its name in any case, or by its id, goes out as the stateId."""
+    linear.add_team("ENG")
+
+    issue = await tracker.create_issue(IssueDraft("ENG", "Plan", status=named))
+
+    assert field_object(linear.variables[-1], "input")["stateId"] == "ENG-todo"
+    assert issue.status.category is StatusCategory.UNSTARTED
+
+
+async def test_create_issue_refuses_a_state_the_team_lacks(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An unknown status fails listing the team's states, filing nothing."""
+    linear.add_team("ENG")
+
+    with pytest.raises(ValueError, match="team ENG has no status 'Shipping'") as raised:
+        await tracker.create_issue(IssueDraft("ENG", "Plan", status="Shipping"))
+
+    assert "Todo" in str(raised.value)
+    assert "IssueCreate" not in linear.operations
+
+
+async def test_create_issue_refuses_an_estimate_linear_cannot_store(
+    linear: FakeLinear, tracker: LinearTracker
+) -> None:
+    """An estimate that is neither points nor a T-shirt size files nothing."""
+    linear.add_team("ENG")
+
+    with pytest.raises(ValueError, match="neither a whole number nor a T-shirt size"):
+        await tracker.create_issue(IssueDraft("ENG", "Plan", estimate="huge"))
+
+    assert "IssueCreate" not in linear.operations
 
 
 async def test_create_issue_uses_the_default_state_without_triage(

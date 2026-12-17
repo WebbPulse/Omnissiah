@@ -228,6 +228,14 @@ def test_rate_limit_warning_pauses_only_at_high_utilization() -> None:
     assert not RateLimit(RateLimitStatus.REJECTED, "seven_day", resets, 0.38).accepts_new_work
 
 
+def test_rate_limit_overage_warning_never_pauses() -> None:
+    """A warning on the overage window keeps work going; only its rejection stops it."""
+    resets = NOW + timedelta(days=17)
+    assert RateLimit(RateLimitStatus.ALLOWED_WARNING, "overage", resets, 0.9).accepts_new_work
+    assert RateLimit(RateLimitStatus.ALLOWED_WARNING, "overage", resets, 0.99).accepts_new_work
+    assert not RateLimit(RateLimitStatus.REJECTED, "overage", resets, 1.0).accepts_new_work
+
+
 def test_rate_limit_from_epoch_is_aware_utc() -> None:
     """The SDK's Unix reset time becomes an aware UTC datetime."""
     limit = RateLimit.from_epoch(RateLimitStatus.REJECTED, int(NOW.timestamp()), "five_hour")

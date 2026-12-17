@@ -47,7 +47,9 @@ or paths.
 `verification` says how to run checks locally, by check name, so an SME can verify its
 work in a worktree before it opens a pull request. A repository rule may override a
 definition for its own repository. A required check with no definition anywhere is
-verified on the forge only.
+verified on the forge only, but a scope that requires checks must define at least one of
+them: if none has a definition, the verification gate refuses the scope's pushes and pull
+requests (`omnissiah.core.verification.unmapped_scopes`).
 
 A scope may report to a tracker team, `tracker: {kind: team, id: <TEAM KEY>}`
 (Decision, Tyler, 2026-12-11). It opts the whole team in: the team's own hub SME,

@@ -331,7 +331,7 @@ async def test_a_message_streams_its_turn_into_the_thread(tmp_path: Path) -> Non
         messages = (await chat.messages(thread.id)).messages
         assert [message.role for message in messages] == ["user", "tool", "tool", "assistant"]
         assert messages[0].text == "what changed?"
-        assert messages[-1].text == "All clear."
+        assert (messages[-1].text, messages[-1].agent_id) == ("All clear.", ROOT)
         read, bash = messages[1].tool, messages[2].tool
         assert read is not None
         assert (read.name, read.decision, read.result_summary) == ("Read", "allowed", "file body")
@@ -613,3 +613,30 @@ async def test_delegations_stream_their_ask_progress_and_answer(tmp_path: Path) 
     [decided] = await AuditReader(tmp_path / "data").by_tool(TEAM.agent_id, (DECISION_TOOL,))
     assert decided.outcome is AuditOutcome.DONE
     assert accepted.turn_id in decided.cause
+
+
+async def test_two_chats_relay_a_turn_once(tmp_path: Path) -> None:
+    """A second chat leaves a turn to the chat holding its watch lease, then takes it over."""
+    service = await install(tmp_path)
+    first, second = fast_chat(service), fast_chat(service)
+    try:
+        thread = await first.create_thread(None)
+        await first.post(thread.id, "what changed?")
+        await second.messages(thread.id)
+        await second.catch_up(thread.id)
+        await serve(tmp_path / "data", STREAMED, "All clear.")
+        await first.drain()
+        await second.drain()
+        assert tuple(item.event.type for item in await logged(second, thread.id)) == STREAMED_TYPES
+        roles = [message.role for message in (await second.messages(thread.id)).messages]
+        assert roles == ["user", "tool", "tool", "assistant"]
+        await second.post(thread.id, "and now?")
+        await second.aclose()
+        await first.catch_up(thread.id)
+        await serve(tmp_path / "data", (), "Nothing new.")
+        await first.catch_up(thread.id)
+        assert await first.running(thread.id) is None
+        assert (await first.messages(thread.id)).messages[-1].text == "Nothing new."
+    finally:
+        await first.aclose()
+        await second.aclose()

@@ -19,9 +19,12 @@ from omnissiah.core.models import AgentId, Event, Wake, WakeReason
 from omnissiah.core.pull_wakes import (
     FinishedPullQueue,
     FinishedPulls,
+    branch_agent,
     narrow_owners,
+    opener_finder,
     owner_narrower,
     pull_of,
+    pull_opener,
 )
 from omnissiah.core.registry import sme_id
 from omnissiah.local.app import finished_sink
@@ -96,6 +99,32 @@ def test_the_hub_is_kept_when_no_project_sme_of_its_own_owns_the_pull_request() 
     assert narrow_owners(MANIFEST, frozenset({HUB})) == {HUB}
     assert narrow_owners(MANIFEST, frozenset({HUB, OTHER_SME})) == {HUB, OTHER_SME}
     assert narrow_owners(MANIFEST, frozenset()) == frozenset()
+
+
+def test_a_worktree_branch_names_its_agent() -> None:
+    """Only a branch named `<prefix><agent id>/<name>` names an agent."""
+    assert branch_agent("omnissiah/project-p1/fix-login") == PROJECT_SME
+    assert branch_agent("omnissiah/project-p1/fix/login") == PROJECT_SME
+    assert branch_agent("team/project-p1/fix", prefix="team/") == PROJECT_SME
+    assert branch_agent("omnissiah/project-p1") is None
+    assert branch_agent("omnissiah//fix") is None
+    assert branch_agent("omnissiah/project-p1/") is None
+    assert branch_agent("tw/project-p1/fix") is None
+
+
+def test_the_opener_is_an_sme_of_the_manifest() -> None:
+    """A branch naming an SME the manifest knows names the opener; any other names none."""
+    assert pull_opener(MANIFEST, "omnissiah/project-p1/fix") == PROJECT_SME
+    assert opener_finder(MANIFEST)("omnissiah/team-OMNI/fix") == HUB
+    assert pull_opener(MANIFEST, "omnissiah/project-gone/fix") is None
+    assert pull_opener(MANIFEST, "omni-397-review-wakes") is None
+
+
+def test_the_opener_narrows_the_hub_away() -> None:
+    """Adding the opener to a pull request's owners drops the hub of its team."""
+    opener = pull_opener(MANIFEST, "omnissiah/project-p1/fix")
+    assert opener is not None
+    assert narrow_owners(MANIFEST, frozenset({HUB, opener})) == {PROJECT_SME}
 
 
 def test_pull_of_names_only_github_pull_requests() -> None:
@@ -206,6 +235,18 @@ async def test_renew_and_release_pass_through() -> None:
     assert renewed.expires_at == NOW + TTL * 2
     await queue.release(renewed)
     assert PROJECT_SME in inner.pending
+
+
+async def test_defer_passes_through() -> None:
+    """Deferring a failed lease backs its events off on the inner queue."""
+    clock = ManualClock(NOW)
+    inner = InMemoryLockQueue(clock)
+    queue = FinishedPullQueue(inner, FinishedPulls())
+    await queue.enqueue(Wake(PROJECT_SME, (_event(),)))
+    lease = await queue.claim("worker", TTL)
+    assert lease is not None
+    await queue.defer(lease, retry_at=NOW + TTL)
+    assert inner.deferred[PROJECT_SME].not_before == NOW + TTL
 
 
 async def test_the_finished_sink_forwards_only_live_events() -> None:

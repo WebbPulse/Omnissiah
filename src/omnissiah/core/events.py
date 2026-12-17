@@ -29,6 +29,7 @@ The key recipe for each reason, as the parts passed to `event_key`:
 | `timed_rewake` | agent ID, the due time in ISO 8601 UTC |
 | `manual` | agent ID, the request time in ISO 8601 UTC |
 | `subagent_finished` | agent ID, repository, subagent name, the finish time in ISO 8601 UTC |
+| `delegation_replied` | the delegation's ID, and for a reply passed on, the time in ISO 8601 UTC |
 
 A comment can be seen once as a comment and once as a mention, for example by an issue
 poller and by a notifications feed, so mentions share the comment key family and

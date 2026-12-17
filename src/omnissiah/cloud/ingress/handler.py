@@ -135,12 +135,15 @@ class IngressHandler:
         replay: The replay guard.
         sink: Where accepted changes go.
         clock: The current time, timezone-aware.
+        trusted_logins: GitHub logins whose comments and reviews wake an agent beside the
+            repository's owner, members and collaborators.
     """
 
     secrets: SecretSource
     replay: ReplayGuard
     sink: ChangeSink
     clock: Callable[[], datetime]
+    trusted_logins: frozenset[str] = frozenset()
 
     def handle(self, event: Mapping[str, object]) -> Response:
         """Answer one API Gateway request inside a `SpanName.WEBHOOK` SERVER span.
@@ -215,7 +218,7 @@ class IngressHandler:
             logger.info("webhook %s/%s refused: %s", provider.value, org_id, error)
             return _answer(HTTPStatus.UNAUTHORIZED, "unauthorized")
         try:
-            changes = normalize(delivery, org_id, now)
+            changes = normalize(delivery, org_id, now, trusted_logins=self.trusted_logins)
         except PayloadError as error:
             logger.info("webhook %s/%s malformed: %s", provider.value, org_id, error)
             return _answer(HTTPStatus.BAD_REQUEST, "malformed payload")

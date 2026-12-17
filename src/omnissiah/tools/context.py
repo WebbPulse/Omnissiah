@@ -325,6 +325,27 @@ class BranchWorkspace(Protocol):
         """
         ...
 
+    async def attach_worktree(self, path: Path, branch: str, *, prefer: Path | None = None) -> Path:
+        """Find a branch's worktree, recreating it from the branch when it is gone.
+
+        A worktree under `path`'s parent directory that already has the branch, such
+        as a finished subagent's, is reused. Anything else in the way at `path` that is
+        not a trusted worktree is refused.
+
+        Args:
+            path: Where the branch's worktree lives, or is made.
+            branch: The branch, which the clone or the remote must have.
+            prefer: A worktree to use first, such as a subagent's, if it still exists.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected, or the branch exists
+                nowhere.
+        """
+        ...
+
     async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
         """Fetch the remote and rebase a worktree's branch onto a remote branch.
 
@@ -438,6 +459,9 @@ class ToolContext:
         summoned: The issues the SME was summoned to by delegation, assignment or
             @mention, or asked to sign off or advise on this turn. Its tracker tools may
             touch them as well as its tracker scope.
+        readable: The issues the SME may read and comment on this turn but not otherwise
+            change, such as the one named by a delegation it is answering. Its scope,
+            summons or another grant may still let it change them.
         area_projects: The tracker projects the workspace hub SME may route an issue
             into: those of the project scopes working each area's teams. With None, every
             project a manifest scope reports to. Unused by any other SME.
@@ -484,6 +508,7 @@ class ToolContext:
     redactor: Redactor = field(default_factory=Redactor)
     code_tools: bool | None = None
     summoned: frozenset[IssueKey] = frozenset()
+    readable: frozenset[IssueKey] = frozenset()
     area_projects: frozenset[str] | None = None
     tickets: tuple[IssueKey, ...] = ()
     app_slug: str | None = None
