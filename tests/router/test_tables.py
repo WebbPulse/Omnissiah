@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
@@ -503,10 +504,11 @@ def test_the_cli_dry_run_prints_without_publishing(
 
 def test_the_cli_help_names_the_profile_each_mode_needs() -> None:
     """The help tells the operator which AWS profile a dry run and a publish need."""
-    result = CliRunner().invoke(app, ["routing-table", "--help"], terminal_width=200)
+    result = CliRunner().invoke(app, ["routing-table", "--help"])
 
     assert result.exit_code == 0, result.output
-    output = " ".join(result.output.split())
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    output = " ".join(plain.replace("│", " ").split())
     assert "Omnissiah-<Env>/AgentToolkit" in output
     assert "Omnissiah-<Env>/AdministratorAccess" in output
 
