@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -287,6 +287,37 @@ async def test_a_taken_or_unsafe_name_is_denied() -> None:
     assert "already exists" in taken
     assert unsafe_error
     assert unsafe.startswith("denied:")
+
+
+async def test_a_finished_name_is_spawned_again_to_continue_its_branch() -> None:
+    """Spawning a finished subagent's name runs a new one on the same branch and worktree."""
+    world = World(Autonomy.PROPOSE)
+    await world.call("spawn_subagent", repo=REPO, name="omni-1", task="go", issue=str(ISSUE))
+    first = await world.pool.wait("omni-1")
+
+    output, error = await world.call(
+        "spawn_subagent", repo=REPO, name="omni-1", task="finish it", issue=str(ISSUE)
+    )
+    second = await world.pool.wait("omni-1")
+
+    assert not error, output
+    assert second.status is SubagentStatus.DONE
+    assert second.reply == "done: finish it"
+    assert second.worktree == first.worktree
+    assert [report.name for report in world.pool.reports] == ["omni-1"]
+    assert world.toolset.spawned == ((REPO, "omni-1", ISSUE), (REPO, "omni-1", ISSUE))
+    assert len(world.backend.worktrees) == 1
+
+
+def test_the_spawn_name_says_a_finished_name_continues_its_branch() -> None:
+    """The name's description tells the SME that reusing a finished name continues it."""
+    world = World(Autonomy.PROPOSE)
+    (tool,) = [tool for tool in world.toolset.tools if tool.name == "spawn_subagent"]
+    schema = cast("dict[str, dict[str, dict[str, str]]]", tool.input_schema)
+
+    description = schema["properties"]["name"]["description"]
+
+    assert "finished subagent's name continues its branch" in description
 
 
 async def test_message_reaches_a_running_subagent() -> None:
