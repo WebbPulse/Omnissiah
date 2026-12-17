@@ -13,7 +13,9 @@ _ISSUE_FIELDS: Final = f"""
     assignee {{ {_USER_FIELDS} }}
     delegate {{ {_USER_FIELDS} }}
     labels(first: 25) {{ nodes {{ name }} }}
-    project {{ id }}
+    project {{ id name }}
+    projectMilestone {{ id name }}
+    estimate
     parent {{ identifier }}
 """
 
@@ -170,12 +172,34 @@ query ProjectDocuments($id: String!, $after: String) {{
 }}
 """
 
+PROJECT_MILESTONES: Final = f"""
+query ProjectMilestones($id: String!, $after: String) {{
+  project(id: $id) {{
+    projectMilestones(first: {PAGE_SIZE}, after: $after) {{
+      nodes {{ id name sortOrder progress targetDate }} {_PAGE_INFO}
+    }}
+  }}
+}}
+"""
+
 INITIATIVE_DOCUMENTS: Final = f"""
 query InitiativeDocuments($id: String!, $after: String) {{
   initiative(id: $id) {{
     documents(first: {PAGE_SIZE}, after: $after) {{ nodes {{ id title content }} {_PAGE_INFO} }}
   }}
 }}
+"""
+
+DOCUMENT_CREATE: Final = """
+mutation DocumentCreate($input: DocumentCreateInput!) {
+  documentCreate(input: $input) { success document { id title content } }
+}
+"""
+
+DOCUMENT_UPDATE: Final = """
+mutation DocumentUpdate($id: String!, $input: DocumentUpdateInput!) {
+  documentUpdate(id: $id, input: $input) { success document { id title content } }
+}
 """
 
 PROJECTS: Final = f"""
@@ -277,7 +301,7 @@ query TeamForFiling($key: String!, $labels: [String!]!) {
   teams(first: 1, filter: { key: { eq: $key } }) {
     nodes {
       id triageEnabled
-      states(first: 100) { nodes { id type position } }
+      states(first: 100) { nodes { id name type position } }
     }
   }
   issueLabels(first: 100, filter: { name: { in: $labels } }) {

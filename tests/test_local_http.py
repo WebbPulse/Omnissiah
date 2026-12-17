@@ -600,6 +600,8 @@ def test_the_openapi_document_is_served_and_matches_the_frontend_copy(tmp_path: 
         "/api/audit/latest",
         "/api/constraints",
         "/api/constraints/{constraint_id}/lift",
+        "/api/merge-halts",
+        "/api/merge-halts/{owner}/{name}/clear",
         "/api/chat/threads",
         "/api/chat/threads/{thread_id}",
         "/api/chat/threads/{thread_id}/events",

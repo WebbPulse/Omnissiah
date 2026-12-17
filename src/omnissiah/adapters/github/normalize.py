@@ -32,15 +32,22 @@ A review comment always belongs to a review, so it shares the review's key and t
 coalesce into one event. A mention shares the comment key family, so a comment seen once
 as a mention and once as a plain comment still coalesces. Changes the App made itself
 yield no events, so the App never wakes an agent with its own work.
+
+Only a trusted author's comment, review or review comment is a change at all (OMNI-475):
+`trusted_author` accepts the repository's owner, its organization's members and its
+collaborators, by GitHub's `author_association`, and the logins an operator allowlists. Any
+other author, or an object that does not say who its author is to the repository, wakes no
+one, since anyone may comment on a public repository's pull requests.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from omnissiah.adapters.github._payload import (
+    GitHubApiError,
     get_datetime,
     get_id,
     get_int,
@@ -62,7 +69,7 @@ from omnissiah.core.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
     from datetime import datetime
 
     from omnissiah.adapters.github.auth import RepoRef
@@ -94,6 +101,17 @@ CHANGE_REASONS: Mapping[ChangeKind, WakeReason] = {
     ChangeKind.MERGED: WakeReason.PR_MERGED,
     ChangeKind.CLOSED: WakeReason.PR_CLOSED,
 }
+
+
+class AuthorAssociation(StrEnum):
+    """The `author_association` values GitHub gives the roles trusted to steer an agent."""
+
+    OWNER = "OWNER"
+    MEMBER = "MEMBER"
+    COLLABORATOR = "COLLABORATOR"
+
+
+TRUSTED_ASSOCIATIONS: Final = frozenset(AuthorAssociation)
 
 _IGNORED_CONCLUSIONS = frozenset({CheckConclusion.STALE})
 _NAMED_FAILURES = 5
@@ -147,13 +165,39 @@ def user_actor(payload: Mapping[str, object]) -> Actor:
     return Actor(str(get_int(payload, "id")), get_id(payload, "login"), kind)
 
 
-def review_change(
+def trusted_author(payload: Mapping[str, object], allowed_logins: Collection[str]) -> bool:
+    """Report whether a comment's or review's author may steer an agent.
+
+    Fails closed: an `author_association` that is missing, null, not a string or not a
+    trusted role leaves the author untrusted unless their login is allowlisted.
+
+    Args:
+        payload: The comment or review object.
+        allowed_logins: Logins trusted whatever their association, compared without case.
+
+    Returns:
+        True when the author is the repository's owner, a member of its organization or a
+        collaborator, or their login is in `allowed_logins`.
+    """
+    association = payload.get("author_association")
+    if isinstance(association, str) and association in TRUSTED_ASSOCIATIONS:
+        return True
+    try:
+        user = get_optional_object(payload, "user")
+        login = None if user is None else get_optional_str(user, "login")
+    except GitHubApiError:
+        return False
+    return login is not None and login.casefold() in {name.casefold() for name in allowed_logins}
+
+
+def review_change(  # noqa: PLR0913
     repo: RepoRef,
     number: int,
     review: Mapping[str, object],
     *,
     app_slug: str | None = None,
     aliases: Iterable[str] = (),
+    trusted_logins: Collection[str] = frozenset(),
 ) -> GitHubChange | None:
     """Normalize a pull request review.
 
@@ -165,12 +209,14 @@ def review_change(
             None to read every review as a review.
         aliases: The installation's mention aliases, which mention the App as its slug
             does when there is a slug.
+        trusted_logins: Logins trusted whatever their `author_association`.
 
     Returns:
-        The change, or None for a pending review that was never submitted.
+        The change, or None for a pending review that was never submitted or one by an
+        untrusted author.
     """
     state = get_str(review, "state")
-    if state == "PENDING":
+    if state == "PENDING" or not trusted_author(review, trusted_logins):
         return None
     mentioned = _mentions_app(review, app_slug, aliases)
     return GitHubChange(
@@ -186,7 +232,11 @@ def review_change(
 
 
 def review_comment_change(
-    repo: RepoRef, number: int, comment: Mapping[str, object]
+    repo: RepoRef,
+    number: int,
+    comment: Mapping[str, object],
+    *,
+    trusted_logins: Collection[str] = frozenset(),
 ) -> GitHubChange | None:
     """Normalize an inline review comment, keyed by the review it belongs to.
 
@@ -194,11 +244,14 @@ def review_comment_change(
         repo: The repository.
         number: The pull request number.
         comment: The review comment object.
+        trusted_logins: Logins trusted whatever their `author_association`.
 
     Returns:
-        The change, or None when the comment names no review.
+        The change, or None when the comment names no review or its author is untrusted.
     """
     if comment.get("pull_request_review_id") is None:
+        return None
+    if not trusted_author(comment, trusted_logins):
         return None
     return GitHubChange(
         kind=ChangeKind.REVIEW,
@@ -211,14 +264,15 @@ def review_comment_change(
     )
 
 
-def issue_comment_change(
+def issue_comment_change(  # noqa: PLR0913
     repo: RepoRef,
     number: int,
     comment: Mapping[str, object],
     *,
     app_slug: str | None = None,
     aliases: Iterable[str] = (),
-) -> GitHubChange:
+    trusted_logins: Collection[str] = frozenset(),
+) -> GitHubChange | None:
     """Normalize a conversation comment on a pull request.
 
     Args:
@@ -229,10 +283,13 @@ def issue_comment_change(
             read every comment as a comment.
         aliases: The installation's mention aliases, which mention the App as its slug
             does when there is a slug.
+        trusted_logins: Logins trusted whatever their `author_association`.
 
     Returns:
-        The change.
+        The change, or None when its author is untrusted.
     """
+    if not trusted_author(comment, trusted_logins):
+        return None
     mentioned = _mentions_app(comment, app_slug, aliases)
     return GitHubChange(
         kind=ChangeKind.MENTION if mentioned else ChangeKind.COMMENT,

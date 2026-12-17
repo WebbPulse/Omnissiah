@@ -19,6 +19,7 @@ from omnissiah.core import (
     BudgetRefusal,
     Comment,
     DailyLedger,
+    Document,
     EventPage,
     Issue,
     IssueKey,
@@ -41,6 +42,7 @@ from omnissiah.core import (
     check_session_update,
     merge_wakes,
     merged_not_before,
+    split_due,
     unseen_entries,
 )
 from omnissiah.core.constraints import Constraint, authorize_lift
@@ -75,7 +77,6 @@ if TYPE_CHECKING:
         CheckRun,
         CredentialProvider,
         Directive,
-        Document,
         Event,
         FileUpload,
         IssueDraft,
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
         MergeMethod,
         PlanStep,
         ProjectDraft,
+        ProjectMilestone,
         PullRequestDraft,
         RelationKind,
         RuntimeConfig,
@@ -115,6 +117,14 @@ BASE_SHA = "0" * 40
 CLOSED = frozenset({StatusCategory.COMPLETED, StatusCategory.CANCELLED})
 CLOSED_PROJECT_STATUSES = frozenset({ProjectStatus.COMPLETED, ProjectStatus.CANCELLED})
 MIN_SEARCH_LENGTH = 2
+WORKFLOW = (
+    Status("Triage", StatusCategory.TRIAGE),
+    Status("Backlog", StatusCategory.BACKLOG),
+    Status("Todo", StatusCategory.UNSTARTED),
+    Status("In Progress", StatusCategory.STARTED),
+    Status("Done", StatusCategory.COMPLETED),
+    Status("Cancelled", StatusCategory.CANCELLED),
+)
 
 
 @dataclass(slots=True)
@@ -221,6 +231,8 @@ class InMemoryTracker:
         self.priorities: dict[IssueKey, IssuePriority] = {}
         self.estimates: dict[IssueKey, str] = {}
         self.milestones: dict[IssueKey, str | None] = {}
+        self.project_milestones: dict[str, list[ProjectMilestone]] = {}
+        self.workflow: tuple[Status, ...] = WORKFLOW
         self.archived_issues: set[IssueKey] = set()
         self.archived_projects: set[str] = set()
         self.project_statuses: dict[str, ProjectStatus] = {}
@@ -277,15 +289,29 @@ class InMemoryTracker:
         return self.me
 
     async def get_issue(self, key: IssueKey) -> Issue:
-        """Fetch a single issue.
+        """Fetch a single issue with its project, milestone and estimate.
 
         Args:
             key: The key of the issue to fetch.
 
         Returns:
-            The issue.
+            The issue, its estimate and milestone read from `estimates` and `milestones`
+            when they hold the key, and its project and milestone named from `projects`
+            and `project_milestones` when they list them.
         """
-        return self._issue(key)
+        issue = self._issue(key)
+        milestone_id = self.milestones.get(key, issue.milestone_id)
+        project = self.projects.get(issue.project_id) if issue.project_id else None
+        listed = self.project_milestones.get(issue.project_id or "", [])
+        milestone = next((m for m in listed if m.milestone_id == milestone_id), None)
+        milestone_name = issue.milestone_name if milestone is None else milestone.name
+        return replace(
+            issue,
+            project_name=issue.project_name if project is None else project.name,
+            milestone_id=milestone_id,
+            milestone_name=None if milestone_id is None else milestone_name,
+            estimate=self.estimates.get(key, issue.estimate),
+        )
 
     async def list_scope(self, scope: Scope) -> Sequence[Issue]:
         """List the open issues inside a scope.
@@ -501,22 +527,25 @@ class InMemoryTracker:
             draft: What to create.
 
         Returns:
-            The created issue, in triage or the backlog.
+            The created issue, in the named status of `workflow`, else in triage or the
+            backlog.
 
         Raises:
             KeyError: If `teams` is set and lacks the draft's team, or the draft's parent
                 is not an issue here.
+            ValueError: If the draft names a status `workflow` lacks.
         """
         if self.teams is not None and draft.team_key not in self.teams:
             raise KeyError(draft.team_key)
         if draft.parent is not None:
             self._issue(draft.parent)
+        if draft.status is not None:
+            status = self._workflow_status(draft.team_key, draft.status)
+        elif draft.triage:
+            status = Status("Triage", StatusCategory.TRIAGE)
+        else:
+            status = Status("Backlog", StatusCategory.BACKLOG)
         self.drafts.append(draft)
-        status = (
-            Status("Triage", StatusCategory.TRIAGE)
-            if draft.triage
-            else Status("Backlog", StatusCategory.BACKLOG)
-        )
         taken = [
             int(number)
             for team, _, number in (key.rpartition("-") for key in self.issues)
@@ -533,7 +562,31 @@ class InMemoryTracker:
         )
         self.add_issue(created)
         self.priorities[created.key] = draft.priority
+        if draft.estimate is not None:
+            self.estimates[created.key] = draft.estimate
+        if draft.milestone_id is not None:
+            self.milestones[created.key] = draft.milestone_id
         return created
+
+    def _workflow_status(self, team_key: str, named: str) -> Status:
+        """Resolve a status a draft names in the workflow, by name in any case.
+
+        Args:
+            team_key: The draft's team, for the error.
+            named: The status's name.
+
+        Returns:
+            The status.
+
+        Raises:
+            ValueError: If the workflow has no such status, listing the ones it has.
+        """
+        for status in self.workflow:
+            if status.name.casefold() == named.strip().casefold():
+                return status
+        names = ", ".join(status.name for status in self.workflow)
+        msg = f"team {team_key} has no status {named!r}; name one of {names}"
+        raise ValueError(msg)
 
     async def relate_issues(self, issue: IssueKey, target: IssueKey, kind: RelationKind) -> None:
         """Relate two issues once, keeping the inverse on the target.
@@ -568,6 +621,17 @@ class InMemoryTracker:
         self.uploads.setdefault(key, []).append(upload)
         return f"https://files.test/{key}/{upload.filename}"
 
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones.
+
+        Args:
+            project_id: The project whose milestones to list.
+
+        Returns:
+            The milestones, or none for a project without any.
+        """
+        return tuple(self.project_milestones.get(project_id, ()))
+
     async def list_documents(self, project_id: str) -> Sequence[Document]:
         """List a project's documents.
 
@@ -578,6 +642,41 @@ class InMemoryTracker:
             The documents.
         """
         return tuple(self.documents[project_id])
+
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a scope, or rewrite one of its documents.
+
+        A scope is known if it has documents, is a stored project or initiative, or is
+        one of `teams` when that is set.
+
+        Args:
+            scope_id: The project, initiative or team key.
+            title: The document's title.
+            content: The document's Markdown.
+            document_id: The scope's document to rewrite, or None to create one.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If the scope is unknown, or has no such document.
+        """
+        if document_id is None:
+            teams = self.teams or set()
+            known = {*self.documents, *self.projects, *self.initiatives, *teams}
+            if scope_id not in known:
+                raise KeyError(scope_id)
+            created = Document(f"doc-{next(self._ids)}", title, content)
+            self.documents.setdefault(scope_id, []).append(created)
+            return created
+        documents = self.documents.get(scope_id, [])
+        for index, document in enumerate(documents):
+            if document.document_id == document_id:
+                documents[index] = replace(document, title=title, content=content)
+                return documents[index]
+        raise KeyError(document_id)
 
     def describe_scope(
         self,
@@ -1191,6 +1290,32 @@ class InMemoryForge:
         self.merges.append((number, method))
         self.actions.append(f"merge {number}")
 
+    async def close_pull_request(self, number: int) -> PullRequest:
+        """Close an open pull request without merging it.
+
+        Args:
+            number: The pull request number.
+
+        Returns:
+            The closed pull request.
+
+        Raises:
+            PermissionError: If the pull request comes from a fork.
+            ValueError: If the pull request is not open.
+        """
+        self._fail_if_broken("close_pull_request")
+        pull_request = self._pull_request(number)
+        if pull_request.is_fork:
+            msg = "refusing to close a fork pull request"
+            raise PermissionError(msg)
+        if pull_request.state is not PullRequestState.OPEN:
+            msg = "pull request is not open"
+            raise ValueError(msg)
+        closed = replace(pull_request, state=PullRequestState.CLOSED)
+        self.pull_requests[number] = closed
+        self.actions.append(f"close {number}")
+        return closed
+
     async def list_pull_requests(
         self, *, base_ref: str | None = None, head_ref: str | None = None
     ) -> Sequence[PullRequest]:
@@ -1348,6 +1473,7 @@ class InMemoryWorkspace:
         self.rebased: list[tuple[Path, str]] = []
         self.rebase_origins: dict[Path, str] = {}
         self.force_pushes: list[tuple[str, str, str]] = []
+        self.attached: list[Path] = []
         self._shas = itertools.count(1)
 
     def edit(self, worktree: Path, *paths: str) -> None:
@@ -1466,6 +1592,39 @@ class InMemoryWorkspace:
             return path
         self.worktrees[path] = branch
         self.commits[path] = self.forge.heads[branch]
+        return path
+
+    async def attach_worktree(self, path: Path, branch: str, *, prefer: Path | None = None) -> Path:
+        """Find a branch's recorded worktree, or record one at the forge's head for it.
+
+        Args:
+            path: Where the worktree would live.
+            branch: The branch.
+            prefer: A worktree to use first, if recorded.
+
+        Returns:
+            `prefer` or `path` if recorded, else a recorded worktree under `path`'s
+            parent with the branch, else `path`, newly recorded on the branch.
+
+        Raises:
+            ValueError: If the branch is protected, or neither a recorded worktree nor
+                the forge has it.
+        """
+        if branch in {"main", "staging"}:
+            msg = f"cannot attach branch {branch!r}"
+            raise ValueError(msg)
+        for candidate in (prefer, path):
+            if candidate is not None and candidate in self.worktrees:
+                return candidate
+        for recorded, held in self.worktrees.items():
+            if held == branch and recorded.is_relative_to(path.parent):
+                return recorded
+        if branch not in self.forge.heads:
+            msg = f"no branch {branch!r} to attach"
+            raise ValueError(msg)
+        self.worktrees[path] = branch
+        self.commits[path] = self.forge.heads[branch]
+        self.attached.append(path)
         return path
 
     async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
@@ -1823,7 +1982,14 @@ class _Pending:
 
 
 class InMemoryLockQueue:
-    """A lock queue held in dictionaries, driven by a manual clock."""
+    """A lock queue held in dictionaries, driven by a manual clock.
+
+    Attributes:
+        clock: The clock that decides claimability and lease expiry.
+        pending: Each agent's pending wake.
+        deferred: Each agent's events that `defer` backed off, claimable at their own time.
+        leases: Each leased agent's live lease.
+    """
 
     def __init__(self, clock: ManualClock) -> None:
         """Create an empty queue.
@@ -1833,6 +1999,7 @@ class InMemoryLockQueue:
         """
         self.clock = clock
         self.pending: dict[AgentId, _Pending] = {}
+        self.deferred: dict[AgentId, _Pending] = {}
         self.leases: dict[AgentId, Lease] = {}
         self._tokens = itertools.count(1)
 
@@ -1889,6 +2056,8 @@ class InMemoryLockQueue:
     async def claim(self, holder: str, ttl: timedelta) -> Lease | None:
         """Lease the oldest claimable wake of an unleased agent.
 
+        Re-wakes not yet due stay pending until their due time, as `split_due` decides.
+
         Args:
             holder: Who is claiming.
             ttl: How long the lease lasts.
@@ -1898,18 +2067,30 @@ class InMemoryLockQueue:
         """
         self._reap_expired()
         now = self.clock()
-        ready = [
-            pending
-            for agent_id, pending in self.pending.items()
-            if agent_id not in self.leases and pending.not_before <= now
-        ]
-        if not ready:
+        ready: dict[AgentId, Wake] = {}
+        for queue in (self.pending, self.deferred):
+            for agent_id, waiting in queue.items():
+                if agent_id in self.leases or waiting.not_before > now:
+                    continue
+                current = ready.get(agent_id)
+                ready[agent_id] = (
+                    waiting.wake if current is None else merge_wakes(current, waiting.wake)
+                )
+        split = {agent_id: split_due(wake, now) for agent_id, wake in ready.items()}
+        due = [wake for wake, _ in split.values() if wake is not None]
+        if not due:
             return None
-        chosen = min(ready, key=lambda p: (p.wake.earliest, p.wake.agent_id))
-        del self.pending[chosen.wake.agent_id]
+        chosen = min(due, key=lambda wake: (wake.earliest, wake.agent_id))
+        for queue in (self.pending, self.deferred):
+            waiting = queue.get(chosen.agent_id)
+            if waiting is not None and waiting.not_before <= now:
+                del queue[chosen.agent_id]
+        early = split[chosen.agent_id][1]
+        if early is not None:
+            self._requeue(early, early.earliest)
         lease = Lease(
-            agent_id=chosen.wake.agent_id,
-            wake=chosen.wake,
+            agent_id=chosen.agent_id,
+            wake=chosen,
             token=str(next(self._tokens)),
             holder=holder,
             expires_at=now + ttl,
@@ -1951,6 +2132,22 @@ class InMemoryLockQueue:
         self._live(lease)
         del self.leases[lease.agent_id]
         self._requeue(lease.wake, retry_at or self.clock())
+
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """End a failed lease, backing off only its own events.
+
+        Args:
+            lease: The lease to end.
+            retry_at: The earliest time the lease's events may be claimed again.
+        """
+        self._live(lease)
+        del self.leases[lease.agent_id]
+        current = self.deferred.get(lease.agent_id)
+        if current is None:
+            self.deferred[lease.agent_id] = _Pending(lease.wake, retry_at)
+        else:
+            current.wake = merge_wakes(current.wake, lease.wake)
+            current.not_before = max(current.not_before, retry_at)
 
 
 @dataclass(slots=True)

@@ -108,7 +108,9 @@ export class ConfigReader {
       return '';
     }
     if (value.startsWith('/')) {
-      return value.replace(/\/+$/, '') === '' ? '/' : value.replace(/\/+$/, '');
+      return trimTrailingSlashes(value) === ''
+        ? '/'
+        : trimTrailingSlashes(value);
     }
     let parsed: URL;
     try {
@@ -125,7 +127,7 @@ export class ConfigReader {
       );
       return '';
     }
-    return value.replace(/\/+$/, '');
+    return trimTrailingSlashes(value);
   }
 
   /**
@@ -197,4 +199,19 @@ export class ConfigReader {
       throw new ConfigError([...this.issues]);
     }
   }
+}
+
+/**
+ * Removes every trailing slash. It walks back from the end instead of using a
+ * regular expression, so it runs in linear time on any input.
+ *
+ * @param value - The string to trim.
+ * @returns The string without trailing slashes, empty when it was all slashes.
+ */
+export function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') {
+    end -= 1;
+  }
+  return value.slice(0, end);
 }

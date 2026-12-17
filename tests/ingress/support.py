@@ -134,6 +134,7 @@ def github_payload(event: str) -> dict[str, Json]:
     review_seed: dict[str, Json] = {
         "id": 11,
         "user": HUMAN_USER,
+        "author_association": "MEMBER",
         "state": "CHANGES_REQUESTED",
         "body": "Please fix",
         "submitted_at": "2026-01-01T00:01:00Z",
@@ -150,6 +151,7 @@ def github_payload(event: str) -> dict[str, Json]:
                 "id": 900,
                 "pull_request_review_id": 11,
                 "user": HUMAN_USER,
+                "author_association": "MEMBER",
                 "body": "nit",
                 "created_at": "2026-01-01T00:01:00Z",
             },
@@ -161,6 +163,7 @@ def github_payload(event: str) -> dict[str, Json]:
             "comment": {
                 "id": 21,
                 "user": HUMAN_USER,
+                "author_association": "MEMBER",
                 "body": "hi",
                 "created_at": "2026-01-01T00:04:00Z",
             },

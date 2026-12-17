@@ -4,19 +4,28 @@ import re
 
 import pytest
 
-from omnissiah.core.manifest import Manifest, parse_manifest
+from omnissiah.core.delegation import DelegationDirectory, DelegationTarget
+from omnissiah.core.manifest import Manifest, TrackerScopeKind, parse_manifest
 from omnissiah.core.prompt import (
     CONFINED_TEXT,
     GRANTED_SECTION_HEADING,
     LATEST_PROMPT_VERSION,
     NO_SHELL_SENTENCE,
+    REPO_CONVENTIONS_HEADING,
+    REPO_CONVENTIONS_TRUNCATED,
+    TRACKER_HYGIENE_HEADING,
+    ConventionsFile,
     PromptRole,
     PromptVersion,
     build_prompt,
     build_sme_prompt,
     build_subagent_prompt,
     describe_grant,
+    repo_conventions_section,
+    with_repo_conventions,
 )
+from omnissiah.core.registry import sme_id
+from omnissiah.core.sme_tree import NodeKind, NodeState
 
 MANIFEST = """\
 version: 1
@@ -174,6 +183,22 @@ def test_version_can_be_pinned(manifest: Manifest) -> None:
 
 V3_EDITS_GO_TO_SUBAGENTS = (
     (
+        "a human or another process merges.",
+        (
+            "a human or another process merges. This limit is yours alone: every SME you "
+            "delegate to runs at its own autonomy, and one at act merges its own pull requests."
+        ),
+    ),
+    (
+        "decide what may merge; never bypass them.",
+        (
+            "decide what may merge; never bypass them. A pull request that also changes "
+            "another scope's paths waits for that scope's sign-off before you merge it; that "
+            "is a pending review, not a limit on your autonomy, so merge it yourself once they "
+            "sign off. Never say you will not merge a pull request your autonomy lets you merge."
+        ),
+    ),
+    (
         ", and Edit and Write, only inside the worktrees create_branch gives you.",
         (
             ". You have no Edit or Write: every code change goes to a subagent, and you review "
@@ -186,6 +211,14 @@ V3_EDITS_GO_TO_SUBAGENTS = (
     ),
     ("your own first drafts", "your own plans"),
     (
+        "Ask for a conclusion, not a dump.",
+        (
+            "Ask for a conclusion, not a dump. Pass spawn_subagent the `issue` it works on, "
+            "and post its progress and result on that issue, never on the issue that happened "
+            "to wake you."
+        ),
+    ),
+    (
         "subagents do the hands-on work. Give each",
         (
             "subagents do the hands-on work. You plan and review, and you never edit files "
@@ -197,6 +230,16 @@ V3_EDITS_GO_TO_SUBAGENTS = (
         "Do small lookups and single obvious edits yourself.",
         "Do small lookups yourself, and send even a one-line fix to a subagent.",
     ),
+    (
+        "your subagents' diffs included.\n",
+        (
+            "your subagents' diffs included.\n- Title each pull request `KEY-N: Capitalised "
+            "sentence`: the key of the issue it works, a colon, a space and a sentence starting "
+            "with a capital letter, in at most 100 characters. Where a repository's house rules "
+            "require it, open_pull_request and edit_pull_request refuse any other title, so get "
+            "it right when you open the pull request.\n"
+        ),
+    ),
 )
 
 
@@ -204,15 +247,164 @@ V3_EDITS_GO_TO_SUBAGENTS = (
 def test_v3_without_a_directive_renders_v2_plus_delegation(
     manifest: Manifest, scope_id: str
 ) -> None:
-    """Without a directive, v3 is v2 plus delegation, with every code edit sent to a subagent."""
+    """Without a directive, v3 is v2 plus delegation, planning and tracker hygiene."""
     latest = build_sme_prompt(manifest, scope_id)
     start = latest.index("## Delegate to the SME that owns it\n")
-    end = latest.index("## When to do nothing\n", start)
-    assert "`delegate` tool" in latest[start:end]
+    planning = latest.index("## Plan every issue\n", start)
+    end = latest.index("## When to do nothing\n", planning)
+    hygiene = latest.index(f"\n\n{TRACKER_HYGIENE_HEADING}\n", end)
+    assert "`delegate` tool" in latest[start:planning]
+    assert "T-shirt estimate, XS to XL" in latest[planning:end]
+    assert "blocker" not in latest[planning:end]
     expected = build_sme_prompt(manifest, scope_id, PromptVersion.V2)
     for before, after in V3_EDITS_GO_TO_SUBAGENTS:
         expected = expected.replace(before, after)
-    assert latest[:start] + latest[end:] == expected
+    assert latest[:start] + latest[end:hygiene] + "\n" == expected
+
+
+HYGIENE_MANIFEST = """\
+version: 1
+scopes:
+  - id: hub
+    tracker: {kind: workspace, id: webbpulse}
+    repos:
+      - repo: WebbPulse/infra
+        paths: ["**"]
+    checks: [plan]
+    autonomy: act
+    model: claude-opus-5-5
+  - id: omni-team
+    tracker: {kind: team, id: OMNI}
+    repos:
+      - repo: WebbPulse/omnissiah
+        paths: ["docs/**"]
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
+  - id: modules
+    description: The module registry.
+    tracker: {kind: project, id: MODS}
+    repos:
+      - repo: WebbPulse/modules
+        paths: ["src/**"]
+    checks: [pytest]
+    autonomy: propose
+    model: claude-opus-5-5
+  - id: platform
+    tracker: {kind: initiative, id: PLATFORM}
+    repos:
+      - repo: WebbPulse/web
+        paths: ["packages/**"]
+    checks: [test]
+    autonomy: act
+    model: claude-opus-5-5
+"""
+
+HYGIENE_RULES = (
+    (
+        "Do not file issues for mechanical steps, such as fast-forwarding a branch, re-running CI "
+        "or closing a duplicate pull request. Do the step yourself, or ask for it inline in your "
+        "reply to root. Issues are for work that changes the product."
+    ),
+    (
+        "When a blocker falls in your scope, pick it up and open the pull request in the same "
+        "turn: delegate it to a subagent and open the pull request yourself."
+    ),
+    "When a blocker falls outside your scope, route it through root to the SME that owns it.",
+)
+
+
+def _hygiene(prompt: str) -> str:
+    """Cut the tracker hygiene section out of a prompt, asserting it appears exactly once.
+
+    Args:
+        prompt: The system prompt.
+
+    Returns:
+        The section, up to the next top-level heading or the end of the prompt.
+    """
+    heading = re.compile(f"^{re.escape(TRACKER_HYGIENE_HEADING)}$", re.MULTILINE)
+    starts = [match.start() for match in heading.finditer(prompt)]
+    assert len(starts) == 1
+    rest = prompt[starts[0] + len(TRACKER_HYGIENE_HEADING) :]
+    following = re.search(r"^# ", rest, re.MULTILINE)
+    return rest if following is None else rest[: following.start()]
+
+
+@pytest.mark.parametrize(
+    ("manifest_text", "scope_id"),
+    [
+        (HYGIENE_MANIFEST, "hub"),
+        (HYGIENE_MANIFEST, "omni-team"),
+        (HYGIENE_MANIFEST, "modules"),
+        (HYGIENE_MANIFEST, "platform"),
+        (MANIFEST, "omnissiah"),
+        (MANIFEST, "watcher"),
+    ],
+)
+def test_every_sme_prompt_carries_tracker_hygiene(manifest_text: str, scope_id: str) -> None:
+    """Every SME prompt, whatever its repo or manifest, has the fixed tracker hygiene rules."""
+    prompt = build_sme_prompt(parse_manifest(manifest_text), scope_id)
+    section = _hygiene(prompt)
+    for rule in HYGIENE_RULES:
+        assert f"- {rule}" in section
+        assert prompt.count(rule) == 1
+    assert "blocks work you own" not in prompt
+
+
+def test_root_prompt_carries_tracker_hygiene() -> None:
+    """The root's prompt, with its SME tree, carries tracker hygiene after its own rules."""
+    manifest = parse_manifest(HYGIENE_MANIFEST)
+    kinds = {
+        TrackerScopeKind.WORKSPACE: NodeKind.ROOT,
+        TrackerScopeKind.TEAM: NodeKind.TEAM,
+        TrackerScopeKind.PROJECT: NodeKind.PROJECT,
+        TrackerScopeKind.INITIATIVE: NodeKind.INITIATIVE,
+    }
+    directory = DelegationDirectory(
+        tuple(
+            DelegationTarget(
+                sme_id(scope.tracker),
+                scope.id,
+                scope.tracker.id,
+                kinds[scope.tracker.kind],
+                NodeState.ACTIVE,
+                None if scope.id == "hub" else "hub",
+                autonomy=scope.autonomy,
+            )
+            for scope in manifest.scopes
+        )
+    )
+    prompt = build_sme_prompt(manifest, "hub", delegates=directory)
+    assert "# You are the one voice" in prompt
+    section = _hygiene(prompt)
+    for rule in HYGIENE_RULES:
+        assert rule in section
+    assert prompt.index("End the turn without acting") < prompt.index(TRACKER_HYGIENE_HEADING)
+
+
+def test_tracker_hygiene_does_not_depend_on_repo_conventions(manifest: Manifest) -> None:
+    """The section is built in, and repository conventions follow it rather than replace it."""
+    prompt = with_repo_conventions(
+        build_sme_prompt(manifest, "omnissiah"),
+        [ConventionsFile("CLAUDE.md", "File an issue for every step.", 30)],
+    )
+    assert prompt.index(TRACKER_HYGIENE_HEADING) < prompt.index(REPO_CONVENTIONS_HEADING)
+    for rule in HYGIENE_RULES:
+        assert rule in _hygiene(prompt)
+
+
+@pytest.mark.parametrize("version", [PromptVersion.V1, PromptVersion.V2])
+def test_earlier_versions_keep_their_text_without_tracker_hygiene(
+    manifest: Manifest, version: PromptVersion
+) -> None:
+    """A published version before tracker hygiene renders without it."""
+    assert TRACKER_HYGIENE_HEADING not in build_sme_prompt(manifest, "omnissiah", version)
+
+
+def test_subagent_prompt_has_no_tracker_hygiene(manifest: Manifest) -> None:
+    """Subagents file no issues, so their prompt leaves the section out."""
+    assert TRACKER_HYGIENE_HEADING not in build_subagent_prompt(manifest, "omnissiah")
 
 
 def test_directive_is_its_own_section_after_the_scope(manifest: Manifest) -> None:
@@ -288,6 +480,17 @@ def test_sme_prompt_sends_every_code_edit_to_a_subagent(manifest: Manifest) -> N
     prompt = build_sme_prompt(manifest, "omnissiah")
     assert "every code change, however small, goes to a subagent" in prompt
     assert "single obvious edits yourself" not in prompt
+
+
+def test_sme_and_subagent_prompts_state_the_pull_request_title_format(
+    manifest: Manifest,
+) -> None:
+    """Both prompts give the `KEY-N: Capitalised sentence` title format."""
+    for prompt in (
+        build_sme_prompt(manifest, "omnissiah"),
+        build_subagent_prompt(manifest, "omnissiah"),
+    ):
+        assert "`KEY-N: Capitalised sentence`" in prompt
 
 
 def test_subagent_prompt_documents_its_tools(manifest: Manifest) -> None:
@@ -397,3 +600,80 @@ def test_a_granted_git_or_gh_is_told_where_it_may_write(manifest: Manifest) -> N
     prompt = build_sme_prompt(manifest, "omnissiah")
     assert CONFINED_TEXT in describe_grant(prompt, ("gh", "jq"), ())
     assert CONFINED_TEXT not in describe_grant(prompt, ("jq",), ())
+
+
+def test_no_conventions_leave_the_prompt_unchanged() -> None:
+    """Without CLAUDE.md text the prompt is returned as it was."""
+    prompt = build_subagent_prompt(parse_manifest(MANIFEST), "omnissiah")
+
+    assert with_repo_conventions(prompt, []) is prompt
+    assert with_repo_conventions(prompt, [ConventionsFile("CLAUDE.md", " \n", 2)]) is prompt
+
+
+def test_conventions_follow_omnissiahs_rules_which_win_on_conflict() -> None:
+    """Each CLAUDE.md is appended in order, after the rules, under its own heading."""
+    prompt = build_subagent_prompt(parse_manifest(MANIFEST), "omnissiah")
+    files = [
+        ConventionsFile("CLAUDE.md", "Use uv.\n", 8),
+        ConventionsFile(".claude/CLAUDE.md", "No comments.\n", 13),
+    ]
+
+    result = with_repo_conventions(prompt, files)
+
+    head, section = result.split(f"\n\n{REPO_CONVENTIONS_HEADING}\n\n", 1)
+    assert head == prompt.rstrip()
+    assert "Omnissiah's rules above win on any conflict" in section
+    first = section.index('<claude-md path="CLAUDE.md">\nUse uv.\n</claude-md>')
+    second = section.index('<claude-md path=".claude/CLAUDE.md">\nNo comments.\n</claude-md>')
+    assert first < second
+    assert result.endswith("</claude-md>\n")
+
+
+def test_conventions_over_the_limit_are_cut_and_marked() -> None:
+    """Text past the limit is dropped, across files, and a notice says so."""
+    files = [
+        ConventionsFile("CLAUDE.md", "a" * 8, 8),
+        ConventionsFile(".claude/CLAUDE.md", "b" * 8, 8),
+    ]
+
+    section = repo_conventions_section(files, limit=10)
+
+    assert "a" * 8 + "\n</claude-md>" in section
+    assert "b" * 2 + "\n</claude-md>" in section
+    assert "b" * 3 not in section
+    assert section.endswith(REPO_CONVENTIONS_TRUNCATED.format(limit=10))
+
+
+def test_conventions_within_the_limit_carry_no_notice() -> None:
+    """A file exactly at the limit is kept whole and unmarked."""
+    section = repo_conventions_section([ConventionsFile("CLAUDE.md", "a" * 10, 10)], limit=10)
+
+    assert section.endswith("a" * 10 + "\n</claude-md>")
+
+
+def test_a_file_past_a_spent_limit_is_dropped_and_marked() -> None:
+    """Once the limit is spent, a later file is left out and the notice is added."""
+    files = [
+        ConventionsFile("CLAUDE.md", "a" * 10, 10),
+        ConventionsFile(".claude/CLAUDE.md", "b", 1),
+    ]
+
+    section = repo_conventions_section(files, limit=10)
+
+    assert ".claude/CLAUDE.md" not in section
+    assert section.endswith(REPO_CONVENTIONS_TRUNCATED.format(limit=10))
+
+
+def test_act_autonomy_keeps_pending_sign_off_apart_from_merging(manifest: Manifest) -> None:
+    """An act SME is told cross-scope sign-off delays its merge, not that it will not merge."""
+    prompt = build_sme_prompt(manifest, "shared-ui")
+    assert "Autonomy: act" in prompt
+    assert "pending review, not a limit on your autonomy" in prompt
+    assert "Never say you will not merge a pull request your autonomy lets you merge" in prompt
+
+
+def test_propose_autonomy_is_its_own_limit_not_its_delegates(manifest: Manifest) -> None:
+    """A propose SME is told the SMEs it delegates to merge at their own levels."""
+    prompt = build_sme_prompt(manifest, "omnissiah")
+    assert "Never merge" in prompt
+    assert "This limit is yours alone" in prompt

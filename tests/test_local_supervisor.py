@@ -343,6 +343,21 @@ class FlakyQueue(InMemoryLockQueue):
             raise LeaseLostError(msg)
         await super().release(lease, retry_at=retry_at)
 
+    async def defer(self, lease: Lease, *, retry_at: datetime) -> None:
+        """Defer, or report the lease lost if told to release it as lost.
+
+        Args:
+            lease: The lease.
+            retry_at: When the lease's events may run again.
+
+        Raises:
+            LeaseLostError: If set to lose it on release.
+        """
+        if self.lose_on_release:
+            msg = "lost"
+            raise LeaseLostError(msg)
+        await super().defer(lease, retry_at=retry_at)
+
 
 def sme(agent_id: AgentId, status: SmeStatus = SmeStatus.DORMANT) -> Sme:
     """Build an SME.
@@ -841,7 +856,8 @@ async def test_a_failed_turn_retries_after_the_failure_backoff() -> None:
     h = harness(ALPHA, runtime=runtime, config=config)
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
-    assert h.queue.pending[ALPHA].not_before == EPOCH + CONFIG.failure_retry
+    assert h.queue.deferred[ALPHA].not_before == EPOCH + CONFIG.failure_retry
+    assert ALPHA not in h.queue.pending
     assert h.supervisor.paused_until is None
     await h.time.advance(CONFIG.failure_retry)
     assert h.runtime.started == [ALPHA, ALPHA]
@@ -855,7 +871,7 @@ async def test_a_runtime_crash_releases_the_wake_and_keeps_running() -> None:
     await h.queue.enqueue(wake(ALPHA))
     await h.queue.enqueue(wake(BETA))
     await h.start()
-    assert h.queue.pending[ALPHA].not_before == EPOCH + CONFIG.failure_retry
+    assert h.queue.deferred[ALPHA].not_before == EPOCH + CONFIG.failure_retry
     assert BETA in h.runtime.started
     assert h.registry.smes[ALPHA].status is SmeStatus.DORMANT
     await h.shutdown()
@@ -870,10 +886,11 @@ async def test_a_wake_that_always_fails_backs_off_and_is_abandoned_at_the_cap() 
     waits = [CONFIG.failure_retry * 2**n for n in range(CONFIG.max_failed_attempts - 1)]
     for attempt, wait in enumerate(waits, start=1):
         assert len(h.runtime.started) == attempt
-        assert h.queue.pending[ALPHA].not_before == h.clock.now + wait
+        assert h.queue.deferred[ALPHA].not_before == h.clock.now + wait
         await h.time.advance(wait)
     assert len(h.runtime.started) == CONFIG.max_failed_attempts
     assert ALPHA not in h.queue.pending
+    assert ALPHA not in h.queue.deferred
     assert not h.queue.leases
     await h.time.advance(config.max_failure_retry)
     assert len(h.runtime.started) == CONFIG.max_failed_attempts
@@ -892,9 +909,9 @@ async def test_the_failure_backoff_stops_doubling_at_its_ceiling() -> None:
     await h.queue.enqueue(wake(ALPHA))
     await h.start()
     for wait in (config.failure_retry, config.failure_retry * 2, config.max_failure_retry):
-        assert h.queue.pending[ALPHA].not_before == h.clock.now + wait
+        assert h.queue.deferred[ALPHA].not_before == h.clock.now + wait
         await h.time.advance(wait)
-    assert h.queue.pending[ALPHA].not_before == h.clock.now + config.max_failure_retry
+    assert h.queue.deferred[ALPHA].not_before == h.clock.now + config.max_failure_retry
     await h.shutdown()
 
 
@@ -909,12 +926,66 @@ async def test_a_completed_turn_resets_the_failure_count() -> None:
     await h.time.advance(CONFIG.failure_retry)
     assert len(runtime.started) == 2
     assert ALPHA not in h.queue.pending
+    assert ALPHA not in h.queue.deferred
     runtime.raises.add(ALPHA)
     await h.queue.enqueue(wake(ALPHA, "e2"))
     await h.time.advance(config.idle_interval)
     assert len(runtime.started) == 3
-    assert h.queue.pending[ALPHA].not_before == h.clock.now + CONFIG.failure_retry
+    assert h.queue.deferred[ALPHA].not_before == h.clock.now + CONFIG.failure_retry
     await h.shutdown()
+
+
+async def test_a_new_event_after_a_failed_turn_runs_without_waiting_out_the_backoff() -> None:
+    """Only the failed wake's events back off, so a new request for the SME runs at once."""
+    runtime = GatedRuntime(outcomes={ALPHA: TurnResult(ALPHA, TurnOutcome.FAILED, None, 0)})
+    h = harness(ALPHA, runtime=runtime)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.runtime.started == [ALPHA]
+    await h.queue.enqueue(wake(ALPHA, "ask"))
+    await h.time.advance(CONFIG.idle_interval)
+    assert h.runtime.started == [ALPHA, ALPHA]
+    deferred = h.queue.deferred[ALPHA]
+    assert [event.event_id for event in deferred.wake.events] == ["e1"]
+    assert deferred.not_before == EPOCH + CONFIG.failure_retry
+    assert ALPHA not in h.queue.pending
+    await h.shutdown()
+
+
+async def test_a_retried_event_that_fails_again_keeps_doubling_beside_new_events() -> None:
+    """A failed event's count survives a retry merged with a new event, and both back off."""
+    config = replace(CONFIG, idle_interval=CONFIG.failure_retry)
+    h = harness(ALPHA, runtime=GatedRuntime(failing={ALPHA}), config=config)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.queue.deferred[ALPHA].not_before == EPOCH + CONFIG.failure_retry
+    await h.time.advance(CONFIG.failure_retry - timedelta(seconds=1))
+    await h.queue.enqueue(wake(ALPHA, "e2"))
+    await h.time.advance(timedelta(seconds=1))
+    assert len(h.runtime.started) == 2
+    deferred = h.queue.deferred[ALPHA]
+    assert sorted(event.event_id for event in deferred.wake.events) == ["e1", "e2"]
+    assert deferred.not_before == h.clock.now + CONFIG.failure_retry * 2
+    await h.shutdown()
+
+
+@pytest.mark.parametrize("ending", ["failed", "raised"])
+async def test_a_turn_cut_short_by_shutdown_is_released_without_backoff(ending: str) -> None:
+    """A turn that fails or raises once the supervisor is stopping retries at once."""
+    runtime = GatedRuntime(gated=True)
+    (runtime.failing if ending == "failed" else runtime.raises).add(ALPHA)
+    h = harness(ALPHA, runtime=runtime)
+    await h.queue.enqueue(wake(ALPHA))
+    await h.start()
+    assert h.task is not None
+    h.supervisor.stop()
+    runtime.open(ALPHA)
+    await settle()
+    await h.time.advance(CONFIG.shutdown_grace)
+    await h.task
+    assert not h.queue.leases
+    assert ALPHA not in h.queue.deferred
+    assert h.queue.pending[ALPHA].not_before == EPOCH
 
 
 async def test_a_turn_that_leaves_open_work_gets_a_default_rewake() -> None:

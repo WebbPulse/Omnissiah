@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from omnissiah.core.merging import HaltKind, MergeHalt, MergeWait
 from omnissiah.core.models import AgentId, IssueKey
-from omnissiah.local.sqlite_open import open_database
+from omnissiah.local.sqlite_open import open_database, open_reader
 
 if TYPE_CHECKING:
     import sqlite3
@@ -83,6 +83,32 @@ ON CONFLICT (repo_key) DO UPDATE SET
 SELECT_HALT = """
 SELECT kind, reason, base_ref, pull_request, issue, merge_sha FROM halts WHERE repo_key = ?
 """
+SELECT_HALTS = """
+SELECT repo_key, kind, reason, base_ref, pull_request, issue, merge_sha FROM halts
+ORDER BY repo_key
+"""
+DELETE_HALT_OF_KIND = "DELETE FROM halts WHERE repo_key = ? AND kind = ?"
+
+
+class HaltNotClearableError(ValueError):
+    """A merge stop of a kind that may not be cleared by hand."""
+
+
+def read_halts(data_dir: Path) -> list[tuple[str, MergeHalt]]:
+    """Read every stop on merging without writing, creating or migrating the database.
+
+    Args:
+        data_dir: The local-mode data directory.
+
+    Returns:
+        Each stopped repository, as its case-folded `owner/name`, with its stop, by name.
+    """
+    connection = open_reader(data_dir / DATABASE_NAME, SCHEMA)
+    try:
+        rows: list[tuple[object, ...]] = connection.execute(SELECT_HALTS).fetchall()
+    finally:
+        connection.close()
+    return [(str(row[0]), _halt(row[1:])) for row in rows]
 
 
 def _microseconds(at: datetime) -> int:
@@ -368,3 +394,50 @@ class SqliteMergeLedger:
             return cursor.rowcount > 0
 
         return await asyncio.to_thread(self._call, operation)
+
+    async def clear_unverified(self, repo: str) -> MergeHalt:
+        """Let SMEs merge in a repository again, only if its merges stopped unverified.
+
+        A stop for a merge known to bypass a ruleset stays, since clearing it by hand would
+        hide a real bypass.
+
+        Args:
+            repo: The repository as `owner/name`.
+
+        Returns:
+            The stop that was cleared.
+
+        Raises:
+            KeyError: If merging in the repository has not stopped.
+            HaltNotClearableError: If the stop is not of kind `unverified`.
+        """
+
+        def operation(connection: sqlite3.Connection) -> MergeHalt | None:
+            """Read the row, then delete it only while it is still unverified.
+
+            Args:
+                connection: The connection.
+
+            Returns:
+                The stop, or None.
+            """
+            row: tuple[object, ...] | None = connection.execute(
+                SELECT_HALT, (repo.casefold(),)
+            ).fetchone()
+            if row is None:
+                return None
+            halt = _halt(row)
+            if halt.kind is HaltKind.UNVERIFIED:
+                connection.execute(DELETE_HALT_OF_KIND, (repo.casefold(), halt.kind.value))
+            return halt
+
+        halt = await asyncio.to_thread(self._call, operation)
+        if halt is None:
+            raise KeyError(repo)
+        if halt.kind is not HaltKind.UNVERIFIED:
+            msg = (
+                f"merging in {repo} stopped as {halt.kind.value}, not unverified; only an "
+                "unverified stop may be cleared by hand"
+            )
+            raise HaltNotClearableError(msg)
+        return halt

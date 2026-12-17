@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 from typing import TYPE_CHECKING, Final
 
 from omnissiah.adapters.linear import queries
@@ -15,6 +16,7 @@ from omnissiah.adapters.linear.nodes import (
     state_category,
 )
 from omnissiah.adapters.linear.parse import (
+    LinearResponseError,
     as_list,
     as_object,
     connection_next_cursor,
@@ -40,6 +42,7 @@ from omnissiah.core.models import (
     IssueKey,
     IssuePriority,
     IssueSummary,
+    ProjectMilestone,
     ProjectStatus,
     RelationKind,
     Status,
@@ -472,8 +475,9 @@ class LinearTracker:
         """Create an issue, creating any label the team cannot see first.
 
         A triage draft goes to the team's triage state when the team has triage turned
-        on, and to the team's default state otherwise. A draft with a parent is filed as
-        that issue's sub-issue.
+        on, and to the team's default state otherwise. A draft that names a status goes
+        to the team's workflow state with that identifier or name. A draft with a parent
+        is filed as that issue's sub-issue. A T-shirt estimate is stored as its points.
 
         Args:
             draft: What to create, and where.
@@ -484,6 +488,8 @@ class LinearTracker:
         Raises:
             KeyError: If Linear has no team with the draft's key, or no issue with the
                 draft's parent key.
+            ValueError: If the estimate is neither a whole number nor a T-shirt size, or
+                the team has no workflow state the draft's status names.
         """
         labels = list(dict.fromkeys(draft.labels))
         data = await self._client.execute(
@@ -511,8 +517,16 @@ class LinearTracker:
             if triage:
                 state = min(triage, key=lambda candidate: field_float(candidate, "position"))
                 issue_input["stateId"] = field_id(state, "id")
+        if draft.status is not None:
+            issue_input["stateId"] = _named_state_id(
+                connection_nodes(team, "states"), draft.team_key, draft.status
+            )
         if draft.project_id is not None:
             issue_input["projectId"] = draft.project_id
+        if draft.milestone_id is not None:
+            issue_input["projectMilestoneId"] = draft.milestone_id
+        if draft.estimate is not None:
+            issue_input["estimate"] = _estimate_points(draft.estimate)
         if draft.parent is not None:
             issue_input["parentId"] = await self._issue_id(draft.parent)
         created = await self._client.execute(
@@ -756,6 +770,138 @@ class LinearTracker:
                 content=field_optional_str(node, "content") or "",
             )
             for node in nodes
+        ]
+
+    async def save_document(
+        self, scope_id: str, title: str, content: str, document_id: str | None = None
+    ) -> Document:
+        """Create a document on a project, initiative or team, or rewrite one of its documents.
+
+        The scope is tried as a project, then an initiative, as `list_documents` does,
+        then as a team key. A new document is created with `projectId`, `initiativeId`
+        or `teamId` to match. A rewrite of a project's or initiative's document first
+        checks that the scope lists it, so an id from another scope is refused; a team's
+        documents are not listed, so a team's rewrite is sent as is.
+
+        Args:
+            scope_id: The project or initiative UUID, or the team key, such as "ENG".
+            title: The document's title.
+            content: The document's Markdown.
+            document_id: The scope's document to rewrite, or None to create one.
+
+        Returns:
+            The saved document.
+
+        Raises:
+            KeyError: If Linear has no such project, initiative, team or document, or the
+                scope does not list the document.
+        """
+        field, target, listed = await self._document_scope(scope_id)
+        if document_id is None:
+            document_input = {"title": title, "content": content, field: target}
+            data = await self._client.execute(
+                "DocumentCreate", queries.DOCUMENT_CREATE, {"input": document_input}
+            )
+            node = field_object(_succeeded("documentCreate", data), "document")
+        else:
+            if listed is not None and document_id not in listed:
+                msg = f"document {document_id} on {scope_id}"
+                raise LinearNotFoundError(msg)
+            data = await self._client.execute(
+                "DocumentUpdate",
+                queries.DOCUMENT_UPDATE,
+                {"id": document_id, "input": {"title": title, "content": content}},
+            )
+            node = field_object(_succeeded("documentUpdate", data), "document")
+        return Document(
+            document_id=field_id(node, "id"),
+            title=field_str(node, "title"),
+            content=field_optional_str(node, "content") or "",
+        )
+
+    async def _document_scope(self, scope_id: str) -> tuple[str, str, frozenset[str] | None]:
+        """Find whether an id is a project, an initiative or a team key.
+
+        Args:
+            scope_id: The project or initiative UUID, or the team key.
+
+        Returns:
+            The `DocumentCreateInput` field that scopes a document to it, the UUID to set
+            that field to, and the ids of the scope's documents, or None for a team.
+
+        Raises:
+            LinearNotFoundError: If no project, initiative or team matches.
+        """
+        listed = await self._listed_document_ids(
+            "ProjectDocuments", queries.PROJECT_DOCUMENTS, "project", scope_id
+        )
+        if listed is not None:
+            return "projectId", scope_id, listed
+        listed = await self._listed_document_ids(
+            "InitiativeDocuments", queries.INITIATIVE_DOCUMENTS, "initiative", scope_id
+        )
+        if listed is not None:
+            return "initiativeId", scope_id, listed
+        keys = list(dict.fromkeys((scope_id, scope_id.upper())))
+        data = await self._client.execute("TeamsByKey", queries.TEAMS_BY_KEY, {"keys": keys})
+        for team in connection_nodes(data, "teams"):
+            if field_str(team, "key").casefold() == scope_id.casefold():
+                return "teamId", field_id(team, "id"), None
+        msg = f"project, initiative or team {scope_id}"
+        raise LinearNotFoundError(msg)
+
+    async def _listed_document_ids(
+        self, operation: str, query: str, kind: str, scope_id: str
+    ) -> frozenset[str] | None:
+        """List the ids of a project's or initiative's documents.
+
+        Args:
+            operation: The listing's operation name, such as "ProjectDocuments".
+            query: The listing query.
+            kind: The root field holding the documents, "project" or "initiative".
+            scope_id: The project or initiative UUID.
+
+        Returns:
+            The document ids, or None if Linear has no such entity.
+        """
+        try:
+            nodes = await self._paginate(
+                operation, query, {"id": scope_id}, _child(kind, scope_id), "documents"
+            )
+        except LinearNotFoundError:
+            return None
+        return frozenset(field_id(node, "id") for node in nodes)
+
+    async def list_milestones(self, project_id: str) -> Sequence[ProjectMilestone]:
+        """List a project's milestones in Linear's order, a fully progressed one as completed.
+
+        Each carries its target date when it has one.
+
+        Args:
+            project_id: The project's UUID.
+
+        Returns:
+            The milestones.
+
+        Raises:
+            KeyError: If Linear has no such project.
+        """
+        nodes = await self._paginate(
+            "ProjectMilestones",
+            queries.PROJECT_MILESTONES,
+            {"id": project_id},
+            _child("project", project_id),
+            "projectMilestones",
+        )
+        ordered = sorted(nodes, key=lambda node: field_float(node, "sortOrder"))
+        return [
+            ProjectMilestone(
+                milestone_id=field_id(node, "id"),
+                name=field_str(node, "name"),
+                completed=field_float(node, "progress") >= 1,
+                target_date=_target_date(node),
+            )
+            for node in ordered
         ]
 
     async def list_projects(self) -> Sequence[TrackerProject]:
@@ -1403,6 +1549,55 @@ def _issue_of(key: IssueKey) -> Locate:
         A function that returns the issue's object.
     """
     return _child("issue", key)
+
+
+def _named_state_id(states: Sequence[Mapping[str, object]], team_key: str, named: str) -> str:
+    """Resolve the workflow state a draft names, by identifier or by name in any case.
+
+    Args:
+        states: The team's workflow states.
+        team_key: The team's key, for the error.
+        named: The state's identifier or name.
+
+    Returns:
+        The state's identifier.
+
+    Raises:
+        ValueError: If the team has no such state, listing the ones it has.
+    """
+    wanted = named.strip()
+    ordered = sorted(states, key=lambda state: field_float(state, "position"))
+    for state in ordered:
+        if field_id(state, "id") == wanted:
+            return wanted
+    for state in ordered:
+        if field_str(state, "name").casefold() == wanted.casefold():
+            return field_id(state, "id")
+    names = ", ".join(field_str(state, "name") for state in ordered)
+    msg = f"team {team_key} has no status {named!r}; name one of {names}"
+    raise ValueError(msg)
+
+
+def _target_date(node: Mapping[str, object]) -> date | None:
+    """Read a milestone's target date.
+
+    Args:
+        node: The milestone node.
+
+    Returns:
+        The day it is due, or None when it has none.
+
+    Raises:
+        LinearResponseError: If the target date is not an ISO 8601 date.
+    """
+    raw = field_optional_str(node, "targetDate")
+    if raw is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as error:
+        msg = f"expected targetDate to be an ISO 8601 date, not {raw!r}"
+        raise LinearResponseError(msg) from error
 
 
 def _scope_state(node: Mapping[str, object], *, closed: bool) -> TrackerScopeState:

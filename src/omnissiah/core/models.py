@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import NewType, NoReturn, NotRequired, Required, Self, TypedDict
 
@@ -13,6 +13,7 @@ MIN_AUTOCOMPACT_WINDOW_TOKENS = 100_000
 DEFAULT_AUTOCOMPACT_WINDOW_TOKENS = 218_000
 DEFAULT_RATE_LIMIT_BACKOFF = timedelta(minutes=5)
 WARNING_PAUSE_UTILIZATION = 0.9
+WARN_ONLY_WINDOWS = frozenset({"overage"})
 DEFAULT_MAX_BUDGET_USD = 5.0
 CAPPED_RESULT_SUBTYPES = frozenset({"error_max_budget_usd", "error_max_turns"})
 
@@ -62,6 +63,7 @@ class WakeReason(StrEnum):
     ADVICE_GIVEN = "advice_given"
     TIMED_REWAKE = "timed_rewake"
     SUBAGENT_FINISHED = "subagent_finished"
+    DELEGATION_REPLIED = "delegation_replied"
     MANUAL = "manual"
     STOP = "stop"
 
@@ -244,6 +246,10 @@ class Issue:
         labels: The names of the issue's labels.
         project_id: The project the issue belongs to, if any.
         parent: The issue's parent, if any.
+        project_name: The name of the project the issue belongs to, if the tracker read it.
+        milestone_id: The project milestone the issue sits in, if any.
+        milestone_name: The name of that milestone, if the tracker read it.
+        estimate: The issue's estimate, such as "M" or "3", or None when it has none.
     """
 
     key: IssueKey
@@ -256,6 +262,10 @@ class Issue:
     labels: tuple[str, ...] = ()
     project_id: str | None = None
     parent: IssueKey | None = None
+    project_name: str | None = None
+    milestone_id: str | None = None
+    milestone_name: str | None = None
+    estimate: str | None = None
 
     @property
     def team_key(self) -> str:
@@ -329,7 +339,7 @@ class Comment:
 
 @dataclass(frozen=True, slots=True)
 class Document:
-    """A document attached to a tracker project or initiative.
+    """A document attached to a tracker project, initiative or team.
 
     Attributes:
         document_id: The document's identifier.
@@ -425,6 +435,12 @@ class IssueDraft:
         project_id: The project to put it in, or None.
         parent: The issue to file it under as a sub-issue, or None. It must be in the
             same team.
+        estimate: The estimate in the team's scale, such as "M", or None for none.
+        milestone_id: The milestone of the project to put it in, or None for none. It
+            needs a project.
+        status: The status in the team's workflow to file it into, by its name in any
+            case or its identifier, or None for the team's default. It takes the place
+            of `triage`.
     """
 
     team_key: str
@@ -435,13 +451,17 @@ class IssueDraft:
     triage: bool = False
     project_id: str | None = None
     parent: IssueKey | None = None
+    estimate: str | None = None
+    milestone_id: str | None = None
+    status: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the draft.
 
         Raises:
-            ValueError: If the team key or the title is blank, a label name is, or the
-                parent is in another team.
+            ValueError: If the team key or the title is blank, a label name, the
+                estimate or the status is, the parent is in another team, a milestone is
+                named without a project, or a status is named for a triage draft.
         """
         if not self.team_key.strip():
             msg = "an issue draft needs a team key"
@@ -455,6 +475,35 @@ class IssueDraft:
         if self.parent is not None and self.parent.rpartition("-")[0] != self.team_key:
             msg = f"a sub-issue must be in its parent {self.parent}'s team, not {self.team_key}"
             raise ValueError(msg)
+        if self.estimate is not None and not self.estimate.strip():
+            msg = "an issue draft's estimate must not be blank"
+            raise ValueError(msg)
+        if self.milestone_id is not None and self.project_id is None:
+            msg = "an issue draft's milestone needs a project"
+            raise ValueError(msg)
+        if self.status is not None and not self.status.strip():
+            msg = "an issue draft's status must not be blank"
+            raise ValueError(msg)
+        if self.status is not None and self.triage:
+            msg = "an issue draft names a status or goes to triage, not both"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectMilestone:
+    """A milestone of a tracker project.
+
+    Attributes:
+        milestone_id: The tracker's identifier for the milestone.
+        name: The milestone's display name.
+        completed: Whether the milestone is done, so new issues no longer belong in it.
+        target_date: The day the milestone is due, or None when it has none.
+    """
+
+    milestone_id: str
+    name: str
+    completed: bool = False
+    target_date: date | None = None
 
 
 class ProjectStatus(StrEnum):
@@ -1248,7 +1297,9 @@ class RateLimit:
 
         A rejected limit stops new turns. A warning stops them only once the reported
         utilization reaches `WARNING_PAUSE_UTILIZATION`, because the SDK also warns far
-        below the limit. Workers always finish the turns they hold.
+        below the limit. A warning on a window in `WARN_ONLY_WINDOWS`, such as paid
+        overage, never stops them: only its rejection does. Workers always finish the
+        turns they hold.
         """
         match self.status:
             case RateLimitStatus.ALLOWED:
@@ -1256,6 +1307,8 @@ class RateLimit:
             case RateLimitStatus.REJECTED:
                 return False
             case RateLimitStatus.ALLOWED_WARNING:
+                if self.window in WARN_ONLY_WINDOWS:
+                    return True
                 return self.utilization is None or self.utilization < WARNING_PAUSE_UTILIZATION
 
     def park_until(

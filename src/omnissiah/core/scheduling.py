@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from omnissiah.core.events import prefer
-from omnissiah.core.models import AgentId, Event, Wake, WakeReason
+from omnissiah.core.models import ActorKind, AgentId, Event, Wake, WakeReason
 from omnissiah.core.rewake import DEFAULT_REWAKE_SOURCE
 
 if TYPE_CHECKING:
@@ -101,13 +101,106 @@ def is_default_rewake_only(wake: Wake) -> bool:
     return is_rewake_only(wake) and wake.sources == frozenset({DEFAULT_REWAKE_SOURCE})
 
 
+def is_due(event: Event, now: datetime) -> bool:
+    """Report whether an event may be handed to a turn now.
+
+    A timed re-wake's `occurred_at` is its due time, so it is due only once that time has
+    come. Every other event is due as soon as it is claimable.
+
+    Args:
+        event: The event.
+        now: The current time.
+
+    Returns:
+        False for a `timed_rewake` whose due time is still ahead, otherwise True.
+    """
+    return event.reason is not WakeReason.TIMED_REWAKE or event.occurred_at <= now
+
+
+def split_due(wake: Wake, now: datetime) -> tuple[Wake | None, Wake | None]:
+    """Split a claimable wake into the events due now and the re-wakes not yet due.
+
+    A re-wake merged into an upstream wake must not be delivered with it before its due
+    time: a queue hands the turn the first part and keeps the second pending until its
+    earliest due time.
+
+    Args:
+        wake: The wake about to be claimed.
+        now: The current time.
+
+    Returns:
+        The wake of the events due now, or None if there are none, and the wake of the
+        re-wakes still ahead, or None if there are none.
+    """
+    due = tuple(event for event in wake.events if is_due(event, now))
+    early = tuple(event for event in wake.events if not is_due(event, now))
+    return (
+        Wake(wake.agent_id, due) if due else None,
+        Wake(wake.agent_id, early) if early else None,
+    )
+
+
+def is_human_review(event: Event) -> bool:
+    """Report whether an event is a review a person submitted on a pull request.
+
+    Args:
+        event: The event.
+
+    Returns:
+        True for a `pr_review` whose actor is a human, not a bot or App.
+    """
+    return (
+        event.reason is WakeReason.PR_REVIEW
+        and event.actor is not None
+        and event.actor.kind is ActorKind.HUMAN
+    )
+
+
+def carries_human_review(wake: Wake) -> bool:
+    """Report whether a wake holds a review a person submitted.
+
+    Args:
+        wake: The wake.
+
+    Returns:
+        True if any of its events is a human review.
+    """
+    return any(is_human_review(event) for event in wake.events)
+
+
+def _merged_rewakes(
+    pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
+) -> datetime:
+    """Choose when two merged re-wakes become claimable.
+
+    Args:
+        pending: The agent's pending re-wake.
+        pending_at: When the pending re-wake becomes claimable.
+        incoming: The re-wake being merged into it.
+        incoming_at: When the incoming re-wake asked to become claimable.
+
+    Returns:
+        The agent's own request over a default, otherwise the earlier time.
+    """
+    pending_default = is_default_rewake_only(pending)
+    incoming_default = is_default_rewake_only(incoming)
+    if pending_default and not incoming_default:
+        return incoming_at
+    if incoming_default and not pending_default:
+        return pending_at
+    return min(pending_at, incoming_at)
+
+
 def merged_not_before(
     pending: Wake, pending_at: datetime, incoming: Wake, incoming_at: datetime
 ) -> datetime:
     """Choose when a merged wake becomes claimable.
 
-    A re-wake only guarantees the agent wakes by its due time, so it never holds back
-    upstream events: merged with them, it rides along early. Between wakes that carry
+    A human review is answered promptly, so when either wake holds one the earlier time
+    wins and everything else rides along with it. A re-wake only guarantees the agent
+    wakes by its due time, so it never holds back upstream events: merged with them, the
+    wake is claimable at their time, and the claim leaves a re-wake not yet due pending
+    until its due time, as `split_due` decides. Between wakes that carry
     upstream events the later time wins, which lets traffic shaping push a burst back.
     Between a default re-wake and one the agent asked for, the agent's request wins, so a
     default never pulls it earlier. Between two re-wakes otherwise the earlier wins, so
@@ -122,16 +215,12 @@ def merged_not_before(
     Returns:
         The merged wake's claimable time.
     """
+    if carries_human_review(pending) or carries_human_review(incoming):
+        return min(pending_at, incoming_at)
     pending_rewake = is_rewake_only(pending)
     incoming_rewake = is_rewake_only(incoming)
     if pending_rewake and incoming_rewake:
-        pending_default = is_default_rewake_only(pending)
-        incoming_default = is_default_rewake_only(incoming)
-        if pending_default and not incoming_default:
-            return incoming_at
-        if incoming_default and not pending_default:
-            return pending_at
-        return min(pending_at, incoming_at)
+        return _merged_rewakes(pending, pending_at, incoming, incoming_at)
     if pending_rewake:
         return incoming_at
     if incoming_rewake:

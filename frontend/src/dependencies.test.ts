@@ -22,6 +22,8 @@ const CONFIG_FILES = [
   'tsconfig.e2e.json',
 ];
 
+const CONFIG_FILE_PATTERN = /^(?:[\w-]+\.config\.[cm]?[jt]s|tsconfig(?:\.[\w-]+)?\.json)$/;
+
 /**
  * Lists every TypeScript source file under a directory, tests included.
  *
@@ -84,6 +86,12 @@ describe('package manifest', () => {
 describe('import guard', () => {
   it('imports WebbPulse packages only through the vendored copies', () => {
     expect(sharedImports(sourceFiles(SOURCE_ROOT))).toEqual([]);
+  });
+
+  it('scans every config file at the frontend root', () => {
+    const present = readdirSync(FRONTEND_ROOT).filter((name) => CONFIG_FILE_PATTERN.test(name));
+
+    expect(present.filter((name) => !CONFIG_FILES.includes(name))).toEqual([]);
   });
 
   it('extends and imports no WebbPulse package from the frontend config', () => {

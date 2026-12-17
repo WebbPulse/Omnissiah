@@ -4,7 +4,7 @@ import json
 import stat
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -67,6 +67,37 @@ def test_the_seeded_agent_is_running_with_the_fake_runtime_spend(
     assert evidence["model_guard"] is True
 
 
+def test_the_running_agent_has_a_running_and_a_finished_subagent(
+    prepared: serve.Fixture,
+) -> None:
+    """The running SME lists the seeded subagents with their issue, branch and spend."""
+    agents = _client(prepared).get("/api/agents").json()["agents"]
+    running = next(agent for agent in agents if agent["agent_id"] == serve.RUNNING_AGENT)
+    rows = {
+        subagent["name"]: (
+            subagent["state"],
+            subagent["issue"],
+            subagent["branch"],
+            subagent["spent_usd"],
+        )
+        for subagent in running["subagents"]
+    }
+    assert rows == {
+        serve.RUNNING_SUBAGENT: (
+            "running",
+            serve.RUNNING_SUBAGENT_ISSUE,
+            f"omnissiah/{serve.RUNNING_AGENT}/{serve.RUNNING_SUBAGENT}",
+            pytest.approx(serve.RUNNING_SUBAGENT_COST_MICRO_USD / 1_000_000),
+        ),
+        serve.FINISHED_SUBAGENT: (
+            "finished",
+            serve.FINISHED_SUBAGENT_ISSUE,
+            f"omnissiah/{serve.RUNNING_AGENT}/{serve.FINISHED_SUBAGENT}",
+            0.0,
+        ),
+    }
+
+
 def test_the_cli_reads_the_same_install(prepared: serve.Fixture) -> None:
     """`omnissiah status` over the fixture's config shows the running SME."""
     result = CliRunner().invoke(cli_app, ["status", "--config", str(prepared.config_path)])
@@ -98,6 +129,41 @@ def test_the_tree_shows_the_seeded_projects(prepared: serve.Fixture) -> None:
         "omnissiah": ("Omnissiah", serve.RUNNING_AGENT),
         "site": ("Website", serve.IDLE_AGENT),
     }
+
+
+def test_the_tree_nests_the_team_and_initiative_under_the_workspace_hub(
+    prepared: serve.Fixture,
+) -> None:
+    """The workspace hub roots the tree, holding the team, its initiative and its project."""
+    root = _client(prepared).get("/api/chat/tree").json()["root"]
+
+    def shape(node: dict[str, object]) -> tuple[object, ...]:
+        """Reduce a node to its id, kind, state and children.
+
+        Args:
+            node: The node as the route serves it.
+
+        Returns:
+            The node's shape.
+        """
+        children = cast("list[dict[str, object]]", node["children"])
+        return (node["id"], node["kind"], node["state"], tuple(shape(child) for child in children))
+
+    assert shape(root) == (
+        "hub",
+        "root",
+        "active",
+        (
+            (
+                "omni-team",
+                "team",
+                "active",
+                (("platform", "initiative", "active", (("omnissiah", "project", "active", ()),)),),
+            ),
+            ("site", "project", "active", ()),
+        ),
+    )
+    assert root["agent_id"] == "workspace-ws-e2e"
 
 
 def test_the_session_url_file_is_private(tmp_path: Path) -> None:

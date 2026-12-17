@@ -1,4 +1,4 @@
-import { ConfigReader, type ViteEnv } from './env.js';
+import { ConfigReader, trimTrailingSlashes, type ViteEnv } from './env.js';
 
 /** Deployment environments in the estate. */
 export const ENVIRONMENT_NAMES = ['local', 'staging', 'production'] as const;
@@ -169,7 +169,7 @@ function normaliseBaseUrlEnv(
  * @returns The URL without trailing slashes.
  */
 function stripTrailingSlashes(value: string): string {
-  const stripped = value.replace(/\/+$/, '');
+  const stripped = trimTrailingSlashes(value);
   return stripped === '' ? '/' : stripped;
 }
 

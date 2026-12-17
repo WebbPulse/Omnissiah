@@ -1,6 +1,6 @@
 {
   "name": "@webbpulse/config",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "description": "Validated runtime configuration for WebbPulse Vite applications.",
   "license": "UNLICENSED",
   "type": "module",

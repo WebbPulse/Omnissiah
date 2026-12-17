@@ -217,3 +217,38 @@ describe('ConfigError aggregation', () => {
     }).not.toThrow();
   });
 });
+
+describe('ConfigReader.url trailing slashes', () => {
+  const hostileRun = '/'.repeat(200_000);
+
+  it('strips every trailing slash from an absolute URL', () => {
+    const reader = new ConfigReader({
+      VITE_API_BASE_URL: 'https://api.webbpulse.com/api/v1///',
+    });
+    expect(reader.url('VITE_API_BASE_URL')).toBe(
+      'https://api.webbpulse.com/api/v1'
+    );
+  });
+
+  it('strips every trailing slash from a root relative path', () => {
+    const reader = new ConfigReader({ VITE_API_BASE_URL: '/api///' });
+    expect(reader.url('VITE_API_BASE_URL')).toBe('/api');
+  });
+
+  it('collapses a path of only slashes to the root', () => {
+    const reader = new ConfigReader({ VITE_API_BASE_URL: '///' });
+    expect(reader.url('VITE_API_BASE_URL')).toBe('/');
+  });
+
+  it('returns quickly on a long run of slashes not at the end of a path', () => {
+    const value = `${hostileRun}x`;
+    const reader = new ConfigReader({ VITE_API_BASE_URL: value });
+    expect(reader.url('VITE_API_BASE_URL')).toBe(value);
+  });
+
+  it('returns quickly on a long run of slashes not at the end of a URL', () => {
+    const value = `https://api.webbpulse.com${hostileRun}x`;
+    const reader = new ConfigReader({ VITE_API_BASE_URL: value });
+    expect(reader.url('VITE_API_BASE_URL')).toBe(value);
+  });
+});

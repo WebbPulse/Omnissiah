@@ -97,6 +97,29 @@ class UntrustedWorktreeError(PermissionError):
     """A worktree is not one of the clone's, or its `.git` was redirected."""
 
 
+class BranchInUseError(ValueError):
+    """A branch is checked out in a live worktree, so another cannot check it out.
+
+    Attributes:
+        branch: The branch.
+        worktree: The worktree that has it checked out.
+    """
+
+    def __init__(self, branch: str, worktree: Path) -> None:
+        """Name the branch and the worktree holding it.
+
+        Args:
+            branch: The branch.
+            worktree: The worktree that has it checked out.
+        """
+        super().__init__(
+            f"branch {branch!r} is already checked out in the worktree at {worktree}; "
+            "finish or remove that worktree first"
+        )
+        self.branch = branch
+        self.worktree = worktree
+
+
 @dataclass(frozen=True, slots=True)
 class GitIdentity:
     """The author and committer of the commits an agent makes.
@@ -212,44 +235,150 @@ class GitWorkspace:
     async def base_branch(self) -> str:
         """Pick the branch new work is cut from.
 
+        A preferred base the default branch has moved past is retired: it is an ancestor
+        of the default branch, which carries commits of its own beyond it, not only the
+        merges that promote it. A repository that left its staging branch behind when it
+        stopped using one cuts from its default branch instead.
+
         Returns:
-            `staging` if the remote has it, otherwise the remote's default branch.
+            `staging` if the remote has it and it is not retired, otherwise the remote's
+            default branch.
 
         Raises:
             GitCommandError: If git fails or the remote has no default branch.
         """
         for candidate in PREFERRED_BASES:
-            if await self._has_ref(f"refs/remotes/origin/{candidate}"):
+            if await self._has_ref(f"refs/remotes/origin/{candidate}") and not await self._retired(
+                candidate
+            ):
                 return candidate
+        return await self._default_branch()
+
+    async def _default_branch(self) -> str:
+        """Read the remote's default branch.
+
+        Returns:
+            The branch `origin/HEAD` points at, without the remote's prefix.
+
+        Raises:
+            GitCommandError: If git fails or the remote has no default branch.
+        """
         head = await self._run(
             ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), cwd=self.clone_dir
         )
         return head.removeprefix("origin/")
 
-    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Check out a new branch in its own worktree, cut from the base branch.
+    async def _retired(self, candidate: str) -> bool:
+        """Tell whether the default branch has moved past a preferred base for good.
 
-        The branch tracks nothing, so a bare `git push` cannot reach the base.
+        Args:
+            candidate: The preferred base.
+
+        Returns:
+            True when the candidate is an ancestor of the default branch and the default
+            branch has a commit beyond it that is not a merge; False when it is not, or
+            the clone does not know the remote's default branch.
+
+        Raises:
+            GitCommandError: If git fails other than to answer that it is no ancestor.
+        """
+        try:
+            default = await self._default_branch()
+        except GitCommandError:
+            return False
+        if default == candidate:
+            return False
+        try:
+            await self._run(
+                ("merge-base", "--is-ancestor", f"origin/{candidate}", f"origin/{default}"),
+                cwd=self.clone_dir,
+            )
+        except GitCommandError as error:
+            if error.returncode == 1:
+                return False
+            raise
+        beyond = await self._run(
+            (
+                "rev-list",
+                "--no-merges",
+                "--max-count=1",
+                f"origin/{candidate}..origin/{default}",
+            ),
+            cwd=self.clone_dir,
+        )
+        return bool(beyond)
+
+    async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
+        """Check out a branch in its own worktree, cutting it from the base branch if new.
+
+        A branch the clone already has, such as one a retried subagent's earlier run
+        left behind, is checked out again rather than cut afresh, and `base` is ignored.
+        When the remote has the branch, the local one is reset to the remote's commit,
+        so the retry continues from what was pushed; otherwise it is checked out as it
+        is. A worktree whose directory is gone is pruned so it no longer holds the
+        branch. The branch tracks nothing, so a bare `git push` cannot reach the base.
 
         Args:
             path: Where to create the worktree.
-            branch: The new branch's name.
-            base: The branch to cut from, or None for `base_branch()`.
+            branch: The branch's name.
+            base: The branch to cut a new branch from, or None for `base_branch()`.
 
         Returns:
             The worktree's path.
 
         Raises:
             ValueError: If the branch name is invalid or protected.
-            GitCommandError: If git fails, such as when the branch already exists.
+            BranchInUseError: If a live worktree has the branch checked out.
+            GitCommandError: If git fails.
         """
         await self._check_branch(branch)
-        start = base or await self.base_branch()
-        await self._run(
-            ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
-            cwd=self.clone_dir,
-        )
+        if not await self._has_ref(f"refs/heads/{branch}"):
+            start = base or await self.base_branch()
+            await self._run(
+                ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
+                cwd=self.clone_dir,
+            )
+            return path
+        await self._free_branch(branch)
+        add: tuple[str, ...]
+        if await self._has_ref(f"refs/remotes/origin/{branch}"):
+            add = ("worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{branch}")
+        else:
+            add = ("worktree", "add", str(path), branch)
+        await self._run(add, cwd=self.clone_dir)
         return path
+
+    async def _free_branch(self, branch: str) -> None:
+        """Make sure no worktree holds a branch, pruning ones whose directories are gone.
+
+        Args:
+            branch: The branch.
+
+        Raises:
+            BranchInUseError: If a live worktree still has the branch checked out.
+            GitCommandError: If git fails.
+        """
+        if await self._holder(branch) is None:
+            return
+        await self.prune_worktrees()
+        holder = await self._holder(branch)
+        if holder is not None:
+            raise BranchInUseError(branch, holder)
+
+    async def _holder(self, branch: str) -> Path | None:
+        """Find the worktree that has a branch checked out.
+
+        Args:
+            branch: The branch.
+
+        Returns:
+            The worktree's path as git lists it, or None if no worktree has it.
+
+        Raises:
+            GitCommandError: If git fails.
+        """
+        entries = await self.list_worktrees()
+        return next((entry.path for entry in entries if entry.branch == branch), None)
 
     async def remove_worktree(self, path: Path) -> None:
         """Delete a worktree and anything uncommitted in it.
@@ -461,6 +590,114 @@ class GitWorkspace:
             cwd=self.clone_dir,
         )
         return path
+
+    async def attach_worktree(self, path: Path, branch: str, *, prefer: Path | None = None) -> Path:
+        """Find a branch's trusted worktree, recreating it when the clone has lost it.
+
+        `prefer`, then `path`, is used as it is when the clone has it as a trusted
+        worktree. Otherwise the clone is fetched and pruned, and a live worktree under
+        `path`'s parent directory that has the branch checked out, such as a finished
+        subagent's, is reused. Failing that, a fresh worktree is made at `path`: on the
+        branch, from `origin/<branch>`, or from the local branch when the remote lacks
+        it or is behind it; or detached at that commit when a worktree elsewhere, such
+        as another SME's, has the branch checked out. A detached worktree still pushes
+        to the branch, since `push` pushes HEAD.
+
+        Args:
+            path: Where the branch's worktree lives, or is made.
+            branch: The branch.
+            prefer: A worktree to use first, such as a subagent's, if the clone has it.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If the branch name is invalid or protected, or neither the clone
+                nor the remote has the branch.
+            UntrustedWorktreeError: If something that is not one of the clone's trusted
+                worktrees is in the way at `path`.
+            GitCommandError: If git fails.
+        """
+        await self._check_branch(branch)
+        for candidate in (prefer, path):
+            if candidate is not None and self._trusted(candidate):
+                return candidate
+        if await asyncio.to_thread(_occupied, path):
+            msg = f"{path} is in the way: it is not a trusted worktree of {self.clone_dir}"
+            raise UntrustedWorktreeError(msg)
+        await self.sync()
+        await self.prune_worktrees()
+        holder = await self._holder(branch)
+        if holder is not None and _within(holder, path.parent) and self._trusted(holder):
+            return holder
+        start = await self._start(branch)
+        add: tuple[str, ...]
+        if holder is not None:
+            add = ("worktree", "add", "--detach", str(path), start or f"refs/heads/{branch}")
+        elif start is None:
+            add = ("worktree", "add", str(path), branch)
+        else:
+            add = ("worktree", "add", "--no-track", "-B", branch, str(path), start)
+        await self._run(add, cwd=self.clone_dir)
+        return path
+
+    async def _start(self, branch: str) -> str | None:
+        """Pick the commit a recreated worktree for an existing branch starts from.
+
+        Args:
+            branch: The branch.
+
+        Returns:
+            The remote's ref for the branch, or None to use the local branch as it is:
+            when the remote lacks the branch, or has nothing the local branch lacks.
+
+        Raises:
+            ValueError: If neither the clone nor the remote has the branch.
+        """
+        remote = f"refs/remotes/origin/{branch}"
+        local = f"refs/heads/{branch}"
+        has_remote = await self._has_ref(remote)
+        if not await self._has_ref(local):
+            if has_remote:
+                return remote
+            msg = f"neither the clone nor the remote has a branch {branch!r}"
+            raise ValueError(msg)
+        if not has_remote or await self._contains(local, remote):
+            return None
+        return remote
+
+    async def _contains(self, descendant: str, ancestor: str) -> bool:
+        """Tell whether one commit has another in its history.
+
+        Args:
+            descendant: The later commit.
+            ancestor: The commit that may be in its history.
+
+        Returns:
+            Whether `ancestor` is `descendant` or one of its ancestors.
+        """
+        try:
+            await self._run(
+                ("merge-base", "--is-ancestor", ancestor, descendant), cwd=self.clone_dir
+            )
+        except GitCommandError:
+            return False
+        return True
+
+    def _trusted(self, worktree: Path) -> bool:
+        """Tell whether a directory is one of the clone's worktrees, with its `.git` intact.
+
+        Args:
+            worktree: The directory.
+
+        Returns:
+            Whether `_location` accepts it.
+        """
+        try:
+            self._location(worktree)
+        except UntrustedWorktreeError:
+            return False
+        return True
 
     async def rebase(self, worktree: Path, onto: str) -> RebaseOutcome:
         """Fetch the remote and rebase a worktree's branch onto a remote branch.
@@ -859,6 +1096,31 @@ def _hardening(remote_url: str) -> tuple[str, ...]:
         f"protocol.{_transport(remote_url)}.allow=always",
     )
     return tuple(option for setting in settings for option in ("-c", setting))
+
+
+def _occupied(path: Path) -> bool:
+    """Tell whether anything, even a dangling symlink, is at a path.
+
+    Args:
+        path: The path.
+
+    Returns:
+        Whether something is there.
+    """
+    return path.exists() or path.is_symlink()
+
+
+def _within(path: Path, directory: Path) -> bool:
+    """Tell whether a path is inside a directory, comparing their resolved forms.
+
+    Args:
+        path: The path.
+        directory: The directory.
+
+    Returns:
+        Whether it is.
+    """
+    return path.resolve().is_relative_to(directory.resolve())
 
 
 def _recorded_worktree(admin: Path) -> Path | None:

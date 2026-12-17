@@ -1,6 +1,6 @@
 /**
- * The Audit screen: filtering to one turn shows the actions `omnissiah logs --audit
- * --turn` prints for it.
+ * The activity page: filtering to one turn shows the actions `omnissiah logs --audit
+ * --turn` prints for it, newest first.
  */
 
 import { cli, expect, screenshot, test } from './harness';
@@ -30,16 +30,22 @@ test('filters to one turn, matching logs --audit --turn', async ({ page }, testI
   const expected = auditActions(cli('logs', '--audit', '--turn', turn)).map((a) => a.tool);
   expect(expected).toEqual(['get_issue', 'add_comment']);
 
-  await page.goto('/audit');
-  await expect(page.getByRole('heading', { level: 2, name: 'Audit' })).toBeVisible();
-  await expect(page.locator('tbody')).toHaveCount(3);
+  await page.goto('/activity');
+  await expect(page.getByRole('heading', { level: 2, name: 'Activity' })).toBeVisible();
+  const table = page.getByRole('table', { name: 'Activity' });
+  await expect(table).toBeVisible();
   await screenshot(page, testInfo, 'audit');
 
-  await page.getByRole('button', { name: `Only turn ${turn}` }).click();
+  await page
+    .getByRole('button', { name: `Only turn ${turn}` })
+    .first()
+    .click();
+  await expect(page).toHaveURL(new RegExp(`turn=${turn}`));
   await expect(page.getByRole('textbox', { name: 'Turn' })).toHaveValue(turn);
-  const group = page.locator('tbody');
-  await expect(group).toHaveCount(1);
-  await expect(group).toHaveAttribute('aria-label', `project-OMNI turn ${turn}`);
-  const tools = group.locator('tr:not(.audit-turn) th code');
-  await expect(tools).toHaveText([...expected].reverse());
+  await expect(table.locator('button[data-entry]')).toHaveText([...expected].reverse());
+
+  await table.locator('button[data-entry]').first().click();
+  const drawer = page.getByRole('dialog');
+  await expect(drawer).toContainText(expected[expected.length - 1] ?? '');
+  await expect(drawer.getByRole('link', { name: 'Open turn in chat' })).toBeVisible();
 });

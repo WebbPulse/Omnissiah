@@ -55,6 +55,8 @@ from omnissiah.core.models import (
     Wake,
     WakeReason,
 )
+from omnissiah.core.ownership import OwnershipConfig, parse_ownership
+from omnissiah.core.prompt import ConventionsFile, with_repo_conventions
 from omnissiah.core.qa_accounts import ProvisioningError, provisioned_accounts
 from omnissiah.core.registry import (
     ADHOC_AGENT_ID,
@@ -93,10 +95,13 @@ from omnissiah.local.app import (
     aws_clients,
     build_pollers,
     check_sandbox,
+    clone_conventions,
+    clone_path,
     github_app,
     log_path,
     open_tracker,
     overridden_manifest,
+    overridden_profiles,
     qa_provisioner,
     registry_scopes,
     run_up,
@@ -112,6 +117,7 @@ from omnissiah.local.chat_store import ChatTurn, SqliteChatStore, TurnState
 from omnissiah.local.config import LocalConfig, load_config
 from omnissiah.local.lock_queue import QueueEntry, SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.subagent_launches import SubagentLaunch, SubagentLaunches
 from omnissiah.local.summons_store import SqliteSummonsLedger
 from omnissiah.local.traffic_store import SqliteTrafficStore
 from omnissiah.observability import Redactor
@@ -405,7 +411,63 @@ async def test_the_hub_routes_an_issue_a_person_woke_it_on(tmp_path: Path) -> No
     )
     assert '"project-OMNI"' in routed
     assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
+    (woken,) = toolset.requests
+    assert (woken.agent_id, woken.reason, woken.issue) == (
+        AgentId("project-OMNI"),
+        WakeReason.ISSUE_ENTERED_SCOPE,
+        IssueKey("WEB-1"),
+    )
     assert '"WEB-2"' in await _invoke(toolset, "get_issue", issue="WEB-2")
+    store.close()
+
+
+AREA_OWNERSHIP = """\
+version: 1
+owner: tyler
+areas:
+  - id: core
+    teams: [OMNI]
+"""
+
+
+async def test_the_hub_routes_into_a_listed_project_scope_of_an_area(tmp_path: Path) -> None:
+    """The hub routes into an area team's project whose scope the manifest lists itself."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply(
+        [
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE)),
+            SmeChange(kind=ChangeKind.CREATED, after=_sme(HUB, TrackerScopeKind.WORKSPACE)),
+        ]
+    )
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    manifest = parse_manifest(MANIFEST)
+    await control.set_autonomy(overrides, manifest, "omnissiah", Autonomy.ACT)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(
+        TrackerProject(project_id="OMNI", name="Omnissiah", team_keys=frozenset({"OMNI"}))
+    )
+    tracker.add_issue(_elsewhere(1, None))
+    ownership = parse_ownership(AREA_OWNERSHIP, manifest)
+
+    async def areas() -> OwnershipConfig:
+        """Read the ownership config in force.
+
+        Returns:
+            The config.
+        """
+        return ownership
+
+    tools = SmeTools(store, tracker, manifest, InMemoryAuditSink(), overrides, areas=areas)
+    comment = Event(
+        "comment:1", HUB, WakeReason.COMMENT, NOW, actor=PERSON, issue=IssueKey("WEB-1")
+    )
+    tools.expect(Wake(HUB, (comment,)))
+    toolset = await tools(HUB)
+    routed = await _invoke(
+        toolset, "route_issue", issue="WEB-1", project_id="omnissiah", reason="Core owns it"
+    )
+    assert '"project-OMNI"' in routed
+    assert tracker.issues[IssueKey("WEB-1")].project_id == "OMNI"
     store.close()
 
 
@@ -472,6 +534,58 @@ async def test_follow_up_runtime_posts_a_chat_turns_follow_up_into_its_thread(
     await runtime.run_turn(rewake.wake, None)
     (posted,) = [message for message in await chat.messages(thread.id) if message.role != "user"]
     assert posted.text == f"Follow-up from {CORE}: check CI\n\nCI is green"
+    chat.close()
+    store.close()
+
+
+async def test_follow_up_runtime_reports_a_finished_subagent_into_its_launching_thread(
+    tmp_path: Path,
+) -> None:
+    """The turn a finished subagent wakes posts its reply into the thread that launched it."""
+    tools, _, store = await _tools(tmp_path)
+    chat = SqliteChatStore(tmp_path)
+    thread = await chat.create_thread(None)
+    ask = ask_event(CORE, NOW, "fix the flaky test")
+    await chat.start_turn(
+        ChatTurn(
+            turn_id=ask.event_id,
+            thread_id=thread.id,
+            agent_id=CORE,
+            message="fix the flaky test",
+            asked_at=NOW,
+            state=TurnState.RUNNING,
+            stream_seq=0,
+        )
+    )
+    launches = SubagentLaunches()
+    launches.launched(CORE, REPO, "fix", SubagentLaunch(origins=(ask.event_id,)))
+    launches.finished(CORE, REPO, "fix", "finished-fix")
+    finished = Event(
+        event_id="finished-fix",
+        agent_id=CORE,
+        reason=WakeReason.SUBAGENT_FINISHED,
+        occurred_at=NOW,
+        subject="Subagent fix is done",
+    )
+    config = RuntimeConfig(model="claude-opus-5-5", auth_mode=AuthMode.SUBSCRIPTION)
+    opened = TurnResult(
+        agent_id=CORE,
+        outcome=TurnOutcome.COMPLETED,
+        session=None,
+        cost_micro_usd=0,
+        summary="PR #7 is open",
+    )
+    inner = ScriptedRuntime(
+        config, StaticCredentialProvider(AuthMode.SUBSCRIPTION, Secret("x")), (opened,)
+    )
+    queue = InMemoryLockQueue(ManualClock(NOW))
+    runtime = FollowUpRuntime(
+        inner, tools, queue, chat=ChatFollowUps(chat, lambda: NOW), launches=launches
+    )
+    await runtime.run_turn(Wake(agent_id=CORE, events=(finished,)), None)
+    (posted,) = [message for message in await chat.messages(thread.id) if message.role != "user"]
+    assert posted.text == f"Follow-up from {CORE}: Subagent fix is done\n\nPR #7 is open"
+    assert launches.take(["finished-fix"]) == ()
     chat.close()
     store.close()
 
@@ -1065,6 +1179,112 @@ async def test_a_subagent_spawned_through_the_tools_wakes_its_sme_when_it_finish
     assert worktree.path.is_relative_to((subagents / ".subagents").resolve())
 
 
+def _land(tmp_path: Path, origin: Path, branch: str, name: str) -> str:
+    """Push a new commit to a branch of the origin made by `_origin`, creating the branch.
+
+    Args:
+        tmp_path: The directory `_origin` seeded from.
+        origin: The bare repository.
+        branch: The branch to land on; one not yet on the origin starts at the seed's HEAD.
+        name: The file the commit adds.
+
+    Returns:
+        The new commit.
+    """
+    seed = tmp_path / "seed"
+    _git(seed, "switch", "--quiet", "-C", branch)
+    (seed / name).write_text(f"{name}\n")
+    _git(seed, "add", name)
+    _git(seed, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", name)
+    _git(seed, "push", "--quiet", str(origin), branch)
+    return _git(seed, "rev-parse", "HEAD")
+
+
+def _contains(worktree: Path, commit: str) -> bool:
+    """Tell whether a worktree's HEAD contains a commit.
+
+    Args:
+        worktree: The worktree.
+        commit: The commit.
+
+    Returns:
+        Whether the commit is an ancestor of, or is, the worktree's HEAD.
+    """
+    result = subprocess.run(  # noqa: S603
+        ["git", "merge-base", "--is-ancestor", commit, "HEAD"],  # noqa: S607
+        cwd=worktree,
+        check=False,
+        capture_output=True,
+    )
+    return result.returncode == 0
+
+
+async def test_create_branch_cuts_from_the_remote_base_as_it_is_now(tmp_path: Path) -> None:
+    """create_branch fetches each time, so a long-running clone still cuts from current heads."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=PROPOSING_MANIFEST, origin=origin
+            )
+            _app_key(tmp_path / "key.pem")
+            await _call(inputs.tools, "create_branch", repo=REPO, branch="tw/omni-1")
+            moved = _land(tmp_path, origin, "staging", "moved.txt")
+            default = json.loads(
+                await _call(inputs.tools, "create_branch", repo=REPO, branch="tw/omni-2")
+            )
+            released = _land(tmp_path, origin, "release", "release.txt")
+            explicit = json.loads(
+                await _call(
+                    inputs.tools, "create_branch", repo=REPO, branch="tw/omni-3", base="release"
+                )
+            )
+    assert _git(Path(default["worktree"]), "rev-parse", "HEAD") == moved
+    assert _git(Path(explicit["worktree"]), "rev-parse", "HEAD") == released
+
+
+async def test_spawn_subagent_cuts_from_the_remote_base_as_it_is_now(tmp_path: Path) -> None:
+    """A subagent's worktree has the commits its base gained after the clone was set up."""
+    origin = _origin(tmp_path)
+    tracker = InMemoryTracker(BOT, clock=ManualClock(NOW))
+    tracker.add_project(TrackerProject(project_id="OMNI", name="Omnissiah"))
+    launcher = ScriptedSubagentLauncher()
+    manifest = PROPOSING_MANIFEST + "    traffic: {debounce_seconds: 0}\n"
+    with respx.mock(base_url="https://api.github.com", assert_all_called=False) as github:
+        _installation(github)
+        async with AsyncExitStack() as stack:
+            _, inputs = await _assembled(
+                tmp_path, tracker, stack, manifest=manifest, origin=origin, launcher=launcher
+            )
+            _app_key(tmp_path / "key.pem")
+            await _call(inputs.tools, "create_branch", repo=REPO, branch="tw/omni-1")
+            moved = _land(tmp_path, origin, "staging", "moved.txt")
+            await _call(inputs.tools, "spawn_subagent", repo=REPO, name="omni-2", task="go")
+            for _ in range(500):
+                if launcher.launched:
+                    break
+                await anyio.sleep(0.01)
+            released = _land(tmp_path, origin, "release", "release.txt")
+            await _call(
+                inputs.tools,
+                "spawn_subagent",
+                repo=REPO,
+                name="omni-3",
+                task="go",
+                base="release",
+            )
+            for _ in range(500):
+                if len(launcher.launched) > 1:
+                    break
+                await anyio.sleep(0.01)
+            (_, default), (_, explicit) = launcher.launched
+            assert _contains(default.path, moved)
+            assert _contains(explicit.path, released)
+
+
 async def test_a_reload_waits_for_running_subagents_to_finish() -> None:
     """A config or scope change rebuilds local mode only once no subagent is left running."""
     reloads: list[None] = []
@@ -1115,7 +1335,7 @@ async def test_a_reload_with_no_subagents_running_happens_at_once() -> None:
 async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
     tmp_path: Path,
 ) -> None:
-    """A merged pull request from a subagent's branch releases its worktree."""
+    """A finished subagent wakes its SME on its launch's issue; its merge releases it."""
     origin = _origin(tmp_path)
     config = _config(tmp_path)
     _app_key(tmp_path / "key.pem")
@@ -1142,10 +1362,15 @@ async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
         _installation(github)
         async with httpx.AsyncClient() as http:
             app = github_app(config.github, http, None)
-            subagents = LocalSubagents(_launching(launcher), launchers, ScriptedVerifier(), sink)
+            launches = SubagentLaunches()
+            subagents = LocalSubagents(
+                _launching(launcher), launchers, ScriptedVerifier(), sink, launches=launches
+            )
             clone = _cloning(origin)(repo, tmp_path / "clone", app, GitIdentity("t", "t@t"))
             forge = GitHubForge(repo, app, client=http)
             pool = await subagents.pool(CORE, repo, clone, tmp_path / "worktrees", forge)
+            launch = SubagentLaunch(issue=IssueKey("OMNI-1"), origins=("ask-1",))
+            launches.launched(CORE, repo.full_name.upper(), "omni-1", launch)
             pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
             report = await pool.wait("omni-1")
             assert report.worktree is not None
@@ -1165,7 +1390,11 @@ async def test_local_subagents_release_a_subagent_once_its_pull_request_merges(
             assert pool.reports == ()
             assert not report.worktree.path.exists()
             await subagents.close()
-    assert [event.reason for event in woken] == [WakeReason.SUBAGENT_FINISHED]
+    (finished,) = woken
+    assert finished.reason is WakeReason.SUBAGENT_FINISHED
+    assert finished.issue == IssueKey("OMNI-1")
+    assert launches.take([finished.event_id]) == (launch,)
+    assert launches.take([finished.event_id]) == ()
 
 
 def _merged_pull(number: int, head_ref: str) -> dict[str, object]:
@@ -2416,3 +2645,37 @@ def test_aws_clients_build_without_calling_aws() -> None:
     clients = aws_clients("us-east-1")
     assert callable(clients.kms.sign)
     assert callable(clients.secrets.get_secret_value)
+
+
+async def test_sme_profiles_carry_the_primary_repositorys_conventions(tmp_path: Path) -> None:
+    """An SME's prompt ends with its primary repository clone's CLAUDE.md once there is one."""
+    store = SqliteRegistryStore(tmp_path)
+    await store.apply([SmeChange(kind=ChangeKind.CREATED, after=_sme(CORE))])
+    manifest = parse_manifest(MANIFEST)
+    overrides = FileAutonomyOverrides(overrides_path(tmp_path))
+    workspace = tmp_path / "workspace"
+    plain = await overridden_profiles(store, manifest, overrides)(CORE)
+    resolve = overridden_profiles(
+        store, manifest, overrides, conventions=clone_conventions(manifest, workspace)
+    )
+
+    without_clone = await resolve(CORE)
+    clone = clone_path(workspace, RepoRef.parse(REPO))
+    clone.mkdir(parents=True)
+    without_file = await resolve(CORE)
+    (clone / "CLAUDE.md").write_text("Use uv for everything.\n")
+    carried = await resolve(CORE)
+
+    assert without_clone == plain
+    assert without_file == plain
+    assert carried.system_prompt == with_repo_conventions(
+        plain.system_prompt, [ConventionsFile("CLAUDE.md", "Use uv for everything.\n", 23)]
+    )
+    assert carried.system_prompt.startswith(plain.system_prompt.rstrip())
+
+
+async def test_an_sme_without_a_repository_reads_no_conventions(tmp_path: Path) -> None:
+    """An SME whose scopes name no repository gets no conventions."""
+    read = clone_conventions(parse_manifest(MANIFEST), tmp_path)
+
+    assert await read(AgentId("workspace-WebbPulse")) == ()

@@ -380,6 +380,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/merge-halts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Merge Halts
+         * @description Read every repository where merging stopped, without writing the ledger.
+         */
+        get: operations["listMergeHalts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/merge-halts/{owner}/{name}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clear Merge Halt
+         * @description Let SMEs merge in a repository again, if its merges stopped unverified.
+         */
+        post: operations["clearMergeHalt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scopes": {
         parameters: {
             query?: never;
@@ -540,12 +580,13 @@ export interface components {
         };
         /**
          * AgentList
-         * @description Every SME and the kill switch, as of one moment.
+         * @description Every SME, the swarm's size and the kill switch, as of one moment.
          *
          *     Attributes:
          *         as_of: When the stores were read, for relative times.
          *         kill_switch: The kill switch's state if it is engaged, or None.
          *         agents: One entry per SME, retired ones included, sorted by agent ID.
+         *         swarm: How many SMEs and subagents there are, subagents by state.
          */
         AgentList: {
             /** Agents */
@@ -556,6 +597,7 @@ export interface components {
              */
             as_of: string;
             kill_switch: components["schemas"]["KillSwitchView"] | null;
+            swarm: components["schemas"]["SwarmView"];
         };
         /**
          * AgentSpend
@@ -583,6 +625,7 @@ export interface components {
          *         name: The tracker project or initiative it owns, or the ad-hoc SME's name.
          *         kind: Whether it stands for a project, an initiative or the ad-hoc SME.
          *         scope_ids: The manifest scopes attached to it; empty for an unlisted SME.
+         *         scopes: The same scopes, each with its display name and team key.
          *         status: Dormant, running, paused or retired.
          *         paused_by: Why it is paused, or None unless it is.
          *         autonomy: The autonomy its turns run at, override included.
@@ -594,6 +637,7 @@ export interface components {
          *         lease_expires_at: When the current lease lapses unless renewed, or None.
          *         last_capped: When a turn of its last stopped at a per-turn limit, or None.
          *         spent_today_usd: Its settled spend in today's budget day, in US dollars.
+         *         subagents: The subagents it spawned, oldest first, finished ones included.
          */
         AgentView: {
             /** Agent Id */
@@ -619,9 +663,19 @@ export interface components {
             pending_events: number;
             /** Scope Ids */
             scope_ids: string[];
+            /**
+             * Scopes
+             * @default []
+             */
+            scopes: components["schemas"]["ScopeLabelView"][];
             /** Spent Today Usd */
             spent_today_usd: number;
             status: components["schemas"]["SmeStatus"];
+            /**
+             * Subagents
+             * @default []
+             */
+            subagents: components["schemas"]["SubagentView"][];
         };
         /**
          * AuditEntry
@@ -799,6 +853,25 @@ export interface components {
         /** @enum {string} */
         CapSource: "file" | "environment" | "unset";
         /**
+         * ChatLinkView
+         * @description A chat thread a subagent's launching turn reported to.
+         *
+         *     Attributes:
+         *         thread_id: The chat thread.
+         *         turn_id: The turn in it to highlight: the ask the launching turn answered, or the
+         *             turn that sent the delegation.
+         *         delegation_id: The delegation the launching turn was handling, or None when it
+         *             answered a chat ask directly.
+         */
+        ChatLinkView: {
+            /** Delegation Id */
+            delegation_id?: string | null;
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+        };
+        /**
          * ChatMessage
          * @description One item of a thread's history.
          *
@@ -811,10 +884,14 @@ export interface components {
          *         delegation_id: The delegation it happened inside, or None for the root's own.
          *         created_at: When it was added.
          *         turn_id: The turn it belongs to.
+         *         agent_id: The SME whose turn wrote it, on a reply or a turn's failure; None for
+         *             the person's own messages and for messages recorded before it was kept.
          *         usage: The turn's token counts, on a final assistant message, where known.
          *         cost_usd: The turn's cost, on a final assistant message, where known.
          */
         ChatMessage: {
+            /** Agent Id */
+            agent_id?: string | null;
             /** Cost Usd */
             cost_usd?: number | null;
             /**
@@ -984,6 +1061,8 @@ export interface components {
          *         task: What was asked of it.
          *         result_summary: What it answered, shortened, or None while it runs.
          *         is_error: Whether it ended in an error.
+         *         status: `open` while its reply is still to come, `answered` once it arrived, or
+         *             None for a delegation that was refused before it was sent.
          */
         DelegationRecord: {
             /** Delegation Id */
@@ -998,9 +1077,12 @@ export interface components {
             /** Result Summary */
             result_summary?: string | null;
             sme: components["schemas"]["SmeRef"];
+            status?: components["schemas"]["DelegationStatus"] | null;
             /** Task */
             task: string;
         };
+        /** @enum {string} */
+        DelegationStatus: "open" | "answered";
         /**
          * DirectiveSource
          * @description Where the directive a turn ran under came from.
@@ -1101,6 +1183,12 @@ export interface components {
             detail?: components["schemas"]["ValidationError"][];
         };
         /**
+         * HaltKind
+         * @description Why merging in a repository stopped.
+         * @enum {string}
+         */
+        HaltKind: "bypass" | "unverified";
+        /**
          * Health
          * @description The answer to a health check.
          *
@@ -1130,6 +1218,48 @@ export interface components {
             engaged_at: string;
             /** Reason */
             reason: string;
+        };
+        /**
+         * MergeHaltView
+         * @description One repository where merging stopped.
+         *
+         *     Attributes:
+         *         repository: The repository as `owner/name`, in lower case.
+         *         kind: Why merging stopped: a merge bypassed a ruleset, or could not be checked.
+         *         reason: What went wrong, in one line.
+         *         base_ref: The branch the merge landed on.
+         *         pull_request: The merged pull request.
+         *         issue: The issue the merge was for.
+         *         merge_sha: The merge commit, or None if unknown.
+         *         clearable: Whether the halt may be cleared here, which only `unverified` may.
+         */
+        MergeHaltView: {
+            /** Base Ref */
+            base_ref: string;
+            /** Clearable */
+            clearable: boolean;
+            /** Issue */
+            issue: string;
+            kind: components["schemas"]["HaltKind"];
+            /** Merge Sha */
+            merge_sha: string | null;
+            /** Pull Request */
+            pull_request: number;
+            /** Reason */
+            reason: string;
+            /** Repository */
+            repository: string;
+        };
+        /**
+         * MergeHaltsView
+         * @description Every repository where merging stopped.
+         *
+         *     Attributes:
+         *         halts: The halts, by repository.
+         */
+        MergeHaltsView: {
+            /** Halts */
+            halts: components["schemas"]["MergeHaltView"][];
         };
         /**
          * MessageList
@@ -1343,6 +1473,28 @@ export interface components {
             scope_id: string;
         };
         /**
+         * ScopeLabelView
+         * @description One manifest scope attached to an SME, named for display.
+         *
+         *     Attributes:
+         *         scope_id: The scope id.
+         *         name: The display name of the tracker project, team or initiative it reports to,
+         *             or None when no SME stands for it.
+         *         key: The key of the tracker team it belongs to, or None when it belongs to none.
+         *         manifest_scope_id: The manifest scope that configures it: itself when the
+         *             manifest lists it, the team scope it was derived from, or None for neither.
+         */
+        ScopeLabelView: {
+            /** Key */
+            key: string | null;
+            /** Manifest Scope Id */
+            manifest_scope_id: string | null;
+            /** Name */
+            name: string | null;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
          * ScopeList
          * @description Every manifest scope, in manifest order, and the ad-hoc SME.
          *
@@ -1507,6 +1659,119 @@ export interface components {
         StopResult: {
             /** Turn Id */
             turn_id: string | null;
+        };
+        /**
+         * SubagentStatus
+         * @description Where a subagent is in its life.
+         *
+         *     Attributes:
+         *         QUEUED: Waiting for a slot under the pool's limit.
+         *         RUNNING: Working in its worktree.
+         *         VERIFYING: Its verification gates are running.
+         *         DONE: Finished with every gate passed. Its worktree waits for the merge.
+         *         UNVERIFIED: Finished, but the gates stayed closed. Its worktree was abandoned.
+         *         FAILED: Crashed or reported an error. Its worktree was abandoned.
+         *         STOPPED: Stopped by the SME. Its worktree was abandoned.
+         * @enum {string}
+         */
+        SubagentStatus: "queued" | "running" | "verifying" | "done" | "unverified" | "failed" | "stopped";
+        /**
+         * SubagentView
+         * @description One subagent an SME spawned, as the Agents screens show it.
+         *
+         *     Attributes:
+         *         name: Its name, unique per SME and repository.
+         *         repo: Its repository, as `owner/name`.
+         *         status: Where it is in its life.
+         *         state: Its status folded into queued, running, finished or failed.
+         *         branch: Its worktree's branch, or None until it leases one.
+         *         issue: The issue its launching turn worked on, or None.
+         *         pull_request: The number of the pull request its branch was opened as, or None.
+         *         pull_request_url: That pull request's web address, or None.
+         *         error: Why it failed, or None.
+         *         started_at: When it was spawned.
+         *         updated_at: When it last changed.
+         *         finished_at: When it finished, or None while queued or running.
+         *         spent_usd: What its session has cost so far, in US dollars.
+         *         delegations: The delegations its launching turn was handling.
+         *         chats: The chat threads its launching turn reported to, where any were found.
+         */
+        SubagentView: {
+            /** Branch */
+            branch: string | null;
+            /** Chats */
+            chats: components["schemas"]["ChatLinkView"][];
+            /** Delegations */
+            delegations: string[];
+            /** Error */
+            error: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /** Issue */
+            issue: string | null;
+            /** Name */
+            name: string;
+            /** Pull Request */
+            pull_request: number | null;
+            /** Pull Request Url */
+            pull_request_url: string | null;
+            /** Repo */
+            repo: string;
+            /** Spent Usd */
+            spent_usd: number;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            state: components["schemas"]["SwarmState"];
+            status: components["schemas"]["SubagentStatus"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * SwarmState
+         * @description A subagent's status, folded into the four states the swarm is counted by.
+         *
+         *     Attributes:
+         *         QUEUED: Waiting for a slot.
+         *         RUNNING: Working or verifying.
+         *         FINISHED: Done, or stopped by its SME.
+         *         FAILED: Crashed, errored, or left unverified.
+         * @enum {string}
+         */
+        SwarmState: "queued" | "running" | "finished" | "failed";
+        /**
+         * SwarmView
+         * @description How large the swarm is: the SMEs and every subagent they spawned.
+         *
+         *     Attributes:
+         *         smes: SMEs that are not retired.
+         *         subagents: Subagents kept, finished ones included.
+         *         queued: Subagents waiting for a slot.
+         *         running: Subagents working or verifying.
+         *         finished: Subagents done or stopped.
+         *         failed: Subagents that crashed, errored or stayed unverified.
+         *         total: SMEs and subagents together.
+         */
+        SwarmView: {
+            /** Failed */
+            failed: number;
+            /** Finished */
+            finished: number;
+            /** Queued */
+            queued: number;
+            /** Running */
+            running: number;
+            /** Smes */
+            smes: number;
+            /** Subagents */
+            subagents: number;
+            /** Total */
+            total: number;
         };
         /**
          * ThreadList
@@ -2470,6 +2735,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Health"];
+                };
+            };
+        };
+    };
+    listMergeHalts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeHaltsView"];
+                };
+            };
+        };
+    };
+    clearMergeHalt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                owner: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeHaltView"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

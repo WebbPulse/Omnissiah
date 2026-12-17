@@ -5,8 +5,13 @@ Each change's `event_id` is derived the way the matching poller derives it:
 - GitHub reuses `omnissiah.adapters.github.normalize`'s change builders on the REST
   objects a webhook embeds, and keys them as `change_events` does. A completed check run
   is a `ci_failed` keyed by the pull request's head, as the poller keys the head's
-  failure, so every failing run on one head coalesces into one event; a passing run is
-  dropped, since one run cannot show that every check on the head passed.
+  failure, so every failing run on one head coalesces into one event. A passing run is a
+  candidate `ci_passed`, keyed as the poller keys the head's pass (repository, pull
+  request number, head SHA) and carrying that head: one run cannot show that every check
+  on the head passed, and ingress reads no forge, so the router confirms the candidate
+  against the head's check runs and drops it until all are green. A passing run on a
+  commit the pull request has moved past yields nothing. The reason is part of the key,
+  so a head that fails and is re-run green yields one of each.
 - Linear keys a session's creation by its comment (a mention) or its ID (a delegation), a
   prompt by its activity ID, and a comment by its ID, as `change_key` and `comment_events`
   do.
@@ -35,11 +40,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, cast
 
-from omnissiah.adapters.github._payload import GitHubApiError
+from omnissiah.adapters.github._payload import GitHubApiError, get_str
 from omnissiah.adapters.github.auth import RepoRef
 from omnissiah.adapters.github.normalize import (
     CHANGE_REASONS,
     GitHubChange,
+    check_run_change,
     check_run_failure,
     closed_change,
     conflict_change,
@@ -74,7 +80,11 @@ class PayloadError(ValueError):
 
 
 def normalize(
-    delivery: VerifiedDelivery, org_id: str, received_at: datetime
+    delivery: VerifiedDelivery,
+    org_id: str,
+    received_at: datetime,
+    *,
+    trusted_logins: frozenset[str] = frozenset(),
 ) -> list[IngressChange]:
     """Turn a verified delivery into the changes it carries.
 
@@ -82,6 +92,8 @@ def normalize(
         delivery: The verified delivery.
         org_id: The org whose webhook received it.
         received_at: When the ingress accepted it.
+        trusted_logins: GitHub logins whose comments and reviews are changes beside the
+            repository's owner, members and collaborators.
 
     Returns:
         The changes, empty for an event Omnissiah does not act on.
@@ -96,17 +108,28 @@ def normalize(
         delivery_id=delivery.delivery_id,
     )
     try:
+        if delivery.provider is Provider.GITHUB:
+            return github_changes(delivery, origin, trusted_logins=trusted_logins)
         return _NORMALIZERS[delivery.provider](delivery, origin)
     except GitHubApiError as error:
         raise PayloadError(str(error)) from None
 
 
-def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressChange]:
+def github_changes(
+    delivery: VerifiedDelivery,
+    origin: Origin,
+    *,
+    trusted_logins: frozenset[str] = frozenset(),
+) -> list[IngressChange]:
     """Normalize a GitHub delivery by its `X-GitHub-Event`.
+
+    A comment, review or review comment by an author `trusted_author` refuses carries no
+    change, so an outsider on a public repository wakes no one.
 
     Args:
         delivery: The verified delivery.
         origin: Where and when the delivery was received.
+        trusted_logins: GitHub logins trusted whatever their `author_association`.
 
     Returns:
         The pull request changes it carries.
@@ -127,22 +150,43 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
         case "pull_request_review", "submitted":
             review = _obj(payload, "review")
             body = _opt_str(review, "body") or ""
-            found.append((review_change(repo, _pull_number(payload), review), head))
+            found.append(
+                (
+                    review_change(
+                        repo, _pull_number(payload), review, trusted_logins=trusted_logins
+                    ),
+                    head,
+                )
+            )
         case "pull_request_review_comment", "created":
             comment = _obj(payload, "comment")
             body = _opt_str(comment, "body") or ""
-            found.append((review_comment_change(repo, _pull_number(payload), comment), head))
+            found.append(
+                (
+                    review_comment_change(
+                        repo, _pull_number(payload), comment, trusted_logins=trusted_logins
+                    ),
+                    head,
+                )
+            )
         case "issue_comment", "created":
             issue = _obj(payload, "issue")
             if issue.get("pull_request") is None:
                 return []
             comment = _obj(payload, "comment")
             body = _opt_str(comment, "body") or ""
-            found.append((issue_comment_change(repo, _int(issue, "number"), comment), None))
+            found.append(
+                (
+                    issue_comment_change(
+                        repo, _int(issue, "number"), comment, trusted_logins=trusted_logins
+                    ),
+                    None,
+                )
+            )
         case "check_run", "completed":
             check_run = _obj(payload, "check_run")
             found.extend(
-                (check_run_failure(repo, _int(pull, "number"), check_run), _head_sha(pull))
+                _check_run(repo, _int(pull, "number"), check_run, _head_sha(pull))
                 for pull in _objs(check_run, "pull_requests")
             )
         case "pull_request", "closed":
@@ -154,6 +198,35 @@ def github_changes(delivery: VerifiedDelivery, origin: Origin) -> list[IngressCh
         case _:
             return []
     return [_from_github(origin, change, body, sha) for change, sha in found if change is not None]
+
+
+def _check_run(
+    repo: RepoRef, number: int, check_run: Mapping[str, object], pull_head: str | None
+) -> tuple[GitHubChange | None, str | None]:
+    """Normalize a completed check run on one pull request's head.
+
+    Args:
+        repo: The repository.
+        number: The pull request number.
+        check_run: The check run object.
+        pull_head: The pull request's head commit, as the webhook names it, if it does.
+
+    Returns:
+        A failure, keyed as the head's failure, with the pull request's head; a candidate
+        pass, keyed as the head's pass, with the run's own head commit, which the router
+        confirms against every check run on that commit; or no change for an unfinished or
+        stale run, or a pass on a commit that is no longer the pull request's head.
+    """
+    failure = check_run_failure(repo, number, check_run)
+    if failure is not None:
+        return failure, pull_head
+    change = check_run_change(repo, number, check_run)
+    if change is None or CHANGE_REASONS[change.kind] is not WakeReason.CI_PASSED:
+        return None, None
+    head_sha = get_str(check_run, "head_sha")
+    if pull_head is not None and pull_head != head_sha:
+        return None, None
+    return change, head_sha
 
 
 def _head_sha(pull: object) -> str | None:

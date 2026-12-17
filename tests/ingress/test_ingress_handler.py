@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
@@ -191,18 +191,25 @@ def test_the_verifier_runs_before_any_parser(
     """With a bad signature the body is never parsed: garbage is 401, and no normalizer runs."""
     calls: list[VerifiedDelivery] = []
 
-    def spy(delivery: VerifiedDelivery, org_id: str, received_at: object) -> list[IngressChange]:
+    def spy(
+        delivery: VerifiedDelivery,
+        org_id: str,
+        received_at: object,
+        *,
+        trusted_logins: frozenset[str] = frozenset(),
+    ) -> list[IngressChange]:
         """Record a normalizer call.
 
         Args:
             delivery: The delivery.
             org_id: The org.
             received_at: The time.
+            trusted_logins: The allowlisted GitHub logins.
 
         Returns:
             Nothing.
         """
-        del org_id, received_at
+        del org_id, received_at, trusted_logins
         calls.append(delivery)
         return []
 
@@ -341,3 +348,29 @@ def test_orgs_do_not_share_secrets_or_replay_records() -> None:
     headers = signed_headers(Provider.LINEAR, body)
     assert status(rig.handler.handle(request("linear", body, headers, org="other"))) == 401
     assert status(rig.handler.handle(request("linear", body, headers))) == 202
+
+
+def test_an_outsiders_pull_request_comment_is_accepted_but_queues_nothing() -> None:
+    """A signed comment by an outsider is acknowledged, and wakes no one."""
+    payload = github_payload("issue_comment")
+    comment = payload["comment"]
+    assert isinstance(comment, dict)
+    outsider = {**payload, "comment": {**comment, "author_association": "NONE"}}
+    rig = Rig()
+    response = rig.handler.handle(signed(Provider.GITHUB, outsider, "issue_comment"))
+    assert status(response) == 202
+    assert json.loads(response["body"]) == {"message": "accepted", "queued": 0}
+    assert rig.queued() == []
+
+
+def test_the_handlers_allowlist_reaches_the_normalizer() -> None:
+    """A login the handler trusts is queued though its association is NONE."""
+    payload = github_payload("issue_comment")
+    comment = payload["comment"]
+    assert isinstance(comment, dict)
+    outsider = {**payload, "comment": {**comment, "author_association": "NONE"}}
+    rig = Rig()
+    rig.handler = replace(rig.handler, trusted_logins=frozenset({"ada"}))
+    response = rig.handler.handle(signed(Provider.GITHUB, outsider, "issue_comment"))
+    assert status(response) == 202
+    assert len(rig.queued()) == 1

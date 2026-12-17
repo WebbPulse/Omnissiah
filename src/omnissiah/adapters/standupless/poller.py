@@ -27,7 +27,9 @@ keys:
   activity when it has none; a stop is a `stop` keyed by the activity.
 - A summons routed away from its issue's scope SMEs, as a cross-area @mention goes to
   the hub SME, wakes that SME alone: the watched comment it came in wakes no scope SME,
-  on this poll or a later one (`omnissiah.core.summons.Reroutes`).
+  on this poll or a later one, and every prompt in the agent session the same change
+  opened wakes that SME instead of the issue's watchers
+  (`omnissiah.core.summons.Reroutes`).
 - `mention` or `comment` for a new comment on a watched issue, as
   `omnissiah.core.events.comment_reason` classifies it, keyed by comment ID. Omnissiah's
   own comments are dropped. Sign-off and advice requests never come from comment text;
@@ -440,14 +442,21 @@ class StanduplessPoller:
             if summons is not None:
                 routed.append(_Summoned(notice.issue_id, summons.issue, await router(summons)))
         sessions = await self._agent_sessions(previous, horizon, me)
-        claimed = {summoned.issue_id for summoned in routed}
+        claimed = {summoned.issue_id: summoned for summoned in routed}
         for opened in sessions.opened:
-            if opened.issue_id in claimed or opened.creator_id == me.actor_id:
+            if opened.creator_id == me.actor_id:
+                continue
+            answered = claimed.get(opened.issue_id)
+            if answered is not None:
+                self._reroutes.note_session(
+                    opened.session_id, answered.event, _agents_holding(answered.issue, scopes)
+                )
                 continue
             summons = await self._session_summons(opened, watch.issues)
             if summons is not None:
-                claimed.add(opened.issue_id)
-                routed.append(_Summoned(opened.issue_id, summons.issue, await router(summons)))
+                summoned = _Summoned(opened.issue_id, summons.issue, await router(summons))
+                claimed[opened.issue_id] = summoned
+                routed.append(summoned)
         for summoned in routed:
             self._reroutes.note(summoned.event, _agents_holding(summoned.issue, scopes))
             tracked[summoned.issue_id] = _follow(tracked.get(summoned.issue_id), summoned, previous)

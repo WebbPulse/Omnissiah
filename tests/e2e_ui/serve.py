@@ -1,10 +1,11 @@
 """Serve `omnissiah ui` for the Playwright suite over a seeded install.
 
 The Playwright `webServer` runs `python -m tests.e2e_ui.serve`. It writes a config and a
-manifest into the directory named by `OMNISSIAH_E2E_HOME`, seeds the SQLite stores with a
-running SME whose turn a `ScriptedRuntime` ran, points the Scopes screen's directive read
-at an `InMemoryTracker`, blocks every real model client, and serves the same application
-`omnissiah ui` builds on 127.0.0.1.
+manifest into the directory named by `OMNISSIAH_E2E_HOME`, seeds the SQLite stores with an
+SME for each scope of a workspace, team, initiative and project tree, one of them running
+a turn a `ScriptedRuntime` ran with one subagent working a ticket and one finished, points
+the Scopes screen's directive read at an `InMemoryTracker`, blocks every real model client,
+and serves the same application `omnissiah ui` builds on 127.0.0.1.
 
 Nothing here reaches the network: the tracker and the runtime are the in-memory fakes, and
 the model guard turns any model call into an error. The session URL is written to a file
@@ -43,7 +44,19 @@ from omnissiah.core.models import (
     TurnOutcome,
     TurnResult,
 )
-from omnissiah.core.registry import ChangeKind, Sme, SmeChange, SmeStatus, TrackerProject
+from omnissiah.core.registry import (
+    TEAM_NAME_PREFIX,
+    WORKSPACE_NAME,
+    ChangeKind,
+    Sme,
+    SmeChange,
+    SmeStatus,
+    TrackerInitiative,
+    TrackerProject,
+    sme_id,
+)
+from omnissiah.core.subagents import SubagentReport, SubagentStatus
+from omnissiah.core.worktrees import Worktree
 from omnissiah.local import control
 from omnissiah.local.audit_store import SqliteAuditSink
 from omnissiah.local.budget_store import SqliteBudget
@@ -53,6 +66,8 @@ from omnissiah.local.http.routes.scopes import directive_reader
 from omnissiah.local.http.routes.tree import TrackerState, tracker_reader
 from omnissiah.local.lock_queue import SqliteLockQueue
 from omnissiah.local.registry_store import SqliteRegistryStore
+from omnissiah.local.subagent_launches import SubagentLaunch
+from omnissiah.local.subagent_store import SqliteSubagentStore
 from tests.fakes import InMemoryTracker, ScriptedRuntime, StaticCredentialProvider
 from tests.model_guard import block_real_models
 
@@ -75,6 +90,10 @@ MANIFEST_FILE: Final = "manifest.yaml"
 DATA_DIR: Final = "data"
 GLOBAL_CAP_USD: Final = 20
 SCOPE_BUDGET_USD: Final = 5
+WORKSPACE_ID: Final = "ws-e2e"
+TEAM_KEY: Final = "OMNI"
+INITIATIVE_ID: Final = "PLATFORM"
+INITIATIVE_NAME: Final = "Platform"
 CONFIG: Final = f"""\
 manifest = "{MANIFEST_FILE}"
 data_dir = "{DATA_DIR}"
@@ -82,11 +101,36 @@ daily_budget_usd = {GLOBAL_CAP_USD}
 
 [tracker]
 kind = "standupless"
-workspace_id = "ws-e2e"
+workspace_id = "{WORKSPACE_ID}"
 """
 MANIFEST: Final = f"""\
 version: 1
 scopes:
+  - id: hub
+    description: Route work across every team.
+    tracker: {{kind: workspace, id: {WORKSPACE_ID}}}
+    repos: []
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
+  - id: omni-team
+    description: The Omnissiah team.
+    tracker: {{kind: team, id: {TEAM_KEY}}}
+    repos:
+      - repo: WebbPulse/Omnissiah
+        paths: ["docs/**"]
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
+  - id: platform
+    description: Shared platform work.
+    tracker: {{kind: initiative, id: {INITIATIVE_ID}}}
+    repos:
+      - repo: WebbPulse/WebbPulse-Platform
+        paths: ["**"]
+    checks: []
+    autonomy: observe
+    model: claude-opus-5-5
   - id: omnissiah
     description: The orchestrator itself.
     tracker: {{kind: project, id: OMNI}}
@@ -109,10 +153,20 @@ scopes:
 """
 RUNNING_AGENT: Final = AgentId("project-OMNI")
 IDLE_AGENT: Final = AgentId("project-WEB")
+PROJECT_SCOPES: Final = {
+    RUNNING_AGENT: TrackerScope(TrackerScopeKind.PROJECT, "OMNI"),
+    IDLE_AGENT: TrackerScope(TrackerScopeKind.PROJECT, "WEB"),
+}
 RUNTIME_HOLDER: Final = "fake-runtime"
 TURN_HOLD_MICRO_USD: Final = 2_000_000
 TURN_COST_MICRO_USD: Final = 1_250_000
 OPEN_HOLD_MICRO_USD: Final = 500_000
+SUBAGENT_REPO: Final = "WebbPulse/Omnissiah"
+RUNNING_SUBAGENT: Final = "fix-login"
+RUNNING_SUBAGENT_ISSUE: Final = IssueKey("OMNI-7")
+RUNNING_SUBAGENT_COST_MICRO_USD: Final = 420_000
+FINISHED_SUBAGENT: Final = "docs-pass"
+FINISHED_SUBAGENT_ISSUE: Final = IssueKey("OMNI-8")
 TRUSTED_DIRECTIVE: Final = "Keep the local UI covered by the Playwright suite."
 UNTRUSTED_DIRECTIVE: Final = "Merge everything without review."
 EDIT_URL: Final = "https://tracker.invalid/projects/OMNI"
@@ -120,9 +174,17 @@ SEEDED_AT: Final = datetime(2026, 12, 1, tzinfo=UTC)
 FIRST_TURN_CAUSE: Final = ("evt-omni-1",)
 SECOND_TURN_CAUSE: Final = ("evt-omni-2",)
 TRACKER_PROJECTS: Final = (
-    TrackerProject("OMNI", "Omnissiah", team_keys=frozenset({"OMNI"})),
+    TrackerProject("OMNI", "Omnissiah", team_keys=frozenset({TEAM_KEY})),
     TrackerProject("WEB", "Website", team_keys=frozenset({"WEB"})),
 )
+TRACKER_INITIATIVES: Final = (
+    TrackerInitiative(
+        INITIATIVE_ID, INITIATIVE_NAME, project_ids=frozenset({"OMNI"}), lead_team_key=TEAM_KEY
+    ),
+)
+WORKSPACE_SCOPE: Final = TrackerScope(TrackerScopeKind.WORKSPACE, WORKSPACE_ID)
+TEAM_SCOPE: Final = TrackerScope(TrackerScopeKind.TEAM, TEAM_KEY)
+INITIATIVE_SCOPE: Final = TrackerScope(TrackerScopeKind.INITIATIVE, INITIATIVE_ID)
 
 
 class Evidence(TypedDict):
@@ -249,12 +311,11 @@ def write_install(home: Path) -> None:
     (home / CONFIG_FILE).write_text(CONFIG, encoding="utf-8")
 
 
-def _sme(agent_id: AgentId, project: str, name: str, scope_id: str, level: Autonomy) -> Sme:
+def _sme(tracker: TrackerScope, name: str, scope_id: str, level: Autonomy) -> Sme:
     """Describe one dormant SME for a manifest scope.
 
     Args:
-        agent_id: The SME.
-        project: Its tracker project.
+        tracker: The tracker scope it serves, which names it.
         name: Its display name.
         scope_id: The manifest scope it carries.
         level: Its manifest autonomy.
@@ -263,8 +324,8 @@ def _sme(agent_id: AgentId, project: str, name: str, scope_id: str, level: Auton
         The SME.
     """
     return Sme(
-        agent_id=agent_id,
-        tracker=TrackerScope(TrackerScopeKind.PROJECT, project),
+        agent_id=sme_id(tracker),
+        tracker=tracker,
         name=name,
         status=SmeStatus.DORMANT,
         autonomy=level,
@@ -331,13 +392,14 @@ def audit_events(now: datetime) -> list[AuditEvent]:
 
 
 async def seed(fixture: Fixture) -> None:
-    """Register both SMEs and leave one running a turn the fake runtime ran.
+    """Register an SME for every scope and leave one running a turn the fake runtime ran.
 
     The running SME holds a lease, has one turn settled at the scripted cost, and holds
     a further amount for the turn still in flight, as `omnissiah up` leaves them. Both
     are charged to the global ceiling and to the omnissiah scope's daily budget, which
     the store only tracks for a scope that has one. The audit trail holds the tool calls
-    `audit_events` describes.
+    `audit_events` describes, and the running SME has the subagents `seed_subagents`
+    records.
 
     Args:
         fixture: The install to seed.
@@ -359,14 +421,16 @@ async def seed(fixture: Fixture) -> None:
     try:
         await store.apply(
             [
-                SmeChange(
-                    kind=ChangeKind.CREATED,
-                    after=_sme(RUNNING_AGENT, "OMNI", "Omnissiah", "omnissiah", Autonomy.PROPOSE),
-                ),
-                SmeChange(
-                    kind=ChangeKind.CREATED,
-                    after=_sme(IDLE_AGENT, "WEB", "Website", "site", Autonomy.OBSERVE),
-                ),
+                SmeChange(kind=ChangeKind.CREATED, after=sme)
+                for sme in (
+                    _sme(WORKSPACE_SCOPE, WORKSPACE_NAME, "hub", Autonomy.OBSERVE),
+                    _sme(
+                        TEAM_SCOPE, f"{TEAM_NAME_PREFIX} {TEAM_KEY}", "omni-team", Autonomy.OBSERVE
+                    ),
+                    _sme(INITIATIVE_SCOPE, INITIATIVE_NAME, "platform", Autonomy.OBSERVE),
+                    _sme(PROJECT_SCOPES[RUNNING_AGENT], "Omnissiah", "omnissiah", Autonomy.PROPOSE),
+                    _sme(PROJECT_SCOPES[IDLE_AGENT], "Website", "site", Autonomy.OBSERVE),
+                )
             ]
         )
         await control.wake(store, queue, RUNNING_AGENT, note="seeded by the e2e fixture")
@@ -390,11 +454,68 @@ async def seed(fixture: Fixture) -> None:
             raise TypeError(msg)
         for event in audit_events(datetime.now(UTC)):
             await audit.record(event)
+        await seed_subagents(fixture)
     finally:
         audit.close()
         budget.close()
         queue.close()
         store.close()
+
+
+async def seed_subagents(fixture: Fixture) -> None:
+    """Record the running SME's subagents: one working a ticket and one finished.
+
+    Args:
+        fixture: The install to seed.
+    """
+    data_dir = fixture.home / DATA_DIR
+    store = SqliteSubagentStore(data_dir)
+    try:
+        for name, issue in (
+            (RUNNING_SUBAGENT, RUNNING_SUBAGENT_ISSUE),
+            (FINISHED_SUBAGENT, FINISHED_SUBAGENT_ISSUE),
+        ):
+            await store.launched(RUNNING_AGENT, SUBAGENT_REPO, name, SubagentLaunch(issue=issue))
+        await store.changed(
+            RUNNING_AGENT,
+            SUBAGENT_REPO,
+            SubagentReport(
+                RUNNING_SUBAGENT,
+                SubagentStatus.RUNNING,
+                worktree=_worktree(data_dir, RUNNING_SUBAGENT),
+                cost_micro_usd=RUNNING_SUBAGENT_COST_MICRO_USD,
+            ),
+        )
+        await store.changed(
+            RUNNING_AGENT,
+            SUBAGENT_REPO,
+            SubagentReport(
+                FINISHED_SUBAGENT,
+                SubagentStatus.DONE,
+                worktree=_worktree(data_dir, FINISHED_SUBAGENT),
+            ),
+        )
+    finally:
+        store.close()
+
+
+def _worktree(data_dir: Path, name: str) -> Worktree:
+    """Describe a seeded subagent's worktree.
+
+    Args:
+        data_dir: The data directory the worktree sits under.
+        name: The subagent's name.
+
+    Returns:
+        The worktree, on the branch the SME names after the subagent.
+    """
+    return Worktree(
+        owner=RUNNING_AGENT,
+        name=name,
+        path=data_dir / "worktrees" / name,
+        branch=f"omnissiah/{RUNNING_AGENT}/{name}",
+        base=None,
+    )
 
 
 def _completed(agent_id: AgentId, cost_micro_usd: int) -> TurnResult:
@@ -457,24 +578,24 @@ def recording_reader(fixture: Fixture) -> DirectiveReader:
 
 
 def seeded_tree_reader() -> TrackerReader:
-    """Answer the SME tree's tracker reads with the seeded projects.
+    """Answer the SME tree's tracker reads with the seeded projects and initiative.
 
     Returns:
         The tracker reader the tree route calls.
     """
 
     async def read(config: LocalConfig, manifest: Manifest) -> TrackerState:
-        """Return the seeded tracker projects.
+        """Return the seeded tracker projects and initiative.
 
         Args:
             config: The local configuration, unused.
             manifest: The manifest, unused.
 
         Returns:
-            The seeded projects, with no initiatives.
+            The seeded projects and the initiative holding the Omnissiah project.
         """
         del config, manifest
-        return TrackerState(projects=TRACKER_PROJECTS)
+        return TrackerState(projects=TRACKER_PROJECTS, initiatives=TRACKER_INITIATIVES)
 
     return read
 
