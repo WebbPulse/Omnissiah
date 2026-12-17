@@ -24,63 +24,26 @@ mock_provider "aws" {
   }
 }
 
-override_resource {
-  target          = aws_ssm_parameter.github_app_private_key
-  override_during = plan
-  values = {
-    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key"
-  }
-}
-
-override_resource {
-  target          = aws_ssm_parameter.tracker_credentials["standupless"]
-  override_during = plan
-  values = {
-    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless"
-  }
-}
-
-override_resource {
-  target          = aws_ssm_parameter.tracker_credentials["linear"]
-  override_during = plan
-  values = {
-    arn = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear"
-  }
-}
-
 variables {
   environment = "staging"
 }
 
-run "secrets_are_free_tier_secure_string_parameters_under_the_prefix" {
+run "secret_values_never_enter_terraform_state" {
   command = plan
 
   assert {
-    condition     = aws_ssm_parameter.github_app_private_key.name == "/omnissiah/github-app-private-key"
+    condition     = output.github_app_private_key_parameter_arn == "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key"
     error_message = "The GitHub App private key lives at /omnissiah/github-app-private-key."
   }
 
   assert {
-    condition     = toset([for parameter in aws_ssm_parameter.tracker_credentials : parameter.name]) == toset(["/omnissiah/trackers/standupless", "/omnissiah/trackers/linear"])
-    error_message = "Each tracker's credential lives at /omnissiah/trackers/<kind>."
+    condition     = output.tracker_credential_parameter_arns == { standupless = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless", linear = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear" }
+    error_message = "Each tracker's credential lives at /omnissiah/trackers/<kind>, and the ARNs are published for the agent turn task to consume."
   }
 
   assert {
-    condition = alltrue([
-      for parameter in concat([aws_ssm_parameter.github_app_private_key], values(aws_ssm_parameter.tracker_credentials)) :
-      parameter.type == "SecureString" && parameter.tier == "Standard" && parameter.key_id == "alias/aws/ssm"
-    ])
-    error_message = "Every secret is a standard-tier SecureString encrypted with the AWS managed aws/ssm key, which cost nothing at rest."
-  }
-
-  assert {
-    condition     = alltrue([for parameter in concat([aws_ssm_parameter.github_app_private_key], values(aws_ssm_parameter.tracker_credentials)) : parameter.value == "unset"])
-    error_message = "Terraform seeds only a placeholder; the real values are set out of band."
-  }
-
-  assert {
-    condition     = output.tracker_credential_parameter_arns == { standupless = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/standupless", linear = "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/trackers/linear" } && output.github_app_private_key_parameter_arn == "arn:aws:ssm:us-west-2:123456789012:parameter/omnissiah/github-app-private-key"
-    error_message = "The secret ARNs are published for the agent turn task to consume."
+    condition     = aws_lambda_function.router.environment[0].variables["GITHUB_APP_PRIVATE_KEY_PARAMETER"] == "/omnissiah/github-app-private-key"
+    error_message = "The router finds the GitHub App private key by its parameter name."
   }
 }
 
@@ -108,7 +71,7 @@ run "the_router_reads_only_tracker_credentials" {
   }
 
   assert {
-    condition     = !contains(one([for statement in data.aws_iam_policy_document.router_secrets.statement : statement.resources if statement.sid == "TrackerCredentials"]), aws_ssm_parameter.github_app_private_key.arn)
+    condition     = !contains(one([for statement in data.aws_iam_policy_document.router_secrets.statement : statement.resources if statement.sid == "TrackerCredentials"]), output.github_app_private_key_parameter_arn)
     error_message = "The tracker credential grant does not cover the GitHub App private key."
   }
 
