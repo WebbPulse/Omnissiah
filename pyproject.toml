@@ -13,10 +13,10 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "boto3>=1.35",
-    "claude-agent-sdk>=0.1.64",
+    "boto3>=1.45.0",
+    "claude-agent-sdk>=0.2.194",
     "cryptography>=51.0.1",
-    "fastapi>=0.165",
+    "fastapi>=0.168.1",
     "httpx>=0.28",
     "jsonschema>=4.23",
     "keyring>=25",
@@ -24,10 +24,10 @@ dependencies = [
     "opentelemetry-api>=1.29",
     "opentelemetry-sdk>=1.29",
     "pydantic>=2.14.4",
-    "pyjwt[crypto]>=2.10",
-    "pyyaml>=6.0.2",
+    "pyjwt[crypto]>=2.15.1",
+    "pyyaml>=6.0.5",
     "typer>=0.15",
-    "uvicorn>=0.56",
+    "uvicorn>=0.57.0",
 ]
 
 [project.scripts]
