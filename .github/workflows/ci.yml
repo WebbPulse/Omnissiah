@@ -378,7 +378,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: WebbPulse/.github/.github/workflows/typescript-ci.yml@77878952aaf96de29507fee7d431523a917c1d8b # v3.68.0
+    uses: WebbPulse/.github/.github/workflows/typescript-ci.yml@9b243a7366c7bbdb0277527d0f59a8f6339ffa65 # v3.92.0
     with:
       node-version: "22"
       working-directory: frontend
