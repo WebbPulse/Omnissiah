@@ -187,12 +187,10 @@ argcomplete==3.8.0 \
     --hash=sha256:0114d634013e11ac92cc329b3a7d886c3506e98ddc7bb23c99b1782aacc8b8bd \
     --hash=sha256:1fcc7b143e22a22b04629773a40751fb78976bc9cc0912f1fef6c70b51b48ef9
     # via checkov
-asteval==1.0.10 \
-    --hash=sha256:46a4ed13cc2e4a29a21418f89dedd57db70d98eb96db0fb4c441d4edb2f5afed \
-    --hash=sha256:8d805fa8084aa12204715f799430f0012a0db38b42e997f9f11a9637ad59855f
-    # via
-    #   --override overrides.txt
-    #   checkov
+asteval==1.0.6 \
+    --hash=sha256:1aa8e7304b2e171a90d64dd269b648cacac4e46fe5de54ac0db24776c0c4a19f \
+    --hash=sha256:5e119ed306e39199fd99c881cea0e306b3f3807f050c9be79829fe274c6378dc
+    # via checkov
 attrs==26.1.0 \
     --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309 \
     --hash=sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32
@@ -527,9 +525,9 @@ charset-normalizer==3.5.3 \
     # via
     #   checkov
     #   requests
-checkov==3.4.14 \
-    --hash=sha256:6d4c8b0608a465c8b97c88b3211c82d70c3ca9972614db300c8305d449cf8398 \
-    --hash=sha256:8d3f647d24efd27552aed22084067afef080e767be91dc7c4c24d5f77fb021cc
+checkov==3.4.15 \
+    --hash=sha256:52e57271fd8a8e3920e46d20c51e83a9a4adeda57387c1a7d55bcac15da3455e \
+    --hash=sha256:a317eefbf599a08d832dfce6bab33d38bcc229f1abdd3a818b6eccc3ffeb06f0
     # via -r requirements.in
 click==8.5.1 \
     --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37 \
