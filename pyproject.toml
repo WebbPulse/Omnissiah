@@ -40,7 +40,7 @@ dev = [
 ]
 test = [
     "anyio>=4.6",
-    "hypothesis>=6.120",
+    "hypothesis>=6.177.3",
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "pytest-timeout>=2.3",
@@ -48,17 +48,17 @@ test = [
 ]
 lint = [
     "bandit>=1.8",
-    "import-linter==2.17",
-    "pyright[nodejs]>=1.1.390",
-    "ruff>=0.8",
+    "import-linter==2.18",
+    "pyright[nodejs]>=1.1.414",
+    "ruff>=0.17.8",
     "types-boto3-lite[dynamodb,kms,secretsmanager,sqs,ssm]>=1.35",
-    "types-jsonschema>=4.23",
-    "types-pyyaml>=6.0.12",
+    "types-jsonschema>=4.26.0.20261220",
+    "types-pyyaml>=6.0.12.20261220",
     "zizmor>=1.33.1",
 ]
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
