@@ -1,10 +1,26 @@
 # <img src="assets/logo.svg" alt="" width="32" height="32" align="top"> Omnissiah
 
-Event-driven SME orchestrator agents on the Claude Agent SDK. A tracker workspace, each opted-in tracker team and each of its projects gets a durable agent (an SME) that owns a scope of code. An SME delegates its tickets to subagents, fans work out across worktrees, and asks other SMEs to sign off when a change crosses into their scope. SMEs are dormant at rest and wake only on events.
+Omnissiah gives each project in your issue tracker its own long-lived Claude agent. Assign or mention the agent on a ticket and it plans the work, writes the change in a git worktree, runs the checks and opens a pull request. It is for engineering teams that track work in Linear or Standupless and keep their code on GitHub.
+
+Each agent is a subject-matter expert (an SME) that owns a scope: a tracker workspace, team or project, plus the repository paths that belong to it. An SME hands tickets to subagents, works on several in parallel, and asks another SME to sign off when a change crosses into its scope. SMEs are idle at rest and wake only on events such as a mention, an assignment or a pull request review. You choose how far each one may go, from reading only to merging its own pull requests.
+
+It is built on the Claude Agent SDK, in Python, with a React interface for the local install.
 
 ## Status
 
-Pre-alpha. It runs in local mode against its own OMNI team (`dogfood/omni/`) and against a sandbox repository (`dogfood/prototype/`).
+Pre-alpha, and not open for use by others: the source is public for viewing only (see [License](#license)).
+
+- **Local mode** runs on one machine with `omnissiah up`. It is set up to work on Omnissiah's own tickets (`dogfood/omni/`) and on a sandbox repository (`dogfood/prototype/`).
+- **Cloud mode** deploys to AWS from this repository, but it starts no agent turns by default: `model_invocation_enabled` in `terraform/variables.tf` is false until someone turns it on.
+- **`saas/`** holds the code for a hosted version, which builds on the same package.
+
+## Contents
+
+- [Architecture](#architecture), [the SME tree](#the-sme-tree) and [the two packages](#two-packages)
+- [Develop and test](#develop-and-test)
+- [Running locally](#running-locally): config, credentials, tracker setup and commands
+- [The manifest](#the-manifest): scopes, checks, dogfooding, areas and the prototype
+- [Branches and deploys](#branches-and-deploys)
 
 ## Architecture
 
@@ -81,7 +97,9 @@ These are the commands CI (`.github/workflows/ci.yml`) runs; `all-checks-passed`
 | Terraform (in `terraform/`) | `terraform fmt -check -recursive -diff`, `terraform init -backend=false -input=false -lockfile=readonly`, `terraform validate`, `terraform test`, `tflint`, checkov |
 | SaaS layer (in `saas/`) | the same ruff, pyright, lint-imports, `pytest --cov` and bandit commands |
 
-Every test is one of `unit`, `component`, `functional` or `e2e` (`tests/conftest.py`); tests under `tests/e2e` are `e2e` and are not in the default CI run.
+CI also runs the organization's repository standards check and builds the turn-runtime image and the `omnissiah` wheel.
+
+Every test is one of `unit`, `component`, `functional` or `e2e` (`tests/conftest.py`); tests under `tests/e2e` are `e2e` and run after a deploy, not on pull requests.
 
 The golden-ticket evals replay recorded turns with no model or credential:
 
@@ -247,8 +265,11 @@ Every command that reads the config takes `--config`/`-c`.
 | Give a scope its own daily budget under the cap | `omnissiah scope budget <scope id> 5` (or `off`) |
 | Show the cap, each scope's budget and today's spend | `omnissiah budgets` |
 | Manage cross-area constraints | `omnissiah constraints list`, `add`, `lift` |
+| Talk to the workspace's root SME | `omnissiah chat` |
+| Print a timeline for a chat thread, issue or SME | `omnissiah trace <thread id, issue key or agent id>`; `--errors` groups failed tool calls |
 | Print how to resume an SME's latest session | `omnissiah attach <agent id>` |
 | Read the log | `omnissiah logs --sme <agent id> -f`; `--audit` for the audit trail |
+| Cloud only: build and publish an org's routing table | `omnissiah routing-table` (`--dry-run` to print it instead) |
 
 The structured log is `logs/omnissiah.jsonl` under the data directory. Every tool an SME calls is written there with its outcome and its target.
 
@@ -260,7 +281,7 @@ The structured log is `logs/omnissiah.jsonl` under the data directory. Every too
 claude mcp add omnissiah -- omnissiah mcp
 ```
 
-Add `--config <file>` to point it at another config, or `--cloud <deployment file>` to drive a cloud deployment instead.
+Add `--config <file>` to point it at another config, or `--cloud <deployment file>` to drive a cloud deployment instead. `attach`, `plan` and `scope_enabled` have no cloud equivalent and say so.
 
 ## The manifest
 
@@ -321,7 +342,7 @@ verification:
 
 ### Dogfooding on the OMNI team
 
-`dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: the workspace hub, the OMNI team hub and one derived SME per OMNI project, all at `propose`. The team hub and the project SMEs co-own this repository; the workspace hub owns no code. Agents may open pull requests, and review and CI gates still apply. To run it:
+`dogfood/omni/` holds the config and manifest that run Omnissiah's own Standupless team: the workspace hub, the OMNI team hub and one derived SME per OMNI project. The workspace hub runs at `propose` and owns no code. The team hub runs at `act`, which the project SMEs inherit, and together they co-own this repository. At `act` an SME may merge its own pull requests once the required checks pass; the repository's rulesets still apply. To run it:
 
 1. Store `claude-oauth-token` and `standupless-api-token` in the keychain, as above. The Standupless key must be an agent's key; the config sets `require_agent = true`, so a person's key fails `config check` and `up`.
 2. Save the GitHub App's private key to `~/.config/omnissiah/github-app.pem`, readable only by you. The App needs these repository permissions: `contents: write`, `pull_requests: write`, `checks: read`, `actions: read`, `administration: read` and `metadata: read`. Without `administration: read` no merge can be checked against the rulesets, so the first merge stops merging in its repository as `unverified`; clear that stop with `POST /api/merge-halts/{owner}/{name}/clear` once the permission is granted.
@@ -371,9 +392,14 @@ git config core.hooksPath .githooks
 
 It runs `ruff format` and `ruff check --fix` on staged Python files (from `saas/` for the SaaS layer) and the frontend's `prettier --write` on staged files under `frontend/`, then re-stages what it changed. A partially staged file is left alone with a notice, so unstaged hunks never ride along. A missing `uv` or `frontend/node_modules` skips that tool, and remaining lint errors never block the commit; CI enforces them.
 
-## Branches
+## Branches and deploys
 
-`main` is production and `staging` is pre-production. Feature branches open PRs into `staging`, and a release is a merge-commit PR from `staging` into `main`.
+`main` is production and `staging` is pre-production. Feature branches open PRs into `staging`, and a release is a merge-commit PR into `main` from a `release/<date>-<commit>` branch cut from `staging`.
+
+A push to either branch runs two workflows against that environment's AWS account:
+
+1. `deploy.yml` waits for the WebbPulse Terraform control plane to apply the commit, publishes the turn-runtime image, then deploys and smoke-tests the webhook ingress and the router. On `main` it also deploys the status page generator.
+2. `e2e.yml` waits for that deploy and runs `tests/e2e` against real trackers and GitHub. No deploy or test calls a real model.
 
 ## License
 
