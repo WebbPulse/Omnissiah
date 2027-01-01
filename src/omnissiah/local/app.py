@@ -78,6 +78,7 @@ from omnissiah.adapters.github import (
 from omnissiah.adapters.github._payload import as_object
 from omnissiah.adapters.github.auth import GITHUB_API_URL
 from omnissiah.adapters.github.normalize import source_of, user_actor
+from omnissiah.adapters.github.permissions import METADATA_ONLY
 from omnissiah.adapters.linear import (
     LinearClient,
     LinearEventSource,
@@ -1182,7 +1183,7 @@ class LocalRepos:
             login = f"{self._github.app_slug}[bot]"
             response = await self._http.get(
                 f"{self._api_url}/users/{login}",
-                auth=self._app.httpx_auth(repo, permissions={"metadata": "read"}),
+                auth=self._app.httpx_auth(repo, permissions=METADATA_ONLY),
             )
             if response.is_error:
                 msg = f"GitHub GET /users/{login} failed with {response.status_code}"

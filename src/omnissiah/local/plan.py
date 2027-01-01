@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol
 import httpx
 
 from omnissiah.adapters.github import AppNotInstalledError, GitHubApiError, RepoRef
+from omnissiah.adapters.github.permissions import METADATA_ONLY, missing_permissions
 from omnissiah.adapters.linear.client import LinearError
 from omnissiah.adapters.standupless import StanduplessError
 from omnissiah.core.manifest import DEFAULT_ADHOC_AUTONOMY, Autonomy, Model, load_manifest
@@ -41,13 +42,12 @@ if TYPE_CHECKING:
     from omnissiah.local.app import TrackerOpener
     from omnissiah.local.config import Keychain, LocalConfig
 
-METADATA_ONLY: dict[str, PermissionLevel] = {"metadata": "read"}
 TRACKER_ERRORS = (StanduplessError, LinearError, httpx.HTTPError, UpError)
 GITHUB_ERRORS = (GitHubApiError, httpx.HTTPError, OSError)
 
 
 class InstallationTokens(Protocol):
-    """Mints a GitHub App installation token scoped to one repository."""
+    """Mints repo-scoped GitHub App installation tokens and reads what the installation grants."""
 
     async def installation_token(
         self,
@@ -63,6 +63,17 @@ class InstallationTokens(Protocol):
 
         Returns:
             The token.
+        """
+        ...
+
+    async def installation_permissions(self, repo: RepoRef) -> Mapping[str, str]:
+        """Read what the App's installation on a repository grants.
+
+        Args:
+            repo: The repository.
+
+        Returns:
+            Each permission the installation grants, name to level.
         """
         ...
 
@@ -203,9 +214,11 @@ async def resolve_scopes(manifest: Manifest, tracker: Tracker) -> UpPlan:
 
 
 async def check_repos(repos: Sequence[str], app: InstallationTokens) -> tuple[RepoPlan, ...]:
-    """Check that the GitHub App can mint a token for each repository.
+    """Check that the GitHub App can reach each repository with every permission it needs.
 
-    Each token is narrowed to read-only metadata, so the check grants nothing it uses.
+    Each token is narrowed to read-only metadata, so the check grants nothing it uses. The
+    installation's permissions are then compared with `APP_PERMISSIONS`, and each one
+    missing or held too low is a problem that says where to grant it.
 
     Args:
         repos: The repositories as `owner/name`.
@@ -216,14 +229,23 @@ async def check_repos(repos: Sequence[str], app: InstallationTokens) -> tuple[Re
     """
     results: list[RepoPlan] = []
     for repo in repos:
+        ref = RepoRef.parse(repo)
         try:
-            await app.installation_token(RepoRef.parse(repo), permissions=METADATA_ONLY)
+            await app.installation_token(ref, permissions=METADATA_ONLY)
         except AppNotInstalledError:
             results.append(RepoPlan(repo, "the GitHub App is not installed on it"))
+            continue
         except GITHUB_ERRORS as error:
             results.append(RepoPlan(repo, f"the GitHub App cannot mint a token: {error}"))
-        else:
-            results.append(RepoPlan(repo))
+            continue
+        try:
+            granted = await app.installation_permissions(ref)
+        except GITHUB_ERRORS as error:
+            problem = f"cannot read the GitHub App installation's permissions: {error}"
+            results.append(RepoPlan(repo, problem))
+            continue
+        missing = missing_permissions(granted)
+        results.append(RepoPlan(repo, "; ".join(gap.message for gap in missing)))
     return tuple(results)
 
 

@@ -72,6 +72,7 @@ from omnissiah.adapters.github.normalize import (
     pull_author,
     review_change,
 )
+from omnissiah.adapters.github.permissions import narrowed
 from omnissiah.adapters.polling import exponential_backoff
 from omnissiah.core.footprints import (
     Change,
@@ -108,7 +109,7 @@ type _Opener = Literal["", "own", "app", "person"]
 
 CURSOR_VERSION = 1
 PAGE_SIZE = 100
-READ_PERMISSIONS: Mapping[str, PermissionLevel] = {"pull_requests": "read", "checks": "read"}
+READ_PERMISSIONS: Mapping[str, PermissionLevel] = narrowed(pull_requests="read", checks="read")
 
 _log = logging.getLogger(__name__)
 _OPENERS: Mapping[str, _Opener] = {"own": "own", "app": "app", "person": "person"}

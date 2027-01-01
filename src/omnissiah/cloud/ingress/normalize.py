@@ -55,6 +55,7 @@ from omnissiah.adapters.github.normalize import (
     review_comment_change,
     source_of,
 )
+from omnissiah.adapters.github.permissions import APP_EVENTS
 from omnissiah.adapters.linear.normalize import LINEAR_SOURCE, STOP_SIGNAL
 from omnissiah.adapters.standupless._summons import handover_upstream_id
 from omnissiah.adapters.standupless.poller import SOURCE_PREFIX
@@ -247,15 +248,7 @@ def _head_sha(pull: object) -> str | None:
     return sha if isinstance(sha, str) and sha else None
 
 
-_GITHUB_EVENTS: Final = frozenset(
-    {
-        "pull_request_review",
-        "pull_request_review_comment",
-        "issue_comment",
-        "check_run",
-        "pull_request",
-    }
-)
+_GITHUB_EVENTS: Final = APP_EVENTS
 
 
 def _from_github(

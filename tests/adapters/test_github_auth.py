@@ -337,6 +337,34 @@ async def test_a_refused_broad_token_names_no_permissions(
     assert str(raised.value) == f"GitHub refused an installation token for {REPO.full_name}"
 
 
+async def test_installation_permissions_reads_what_the_installation_grants(
+    auth: GitHubAppAuth, router: respx.MockRouter, key_pair: KeyPair
+) -> None:
+    """The installation's permissions are read as the App, from its installation."""
+    _install(router, REPO)
+    read = router.get("/app/installations/42").respond(
+        200, json={"id": 42, "permissions": {"contents": "write", "checks": "read"}}
+    )
+
+    granted = await auth.installation_permissions(REPO)
+
+    assert granted == {"contents": "write", "checks": "read"}
+    _, _, credential = read.calls.last.request.headers["Authorization"].partition(" ")
+    assert _decode(credential, key_pair)["iss"] == APP_ID
+
+
+async def test_installation_permissions_raises_when_github_refuses(
+    auth: GitHubAppAuth, router: respx.MockRouter
+) -> None:
+    """A refused installation read raises `GitHubAuthError` with its status code."""
+    _install(router, REPO)
+    router.get("/app/installations/42").respond(403, json={"message": "no"})
+
+    with pytest.raises(GitHubAuthError) as raised:
+        await auth.installation_permissions(REPO)
+    assert raised.value.status_code == 403
+
+
 async def test_missing_private_key_raises(client: httpx.AsyncClient) -> None:
     """With no private key configured, signing raises `GitHubAuthError`."""
     auth = GitHubAppAuth(APP_ID, StaticCredentialProvider(AuthMode.API_KEY), client=client)

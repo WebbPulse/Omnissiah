@@ -43,6 +43,7 @@ from omnissiah.adapters.github._payload import (
     get_str,
 )
 from omnissiah.adapters.github.auth import GITHUB_API_URL, GITHUB_API_VERSION, GitHubAuthError
+from omnissiah.adapters.github.permissions import narrowed
 from omnissiah.core.merging import RuleSuite, RuleSuiteResult
 from omnissiah.core.models import (
     MERGEABLE_STATES,
@@ -73,13 +74,11 @@ type ReviewEvent = Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"]
 
 PAGE_SIZE = 100
 
-FORGE_PERMISSIONS: Mapping[str, PermissionLevel] = {
-    "pull_requests": "write",
-    "contents": "write",
-    "checks": "read",
-}
+FORGE_PERMISSIONS: Mapping[str, PermissionLevel] = narrowed(
+    pull_requests="write", contents="write", checks="read"
+)
 
-LOG_PERMISSIONS: Mapping[str, PermissionLevel] = {"actions": "read"}
+LOG_PERMISSIONS: Mapping[str, PermissionLevel] = narrowed(actions="read")
 
 LOG_BYTE_LIMIT = 4 * 1024 * 1024
 
@@ -106,7 +105,7 @@ _MARK_READY_MUTATION = (
     "{ pullRequest { isDraft } } }"
 )
 
-RULE_SUITE_PERMISSIONS: Mapping[str, PermissionLevel] = {"administration": "read"}
+RULE_SUITE_PERMISSIONS: Mapping[str, PermissionLevel] = narrowed(administration="read")
 RULE_SUITE_PAGES = 10
 
 _REVIEW_THREADS_QUERY = (
