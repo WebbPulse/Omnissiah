@@ -43,7 +43,10 @@ from omnissiah.local.chat_store import (
     ChatMessage,
     DelegationCompleted,
     DelegationStarted,
+    MessageCancelled,
+    MessageDelivered,
     MessageDelta,
+    MessageQueued,
     StoredEvent,
     ToolCall,
     TurnFailed,
@@ -380,30 +383,137 @@ async def test_streams_resume_after_the_last_event_seen(tmp_path: Path) -> None:
         await chat.aclose()
 
 
-async def test_a_running_turn_refuses_a_second_message_and_stops(tmp_path: Path) -> None:
-    """A second message waits for the running turn; a stop ends it as failed and audited."""
+async def test_a_message_posted_during_a_turn_is_queued_and_runs_next(tmp_path: Path) -> None:
+    """A second message queues behind the running turn, which a stop ends; then it runs."""
+    data_dir = tmp_path / "data"
     chat = fast_chat(await install(tmp_path))
     try:
         thread = await chat.create_thread(None)
         assert (await chat.stop(thread.id)).turn_id is None
         accepted = await chat.post(thread.id, "long job")
-        worker = asyncio.create_task(serve(tmp_path / "data", (), None))
-        with pytest.raises(ChatError) as busy:
-            await chat.post(thread.id, "again")
-        assert busy.value.problem.status == 409
-        assert (await chat.stop(thread.id)).turn_id == accepted.turn_id
+        assert accepted.state == "delivered"
+        stopped = accepted.turn_id
+        assert stopped is not None
+        worker = asyncio.create_task(serve(data_dir, (), None))
+        queued = await chat.post(thread.id, "again")
+        assert (queued.state, queued.turn_id) == ("queued", None)
+        assert queued.queued_id is not None
+        [waiting] = (await chat.messages(thread.id)).queued
+        assert (waiting.id, waiting.text, waiting.state) == (queued.queued_id, "again", "queued")
+        assert (await chat.stop(thread.id)).turn_id == stopped
         await worker
+        wake = await serve(data_dir, (), "Done again.")
         await chat.drain()
-        last = (await logged(chat, thread.id))[-1].event
-        assert isinstance(last, TurnFailed)
-        assert last.problem.status == STOPPED_STATUS
-        messages = (await chat.messages(thread.id)).messages
-        assert [message.role for message in messages] == ["user", "system"]
+        events = [item.event for item in await logged(chat, thread.id)]
+        failed = [event for event in events if isinstance(event, TurnFailed)]
+        assert [event.turn_id for event in failed] == [stopped]
+        assert failed[0].problem.status == STOPPED_STATUS
+        [delivered] = [event for event in events if isinstance(event, MessageDelivered)]
+        assert delivered.queued_id == queued.queued_id
+        assert ask_ids(wake) == (delivered.turn_id,)
+        assert delivered.turn_id != stopped
+        assert [event.type for event in events if event.turn_id == delivered.turn_id] == [
+            "message.delivered",
+            "turn.started",
+            "turn.completed",
+        ]
+        listed = await chat.messages(thread.id)
+        assert [(message.role, message.turn_id) for message in listed.messages] == [
+            ("user", stopped),
+            ("system", stopped),
+            ("user", delivered.turn_id),
+            ("assistant", delivered.turn_id),
+        ]
+        assert listed.messages[-1].text == "Done again."
+        assert listed.queued == ()
     finally:
         await chat.aclose()
-    [entry] = await AuditReader(tmp_path / "data").by_tool(ROOT, (STOP_TOOL,))
+    [entry] = await AuditReader(data_dir).by_tool(ROOT, (STOP_TOOL,))
     assert entry.target == OPERATOR.name
-    assert accepted.turn_id in entry.detail
+    assert stopped in entry.detail
+
+
+async def test_messages_queued_behind_a_turn_run_in_order_once_each(tmp_path: Path) -> None:
+    """Messages posted while turns run each become one turn, in order, with one reply each."""
+    data_dir = tmp_path / "data"
+    texts = ("first", "second", "third", "fourth")
+    chat = fast_chat(await install(tmp_path))
+    try:
+        thread = await chat.create_thread(None)
+        accepted = [await chat.post(thread.id, text) for text in texts]
+        assert [turn.state for turn in accepted] == ["delivered", "queued", "queued", "queued"]
+        queued_ids = [turn.queued_id for turn in accepted[1:]]
+        listed = (await chat.messages(thread.id)).queued
+        assert [(message.id, message.text) for message in listed] == list(
+            zip(queued_ids, texts[1:], strict=True)
+        )
+        wakes = [await serve(data_dir, (), f"re: {text}") for text in texts]
+        await chat.drain()
+        events = [item.event for item in await logged(chat, thread.id)]
+        assert [
+            event.queued_id for event in events if isinstance(event, MessageQueued)
+        ] == queued_ids
+        delivered = [event for event in events if isinstance(event, MessageDelivered)]
+        assert [event.queued_id for event in delivered] == queued_ids
+        turns = [accepted[0].turn_id, *(event.turn_id for event in delivered)]
+        assert len(set(turns)) == len(texts)
+        assert [ask_ids(wake) for wake in wakes] == [(turn,) for turn in turns]
+        messages = (await chat.messages(thread.id)).messages
+        assert [(message.role, message.text, message.turn_id) for message in messages] == [
+            entry
+            for text, turn in zip(texts, turns, strict=True)
+            for entry in (("user", text, turn), ("assistant", f"re: {text}", turn))
+        ]
+        assert (await chat.messages(thread.id)).queued == ()
+    finally:
+        await chat.aclose()
+
+
+async def test_a_queued_message_can_be_cancelled_only_before_it_is_sent(tmp_path: Path) -> None:
+    """A cancel drops a waiting message; once a message was sent or cancelled it is refused."""
+    data_dir = tmp_path / "data"
+    chat = fast_chat(await install(tmp_path))
+    try:
+        thread = await chat.create_thread(None)
+        await chat.post(thread.id, "long job")
+        dropped = (await chat.post(thread.id, "never mind")).queued_id
+        kept = (await chat.post(thread.id, "and then")).queued_id
+        assert dropped is not None
+        assert kept is not None
+        cancelled = await chat.cancel(thread.id, dropped)
+        assert (cancelled.id, cancelled.text, cancelled.state) == (
+            dropped,
+            "never mind",
+            "cancelled",
+        )
+        with pytest.raises(ChatError) as again:
+            await chat.cancel(thread.id, dropped)
+        assert again.value.problem.status == 409
+        with pytest.raises(ChatError) as unknown:
+            await chat.cancel(thread.id, "nope")
+        assert unknown.value.problem.status == 404
+        with pytest.raises(ChatError) as elsewhere:
+            await chat.cancel("nope", kept)
+        assert elsewhere.value.problem.status == 404
+        assert [message.id for message in (await chat.messages(thread.id)).queued] == [kept]
+        await serve(data_dir, (), "Done.")
+        await serve(data_dir, (), "Then done.")
+        await chat.drain()
+        with pytest.raises(ChatError) as sent:
+            await chat.cancel(thread.id, kept)
+        assert sent.value.problem.status == 409
+        messages = (await chat.messages(thread.id)).messages
+        assert [message.text for message in messages if message.role == "user"] == [
+            "long job",
+            "and then",
+        ]
+        events = [item.event for item in await logged(chat, thread.id)]
+        [gone] = [event for event in events if isinstance(event, MessageCancelled)]
+        assert gone.queued_id == dropped
+        [delivered] = [event for event in events if isinstance(event, MessageDelivered)]
+        assert delivered.queued_id == kept
+    finally:
+        await chat.aclose()
 
 
 async def test_a_paused_root_or_engaged_kill_switch_locks_the_chat(tmp_path: Path) -> None:

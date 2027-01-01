@@ -9,7 +9,8 @@ the chat sent, so a restarted UI server can pick up watching a turn still runnin
 follow-up row ties a re-wake an SME asked for to the chat asks its turn answered, so what
 the re-woken turn finds is posted back into their threads. A watch row is the lease one
 process holds while it relays a running turn, so the UI server and `omnissiah chat` never
-relay the same turn twice.
+relay the same turn twice. A queued row is a message posted while a turn ran on its thread;
+it waits, in the order posted, until the running turn ends and it is sent as the next turn.
 """
 
 import asyncio
@@ -85,6 +86,16 @@ CREATE TABLE IF NOT EXISTS watches (
     owner TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS queued (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    queued_id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    message TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    turn_id TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS queued_thread ON queued (thread_id, state, seq);
 """
 
 
@@ -139,6 +150,8 @@ type SmeKind = Literal["root", "team", "initiative", "project", "area"]
 type Decision = Literal["allowed", "denied"]
 type ChatRole = Literal["user", "assistant", "tool", "system", "delegation"]
 type DelegationStatus = Literal["open", "answered"]
+type QueueState = Literal["queued", "sending", "delivered", "cancelled"]
+PENDING: Final = ("queued", "sending")
 
 
 class TurnState(StrEnum):
@@ -305,14 +318,35 @@ class ChatMessage(View):
     cost_usd: float | None = None
 
 
+class QueuedMessage(View):
+    """A message posted while a turn ran on its thread, sent as a later turn of its own.
+
+    Attributes:
+        id: The queued message's ID, which a cancel and `message.delivered` name.
+        text: What it says.
+        queued_at: When it was posted.
+        state: `queued` while it waits, `sending` while it is being sent, `delivered` once
+            it started its turn, and `cancelled` once cancelled before that.
+        turn_id: The turn it started, once delivered.
+    """
+
+    id: str
+    text: str
+    queued_at: datetime
+    state: QueueState
+    turn_id: str | None = None
+
+
 class MessageList(View):
     """A thread's history, oldest first.
 
     Attributes:
         messages: The messages.
+        queued: The messages waiting behind the running turn, in the order they will run.
     """
 
     messages: tuple[ChatMessage, ...]
+    queued: tuple[QueuedMessage, ...] = ()
 
 
 class TurnStarted(View):
@@ -471,8 +505,58 @@ class TurnFailed(View):
     problem: ChatProblem
 
 
+class MessageQueued(View):
+    """A message was posted while a turn ran, and waits to run as a turn of its own.
+
+    Attributes:
+        type: The event name.
+        turn_id: Always None: the message starts no turn until it is delivered.
+        queued_id: The queued message.
+        text: What it says.
+    """
+
+    type: Literal["message.queued"] = "message.queued"
+    turn_id: None = None
+    queued_id: str
+    text: str
+
+
+class MessageDelivered(View):
+    """A queued message was sent to the root as the next turn.
+
+    A `turn.started` event for the same turn follows, or a `turn.failed` one when the turn
+    was refused.
+
+    Attributes:
+        type: The event name.
+        turn_id: The turn it started.
+        queued_id: The queued message.
+    """
+
+    type: Literal["message.delivered"] = "message.delivered"
+    turn_id: str
+    queued_id: str
+
+
+class MessageCancelled(View):
+    """A queued message was cancelled before it was delivered.
+
+    Attributes:
+        type: The event name.
+        turn_id: Always None: the message never started a turn.
+        queued_id: The queued message.
+    """
+
+    type: Literal["message.cancelled"] = "message.cancelled"
+    turn_id: None = None
+    queued_id: str
+
+
 type ChatEvent = Annotated[
-    TurnStarted
+    MessageQueued
+    | MessageDelivered
+    | MessageCancelled
+    | TurnStarted
     | MessageDelta
     | ToolCall
     | ToolDecisionEvent
@@ -555,6 +639,59 @@ def _thread(row: sqlite3.Row) -> ChatThread:
         updated_at=_moment(row["updated_at"]),
         last_message_preview=row["preview"],
     )
+
+
+def _queued(row: sqlite3.Row) -> QueuedMessage:
+    """Read a queued row.
+
+    Args:
+        row: The row.
+
+    Returns:
+        The queued message.
+    """
+    return QueuedMessage(
+        id=row["queued_id"],
+        text=row["message"],
+        queued_at=_moment(row["queued_at"]),
+        state=row["state"],
+        turn_id=row["turn_id"],
+    )
+
+
+def _event_row(thread_id: str, event: ChatEvent, at: datetime) -> tuple[str, str, str, str, int]:
+    """Build the row that logs an event.
+
+    Args:
+        thread_id: The thread.
+        event: The event.
+        at: When it was logged.
+
+    Returns:
+        The values of an `events` row past its sequence number. An event of a queued
+        message that started no turn is filed under the queued message's ID.
+    """
+    if isinstance(event, MessageQueued | MessageCancelled):
+        owner = event.queued_id
+    else:
+        owner = event.turn_id
+    return (thread_id, owner, event.type, event.model_dump_json(), _micros(at))
+
+
+def _log_event(connection: sqlite3.Connection, values: tuple[str, str, str, str, int]) -> int:
+    """Insert one event into the log.
+
+    Args:
+        connection: The connection, inside a transaction.
+        values: The row, as `_event_row` builds it.
+
+    Returns:
+        The event's sequence number.
+    """
+    cursor = connection.execute(
+        "INSERT INTO events (thread_id, turn_id, name, data, at) VALUES (?, ?, ?, ?, ?)", values
+    )
+    return cursor.lastrowid or 0
 
 
 def _turn(row: sqlite3.Row) -> ChatTurn:
@@ -1045,30 +1182,10 @@ class SqliteChatStore:
         Returns:
             Its sequence number.
         """
-        values = (
-            thread_id,
-            event.turn_id,
-            event.type,
-            event.model_dump_json(),
-            _micros(self._clock()),
+        values = _event_row(thread_id, event, self._clock())
+        return await asyncio.to_thread(
+            self._transact, lambda connection: _log_event(connection, values)
         )
-
-        def operation(connection: sqlite3.Connection) -> int:
-            """Insert the event.
-
-            Args:
-                connection: The connection.
-
-            Returns:
-                The new row's sequence number.
-            """
-            cursor = connection.execute(
-                "INSERT INTO events (thread_id, turn_id, name, data, at) VALUES (?, ?, ?, ?, ?)",
-                values,
-            )
-            return cursor.lastrowid or 0
-
-        return await asyncio.to_thread(self._transact, operation)
 
     async def events(self, thread_id: str, *, after: int) -> tuple[StoredEvent, ...]:
         """Read a thread's logged events past a point.
@@ -1231,3 +1348,176 @@ class SqliteChatStore:
                 "UPDATE turns SET state = ? WHERE turn_id = ?", (state.value, turn_id)
             ),
         )
+
+    async def queue_message(self, thread_id: str, text: str) -> QueuedMessage:
+        """Queue a message behind a thread's running turn and log a `message.queued` event.
+
+        Args:
+            thread_id: The thread.
+            text: The message.
+
+        Returns:
+            The queued message.
+        """
+        now = self._clock()
+        queued = QueuedMessage(id=uuid.uuid4().hex, text=text, queued_at=now, state="queued")
+        values = (queued.id, thread_id, text, _micros(now), queued.state)
+        logged = _event_row(thread_id, MessageQueued(queued_id=queued.id, text=text), now)
+
+        def operation(connection: sqlite3.Connection) -> None:
+            """Insert the queued row and its event.
+
+            Args:
+                connection: The connection, inside a transaction.
+            """
+            connection.execute(
+                "INSERT INTO queued (queued_id, thread_id, message, queued_at, state)"
+                " VALUES (?, ?, ?, ?, ?)",
+                values,
+            )
+            _log_event(connection, logged)
+
+        await asyncio.to_thread(self._transact, operation)
+        return queued
+
+    async def queued(self, thread_id: str) -> tuple[QueuedMessage, ...]:
+        """Read the messages still waiting on a thread.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The queued messages and any being sent, in the order they were posted.
+        """
+        rows = await asyncio.to_thread(
+            self._rows,
+            "SELECT * FROM queued WHERE thread_id = ? AND state IN (?, ?) ORDER BY seq",
+            (thread_id, *PENDING),
+        )
+        return tuple(_queued(row) for row in rows)
+
+    async def take_queued(self, thread_id: str) -> QueuedMessage | None:
+        """Claim a thread's oldest queued message for sending, if the thread is idle.
+
+        The claim and the check that no turn runs and no other message is being sent on
+        the thread happen in one transaction, so only one process sends each message, and
+        each only once the turn before it ended.
+
+        Args:
+            thread_id: The thread.
+
+        Returns:
+            The message, now `sending`, or None when the thread is busy or has none waiting.
+        """
+
+        def operation(connection: sqlite3.Connection) -> QueuedMessage | None:
+            """Mark the oldest queued message as being sent.
+
+            Args:
+                connection: The connection, inside a transaction.
+
+            Returns:
+                The message, or None.
+            """
+            busy = connection.execute(
+                "SELECT 1 FROM turns WHERE thread_id = ? AND state = ?"
+                " UNION ALL SELECT 1 FROM queued WHERE thread_id = ? AND state = 'sending'",
+                (thread_id, TurnState.RUNNING.value, thread_id),
+            ).fetchone()
+            if busy is not None:
+                return None
+            row = connection.execute(
+                "SELECT * FROM queued WHERE thread_id = ? AND state = 'queued'"
+                " ORDER BY seq LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "UPDATE queued SET state = 'sending' WHERE queued_id = ?", (row["queued_id"],)
+            )
+            return _queued(row).model_copy(update={"state": "sending"})
+
+        return await asyncio.to_thread(self._transact, operation)
+
+    async def requeue(self, queued_id: str) -> None:
+        """Put a message whose sending failed before it was sent back at its place in line.
+
+        Args:
+            queued_id: The queued message.
+        """
+        await asyncio.to_thread(
+            self._transact,
+            lambda connection: connection.execute(
+                "UPDATE queued SET state = 'queued' WHERE queued_id = ? AND state = 'sending'",
+                (queued_id,),
+            ),
+        )
+
+    async def deliver_queued(self, thread_id: str, queued_id: str, turn_id: str) -> None:
+        """Record that a queued message started its turn and log a `message.delivered` event.
+
+        Args:
+            thread_id: The thread.
+            queued_id: The queued message.
+            turn_id: The turn it started.
+        """
+        event = MessageDelivered(turn_id=turn_id, queued_id=queued_id)
+        logged = _event_row(thread_id, event, self._clock())
+
+        def operation(connection: sqlite3.Connection) -> None:
+            """Mark the message delivered and log the event.
+
+            Args:
+                connection: The connection, inside a transaction.
+            """
+            connection.execute(
+                "UPDATE queued SET state = 'delivered', turn_id = ? WHERE queued_id = ?",
+                (turn_id, queued_id),
+            )
+            _log_event(connection, logged)
+
+        await asyncio.to_thread(self._transact, operation)
+
+    async def cancel_queued(
+        self, thread_id: str, queued_id: str
+    ) -> tuple[QueuedMessage, bool] | None:
+        """Cancel a message still waiting and log a `message.cancelled` event.
+
+        Args:
+            thread_id: The thread.
+            queued_id: The queued message.
+
+        Returns:
+            The message and whether this cancelled it, which it does only while the message
+            is still `queued`; None if the thread queued no such message.
+        """
+        now = self._clock()
+
+        def operation(connection: sqlite3.Connection) -> tuple[QueuedMessage, bool] | None:
+            """Mark the message cancelled if it still waits.
+
+            Args:
+                connection: The connection, inside a transaction.
+
+            Returns:
+                The message and whether it was cancelled now, or None.
+            """
+            row = connection.execute(
+                "SELECT * FROM queued WHERE queued_id = ? AND thread_id = ?",
+                (queued_id, thread_id),
+            ).fetchone()
+            if row is None:
+                return None
+            found = _queued(row)
+            if found.state != "queued":
+                return found, False
+            connection.execute(
+                "UPDATE queued SET state = 'cancelled' WHERE queued_id = ?", (queued_id,)
+            )
+            _log_event(
+                connection, _event_row(thread_id, MessageCancelled(queued_id=queued_id), now)
+            )
+            return found.model_copy(update={"state": "cancelled"}), True
+
+        return await asyncio.to_thread(self._transact, operation)

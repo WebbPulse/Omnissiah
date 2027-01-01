@@ -1,9 +1,11 @@
 """The chat section's routes: threads with the root SME, their history and their live events.
 
 A person talks only to the root SME, the workspace hub. Posting a message starts a turn
-through the same ask path `omnissiah ask` uses, and the thread's event stream carries the
-turn's text, tool calls, policy decisions and tool results as Server-Sent Events whose IDs
-a reconnecting client resumes after.
+through the same ask path `omnissiah ask` uses, or, while a turn runs on the thread, queues
+it to run as the next turn; a queued message can be cancelled until then. The thread's
+event stream carries the turn's text, tool calls, policy decisions and tool results, and
+each queued message's `message.queued`, `message.delivered` or `message.cancelled`, as
+Server-Sent Events whose IDs a reconnecting client resumes after.
 """
 
 from collections.abc import AsyncGenerator, AsyncIterable
@@ -21,7 +23,13 @@ from omnissiah.local.chat import (
     ThreadRename,
     TurnAccepted,
 )
-from omnissiah.local.chat_store import ChatProblem, ChatThread, MessageList, ThreadList
+from omnissiah.local.chat_store import (
+    ChatProblem,
+    ChatThread,
+    MessageList,
+    QueuedMessage,
+    ThreadList,
+)
 from omnissiah.local.config_service import LocalConfigService
 from omnissiah.local.http.problems import CONFLICT, INVALID, NOT_FOUND, Responses
 
@@ -108,11 +116,20 @@ def build_router(service: LocalConfigService, chat: ChatService | None = None) -
         "/chat/threads/{thread_id}/messages",
         operation_id="postChatMessage",
         status_code=status.HTTP_202_ACCEPTED,
-        responses=chat_problems(NOT_FOUND, CONFLICT, INVALID, LOCKED, UNAVAILABLE),
+        responses=chat_problems(NOT_FOUND, INVALID, LOCKED, UNAVAILABLE),
     )
     async def post_message(thread_id: str, body: NewMessage) -> TurnAccepted:
-        """Send a message to the root SME, starting a turn whose events the stream carries."""
+        """Send a message to the root SME, or queue it to run next while a turn runs."""
         return await served.post(thread_id, body.text)
+
+    @router.delete(
+        "/chat/threads/{thread_id}/queue/{queued_id}",
+        operation_id="cancelQueuedChatMessage",
+        responses=chat_problems(NOT_FOUND, CONFLICT),
+    )
+    async def cancel_queued(thread_id: str, queued_id: str) -> QueuedMessage:
+        """Cancel a queued message before it is sent; 409 once it was sent or cancelled."""
+        return await served.cancel(thread_id, queued_id)
 
     @router.post(
         "/chat/threads/{thread_id}/stop",

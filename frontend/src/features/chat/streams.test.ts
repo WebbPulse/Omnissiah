@@ -92,6 +92,52 @@ describe('ChatStreams', () => {
     expect(second).toHaveBeenCalledTimes(1);
   });
 
+  it('loads the queue from history and streams while a message still waits', async () => {
+    api.queued.set('t1', [
+      {
+        id: 'q-1',
+        text: 'Next',
+        queued_at: '2026-12-01T10:01:00Z',
+        state: 'queued',
+        turn_id: null,
+      },
+    ]);
+    const release = streams.acquire('t1');
+    await settled();
+    expect(streams.state('t1').transcript.queued).toMatchObject([{ id: 'q-1', state: 'queued' }]);
+
+    release();
+    await settled();
+    expect(api.listeners.has('t1')).toBe(true);
+
+    api.emit('t1', { type: 'message.cancelled', turn_id: null, queued_id: 'q-1' });
+    expect(api.listeners.has('t1')).toBe(false);
+  });
+
+  it('replays a delivery buffered before the history loaded without showing it twice', async () => {
+    api.history.set('t1', [
+      {
+        id: 'u2',
+        role: 'user',
+        text: 'Next',
+        tool: null,
+        delegation: null,
+        delegation_id: null,
+        created_at: '2026-12-01T10:02:00Z',
+        turn_id: 'turn-2',
+        usage: null,
+        cost_usd: null,
+      },
+    ]);
+    streams.acquire('t1');
+    api.emit('t1', { type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'Next' });
+    api.emit('t1', { type: 'message.delivered', turn_id: 'turn-2', queued_id: 'q-1' });
+    await settled();
+    const { transcript } = streams.state('t1');
+    expect(transcript.queued).toEqual([]);
+    expect(transcript.turns.map((turn) => turn.user?.text)).toEqual(['Next']);
+  });
+
   it('returns the same state object until something changes', async () => {
     streams.acquire('t1');
     await settled();

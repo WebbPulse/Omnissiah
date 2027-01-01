@@ -84,7 +84,10 @@ def test_threads_are_created_listed_and_renamed(tmp_path: Path) -> None:
         renamed = client.patch(f"/api/chat/threads/{thread_id}", json={"title": "Roadmap"})
         assert renamed.status_code == 200
         assert renamed.json()["title"] == "Roadmap"
-        assert client.get(f"/api/chat/threads/{thread_id}/messages").json() == {"messages": []}
+        assert client.get(f"/api/chat/threads/{thread_id}/messages").json() == {
+            "messages": [],
+            "queued": [],
+        }
         stopped = client.post(f"/api/chat/threads/{thread_id}/stop")
         assert stopped.status_code == 202
         assert stopped.json() == {"turn_id": None}
@@ -97,6 +100,7 @@ def test_an_unknown_thread_is_a_problem(tmp_path: Path) -> None:
             client.get("/api/chat/threads/nope/messages"),
             client.post("/api/chat/threads/nope/messages", json={"text": "hi"}),
             client.get("/api/chat/threads/nope/events", params={"follow": "false"}),
+            client.delete("/api/chat/threads/nope/queue/nope"),
         ):
             assert response.status_code == 404
             assert response.headers["content-type"].startswith(PROBLEM_JSON)
@@ -123,9 +127,9 @@ def test_a_message_streams_its_turn_as_server_sent_events(tmp_path: Path) -> Non
         base = f"/api/chat/threads/{thread_id}"
         posted = client.post(f"{base}/messages", json={"text": "what changed?"})
         assert posted.status_code == 202
+        assert posted.json()["state"] == "delivered"
+        assert posted.json()["queued_id"] is None
         turn_id = posted.json()["turn_id"]
-        busy = client.post(f"{base}/messages", json={"text": "again"})
-        assert busy.status_code == 409
         asyncio.run(serve(tmp_path / "data", STREAMED, "All clear."))
         deadline = time.monotonic() + WAIT_SECONDS
         roles: list[str] = []
@@ -150,3 +154,45 @@ def test_a_message_streams_its_turn_as_server_sent_events(tmp_path: Path) -> Non
         ]
         fresh = client.get(f"{base}/events", params={"follow": "false"})
         assert _events(fresh.text) == []
+
+
+def test_a_message_posted_during_a_turn_is_queued_and_can_be_cancelled(tmp_path: Path) -> None:
+    """A message posted while a turn runs answers 202 queued, and cancels only once."""
+    with _client(tmp_path) as client:
+        thread_id = client.post("/api/chat/threads").json()["id"]
+        base = f"/api/chat/threads/{thread_id}"
+        first = client.post(f"{base}/messages", json={"text": "long job"})
+        assert first.status_code == 202
+        queued = client.post(f"{base}/messages", json={"text": "again"})
+        assert queued.status_code == 202
+        body = queued.json()
+        assert (body["state"], body["turn_id"]) == ("queued", None)
+        queued_id = body["queued_id"]
+        listed = client.get(f"{base}/messages").json()["queued"]
+        assert [(message["id"], message["text"], message["state"]) for message in listed] == [
+            (queued_id, "again", "queued")
+        ]
+        cancelled = client.delete(f"{base}/queue/{queued_id}")
+        assert cancelled.status_code == 200
+        assert (cancelled.json()["id"], cancelled.json()["state"]) == (queued_id, "cancelled")
+        for response, status in (
+            (client.delete(f"{base}/queue/{queued_id}"), 409),
+            (client.delete(f"{base}/queue/nope"), 404),
+        ):
+            assert response.status_code == status
+            assert response.headers["content-type"].startswith(PROBLEM_JSON)
+        assert client.get(f"{base}/messages").json()["queued"] == []
+        replay = client.get(
+            f"{base}/events", params={"follow": "false"}, headers={"Last-Event-ID": "0"}
+        )
+        events = _events(replay.text)
+        assert [event["event"] for event in events] == [
+            "turn.started",
+            "message.queued",
+            "message.cancelled",
+        ]
+        assert [json.loads(event["data"]).get("queued_id") for event in events] == [
+            None,
+            queued_id,
+            queued_id,
+        ]

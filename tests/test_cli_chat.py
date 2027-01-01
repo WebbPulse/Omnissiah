@@ -179,22 +179,43 @@ def test_show_json_reports_a_running_turn(tmp_path: Path) -> None:
     assert f"(turn {found.running_turn_id} is still running)" in text.stdout
 
 
-def test_send_waits_for_the_running_turn_then_follows_up(tmp_path: Path) -> None:
-    """`send` refuses while a turn runs, and starts the next turn once the reply arrived."""
+def test_send_queues_behind_the_running_turn_then_follows_up(tmp_path: Path) -> None:
+    """`send` queues while a turn runs and prints the queued ID; it runs once the turn ends."""
     config = setup(tmp_path)
     thread_id = start(config)
     busy = invoke("chat", "send", thread_id, "again", "-c", config)
-    assert busy.exit_code == 1
-    assert "Turn already running" in busy.output
+    assert busy.exit_code == 0, busy.output
+    queued_id = busy.stdout.strip()
+    assert queued_id
+    assert "queued" in busy.stderr
+    waiting = chat_cli.Transcript.model_validate_json(
+        invoke("chat", "show", thread_id, "--json", "-c", config).stdout
+    )
+    assert waiting.queued == (queued_id,)
+    assert f"(message {queued_id} is still queued)" in (
+        invoke("chat", "show", thread_id, "-c", config).stdout
+    )
     answer(tmp_path)
+    delivered = chat_cli.Transcript.model_validate_json(
+        invoke("chat", "show", thread_id, "--json", "-c", config).stdout
+    )
+    assert delivered.queued == ()
+    assert delivered.running_turn_id is not None
+    assert [message.text for message in delivered.messages if message.role == "user"] == [
+        "what changed?",
+        "again",
+    ]
+    answer(tmp_path, (), "Again, all clear.")
     sent = invoke("chat", "send", thread_id, "and now?", "-c", config)
     assert sent.exit_code == 0, sent.output
     found = chat_cli.Transcript.model_validate_json(
         invoke("chat", "show", thread_id, "--json", "-c", config).stdout
     )
     assert found.running_turn_id == sent.stdout.strip()
+    assert found.running_turn_id != delivered.running_turn_id
     assert [message.text for message in found.messages if message.role == "user"] == [
         "what changed?",
+        "again",
         "and now?",
     ]
 

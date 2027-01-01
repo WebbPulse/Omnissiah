@@ -8,7 +8,18 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import { ChatApiError, type ChatApi } from '../../api/chat';
 import { ChatStreams, useChatStreams, type SessionStatus } from './streams';
-import { addPending, bindPending, dropPending, requestStop, type Transcript } from './transcript';
+import {
+  acceptPending,
+  addPending,
+  addQueuedPending,
+  dropPending,
+  failCancel,
+  finishCancel,
+  requestStop,
+  sendsQueue,
+  startCancel,
+  type Transcript,
+} from './transcript';
 
 export { READY_TIMEOUT_MS, type SessionStatus } from './streams';
 
@@ -34,10 +45,12 @@ export interface ThreadSession {
   loadError: string | null;
   notice: Notice | null;
   status: SessionStatus;
-  /** Sends a message, once the stream is ready. */
+  /** Sends a message, once the stream is ready; while a turn runs, it is queued. */
   submit: (text: string) => void;
   /** Asks the running turn to stop. */
   stop: () => void;
+  /** Cancels a queued message before it is sent. */
+  cancelQueued: (queuedId: string) => void;
   /** Clears the notice. */
   dismissNotice: () => void;
 }
@@ -129,7 +142,7 @@ export function useThreadSession(
         .sendMessage(target, text)
         .then((accepted) => {
           store.update(target, (current: Transcript) =>
-            bindPending(current, pendingId, accepted.turn_id, Date.now()),
+            acceptPending(current, pendingId, accepted, Date.now()),
           );
         })
         .catch((failure: unknown) => {
@@ -151,9 +164,12 @@ export function useThreadSession(
         return;
       }
       const pendingId = store.nextPendingId();
+      const createdAt = new Date().toISOString();
       setNotice(null);
       store.update(threadId, (current) =>
-        addPending(current, pendingId, text, new Date().toISOString()),
+        sendsQueue(current)
+          ? addQueuedPending(current, pendingId, text, createdAt)
+          : addPending(current, pendingId, text, createdAt),
       );
       store.whenReady(threadId, () => {
         dispatch(threadId, pendingId, text);
@@ -174,6 +190,28 @@ export function useThreadSession(
     });
   }, [api, store, threadId]);
 
+  const cancelQueued = useCallback(
+    (queuedId: string): void => {
+      if (threadId === null) {
+        return;
+      }
+      store.update(threadId, (current) => startCancel(current, queuedId));
+      api
+        .cancelQueued(threadId, queuedId)
+        .then(() => {
+          store.update(threadId, (current) => finishCancel(current, queuedId));
+        })
+        .catch((failure: unknown) => {
+          const conflict = failure instanceof ChatApiError && failure.status === 409;
+          const reason = conflict
+            ? 'Too late to cancel: it is already being sent.'
+            : noticeFrom(failure, 'The message could not be cancelled.').title;
+          store.update(threadId, (current) => failCancel(current, queuedId, reason, conflict));
+        });
+    },
+    [api, store, threadId],
+  );
+
   const dismissNotice = useCallback((): void => {
     setNotice(null);
   }, []);
@@ -186,6 +224,7 @@ export function useThreadSession(
     status: state.status,
     submit,
     stop,
+    cancelQueued,
     dismissNotice,
   };
 }

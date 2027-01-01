@@ -2,16 +2,24 @@ import { describe, expect, it } from 'vitest';
 
 import type { ChatEvent, ChatMessage } from '../../api/chat';
 import {
+  acceptPending,
   activeTurn,
   addPending,
+  addQueuedPending,
   applyEvent,
   bindPending,
   countDenied,
   dropPending,
   EMPTY_TRANSCRIPT,
+  failCancel,
+  finishCancel,
   fromHistory,
   groupBlocks,
+  isWorking,
   requestStop,
+  revivesTurn,
+  sendsQueue,
+  startCancel,
   summarizeDelegations,
   type Block,
   type DelegationView,
@@ -446,6 +454,174 @@ describe('pending turns', () => {
     const pending = addPending(EMPTY_TRANSCRIPT, 'local-1', 'Hello', '2026-12-01T10:00:00Z');
     expect(dropPending(pending, 'local-1').turns).toEqual([]);
     expect(activeTurn(EMPTY_TRANSCRIPT)).toBeUndefined();
+  });
+});
+
+describe('queued messages', () => {
+  const AT = '2026-12-01T10:00:00Z';
+  const running = play([{ type: 'turn.started', turn_id: 'turn-1' }]);
+
+  it('queues a message sent while a turn runs, then hands it to its own turn', () => {
+    expect(sendsQueue(running)).toBe(true);
+    const local = addQueuedPending(running, 'pending:1', 'Also this', AT);
+    expect(local.queued).toMatchObject([{ id: 'pending:1', local: true, state: 'queued' }]);
+    expect(local.turns).toHaveLength(1);
+
+    const accepted = acceptPending(
+      local,
+      'pending:1',
+      { state: 'queued', turn_id: null, queued_id: 'q-1' },
+      5000,
+    );
+    expect(accepted.queued).toMatchObject([
+      { id: 'q-1', local: false, text: 'Also this', state: 'queued' },
+    ]);
+
+    const echoed = play(
+      [{ type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'Also this' }],
+      accepted,
+    );
+    expect(echoed.queued).toHaveLength(1);
+
+    const delivered = play(
+      [
+        { type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null },
+        { type: 'message.delivered', turn_id: 'turn-2', queued_id: 'q-1' },
+      ],
+      echoed,
+    );
+    expect(delivered.queued).toMatchObject([{ id: 'q-1', state: 'delivered', turn_id: 'turn-2' }]);
+    expect(delivered.turns.map((turn) => turn.turn_id)).toEqual(['turn-1']);
+
+    const started = play([{ type: 'turn.started', turn_id: 'turn-2' }], delivered);
+    expect(started.queued).toEqual([]);
+    expect(started.turns.map((turn) => turn.user?.text ?? null)).toEqual([null, 'Also this']);
+    expect(started.turns[1]?.status).toBe('running');
+  });
+
+  it('adopts a pending message when its queued event arrives before the answer', () => {
+    const local = addQueuedPending(running, 'pending:1', 'Next', AT);
+    const echoed = play(
+      [{ type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'Next' }],
+      local,
+    );
+    expect(echoed.queued).toMatchObject([{ id: 'q-1', local: false }]);
+    const accepted = acceptPending(
+      echoed,
+      'pending:1',
+      { state: 'queued', turn_id: null, queued_id: 'q-1' },
+      5000,
+    );
+    expect(accepted.queued).toHaveLength(1);
+  });
+
+  it('moves a sent message into the queue when the server queues it', () => {
+    const pending = addPending(EMPTY_TRANSCRIPT, 'pending:1', 'Hello', AT);
+    const accepted = acceptPending(
+      pending,
+      'pending:1',
+      { state: 'queued', turn_id: null, queued_id: 'q-1' },
+      5000,
+    );
+    expect(accepted.turns).toEqual([]);
+    expect(accepted.queued).toMatchObject([{ id: 'q-1', text: 'Hello', queued_at: AT }]);
+  });
+
+  it('starts a turn for a pending queued message the server delivered at once', () => {
+    const local = addQueuedPending(running, 'pending:1', 'Next', AT);
+    const accepted = acceptPending(
+      local,
+      'pending:1',
+      { state: 'delivered', turn_id: 'turn-2', queued_id: null },
+      5000,
+    );
+    expect(accepted.queued).toEqual([]);
+    expect(accepted.turns[1]).toMatchObject({
+      turn_id: 'turn-2',
+      status: 'running',
+      user: { text: 'Next' },
+    });
+    expect(dropPending(local, 'pending:1').queued).toEqual([]);
+  });
+
+  it('removes a cancelled message, and keeps one too late to cancel with the reason', () => {
+    const queued = play(
+      [
+        { type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'One' },
+        { type: 'message.queued', turn_id: null, queued_id: 'q-2', text: 'Two' },
+      ],
+      running,
+    );
+    expect(startCancel(queued, 'q-1').queued[0]).toMatchObject({ cancelling: true });
+    expect(finishCancel(queued, 'q-1').queued.map((item) => item.id)).toEqual(['q-2']);
+    const cancelled = play(
+      [{ type: 'message.cancelled', turn_id: null, queued_id: 'q-2' }],
+      queued,
+    );
+    expect(cancelled.queued.map((item) => item.id)).toEqual(['q-1']);
+
+    const late = failCancel(queued, 'q-1', 'Too late', true);
+    expect(late.queued[0]).toMatchObject({
+      state: 'sending',
+      error: 'Too late',
+      cancelling: false,
+    });
+    const delivered = play(
+      [{ type: 'message.delivered', turn_id: 'turn-2', queued_id: 'q-1' }],
+      late,
+    );
+    expect(delivered.queued[0]).toMatchObject({ state: 'delivered', error: null });
+  });
+
+  it('never revives an ended turn on a queue event', () => {
+    const queueEvents: readonly ChatEvent[] = [
+      { type: 'message.queued', turn_id: null, queued_id: 'q-1', text: 'Next' },
+      { type: 'message.delivered', turn_id: 'turn-1', queued_id: 'q-1' },
+      { type: 'message.cancelled', turn_id: null, queued_id: 'q-1' },
+    ];
+    for (const event of queueEvents) {
+      expect(revivesTurn(event)).toBe(false);
+    }
+    expect(revivesTurn({ type: 'turn.started', turn_id: 'turn-1' })).toBe(true);
+    const ended = play(
+      [{ type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null }],
+      running,
+    );
+    const after = play(queueEvents, ended);
+    expect(after.turns.map((turn) => turn.status)).toEqual(['completed']);
+  });
+
+  it('loads the queue from history, skipping what was cancelled or already delivered', () => {
+    const transcript = fromHistory(
+      [message({ id: 'u1', role: 'user', text: 'Hi' })],
+      [
+        { id: 'q-0', text: 'Old', queued_at: AT, state: 'delivered', turn_id: 'turn-1' },
+        { id: 'q-1', text: 'Next', queued_at: AT, state: 'queued', turn_id: null },
+        { id: 'q-2', text: 'Dropped', queued_at: AT, state: 'cancelled', turn_id: null },
+      ],
+    );
+    expect(transcript.queued).toMatchObject([
+      { id: 'q-1', text: 'Next', state: 'queued', local: false },
+    ]);
+  });
+
+  it('counts a delegation that outlives its turn as work under way', () => {
+    const ended = play([
+      { type: 'turn.started', turn_id: 'turn-1' },
+      {
+        type: 'delegation.started',
+        turn_id: 'turn-1',
+        delegation_id: 'del-1',
+        parent_delegation_id: null,
+        sme: PAYMENTS,
+        task: 'Work',
+      },
+      { type: 'turn.completed', turn_id: 'turn-1', usage: null, cost_usd: null },
+    ]);
+    expect(activeTurn(ended)).toBeUndefined();
+    expect(isWorking(ended)).toBe(true);
+    expect(sendsQueue(ended)).toBe(false);
+    expect(isWorking(EMPTY_TRANSCRIPT)).toBe(false);
   });
 });
 

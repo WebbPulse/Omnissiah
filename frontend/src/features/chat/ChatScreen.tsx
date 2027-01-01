@@ -31,12 +31,12 @@ import { Composer, COMPOSER_INPUT_ID } from './Composer';
 import { Conversation } from './Conversation';
 import { DelegationInspector } from './DelegationInspector';
 import { titleFrom } from './format';
-import { activeTurn, type TurnView } from './transcript';
+import { activeTurn, isWorking, type TurnView } from './transcript';
 import { TurnBar } from './TurnItem';
 import { noticeFrom, useThreadSession, type Notice } from './useThreadSession';
 import { useThreads } from './useThreads';
 
-const LOCKED_STATUSES: ReadonlySet<number> = new Set([409, 423]);
+const LOCKED_STATUSES: ReadonlySet<number> = new Set([423]);
 
 /** Props for {@link ChatScreen}. */
 export interface ChatScreenProps {
@@ -130,8 +130,6 @@ function NoticeBanner({
         Review budgets
       </Link>
     );
-  } else if (notice.status === 409) {
-    action = <span>Wait for the running turn to finish, then send again.</span>;
   } else if (notice.status === 423) {
     action = <span>Wait until {assistantName} is running again, then send again.</span>;
   } else if (notice.status === 503) {
@@ -312,6 +310,7 @@ export function ChatScreen({
   const session = useThreadSession(api, threadId, { onTurnEnded, onRefused });
   const submit = session.submit;
   const stop = session.stop;
+  const cancelQueued = session.cancelQueued;
   const dismissNotice = session.dismissNotice;
 
   useEffect(() => {
@@ -322,6 +321,7 @@ export function ChatScreen({
   }, [firstMessage, threadId, submit]);
 
   const running = activeTurn(session.transcript);
+  const working = isWorking(session.transcript);
   const lockedReason = lockReason(tree.data, assistantName);
 
   const openThread = useCallback(
@@ -428,7 +428,9 @@ export function ChatScreen({
   const title = threadTitle(threadId, current);
   const notice = localNotice ?? session.notice;
   const turns = session.transcript.turns;
-  const empty = turns.length === 0 && !session.loading;
+  const queued = session.transcript.queued;
+  const hasContent = turns.length > 0 || queued.length > 0;
+  const empty = !hasContent && !session.loading;
   const inspectedTurn: TurnView | null =
     turns.find((turn) => turn.turn_id === focusTurnId) ?? turns.at(-1) ?? null;
 
@@ -483,6 +485,16 @@ export function ChatScreen({
           onRename={rename}
         />
         <div className="ml-auto flex items-center gap-2">
+          {working ? (
+            <span
+              role="status"
+              aria-label="Running"
+              className="flex items-center gap-1.5 rounded-full bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent"
+            >
+              <Spinner size="xs" decorative />
+              Running
+            </span>
+          ) : null}
           {session.status === 'reconnecting' ? (
             <span role="status" className="flex items-center gap-1.5 text-xs text-text-muted">
               <Spinner size="xs" decorative />
@@ -507,7 +519,7 @@ export function ChatScreen({
           {session.loadError}
         </p>
       )}
-      {session.loading && turns.length === 0 ? (
+      {session.loading && !hasContent ? (
         <div className="grid flex-1 place-items-center">
           <Spinner size="md" label="Loading the conversation" showLabel />
         </div>
@@ -522,14 +534,16 @@ export function ChatScreen({
           </p>
         </div>
       ) : null}
-      {turns.length === 0 ? null : (
+      {hasContent ? (
         <Conversation
           turns={turns}
+          queued={queued}
+          onCancelQueued={cancelQueued}
           assistantName={assistantName}
           threadId={threadId}
           focusTurnId={focusTurnId}
         />
-      )}
+      ) : null}
       <div className="mx-auto flex w-full max-w-(--layout-measure) shrink-0 flex-col gap-2 px-6 pb-4">
         {notice === null ? null : (
           <NoticeBanner
@@ -549,6 +563,7 @@ export function ChatScreen({
           onSend={send}
           onStop={stop}
           running={running !== undefined}
+          working={working}
           lockedReason={lockedReason}
           placeholder={`Message ${assistantName}`}
         />
