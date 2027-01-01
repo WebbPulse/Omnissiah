@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
@@ -37,7 +38,7 @@ from tests.fakes import InMemoryRegistryStore
 from tests.ingress.support import FakeSsm
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
 pytestmark = [pytest.mark.anyio, pytest.mark.component]
@@ -387,20 +388,129 @@ def test_the_cli_publishes_the_table(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert {agent.agent_id for agent in table.agents} == {API, WEB}
 
 
+READ_OPERATIONS: Final = {
+    "dynamodb": frozenset(
+        {"get_item", "batch_get_item", "transact_get_items", "query", "scan", "describe_table"}
+    ),
+    "ssm": frozenset({"get_parameter", "get_parameters", "get_parameters_by_path"}),
+    "s3": frozenset[str](),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingClient:
+    """A boto3 client stand-in that records each operation before passing it to a fake.
+
+    Attributes:
+        service: The AWS service the client speaks to.
+        fake: The fake that answers the calls.
+        calls: Every call's service and operation, shared across clients, in order.
+    """
+
+    service: str
+    fake: object
+    calls: list[tuple[str, str]]
+
+    def __getattr__(self, operation: str) -> Callable[..., object]:
+        """Record an operation and return a callable that forwards it to the fake.
+
+        Args:
+            operation: The boto3 operation name.
+
+        Returns:
+            A callable that records the call, then makes it on the fake.
+        """
+
+        def call(*args: object, **kwargs: object) -> object:
+            self.calls.append((self.service, operation))
+            method: Callable[..., object] = getattr(self.fake, operation)
+            return method(*args, **kwargs)
+
+        return call
+
+
+@dataclass(slots=True)
+class RecordingSession:
+    """A boto3 session stand-in whose clients record every operation.
+
+    Attributes:
+        fakes: The fake that answers each service.
+        calls: Every call's service and operation, in order.
+        profiles: The profile each session was opened with.
+    """
+
+    fakes: Mapping[str, object]
+    calls: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    profiles: list[str | None] = field(default_factory=list[str | None])
+
+    def __call__(self, *, profile_name: str | None, region_name: str) -> RecordingSession:
+        """Open the session as boto3.Session would.
+
+        Args:
+            profile_name: The AWS profile.
+            region_name: Ignored.
+
+        Returns:
+            This session.
+        """
+        del region_name
+        self.profiles.append(profile_name)
+        return self
+
+    def client(self, service: str) -> RecordingClient:
+        """Return a recording client for a service.
+
+        Args:
+            service: The AWS service.
+
+        Returns:
+            The client.
+        """
+        return RecordingClient(service, self.fakes[service], self.calls)
+
+
 def test_the_cli_dry_run_prints_without_publishing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A dry run prints the encoded table and writes nothing."""
+    """A dry run prints the encoded table and makes no S3, DynamoDB or SSM write."""
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(MANIFEST, encoding="utf-8")
     bucket = FakeBucket()
-    cli_clients(monkeypatch, bucket)
+    session = RecordingSession(
+        {
+            "s3": bucket,
+            "dynamodb": FakeDynamoDB(),
+            "ssm": FakeSsm({LINEAR_SECRET: json.dumps({"api_key": "lin_api_test_key"})}),
+        }
+    )
+    monkeypatch.setattr(routing_cli.boto3, "Session", session)
 
-    result = CliRunner().invoke(app, cli_args(manifest, "--dry-run"))
+    result = CliRunner().invoke(
+        app, cli_args(manifest, "--dry-run", "--profile", "Omnissiah-Staging/AgentToolkit")
+    )
 
     assert result.exit_code == 0, result.output
     assert decode_table(result.output.strip()).agents
+    assert session.profiles == ["Omnissiah-Staging/AgentToolkit"]
+    assert ("dynamodb", "query") in session.calls
+    writes = [
+        (service, operation)
+        for service, operation in session.calls
+        if operation not in READ_OPERATIONS[service]
+    ]
+    assert writes == []
     assert bucket.objects == {}
+
+
+def test_the_cli_help_names_the_profile_each_mode_needs() -> None:
+    """The help tells the operator which AWS profile a dry run and a publish need."""
+    result = CliRunner().invoke(app, ["routing-table", "--help"])
+
+    assert result.exit_code == 0, result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    output = " ".join(plain.replace("│", " ").split())
+    assert "Omnissiah-<Env>/AgentToolkit" in output
+    assert "Omnissiah-<Env>/AdministratorAccess" in output
 
 
 def test_the_cli_reports_an_unreadable_tracker_credential(

@@ -226,6 +226,7 @@ jobs:
       - run: uv venv --python 3.13 "${RUNNER_TEMP}/checkov"
       - run: >-
           uv pip install --python "${RUNNER_TEMP}/checkov" --require-hashes
+          --override .github/checkov/overrides.txt
           --requirement .github/checkov/requirements.txt
       - run: '"${RUNNER_TEMP}/checkov/bin/checkov" --config-file .checkov.yaml'
         working-directory: terraform
