@@ -428,6 +428,70 @@ async def test_new_branch_based_on_its_own_remote_branch_is_cut_from_it(setup: S
         _git(fresh, "rev-parse", "--abbrev-ref", "@{upstream}")
 
 
+async def test_continued_branch_keeps_commits_the_remote_lacks(setup: Setup) -> None:
+    """A kept branch ahead of the remote is continued as it is, never reset to the remote."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    (path / "kept.txt").write_text("work in progress\n")
+    kept = await setup.workspace.commit(path, "omni-1: work in progress (failed)")
+    await setup.workspace.remove_worktree(path)
+
+    again = await setup.workspace.create_worktree(setup.tmp_path / "again", "tw/repair")
+
+    assert _git(again, "rev-parse", "HEAD") == kept
+    assert _git(again, "branch", "--show-current") == "tw/repair"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(again, "rev-parse", "--abbrev-ref", "@{upstream}")
+
+
+async def test_continued_branch_that_diverged_from_the_remote_is_left_alone(
+    setup: Setup,
+) -> None:
+    """A kept branch with commits the remote lacks is not moved to the remote's commit."""
+    path, _ = await _pushed_branch(setup, "fix.txt", "fix\n")
+    _push_to_branch(setup, "suggested.txt", "s\n")
+    (path / "kept.txt").write_text("work in progress\n")
+    kept = await setup.workspace.commit(path, "omni-1: work in progress (failed)")
+    await setup.workspace.remove_worktree(path)
+    await setup.workspace.sync()
+
+    again = await setup.workspace.create_worktree(setup.tmp_path / "again", "tw/repair")
+
+    assert _git(again, "rev-parse", "HEAD") == kept
+    assert not (again / "suggested.txt").exists()
+
+
+async def test_a_branch_only_the_remote_has_is_checked_out_at_its_commit(setup: Setup) -> None:
+    """With no local branch, a remote branch is checked out at its commit, not cut from base."""
+    path, sha = await _pushed_branch(setup, "fix.txt", "fix\n")
+    await setup.workspace.remove_worktree(path)
+    await setup.workspace.delete_branch("tw/repair")
+
+    again = await setup.workspace.create_worktree(setup.tmp_path / "again", "tw/repair")
+
+    assert _git(again, "rev-parse", "HEAD") == sha
+    assert _git(again, "branch", "--show-current") == "tw/repair"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(again, "rev-parse", "--abbrev-ref", "@{upstream}")
+
+
+async def test_manager_over_git_continues_an_abandoned_branch(setup: Setup) -> None:
+    """A name created again after abandonment continues the work kept on its branch."""
+    await setup.workspace.sync()
+    manager = WorktreeManager(
+        setup.workspace, root=(setup.tmp_path / "worktrees").resolve(), owner=AgentId("project-1")
+    )
+    first = await manager.create("omni-458")
+    (first.path / "kept.txt").write_text("kept\n")
+    kept = await setup.workspace.snapshot(first.path, "omni-458: work in progress (failed)")
+    await manager.release("omni-458", WorktreeOutcome.ABANDONED)
+
+    again = await manager.create("omni-458", base="main")
+
+    assert again.branch == first.branch
+    assert _git(again.path, "rev-parse", "HEAD") == kept
+    assert (again.path / "kept.txt").read_text() == "kept\n"
+
+
 async def test_remove_worktree(setup: Setup) -> None:
     """Removing a worktree deletes its directory."""
     await setup.workspace.sync()

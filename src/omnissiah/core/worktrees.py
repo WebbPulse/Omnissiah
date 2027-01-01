@@ -106,12 +106,16 @@ class WorktreeBackend(Protocol):
     """Git operations on the worktrees of one shared clone."""
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Check out a new branch in its own worktree, cut from a base branch.
+        """Check out a branch in its own worktree, cut from a base branch if it is new.
+
+        A branch that already exists, such as one a finished subagent kept, is
+        continued with its commits rather than cut afresh.
 
         Args:
             path: Where to create the worktree.
-            branch: The new branch's name.
-            base: The branch to cut from, or None for the repository's default base.
+            branch: The branch's name.
+            base: The branch to cut a new branch from, or None for the repository's
+                default base.
 
         Returns:
             The worktree's path.
@@ -196,24 +200,30 @@ class WorktreeManager:
         except KeyError:
             raise UnknownWorktreeError(name) from None
 
-    async def create(self, name: str, *, base: str | None = None) -> Worktree:
-        """Create and track a worktree on a new branch.
+    async def create(self, name: str, *, base: str | None = None, reuse: bool = False) -> Worktree:
+        """Create and track a worktree on its branch.
 
         Args:
             name: Its name: lowercase letters, digits and hyphens, at most 63
                 characters, starting with a letter or digit.
-            base: The branch to cut from, or None for the repository's default base.
+            base: The branch to cut a new branch from, or None for the repository's
+                default base.
+            reuse: Whether to take over a tracked worktree of that name, as it is,
+                instead of refusing it.
 
         Returns:
             The worktree.
 
         Raises:
             ValueError: If the name is malformed.
-            WorktreeExistsError: If a tracked worktree already has that name.
+            WorktreeExistsError: If a tracked worktree already has that name and `reuse`
+                is false.
         """
         validate_name(name)
         async with self._lock:
             if name in self._live:
+                if reuse:
+                    return self._live[name]
                 msg = f"worktree {name!r} already exists"
                 raise WorktreeExistsError(msg)
             worktree = Worktree(
@@ -249,7 +259,9 @@ class WorktreeManager:
             return worktree
 
     @asynccontextmanager
-    async def lease(self, name: str, *, base: str | None = None) -> AsyncGenerator[Worktree]:
+    async def lease(
+        self, name: str, *, base: str | None = None, reuse: bool = False
+    ) -> AsyncGenerator[Worktree]:
         """Create a worktree that is abandoned if the block using it raises.
 
         A block that finishes normally leaves the worktree tracked, since its work
@@ -258,11 +270,12 @@ class WorktreeManager:
         Args:
             name: The worktree's name, as for `create`.
             base: The branch to cut from, as for `create`.
+            reuse: Whether to take over a tracked worktree of that name, as for `create`.
 
         Yields:
             The worktree.
         """
-        worktree = await self.create(name, base=base)
+        worktree = await self.create(name, base=base, reuse=reuse)
         try:
             yield worktree
         except BaseException:

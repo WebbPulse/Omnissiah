@@ -2114,7 +2114,11 @@ class SmeToolset:
                 _schema(
                     {
                         "repo": REPO,
-                        "name": _string("A short name, unique among your subagents, like omni-12"),
+                        "name": _string(
+                            "A short name, unique among your unfinished subagents, like "
+                            "omni-12. A finished subagent's name continues its branch and "
+                            "the work kept on it"
+                        ),
                         "task": _string("The whole task: the issue, what to change, and why"),
                         "base": _string("The branch to cut from, if not the default base"),
                         "issue": _string(

@@ -541,6 +541,103 @@ async def test_spawn_refuses_bad_and_duplicate_names() -> None:
     await pool.close()
 
 
+async def test_spawn_refuses_the_name_of_a_queued_subagent() -> None:
+    """A subagent still waiting for a slot holds its name."""
+    launcher = ScriptedSubagentLauncher(hold=True)
+    pool = _pool(_backend(), launcher, limit=1)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="first"))
+    pool.spawn(SubagentSpec(name="omni-2", prompt="second"))
+    await _settle()
+
+    with pytest.raises(SubagentExistsError, match="queued"):
+        pool.spawn(SubagentSpec(name="omni-2", prompt="again"))
+    await pool.close()
+
+
+async def test_a_failed_subagents_name_continues_its_branch() -> None:
+    """Spawning a failed subagent's name again continues the branch its work was kept on."""
+    backend = _backend()
+    heads = StaticSnapshots()
+    launcher = ScriptedSubagentLauncher({"omni-1": [STALLED]})
+    pool = _pool(backend, launcher, verifier=ScriptedVerifier(), snapshots=heads)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go", base="staging"))
+    failed = await pool.wait("omni-1")
+    launcher.replies.clear()
+
+    queued = pool.spawn(SubagentSpec(name="omni-1", prompt="continue", base="main"))
+    report = await pool.wait("omni-1")
+
+    assert failed.status is SubagentStatus.FAILED
+    assert queued.status is SubagentStatus.QUEUED
+    assert report.status is SubagentStatus.DONE
+    assert report.reply == "done: continue"
+    assert report.error is None
+    assert backend.branches == {BRANCH: "staging"}
+    assert backend.worktrees == {WORKTREE: BRANCH}
+    assert [worktree.branch for _, worktree in launcher.launched] == [BRANCH, BRANCH]
+    assert [subagent.name for subagent in pool.reports] == ["omni-1"]
+
+
+@pytest.mark.parametrize("finish", ["stop", "unverified"])
+async def test_a_stopped_or_unverified_subagents_name_can_be_reused(finish: str) -> None:
+    """Any finished status frees the name for a new subagent on the same branch."""
+    backend = _backend()
+    verifier = ScriptedVerifier({"lint": CheckStatus.FAILED})
+    launcher = ScriptedSubagentLauncher(hold=finish == "stop")
+    pool = _pool(backend, launcher, verifier=verifier, snapshots=StaticSnapshots())
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go", checks=(LINT,)))
+    if finish == "stop":
+        await _settle()
+        first = await pool.stop("omni-1")
+    else:
+        first = await pool.wait("omni-1")
+    launcher.hold = False
+    verifier.statuses.clear()
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="again", checks=(LINT,)))
+    report = await pool.wait("omni-1")
+
+    assert first.finished
+    assert report.status is SubagentStatus.DONE
+    assert backend.worktrees == {WORKTREE: BRANCH}
+
+
+async def test_a_done_subagents_worktree_is_taken_over_by_its_successor() -> None:
+    """A done subagent's kept worktree is reused as it is, not created again."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher()
+    pool = _pool(backend, launcher)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    first = await pool.wait("omni-1")
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="address the review"))
+    second = await pool.wait("omni-1")
+
+    assert first.worktree is not None
+    assert second.worktree == first.worktree
+    assert launcher.launched[1][1] == first.worktree
+    assert second.reply == "done: address the review"
+    assert backend.worktrees == {WORKTREE: BRANCH}
+    assert pool.find_branch(BRANCH) == "omni-1"
+
+
+async def test_a_successor_that_crashes_abandons_the_taken_over_worktree() -> None:
+    """A successor's crash abandons the worktree it took over, keeping the branch."""
+    backend = _backend()
+    launcher = ScriptedSubagentLauncher()
+    pool = _pool(backend, launcher)
+    pool.spawn(SubagentSpec(name="omni-1", prompt="go"))
+    await pool.wait("omni-1")
+    launcher.failures["omni-1"] = BoomError("no cli")
+
+    pool.spawn(SubagentSpec(name="omni-1", prompt="again"))
+    report = await pool.wait("omni-1")
+
+    assert report.status is SubagentStatus.FAILED
+    assert backend.worktrees == {}
+    assert BRANCH in backend.branches
+
+
 @pytest.mark.parametrize(
     ("limit", "attempts", "with_heads", "message"),
     [

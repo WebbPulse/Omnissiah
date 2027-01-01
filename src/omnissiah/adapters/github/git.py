@@ -309,14 +309,15 @@ class GitWorkspace:
         return bool(beyond)
 
     async def create_worktree(self, path: Path, branch: str, *, base: str | None = None) -> Path:
-        """Check out a branch in its own worktree, cutting it from the base branch if new.
+        """Check out a branch in its own worktree, continuing it if it already exists.
 
-        A branch the clone already has, such as one a retried subagent's earlier run
-        left behind, is checked out again rather than cut afresh, and `base` is ignored.
-        When the remote has the branch, the local one is reset to the remote's commit,
-        so the retry continues from what was pushed; otherwise it is checked out as it
-        is. A worktree whose directory is gone is pruned so it no longer holds the
-        branch. The branch tracks nothing, so a bare `git push` cannot reach the base.
+        Worktrees whose directories are gone are pruned first, so they no longer hold
+        the branch. Then a branch the clone already has, such as one a finished
+        subagent's earlier run kept, is continued with every commit on it: it is
+        fast-forwarded to the remote's commit only when it is clean and behind it, never
+        reset. A branch only the remote has is checked out at `origin/<branch>`. Any
+        other branch is cut from the base. `base` is ignored unless the branch is cut
+        from it. The branch tracks nothing, so a bare `git push` cannot reach the base.
 
         Args:
             path: Where to create the worktree.
@@ -332,38 +333,23 @@ class GitWorkspace:
             GitCommandError: If git fails.
         """
         await self._check_branch(branch)
-        if not await self._has_ref(f"refs/heads/{branch}"):
-            start = base or await self.base_branch()
-            await self._run(
-                ("worktree", "add", "--no-track", "-b", branch, str(path), f"origin/{start}"),
-                cwd=self.clone_dir,
-            )
-            return path
-        await self._free_branch(branch)
-        add: tuple[str, ...]
-        if await self._has_ref(f"refs/remotes/origin/{branch}"):
-            add = ("worktree", "add", "--no-track", "-B", branch, str(path), f"origin/{branch}")
-        else:
-            add = ("worktree", "add", str(path), branch)
-        await self._run(add, cwd=self.clone_dir)
-        return path
-
-    async def _free_branch(self, branch: str) -> None:
-        """Make sure no worktree holds a branch, pruning ones whose directories are gone.
-
-        Args:
-            branch: The branch.
-
-        Raises:
-            BranchInUseError: If a live worktree still has the branch checked out.
-            GitCommandError: If git fails.
-        """
-        if await self._holder(branch) is None:
-            return
         await self.prune_worktrees()
-        holder = await self._holder(branch)
-        if holder is not None:
-            raise BranchInUseError(branch, holder)
+        if await self._has_ref(f"refs/heads/{branch}"):
+            holder = await self._holder(branch)
+            if holder is not None:
+                raise BranchInUseError(branch, holder)
+            await self._run(("worktree", "add", str(path), branch), cwd=self.clone_dir)
+            await self._fast_forward(path, branch)
+            return path
+        if await self._has_ref(f"refs/remotes/origin/{branch}"):
+            start = f"origin/{branch}"
+        else:
+            start = f"origin/{base or await self.base_branch()}"
+        await self._run(
+            ("worktree", "add", "--no-track", "-b", branch, str(path), start),
+            cwd=self.clone_dir,
+        )
+        return path
 
     async def _holder(self, branch: str) -> Path | None:
         """Find the worktree that has a branch checked out.
